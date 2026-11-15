@@ -336,6 +336,10 @@ fn root_udp_dns_routing_lookup_event() {
     assert_eq!(ev.pid, std::process::id());
     assert_eq!(ev.family, 2);
     assert_eq!(ev.new_state, 1);
+    assert_eq!(
+        ev.daddr,
+        "127.0.0.1".parse::<std::net::IpAddr>().unwrap()
+    );
 }
 
 #[test]

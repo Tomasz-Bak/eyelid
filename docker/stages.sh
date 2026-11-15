@@ -57,6 +57,8 @@ stage_taps() {
     load_bins
     timeout 120 "$TAPS_BIN" --ignored --test-threads=1
     timeout 60 "$BPF_UNIT_BIN" --ignored --test-threads=1
+    # The IPv6 capture test binds [::1]:53; containers often start with IPv6 disabled on lo.
+    sysctl -qw net.ipv6.conf.lo.disable_ipv6=0 || true
     timeout 60 "$DNS_CAPTURE_BIN" --ignored --test-threads=1
     echo "PASS: taps"
 }
@@ -72,7 +74,7 @@ stage_e2e() {
     chmod 0755 "$work"
     daemon_pid=""
     nc_pid=""
-    trap 'kill "${daemon_pid:-}" "${daemon2_pid:-}" "${daemon3_pid:-}" "${nc_pid:-}" "${dot_pid:-}" "${dnsmasq_pid:-}" 2>/dev/null || true; sleep 0.1; kill -9 "${daemon_pid:-}" "${daemon2_pid:-}" "${daemon3_pid:-}" "${nc_pid:-}" "${dot_pid:-}" "${dnsmasq_pid:-}" 2>/dev/null || true; rm -rf "$work"' EXIT
+    trap 'kill "${daemon_pid:-}" "${daemon2_pid:-}" "${daemon3_pid:-}" "${nc_pid:-}" "${dot_pid:-}" "${dnsmasq_pid:-}" 2>/dev/null || true; sleep 0.1; kill -9 "${daemon_pid:-}" "${daemon2_pid:-}" "${daemon3_pid:-}" "${nc_pid:-}" "${dot_pid:-}" "${dnsmasq_pid:-}" 2>/dev/null || true; ip netns del eyelid-c 2>/dev/null || true; ip link del eyelid-h 2>/dev/null || true; rm -rf "$work"' EXIT
 
     HELPER_CAPS=0000000000080004 # CAP_DAC_READ_SEARCH (2) | CAP_SYS_PTRACE (19)
     proc_field() { awk -v k="$2:" '$1==k{$1=""; sub(/^ /,""); print}' "/proc/$1/status" 2>/dev/null; }
@@ -115,9 +117,19 @@ stage_e2e() {
 
     printf 'ads.example\n' > "$work/bl.txt"
 
-    # Mock resolver on loopback:53 so the observer has real exchanges to pair.
-    dnsmasq -C /dev/null --keep-in-foreground --port=53 --listen-address=127.0.0.1 --bind-interfaces \
-        --no-resolv --no-hosts --no-poll --address=/ok.example/10.9.8.7 --address=/ads.example/10.9.8.8 \
+    # A netns client with its own veth pair: its queries are input lookups on the host, which
+    # must be observed but never attributed to a local process.
+    ip netns add eyelid-c
+    ip link add eyelid-h type veth peer name eyelid-n
+    ip link set eyelid-n netns eyelid-c
+    ip addr add 10.200.0.1/24 dev eyelid-h
+    ip link set eyelid-h up
+    ip -n eyelid-c addr add 10.200.0.2/24 dev eyelid-n
+    ip -n eyelid-c link set eyelid-n up
+    ip -n eyelid-c link set lo up
+    # Mock resolver on loopback:53 and the veth address so the observer has real exchanges to pair.
+    dnsmasq -C /dev/null --keep-in-foreground --port=53 --listen-address=127.0.0.1 --listen-address=10.200.0.1 --bind-interfaces \
+        --no-resolv --no-hosts --no-poll --address=/ok.example/10.9.8.7 --address=/ads.example/10.9.8.8 --address=/remote.example/10.9.8.9 \
         >"$work/dnsmasq.log" 2>&1 &
     dnsmasq_pid=$!
     mock_ready=0
@@ -224,6 +236,7 @@ stage_e2e() {
     dig @127.0.0.1 ok.example +tries=1 +time=2 > "$work/dig.txt"
     grep -q 'status: NOERROR' "$work/dig.txt" || { cat "$work/dig.txt" >&2; fail "mock resolver did not answer ok.example"; }
     dig @127.0.0.1 ads.example +tries=1 +time=2 >/dev/null || fail "mock resolver did not answer ads.example"
+    ip netns exec eyelid-c dig @10.200.0.1 remote.example +tries=1 +time=2 >/dev/null || fail "netns query failed"
 
     # A resolver that never answers: the query is still observed, without a response.
     dig @127.0.0.2 dead.example +tries=1 +time=1 >/dev/null 2>&1 || true
@@ -288,6 +301,8 @@ stage_e2e() {
     jq -e -s 'any(.[]; .event_type=="socket_state" and .data.dport==18080 and .data.pid!=0)' "$work/out.ndjson" >/dev/null || { wc -l "$work/out.ndjson"; tail -n 20 "$work/err.log"; fail "assertion failed: socket_state"; }
 
     jq -e -s 'any(.[]; .event_type=="dns_query" and .data.domain=="ok.example" and .data.action=="observed" and .data.rcode==0 and .data.server_addr=="127.0.0.1:53" and .data.answers==["10.9.8.7"] and .data.client_comm=="dig" and (.data.client_pid|type)=="number" and .data.latency_us>0)' "$work/out.ndjson" >/dev/null || { grep -F ok.example "$work/out.ndjson" >&2; tail -n 20 "$work/err.log"; fail "assertion failed: paired dns_query with rcode, server, answers and attribution"; }
+
+    jq -e -s 'any(.[]; .event_type=="dns_query" and .data.domain=="remote.example" and (.data.client_addr|startswith("10.200.0.2:"))) and all(.[]; (.event_type=="dns_query" and .data.domain=="remote.example" and (.data.client_comm//"dig")!="dig")|not)' "$work/out.ndjson" >/dev/null || { grep -F remote.example "$work/out.ndjson" >&2; fail "assertion failed: query from another netns must be observed from its own address (never attributed to an unrelated process)"; }
 
     jq -e -s 'any(.[]; .event_type=="dns_query" and .data.domain=="ads.example" and .data.action=="listed" and .data.rcode==0)' "$work/out.ndjson" >/dev/null || { grep -F ads.example "$work/out.ndjson" >&2; fail "assertion failed: blocklisted name tagged listed (and still answered)"; }
 

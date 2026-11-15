@@ -447,6 +447,8 @@ mod tests {
             latency_us: 50,
             timestamp_ns: 1_000,
             answers: Vec::new(),
+            truncated: false,
+            unsolicited: false,
         });
         let d2 = TelemetryRecord::DnsQuery(DnsEvent {
             client_addr: "127.0.0.1:40001".parse().unwrap(),
@@ -460,6 +462,8 @@ mod tests {
             latency_us: 40,
             timestamp_ns: 1_050,
             answers: Vec::new(),
+            truncated: false,
+            unsolicited: false,
         });
         let d3 = TelemetryRecord::DnsQuery(DnsEvent {
             client_addr: "127.0.0.1:40002".parse().unwrap(),
@@ -473,6 +477,8 @@ mod tests {
             latency_us: 10,
             timestamp_ns: 1_100,
             answers: Vec::new(),
+            truncated: false,
+            unsolicited: false,
         });
 
         model.apply(d1);
@@ -501,6 +507,8 @@ mod tests {
                 latency_us: 10,
                 timestamp_ns: 2_000 + i as u64,
                 answers: Vec::new(),
+                truncated: false,
+                unsolicited: false,
             });
             model.apply(d);
         }
@@ -662,6 +670,8 @@ mod tests {
                 latency_us: 10,
                 timestamp_ns: (MAX_CONNS + 1 + j + 1) as u64,
                 answers: Vec::new(),
+                truncated: false,
+                unsolicited: false,
             });
             model.apply(d);
         }
@@ -714,6 +724,8 @@ mod tests {
                 latency_us: 10,
                 timestamp_ns: 1_000,
                 answers: Vec::new(),
+                truncated: false,
+                unsolicited: false,
             })
         };
         model.apply(make_dns("seen.com", DnsAction::Observed));

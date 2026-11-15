@@ -248,6 +248,8 @@ mod tests {
             latency_us: 100,
             timestamp_ns: 6_000_000_000,
             answers: Vec::new(),
+            truncated: false,
+            unsolicited: false,
         };
         let d2 = DnsEvent {
             client_addr: SocketAddr::from(([127, 0, 0, 1], 53001)),
@@ -261,6 +263,8 @@ mod tests {
             latency_us: 50,
             timestamp_ns: 7_000_000_000,
             answers: Vec::new(),
+            truncated: false,
+            unsolicited: false,
         };
         let d3 = DnsEvent {
             client_addr: SocketAddr::from(([127, 0, 0, 1], 53002)),
@@ -274,6 +278,8 @@ mod tests {
             latency_us: 200,
             timestamp_ns: 8_000_000_000,
             answers: Vec::new(),
+            truncated: false,
+            unsolicited: false,
         };
         model.apply(TelemetryRecord::DnsQuery(d1));
         model.apply(TelemetryRecord::DnsQuery(d2));
@@ -636,6 +642,8 @@ mod tests {
             latency_us: 100,
             timestamp_ns: 2_000_000_000,
             answers: Vec::new(),
+            truncated: false,
+            unsolicited: false,
         };
         // 2. Direct pid with missing comm -> fallback to model.procs
         let d2 = DnsEvent {
@@ -650,6 +658,8 @@ mod tests {
             latency_us: 150,
             timestamp_ns: 3_000_000_000,
             answers: Vec::new(),
+            truncated: false,
+            unsolicited: false,
         };
         // 3. No pid, no comm
         let d3 = DnsEvent {
@@ -664,6 +674,8 @@ mod tests {
             latency_us: 200,
             timestamp_ns: 4_000_000_000,
             answers: Vec::new(),
+            truncated: false,
+            unsolicited: false,
         };
         model.apply(TelemetryRecord::DnsQuery(d1));
         model.apply(TelemetryRecord::DnsQuery(d2));
@@ -827,6 +839,8 @@ mod tests {
             latency_us: 100,
             timestamp_ns: 1_000_000_000,
             answers: Vec::new(),
+            truncated: false,
+            unsolicited: false,
         };
         model.apply(TelemetryRecord::DnsQuery(query));
 
@@ -912,10 +926,11 @@ mod tests {
     #[test]
     fn test_dns_view_shows_server_rcode_and_unanswered_queries() {
         let mut model = Model::new();
-        for (action, rcode, domain) in [
-            (DnsAction::Observed, Some(0), "seen.example"),
-            (DnsAction::Listed, Some(3), "list.example"),
-            (DnsAction::Observed, None, "silent.example"),
+        for (action, rcode, domain, truncated, unsolicited) in [
+            (DnsAction::Observed, Some(0), "seen.example", false, false),
+            (DnsAction::Listed, Some(3), "list.example", false, false),
+            (DnsAction::Observed, None, "silent.example", false, false),
+            (DnsAction::Observed, Some(0), "forged.example", true, true),
         ] {
             model.apply(TelemetryRecord::DnsQuery(DnsEvent {
                 client_addr: SocketAddr::from(([127, 0, 0, 1], 53001)),
@@ -929,9 +944,11 @@ mod tests {
                 latency_us: 5,
                 timestamp_ns: 1_000_000_000,
                 answers: Vec::new(),
+                truncated,
+                unsolicited,
             }));
         }
-        assert_eq!(model.counters.dns, 3);
+        assert_eq!(model.counters.dns, 4);
         assert_eq!(model.counters.dns_listed, 1);
 
         let frame = Frame { label: "test", status: "LIVE", rate: 0.0, now_ns: 2_000_000_000, cols: 140, rows: 20 };
@@ -945,5 +962,7 @@ mod tests {
         assert!(listed.contains("LISTED") && listed.contains("NXDOMAIN"), "{listed}");
         let silent = row("silent.example");
         assert!(silent.contains("NO-RESPONSE") && !silent.contains("5us"), "{silent}");
+        let forged = row("forged.example");
+        assert!(forged.contains("NOERROR+TC") && !forged.contains("us"), "{forged}");
     }
 }

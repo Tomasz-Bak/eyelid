@@ -2,19 +2,27 @@
 //!
 //! Run by `docker/stages.sh taps` (`--ignored --test-threads=1`: the tests bind port 53).
 
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eyelid_dns::packet::decode_udp;
 use eyelid_dns::{wire, Blocklist, NoopPidResolver, Observer, PacketSocket};
 
 const ANSWER: [u8; 4] = [10, 1, 2, 3];
 
-/// Answers one query on 127.0.0.1:53 with a single A record, then exits.
-fn spawn_responder() -> thread::JoinHandle<()> {
-    let server = UdpSocket::bind("127.0.0.1:53").expect("bind 127.0.0.1:53 (needs root and a free port)");
+/// One captured UDP datagram.
+struct Seen {
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload: Vec<u8>,
+    timestamp_ns: u64,
+}
+
+/// Answers one query on `addr` (port 53) with a single A record, then exits.
+fn spawn_responder(addr: &str) -> thread::JoinHandle<()> {
+    let server = UdpSocket::bind(addr).unwrap_or_else(|e| panic!("bind {addr} (needs root and a free port): {e}"));
     server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     thread::spawn(move || {
         let mut buf = [0u8; 512];
@@ -29,8 +37,8 @@ fn spawn_responder() -> thread::JoinHandle<()> {
     })
 }
 
-/// Reads packets for `window`, returning every UDP datagram seen as (src, dst, payload).
-fn capture_for(socket: &PacketSocket, window: Duration) -> Vec<(SocketAddr, SocketAddr, Vec<u8>)> {
+/// Reads packets for `window`, returning every UDP datagram seen.
+fn capture_for(socket: &PacketSocket, window: Duration) -> Vec<Seen> {
     let mut seen = Vec::new();
     let mut buf = [0u8; 4096];
     let end = Instant::now() + window;
@@ -38,7 +46,7 @@ fn capture_for(socket: &PacketSocket, window: Duration) -> Vec<(SocketAddr, Sock
         match socket.recv(&mut buf).expect("recv") {
             Some(c) => {
                 if let Some(d) = decode_udp(&buf[..c.len]) {
-                    seen.push((d.src, d.dst, d.payload.to_vec()));
+                    seen.push(Seen { src: d.src, dst: d.dst, payload: d.payload.to_vec(), timestamp_ns: c.timestamp_ns });
                 }
             }
             None => thread::sleep(Duration::from_millis(10)),
@@ -47,16 +55,17 @@ fn capture_for(socket: &PacketSocket, window: Duration) -> Vec<(SocketAddr, Sock
     seen
 }
 
-#[test]
-#[ignore = "requires root"]
-fn exchange_on_loopback_is_captured_once_and_paired() {
+/// Sends one query from an ephemeral loopback client to the responder at `server` (port 53) and
+/// checks the capture socket delivers each datagram exactly once, with kernel timestamps, and
+/// that the observer pairs them into one event.
+fn exchange_is_captured_once_and_paired(server: &str, client_bind: &str) {
     let socket = PacketSocket::open().expect("open capture socket (needs CAP_NET_RAW)");
-    let responder = spawn_responder();
+    let responder = spawn_responder(server);
 
-    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client = UdpSocket::bind(client_bind).unwrap();
     client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let query = wire::build_query(0x4242, "capture.example", 1, true);
-    client.send_to(&query, "127.0.0.1:53").unwrap();
+    client.send_to(&query, server).unwrap();
     let mut buf = [0u8; 512];
     client.recv_from(&mut buf).expect("response from the test responder");
     responder.join().unwrap();
@@ -64,22 +73,51 @@ fn exchange_on_loopback_is_captured_once_and_paired() {
     let seen = capture_for(&socket, Duration::from_millis(300));
     // The kernel hands loopback traffic to packet sockets twice (outgoing and incoming); the
     // capture socket must collapse that to one copy per packet.
-    assert_eq!(seen.len(), 2, "one query and one response, got {seen:?}");
+    let flows: Vec<_> = seen.iter().map(|s| (s.src, s.dst)).collect();
+    assert_eq!(seen.len(), 2, "one query and one response, got {flows:?}");
 
-    let mut observer = Observer::new(Arc::new(RwLock::new(Blocklist::new())), Arc::new(NoopPidResolver), Duration::from_secs(5));
+    let now_ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+    for s in &seen {
+        assert!(
+            s.timestamp_ns > now_ns - 60_000_000_000 && s.timestamp_ns <= now_ns,
+            "packet timestamp {} is not a recent epoch time (now {now_ns})",
+            s.timestamp_ns
+        );
+    }
+
+    let mut observer = Observer::new(
+        Arc::new(RwLock::new(Blocklist::new())),
+        Arc::new(NoopPidResolver),
+        Duration::from_secs(5),
+        Duration::ZERO,
+    );
     let mut events = Vec::new();
-    for (src, dst, payload) in &seen {
-        let d = eyelid_dns::packet::Datagram { src: *src, dst: *dst, payload };
-        events.extend(observer.on_datagram(&d, Instant::now(), 1));
+    for s in &seen {
+        let d = eyelid_dns::packet::Datagram { src: s.src, dst: s.dst, payload: &s.payload };
+        events.extend(observer.on_datagram(&d, Instant::now(), s.timestamp_ns));
     }
     assert_eq!(events.len(), 1);
     let e = &events[0];
     assert_eq!(e.domain, "capture.example");
     assert_eq!(e.rcode, Some(0));
-    assert_eq!(e.server_addr, Some("127.0.0.1:53".parse().unwrap()));
+    assert_eq!(e.server_addr, Some(server.parse().unwrap()));
     assert_eq!(e.client_addr, client.local_addr().unwrap());
-    assert_eq!(e.answers, vec![std::net::IpAddr::from(ANSWER)]);
+    assert_eq!(e.answers, vec![IpAddr::from(ANSWER)]);
+    assert!(!e.unsolicited && !e.truncated);
     assert_eq!(observer.pending_len(), 0);
+    assert_eq!(observer.take_fresh_answers().len(), 1);
+}
+
+#[test]
+#[ignore = "requires root"]
+fn exchange_on_loopback_is_captured_once_and_paired() {
+    exchange_is_captured_once_and_paired("127.0.0.1:53", "127.0.0.1:0");
+}
+
+#[test]
+#[ignore = "requires root"]
+fn exchange_on_ipv6_loopback_is_captured_once_and_paired() {
+    exchange_is_captured_once_and_paired("[::1]:53", "[::1]:0");
 }
 
 #[test]
@@ -94,8 +132,8 @@ fn only_port_53_udp_is_captured_and_the_filter_is_locked() {
     sender.send_to(b"to port 53", "127.0.0.1:53").unwrap();
 
     let seen = capture_for(&socket, Duration::from_millis(300));
-    assert_eq!(seen.len(), 1, "only the port-53 datagram may be captured, got {seen:?}");
-    assert_eq!(seen[0].2, b"to port 53");
+    assert_eq!(seen.len(), 1, "only the port-53 datagram may be captured, got {} datagrams", seen.len());
+    assert_eq!(seen[0].payload, b"to port 53");
     drop(sink_dns);
 
     // SO_LOCK_FILTER: the process must not be able to widen or remove the filter.

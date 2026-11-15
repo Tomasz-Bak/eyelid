@@ -134,6 +134,15 @@ int trace_fib_table_lookup(struct trace_event_raw_fib_table_lookup *ctx) {
         return 0;
     }
 
+    /*
+     * Locally originated output lookups set flowi4_iif = LOOPBACK_IFINDEX; input/forward
+     * lookups carry the receiving device and run in softirq context, where
+     * bpf_get_current_pid_tgid() is an unrelated task.
+     */
+    if (ctx->iif != LOOPBACK_IFINDEX) {
+        return 0;
+    }
+
     __u32 pid = (__u32)(bpf_get_current_pid_tgid() >> 32);
     if (!pid) {
         return 0;
@@ -172,6 +181,15 @@ int trace_fib_table_lookup(struct trace_event_raw_fib_table_lookup *ctx) {
 SEC("tracepoint/fib6/fib6_table_lookup")
 int trace_fib6_table_lookup(struct trace_event_raw_fib6_table_lookup *ctx) {
     if (ctx->proto != IPPROTO_UDP || (ctx->dport != DNS_PORT && ctx->dport != DOQ_PORT)) {
+        return 0;
+    }
+
+    /*
+     * Locally originated output lookups set flowi6_iif = LOOPBACK_IFINDEX; input/forward
+     * lookups carry the receiving device and run in softirq context, where
+     * bpf_get_current_pid_tgid() is an unrelated task.
+     */
+    if (ctx->iif != LOOPBACK_IFINDEX) {
         return 0;
     }
 

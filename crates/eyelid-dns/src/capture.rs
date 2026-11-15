@@ -9,6 +9,7 @@ use std::ffi::CString;
 use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Port whose UDP traffic is captured.
 pub const DNS_PORT: u16 = 53;
@@ -18,6 +19,9 @@ const RCVBUF_BYTES: libc::c_int = 4 * 1024 * 1024;
 
 /// Largest packet copied out of the kernel; a DNS datagram never needs more.
 const SNAPLEN: u32 = 4096;
+
+/// Size of the ancillary-data buffer: room for one `SCM_TIMESTAMPNS` message.
+const CONTROL_BYTES: usize = 64;
 
 // Classic BPF opcodes used by the filter.
 const LD_B_ABS: u16 = 0x30;
@@ -71,6 +75,8 @@ pub fn dns_filter() -> Vec<libc::sock_filter> {
 pub struct Captured {
     pub len: usize,
     pub ifindex: i32,
+    /// When the kernel received the packet, in nanoseconds since the epoch.
+    pub timestamp_ns: u64,
 }
 
 /// The capture socket.
@@ -93,6 +99,32 @@ fn setsockopt<T>(fd: RawFd, level: libc::c_int, name: libc::c_int, value: &T) ->
     })
 }
 
+/// Current wall-clock time in nanoseconds since the epoch (0 if the clock is before it).
+fn wall_clock_ns() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+}
+
+/// The `SCM_TIMESTAMPNS` control message of a received packet, as nanoseconds since the epoch.
+fn kernel_timestamp_ns(msg: &libc::msghdr) -> Option<u64> {
+    // SAFETY: `msg` was filled in by a successful `recvmsg` whose control buffer is still alive,
+    // so the `CMSG_*` walk stays inside it; `CMSG_DATA` may be unaligned, hence `read_unaligned`.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(msg);
+        while !cmsg.is_null() {
+            let c = &*cmsg;
+            if c.cmsg_level == libc::SOL_SOCKET
+                && c.cmsg_type == libc::SCM_TIMESTAMPNS
+                && c.cmsg_len as usize >= libc::CMSG_LEN(mem::size_of::<libc::timespec>() as u32) as usize
+            {
+                let ts = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::timespec>());
+                return Some((ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64));
+            }
+            cmsg = libc::CMSG_NXTHDR(msg, cmsg);
+        }
+    }
+    None
+}
+
 impl PacketSocket {
     /// Opens, filters, locks and binds the capture socket. Needs `CAP_NET_RAW`.
     pub fn open() -> io::Result<Self> {
@@ -108,6 +140,9 @@ impl PacketSocket {
         let prog = libc::sock_fprog { len: program.len() as u16, filter: program.as_mut_ptr() };
         setsockopt(raw, libc::SOL_SOCKET, libc::SO_ATTACH_FILTER, &prog)?;
         setsockopt(raw, libc::SOL_SOCKET, libc::SO_LOCK_FILTER, &1 as &libc::c_int)?;
+        // Receive time is taken by the kernel when the packet arrives, so batching in
+        // userspace does not distort latencies.
+        setsockopt(raw, libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, &1 as &libc::c_int)?;
         // Best effort: a smaller buffer only means more drops under load, which are reported.
         let _ = setsockopt(raw, libc::SOL_SOCKET, libc::SO_RCVBUF, &RCVBUF_BYTES);
 
@@ -133,17 +168,17 @@ impl PacketSocket {
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<Option<Captured>> {
         loop {
             let mut from: libc::sockaddr_ll = unsafe { mem::zeroed() };
-            let mut from_len = mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
-            let n = unsafe {
-                libc::recvfrom(
-                    self.fd.as_raw_fd(),
-                    buf.as_mut_ptr().cast(),
-                    buf.len(),
-                    0,
-                    (&mut from as *mut libc::sockaddr_ll).cast(),
-                    &mut from_len,
-                )
-            };
+            let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+            // u64 elements keep the control buffer aligned for `cmsghdr`.
+            let mut control = [0u64; CONTROL_BYTES / 8];
+            let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+            msg.msg_name = (&mut from as *mut libc::sockaddr_ll).cast();
+            msg.msg_namelen = mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = CONTROL_BYTES as _;
+            let n = unsafe { libc::recvmsg(self.fd.as_raw_fd(), &mut msg, 0) };
             if n < 0 {
                 let err = io::Error::last_os_error();
                 match err.kind() {
@@ -155,7 +190,8 @@ impl PacketSocket {
             if from.sll_pkttype == libc::PACKET_OUTGOING && from.sll_ifindex == self.loopback {
                 continue;
             }
-            return Ok(Some(Captured { len: (n as usize).min(buf.len()), ifindex: from.sll_ifindex }));
+            let timestamp_ns = kernel_timestamp_ns(&msg).unwrap_or_else(wall_clock_ns);
+            return Ok(Some(Captured { len: (n as usize).min(buf.len()), ifindex: from.sll_ifindex, timestamp_ns }));
         }
     }
 

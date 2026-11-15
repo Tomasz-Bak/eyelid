@@ -69,6 +69,66 @@ The following items are confirmed structural or architectural limitations that r
   1. Maintain an auxiliary generation/LRU queue for O(1) eviction.
   2. Batch-evict the oldest quarter per pass, as `TapProcessor` does (FIX-23).
 
+### OPEN-13: fib Probes Attribute Input and Forwarded Route Lookups to Unrelated Processes
+- **Location:** `crates/eyelid-bpf/src/bpf/socket.bpf.c` (`trace_fib_table_lookup`, `trace_fib6_table_lookup`)
+- **Severity:** P1
+- **Description:** The probes filter only on protocol and destination port. Route lookups for received or forwarded packets (a LAN host querying a DNS server on this machine, Docker containers) also hit the tracepoint, in softirq context, where `bpf_get_current_pid_tgid()` is whatever task was interrupted. The result is a `SocketTable` entry crediting that unrelated process with the remote client's port, which the observer then reports as `client_pid`.
+- **Planned fix:** Keep only locally originated output lookups (`ctx->iif == LOOPBACK_IFINDEX`). Plan: `docs/plans/dns-data-edge-cases.md`, Slice A.
+
+### OPEN-14: DNS Attribution Matches on Client Port Only
+- **Location:** `crates/eyelid-telemetry/src/socket_table.rs` (`impl PidResolver for SocketTable`), `crates/eyelid-dns/src/observer.rs` (`finish`, `malformed`)
+- **Severity:** P1
+- **Description:** `resolve_pid(UDP, client_port)` ignores the addresses. A query from another host or a container whose source port equals a local UDP socket's port is credited to the local process.
+- **Planned fix:** Attribute only when the socket's last routed destination equals the query's server address (`resolve_udp_client(client_port, server)`). Plan: Slice C1.
+
+### OPEN-15: Attribution Races the Tap Thread
+- **Location:** `crates/eyelid-dns/src/observer.rs` (`finish`)
+- **Severity:** P2
+- **Description:** The PID is looked up the moment a response pairs. On loopback or a fast LAN the response can arrive before the tap thread has drained the fib event from the ring buffer, so the exchange is logged without a PID.
+- **Planned fix:** Park an unattributed exchange for up to 250 ms and retry the lookup. Feed the domain cache at pairing time so connection labelling is not delayed. Plan: Slices C4 and C5.
+
+### OPEN-16: Bridged, Container and NAT Traffic Produces Duplicate Events
+- **Location:** `crates/eyelid-dns/src/observer.rs` (`on_query`, `on_response`), `crates/eyelid-dns/src/capture.rs`
+- **Severity:** P2
+- **Description:** The capture covers every interface, so a container's query is seen on its veth, the bridge (`docker0`, `br-*`) and the uplink after NAT. Query copies with the same key are merged, but extra response copies become `unsolicited` events, and the NAT copy forms a second exchange under the host's address. Only the loopback double delivery is suppressed today.
+- **Planned fix:** Keep recently completed keys to drop later copies. Match NAT copies by (server, id, name, type). Plan: Slice C6.
+
+### OPEN-17: Non-DNS Traffic on UDP Port 53 Floods Malformed Events
+- **Location:** `crates/eyelid-dns/src/observer.rs` (`on_datagram`, `malformed`)
+- **Severity:** P2
+- **Description:** Every unparseable port-53 datagram emits a `Malformed` event. VPNs that tunnel over port 53 (Mullvad's automatic anti-censorship mode may pick it; this host runs Mullvad with anti-censorship `auto`) would emit one event per tunnel packet.
+- **Planned fix:** At most one `Malformed` event per (client, server) flow per 60 s, plus a periodic `notice` with the number suppressed. Plan: Slice C7.
+
+### OPEN-18: Timestamps and Latency Come from Userspace Read Time
+- **Location:** `crates/eyelid-dns/src/observer.rs` (`run`, `now_ns`, latency in `on_response`), `crates/eyelid-dns/src/capture.rs` (`recv`)
+- **Severity:** P3
+- **Description:** Packets are stamped with `SystemTime::now()`, and latency is measured with `Instant` when the daemon reads them. Under load, a query and its response read in the same batch show about 0 µs, and timestamps lag the wire.
+- **Planned fix:** Use kernel receive timestamps (`SO_TIMESTAMPNS`, `SCM_TIMESTAMPNS` via `recvmsg`). Plan: Slice C2.
+
+### OPEN-19: Unsolicited Responses Feed the IP-to-Domain Cache
+- **Location:** `crates/eyelid-daemon/src/coordinator.rs` (observer emit closure), `crates/eyelid-telemetry/src/domain_cache.rs` (`record_event`)
+- **Severity:** P2
+- **Description:** A response with no matching query still produces a `DnsEvent` with answers, and `record_event` caches them. Anyone able to put a forged port-53 datagram on a captured interface can therefore make later connections to an address show a chosen domain. The event also does not say that the query was never seen.
+- **Planned fix:** Cache answers only from paired exchanges, and add an `unsolicited` field to `DnsEvent`. Plan: Slices B and C3–C4.
+
+### OPEN-20: Truncated Responses Look Complete
+- **Location:** `crates/eyelid-dns/src/observer.rs` (`on_response`), `crates/eyelid-common/src/events.rs` (`DnsEvent`)
+- **Severity:** P3
+- **Description:** A response with the TC flag set is logged as a normal answer, often `NOERROR` with no addresses. The client's retry over TCP is not captured (DNS over TCP is out of scope), so the record understates what was resolved.
+- **Planned fix:** Add a `truncated` field (`NOERROR+TC` in ANSI output and `eyelid-top`). Plan: Slices B and C3.
+
+### OPEN-21: IPv6 Capture Has No Root Test
+- **Location:** `crates/eyelid-dns/tests/capture.rs`, `docker/stages.sh` (`stage_taps`)
+- **Severity:** P3
+- **Description:** The root capture tests and the end-to-end stage exercise IPv4 only. The IPv6 decode path is unit-tested on byte fixtures but has never run against the kernel (loopback double delivery, filter offsets at byte 40/42).
+- **Planned fix:** Add `exchange_on_ipv6_loopback_is_captured_once_and_paired` over `[::1]:53`. Plan: Slice C8.
+
+### OPEN-22: SocketTable Keys IPv4 and IPv6 Sockets by Port Alone (Accepted for Now)
+- **Location:** `crates/eyelid-telemetry/src/socket_table.rs` (`by_endpoint: HashMap<(u8, u16), SocketEntry>`)
+- **Severity:** P3
+- **Description:** An IPv4 and an IPv6 socket of the same protocol bound to the same port overwrite each other's entry, so one of them loses attribution. Rare with ephemeral ports.
+- **Decision:** Not scheduled. Revisit if attribution gaps are observed; the fix is keying by family as well.
+
 ---
 
 ## 3. Rejected Claims (Verified False or Benign)

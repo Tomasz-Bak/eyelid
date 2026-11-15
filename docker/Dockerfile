@@ -1,6 +1,6 @@
 FROM rust:1-trixie
 RUN apt-get update \
- && apt-get install -y --no-install-recommends clang bind9-dnsutils netcat-openbsd jq util-linux procps curl dnsmasq-base \
+ && apt-get install -y --no-install-recommends clang bind9-dnsutils netcat-openbsd jq util-linux procps curl dnsmasq-base iproute2 \
  && rm -rf /var/lib/apt/lists/*
 RUN rustup component add llvm-tools \
  && curl -fsSL https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.1/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz -o /tmp/cargo-llvm-cov.tar.gz \

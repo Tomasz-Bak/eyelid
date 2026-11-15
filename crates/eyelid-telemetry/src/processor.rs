@@ -453,27 +453,17 @@ mod tests {
 
     #[test]
     fn test_established_enriched_with_cached_domain() {
-        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-        use eyelid_common::{DnsAction, DnsEvent};
+        use std::net::{IpAddr, Ipv4Addr};
 
         let table = Arc::new(SocketTable::new());
         let domain_cache = Arc::new(DomainCache::new(16));
         let mut proc = TapProcessor::new(Arc::clone(&table), Arc::clone(&domain_cache), Arc::new(Whitelist::new()), 16);
 
-        let dns_event = DnsEvent {
-            client_addr: SocketAddr::from(([127, 0, 0, 1], 53000)),
-            server_addr: None,
-            client_pid: Some(10),
-            client_comm: Some("curl".into()),
-            domain: "example.com".into(),
-            qtype: 1,
-            action: DnsAction::Observed,
-            rcode: Some(0),
-            latency_us: 100,
-            timestamp_ns: 1_000_000_000,
-            answers: vec![IpAddr::V4(Ipv4Addr::new(93, 184, 215, 14))],
-        };
-        domain_cache.record_event(&dns_event);
+        domain_cache.record(
+            "example.com",
+            &[IpAddr::V4(Ipv4Addr::new(93, 184, 215, 14))],
+            1_000_000_000,
+        );
 
         let mut est = TelemetryRecord::SocketState(SocketStateEvent {
             pid: 10,
@@ -818,6 +808,8 @@ mod tests {
             latency_us: 42,
             timestamp_ns: 1_000_000_000,
             answers: vec!["93.184.215.14".parse().unwrap()],
+            truncated: false,
+            unsolicited: false,
         };
         let mut record = TelemetryRecord::DnsQuery(event);
         let original = record.clone();
@@ -911,19 +903,11 @@ mod tests {
 
         // Same unlisted address, but the cache knows it was resolved from a DoH hostname.
         let cache = Arc::new(DomainCache::new(16));
-        cache.record_event(&DnsEvent {
-            client_addr: "127.0.0.1:1".parse().unwrap(),
-            server_addr: None,
-            client_pid: None,
-            client_comm: None,
-            domain: "mozilla.cloudflare-dns.com".into(),
-            qtype: 1,
-            action: DnsAction::Observed,
-            rcode: Some(0),
-            latency_us: 0,
-            timestamp_ns: 1,
-            answers: vec!["203.0.113.77".parse().unwrap()],
-        });
+        cache.record(
+            "mozilla.cloudflare-dns.com",
+            &["203.0.113.77".parse().unwrap()],
+            1,
+        );
         let mut p = TapProcessor::new(Arc::new(SocketTable::new()), cache, Arc::new(Whitelist::new()), 16);
         p.process(&mut sock(u32::MAX, 6, proto::TCP_ESTABLISHED, 443, "203.0.113.77", 3));
         let derived = p.take_derived();

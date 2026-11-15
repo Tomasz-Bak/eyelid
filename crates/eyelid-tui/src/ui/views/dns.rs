@@ -59,16 +59,21 @@ pub fn render(
             })
             .unwrap_or("-");
         let type_str = d.qtype_name();
-        let lat_str = if d.rcode.is_some() { format!("{}us", d.latency_us) } else { "-".to_string() };
+        let lat_str = if d.rcode.is_none() || d.unsolicited { "-".to_string() } else { format!("{}us", d.latency_us) };
         let server_str = match d.server_addr {
             Some(a) => a.to_string(),
             None => "-".to_string(),
         };
         // A missing response is the interesting case (blocked upstream, dead resolver): flag it.
+        let rcode_text = if d.truncated {
+            format!("{}+TC", d.rcode_name())
+        } else {
+            d.rcode_name().to_string()
+        };
         let rcode_cell = match (d.action, d.rcode) {
             (DnsAction::Malformed, _) => TableCell::plain("-"),
-            (_, None) => TableCell::styled(d.rcode_name(), FG_YELLOW),
-            (_, Some(_)) => TableCell::plain(d.rcode_name()),
+            (_, None) => TableCell::styled(rcode_text, FG_YELLOW),
+            (_, Some(_)) => TableCell::plain(rcode_text),
         };
 
         upper_table.add_row(TableRow::new(vec![

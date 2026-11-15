@@ -16,7 +16,7 @@ const SOCKET_CLEANUP_INTERVAL: Duration = Duration::from_secs(5);
 const TAP_POLL_TIMEOUT_MS: i32 = 100;
 
 use eyelid_common::events::{DnsEvent, TelemetryRecord};
-use eyelid_dns::{Blocklist, Observer, PacketSocket};
+use eyelid_dns::{Blocklist, Observer, PacketSocket, ATTRIBUTION_GRACE_MS};
 use eyelid_telemetry::{DomainCache, SocketTable, TapProcessor, Whitelist, DEFAULT_DOMAIN_CACHE_CAPACITY};
 use eyelid_telemetry::helper::HelperClient;
 
@@ -187,10 +187,18 @@ impl Coordinator {
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let observer_handle = self.capture.take().map(|socket| {
+            // Attribution needs the tap thread's socket table; without taps nothing could
+            // ever resolve, so events are never held back waiting for it.
+            let attribution_grace = if record_domains {
+                Duration::from_millis(ATTRIBUTION_GRACE_MS)
+            } else {
+                Duration::ZERO
+            };
             let mut observer = Observer::new(
                 Arc::clone(&self.blocklist),
                 Arc::clone(&self.socket_table),
                 Duration::from_millis(self.config.response_timeout_ms),
+                attribution_grace,
             );
             let domain_cache = Arc::clone(&self.domain_cache);
             let shutdown = Arc::clone(&shutdown);
@@ -199,18 +207,14 @@ impl Coordinator {
                     &socket,
                     &mut observer,
                     &shutdown,
-                    |event: DnsEvent| {
+                    |event: DnsEvent| emit_record(format, &TelemetryRecord::DnsQuery(event)),
+                    // Only answers of exchanges whose query was seen reach the cache.
+                    |domain, answers, timestamp_ns| {
                         if record_domains {
-                            domain_cache.record_event(&event);
+                            domain_cache.record(domain, answers, timestamp_ns);
                         }
-                        emit_record(format, &TelemetryRecord::DnsQuery(event));
                     },
-                    |drops| {
-                        emit_notice(
-                            format,
-                            &format!("DNS capture dropped {drops} packets: the observer is not keeping up"),
-                        )
-                    },
+                    |message| emit_notice(format, &message),
                 );
                 if let Err(e) = result {
                     eprintln!("Error: DNS capture failed: {e}");

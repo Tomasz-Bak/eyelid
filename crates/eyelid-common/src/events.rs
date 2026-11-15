@@ -199,6 +199,12 @@ pub struct DnsEvent {
     /// A/AAAA addresses returned in the response.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<IpAddr>,
+    /// The response's TC flag was set: the answer is incomplete and the client likely retried over TCP (not observed).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// A response whose query was never seen (capture started late, query lost, or a forged answer). Latency is unknown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsolicited: bool,
 }
 
 impl DnsEvent {
@@ -414,9 +420,15 @@ impl TelemetryRecord {
                     Some(a) => a.to_string(),
                     None => "-".to_string(),
                 };
+                let outcome = if d.truncated {
+                    format!("{}+TC", d.rcode_name())
+                } else {
+                    d.rcode_name().to_string()
+                };
+                let unsolicited = if d.unsolicited { " [unsolicited]" } else { "" };
                 format!(
-                    "[{}] {:<11} PID: {:<6} COMM: {:<5} SRV: {} Q: {} ({}) -> {} ({}µs)",
-                    ts, badge, pid_str, comm_str, server_str, d.domain, d.qtype_name(), d.rcode_name(), d.latency_us
+                    "[{}] {:<11} PID: {:<6} COMM: {:<5} SRV: {} Q: {} ({}) -> {} ({}µs){}",
+                    ts, badge, pid_str, comm_str, server_str, d.domain, d.qtype_name(), outcome, d.latency_us, unsolicited
                 )
             }
             Self::EncryptedDns(e) => {
@@ -764,6 +776,8 @@ mod tests {
             latency_us: 42,
             timestamp_ns: 1718049281050192837,
             answers: Vec::new(),
+            truncated: false,
+            unsolicited: false,
         });
         let dns_plain = dns.format_plain();
         assert_eq!(
@@ -791,6 +805,8 @@ mod tests {
             latency_us: 0,
             timestamp_ns: 1718049281050192837,
             answers: Vec::new(),
+            truncated: false,
+            unsolicited: false,
         });
         assert_eq!(
             silent.format_plain(),
@@ -813,6 +829,8 @@ mod tests {
             latency_us: 100,
             timestamp_ns: 1718049281050192837,
             answers: Vec::new(),
+            truncated: false,
+            unsolicited: false,
         });
         let dns_json = serde_json::to_string(&dns).expect("serialize dns_query");
         assert!(!dns_json.contains("\"answers\""));
@@ -953,6 +971,8 @@ mod tests {
                 rcode: None,
                 latency_us: 0,
                 answers: vec![],
+                truncated: false,
+                unsolicited: false,
                 timestamp_ns: 0,
             };
             let name = ev.qtype_name();
@@ -972,6 +992,8 @@ mod tests {
             rcode: None,
             latency_us: 0,
             answers: vec![],
+            truncated: false,
+            unsolicited: false,
             timestamp_ns: 0,
         };
         assert_eq!(unknown_ev.qtype_name(), "UNKNOWN");
@@ -1141,12 +1163,70 @@ mod tests {
             latency_us: 0,
             timestamp_ns: 0,
             answers: vec![],
+            truncated: false,
+            unsolicited: false,
         };
         assert_eq!(ev.rcode_name(), "NO-RESPONSE");
         for (code, name) in [(0, "NOERROR"), (1, "FORMERR"), (2, "SERVFAIL"), (3, "NXDOMAIN"), (4, "NOTIMP"), (5, "REFUSED"), (9, "OTHER")] {
             ev.rcode = Some(code);
             assert_eq!(ev.rcode_name(), name);
         }
+    }
+
+    #[test]
+    fn test_format_dns_truncated_and_unsolicited_flags() {
+        let record = TelemetryRecord::DnsQuery(DnsEvent {
+            client_addr: "127.0.0.1:48920".parse().unwrap(),
+            server_addr: Some("192.168.1.1:53".parse().unwrap()),
+            client_pid: None,
+            client_comm: None,
+            domain: "big.test".to_string(),
+            qtype: 1,
+            action: DnsAction::Observed,
+            rcode: Some(0),
+            latency_us: 0,
+            timestamp_ns: 1718049281050192837,
+            answers: vec![],
+            truncated: true,
+            unsolicited: true,
+        });
+        assert_eq!(
+            record.format_plain(),
+            "[19:54:41.050] [DNS-SEEN]  PID: -      COMM: -     SRV: 192.168.1.1:53 Q: big.test (A) -> NOERROR+TC (0µs) [unsolicited]"
+        );
+    }
+
+    #[test]
+    fn test_dns_event_flags_omitted_when_false_and_default_when_absent() {
+        let mut ev = DnsEvent {
+            client_addr: "127.0.0.1:1".parse().unwrap(),
+            server_addr: None,
+            client_pid: None,
+            client_comm: None,
+            domain: "x".to_string(),
+            qtype: 1,
+            action: DnsAction::Observed,
+            rcode: Some(0),
+            latency_us: 1,
+            timestamp_ns: 1,
+            answers: vec![],
+            truncated: false,
+            unsolicited: false,
+        };
+        let json = serde_json::to_string(&ev).expect("serialize");
+        assert!(!json.contains("\"truncated\""));
+        assert!(!json.contains("\"unsolicited\""));
+        let back: DnsEvent = serde_json::from_str(&json).expect("deserialize without flags");
+        assert!(!back.truncated);
+        assert!(!back.unsolicited);
+
+        ev.truncated = true;
+        ev.unsolicited = true;
+        let json = serde_json::to_string(&ev).expect("serialize");
+        assert!(json.contains("\"truncated\":true"));
+        assert!(json.contains("\"unsolicited\":true"));
+        let back: DnsEvent = serde_json::from_str(&json).expect("deserialize with flags");
+        assert_eq!(back, ev);
     }
 
     #[test]
