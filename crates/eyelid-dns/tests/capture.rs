@@ -60,6 +60,9 @@ fn capture_for(socket: &PacketSocket, window: Duration) -> Vec<Seen> {
 /// that the observer pairs them into one event.
 fn exchange_is_captured_once_and_paired(server: &str, client_bind: &str) {
     let socket = PacketSocket::open().expect("open capture socket (needs CAP_NET_RAW)");
+    // The kernel switches packet timestamping on lazily after the first `SO_TIMESTAMPNS`;
+    // packets arriving in that first moment are stamped when read instead of when received.
+    thread::sleep(Duration::from_millis(100));
     let responder = spawn_responder(server);
 
     let client = UdpSocket::bind(client_bind).unwrap();
@@ -104,6 +107,9 @@ fn exchange_is_captured_once_and_paired(server: &str, client_bind: &str) {
     assert_eq!(e.client_addr, client.local_addr().unwrap());
     assert_eq!(e.answers, vec![IpAddr::from(ANSWER)]);
     assert!(!e.unsolicited && !e.truncated);
+    let (query_ns, response_ns) = (seen[0].timestamp_ns, seen[1].timestamp_ns);
+    assert!(response_ns > query_ns, "response stamped at {response_ns}, not after its query at {query_ns}");
+    assert_eq!(e.latency_us, (response_ns - query_ns) / 1000, "latency comes from the kernel timestamps");
     assert_eq!(observer.pending_len(), 0);
     assert_eq!(observer.take_fresh_answers().len(), 1);
 }

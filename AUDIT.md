@@ -57,6 +57,7 @@ Issues are classified into:
 | FIX-42 | P3 | `crates/eyelid-dns/tests/capture.rs`, `docker/stages.sh` | IPv6 capture had no root test (formerly OPEN-21). Resolved by `exchange_on_ipv6_loopback_is_captured_once_and_paired` over `[::1]:53`; the e2e stage also gains a netns client. | Fixed |
 | FIX-43 | P3 | `crates/eyelid-dns/src/observer.rs` | Several captured copies of one unsolicited response each emitted an `unsolicited` event (formerly OPEN-23). Resolved by remembering unsolicited response keys in `recent` flagged as unsolicited: they suppress later copies but never a genuine query with the same key. | Fixed |
 | FIX-44 | P3 | `crates/eyelid-bpf/src/lib.rs`, `crates/eyelid-daemon/src/coordinator.rs` | The 250 ms attribution grace was paid even when the optional fib probes failed to attach and nothing could ever be attributed. Resolved by `Taps::fib_attached()`, which gates the grace. | Fixed (residual: OPEN-24) |
+| FIX-45 | P3 | `crates/eyelid-dns/tests/capture.rs`, `crates/eyelid-dns/src/capture.rs` | Loopback query timestamps sometimes came out later than the response's, saturating latency to 0 µs (formerly OPEN-25). Cause, established with a throwaway probe: the kernel enables packet timestamping lazily after the first `SO_TIMESTAMPNS`, and packets arriving in that first moment carry no receive stamp, so `recvmsg` stamps them with read time. Only the first packets after the capture socket opens are affected, so the daemon is not (e2e latency stays > 0). Resolved in the root tests by a 100 ms warm-up after `PacketSocket::open` and a restored assertion that the response is stamped after its query and latency equals the stamp difference. | Fixed (no daemon change) |
 
 ### Constants Introduced & Redundancy Eliminated
 
@@ -91,12 +92,6 @@ The following items are confirmed structural or architectural limitations that r
 - **Severity:** P3
 - **Description:** A client such as `dig` can exit, and `ProcessExit` remove its `SocketTable` entry, before the parked event's retry runs, so the exchange is logged without a PID. The 250 ms grace only fixes the case where the socket is learned late, not where it is forgotten early. The grace is now skipped when no fib probe attached (FIX-44).
 - **Decision:** Not scheduled. A fix would keep removed UDP entries for a short tombstone period (or resolve at pairing time from a recent-exits cache).
-
-### OPEN-25: Kernel Receive Timestamps on Loopback Are Not Monotonic
-- **Location:** `crates/eyelid-dns/src/capture.rs` (`recv`, `kernel_timestamp_ns`), `crates/eyelid-dns/src/observer.rs` (latency in `on_response`)
-- **Severity:** P3
-- **Description:** In the root loopback tests the query's `SCM_TIMESTAMPNS` was observed 100-200 µs later than its response's, so latency saturates to 0 µs. The e2e check (`ok.example`, `latency_us > 0`) passed in three consecutive runs, but loopback latencies are unreliable.
-- **Decision:** Not scheduled. Cause not established (possibly the stamp is taken at a different tap point for the incoming query copy).
 
 ---
 
