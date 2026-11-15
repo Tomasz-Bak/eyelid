@@ -1,0 +1,41 @@
+# Eyelid Daemon Configuration File (/etc/eyelid/eyelid.toml)
+
+[daemon]
+# Output format: "ndjson" (default for background services) or "ansi" (interactive)
+format = "ndjson"
+
+# Path to write daemon PID file (acquired via flock; optional, omit if running under supervise-daemon)
+# pidfile = "/run/eyelidd/eyelidd.pid"
+
+# Target unprivileged user and group for automated privilege dropping when started as root
+user = "eyelid"
+group = "eyelid"
+
+[dns]
+# UDP address and port for DNS proxy listener (requires CAP_NET_BIND_SERVICE or root for port 53)
+listen = "127.0.0.1:53"
+
+# Upstream DNS server to forward non-blocked queries
+upstream = "1.1.1.1:53"
+
+# Path to domain blocklist file (hosts syntax or plain domain list)
+blocklist = "/etc/eyelid/blocklist.txt"
+
+# Policy action for blocked domains: "nxdomain" or "sinkhole"
+action = "nxdomain"
+
+# Upstream DNS timeout in milliseconds
+timeout_ms = 2000
+
+[telemetry]
+# Capacity of BLAKE3 inode cache for process binary hashing
+hash_cache_capacity = 4096
+
+# Timeout in seconds before stale socket entries are evicted from SocketTable
+stale_socket_timeout_secs = 120
+
+# Path to trusted binary checksum whitelist (suppresses high-frequency background utilities)
+whitelist = "/etc/eyelid/whitelist.txt"
+
+# Load eBPF process/socket taps (requires starting as root; privileges drop to [daemon] user/group after loading)
+bpf = true

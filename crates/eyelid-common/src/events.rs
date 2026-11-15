@@ -1,0 +1,1028 @@
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+
+use crate::proto;
+use crate::util;
+/// Primary event classification tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventType {
+    ProcessExec,
+    ProcessExit,
+    SocketState,
+    DnsQuery,
+}
+
+impl EventType {
+    /// Returns the string identifier for the event type.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::ProcessExec => "process_exec",
+            Self::ProcessExit => "process_exit",
+            Self::SocketState => "socket_state",
+            Self::DnsQuery => "dns_query",
+        }
+    }
+}
+
+impl fmt::Display for EventType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Action applied to an intercepted DNS query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsAction {
+    Allowed,
+    BlockedNxDomain,
+    BlockedSinkhole,
+    /// Query datagram could not be parsed; answered with FORMERR.
+    Malformed,
+    /// Allowed by policy but not forwarded: the forwarding queue was full, so the proxy
+    /// answered SERVFAIL immediately instead of making the client wait.
+    Overloaded,
+}
+
+impl DnsAction {
+    /// Returns the string identifier for the DNS action.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed",
+            Self::BlockedNxDomain => "blocked_nx_domain",
+            Self::BlockedSinkhole => "blocked_sinkhole",
+            Self::Malformed => "malformed",
+            Self::Overloaded => "overloaded",
+        }
+    }
+
+    /// Returns true when the proxy answered with a policy block (NXDOMAIN or sinkhole).
+    /// Malformed queries are answered with FORMERR and are not policy blocks.
+    pub const fn is_blocked(&self) -> bool {
+        matches!(self, Self::BlockedNxDomain | Self::BlockedSinkhole)
+    }
+}
+
+impl fmt::Display for DnsAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Process execution event emitted when a binary is executed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessEvent {
+    pub pid: u32,
+    pub ppid: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub comm: String,
+    pub filename: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exe_hash: Option<String>, // Hex-encoded BLAKE3 digest
+    /// Absolute path of the executable that actually ran, as resolved by the privileged
+    /// helper. Present only when it adds information beyond `filename` (the literal execve
+    /// argument, which may be relative or a `/proc/self/*` pseudo-path).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub exe_path: Option<String>,
+    pub timestamp_ns: u64,
+}
+
+impl ProcessEvent {
+    /// Parses the hex-encoded BLAKE3 hash into a 32-byte array if present and valid.
+    pub fn exe_hash_bytes(&self) -> Option<[u8; 32]> {
+        self.exe_hash.as_deref().and_then(util::hex_decode_32)
+    }
+
+    /// Sets the hex-encoded BLAKE3 hash from a 32-byte array.
+    pub fn set_exe_hash_from_bytes(&mut self, hash: &[u8; 32]) {
+        self.exe_hash = Some(util::hex_encode_32(hash));
+    }
+}
+
+/// Process exit event emitted when a process terminates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessExitEvent {
+    pub pid: u32,
+    pub exit_code: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    pub timestamp_ns: u64,
+}
+
+impl ProcessExitEvent {
+    /// Creates a new `ProcessExitEvent` without duration metadata.
+    pub fn new(pid: u32, exit_code: i32, timestamp_ns: u64) -> Self {
+        Self {
+            pid,
+            exit_code,
+            duration_ms: None,
+            timestamp_ns,
+        }
+    }
+
+    /// Creates a new `ProcessExitEvent` with duration metadata.
+    pub fn with_duration(pid: u32, exit_code: i32, duration_ms: u64, timestamp_ns: u64) -> Self {
+        Self {
+            pid,
+            exit_code,
+            duration_ms: Some(duration_ms),
+            timestamp_ns,
+        }
+    }
+}
+
+/// Socket state transition event emitted when TCP/UDP states change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocketEvent {
+    pub pid: u32,
+    pub protocol: u8, // IPPROTO_TCP (6), IPPROTO_UDP (17)
+    pub family: u8,   // AF_INET (2), AF_INET6 (10)
+    pub saddr: IpAddr,
+    pub daddr: IpAddr,
+    pub sport: u16,
+    pub dport: u16,
+    pub old_state: u8,
+    pub new_state: u8,
+    pub timestamp_ns: u64,
+    /// Domain the remote address was resolved from, attached by eyelidd's DNS answer cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_domain: Option<String>,
+}
+
+impl SocketEvent {
+    /// Returns the protocol name ("TCP", "UDP", or "UNKNOWN").
+    pub fn protocol_name(&self) -> &'static str {
+        proto::protocol_name(self.protocol)
+    }
+
+    /// Returns human-readable TCP state name for a Linux kernel TCP state code.
+    pub fn tcp_state_name(state: u8) -> &'static str {
+        match state {
+            proto::TCP_ESTABLISHED => "ESTABLISHED",
+            proto::TCP_SYN_SENT => "SYN_SENT",
+            proto::TCP_SYN_RECV => "SYN_RECV",
+            proto::TCP_FIN_WAIT1 => "FIN_WAIT1",
+            proto::TCP_FIN_WAIT2 => "FIN_WAIT2",
+            proto::TCP_TIME_WAIT => "TIME_WAIT",
+            proto::TCP_CLOSE => "CLOSE",
+            proto::TCP_CLOSE_WAIT => "CLOSE_WAIT",
+            proto::TCP_LAST_ACK => "LAST_ACK",
+            proto::TCP_LISTEN => "LISTEN",
+            proto::TCP_CLOSING => "CLOSING",
+            proto::TCP_NEW_SYN_RECV => "NEW_SYN_RECV",
+            _ => "UNKNOWN",
+        }
+    }
+}
+
+/// DNS telemetry record correlating query with client PID and policy action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsEvent {
+    pub client_addr: SocketAddr,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_comm: Option<String>,
+    pub domain: String,
+    pub qtype: u16,
+    pub action: DnsAction,
+    pub latency_us: u64,
+    pub timestamp_ns: u64,
+    /// A/AAAA addresses returned by the upstream resolver (allowed queries only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<IpAddr>,
+}
+
+impl DnsEvent {
+    /// Returns human-readable DNS query type name (e.g. "A", "AAAA", "CNAME").
+    pub fn qtype_name(&self) -> &'static str {
+        match self.qtype {
+            proto::QTYPE_A => "A",
+            proto::QTYPE_NS => "NS",
+            proto::QTYPE_CNAME => "CNAME",
+            proto::QTYPE_SOA => "SOA",
+            proto::QTYPE_PTR => "PTR",
+            proto::QTYPE_MX => "MX",
+            proto::QTYPE_TXT => "TXT",
+            proto::QTYPE_AAAA => "AAAA",
+            proto::QTYPE_ANY => "ANY",
+            _ => "UNKNOWN",
+        }
+    }
+}
+
+/// Root telemetry container for unified stream output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event_type", content = "data", rename_all = "snake_case")]
+pub enum TelemetryRecord {
+    ProcessExec(ProcessEvent),
+    ProcessExit(ProcessExitEvent),
+    SocketState(SocketEvent),
+    DnsQuery(DnsEvent),
+}
+
+impl TelemetryRecord {
+    /// Returns the corresponding `EventType` variant tag.
+    pub fn event_type(&self) -> EventType {
+        match self {
+            Self::ProcessExec(_) => EventType::ProcessExec,
+            Self::ProcessExit(_) => EventType::ProcessExit,
+            Self::SocketState(_) => EventType::SocketState,
+            Self::DnsQuery(_) => EventType::DnsQuery,
+        }
+    }
+
+    /// Returns the event timestamp in monotonic/epoch nanoseconds.
+    pub fn timestamp_ns(&self) -> u64 {
+        match self {
+            Self::ProcessExec(e) => e.timestamp_ns,
+            Self::ProcessExit(e) => e.timestamp_ns,
+            Self::SocketState(e) => e.timestamp_ns,
+            Self::DnsQuery(e) => e.timestamp_ns,
+        }
+    }
+
+    /// Formats the record using ANSI 256/16 color codes according to PROJECT_SPEC Section 4.4.
+    pub fn format_ansi(&self) -> String {
+        self.format_internal(true)
+    }
+
+    /// Formats the record as clean columnar text without ANSI color codes.
+    pub fn format_plain(&self) -> String {
+        self.format_internal(false)
+    }
+
+    fn format_internal(&self, ansi: bool) -> String {
+        let ts = format_time(self.timestamp_ns());
+        match self {
+            Self::ProcessExec(p) => {
+                let badge = if ansi {
+                    "\x1b[1;36m[EXEC]\x1b[0m     "
+                } else {
+                    "[EXEC]     "
+                };
+                let hash_str = match &p.exe_hash {
+                    Some(h) if h.len() >= 8 && h.is_char_boundary(8) => {
+                        format!(" [blake3:{}...]", &h[..8])
+                    }
+                    Some(h) => format!(" [blake3:{}]", h),
+                    None => String::new(),
+                };
+                format!(
+                    "[{}] {} PID: {:<6} PPID: {:<5} COMM: {:<12} PATH: {}{}",
+                    ts, badge, p.pid, p.ppid, p.comm, p.filename, hash_str
+                )
+            }
+            Self::ProcessExit(e) => {
+                let badge = if ansi {
+                    "\x1b[0;90m[EXIT]\x1b[0m     "
+                } else {
+                    "[EXIT]     "
+                };
+                let duration_str = match e.duration_ms {
+                    Some(d) => format!("  DURATION: {}ms", d),
+                    None => String::new(),
+                };
+                format!(
+                    "[{}] {} PID: {:<6} EXIT_CODE: {}{}",
+                    ts, badge, e.pid, e.exit_code, duration_str
+                )
+            }
+            Self::SocketState(s) => {
+                let badge = if ansi {
+                    "\x1b[0;35m[SOCK]\x1b[0m     "
+                } else {
+                    "[SOCK]     "
+                };
+                let old_st = SocketEvent::tcp_state_name(s.old_state);
+                let new_st = SocketEvent::tcp_state_name(s.new_state);
+                let src = SocketAddr::new(s.saddr, s.sport);
+                let dst = SocketAddr::new(s.daddr, s.dport);
+                format!(
+                    "[{}] {} PID: {:<6} {} {} -> {} [{} -> {}]",
+                    ts,
+                    badge,
+                    s.pid,
+                    s.protocol_name(),
+                    src,
+                    dst,
+                    old_st,
+                    new_st
+                )
+            }
+            Self::DnsQuery(d) => {
+                let (badge, action_str) = match d.action {
+                    DnsAction::Allowed => {
+                        let b = if ansi {
+                            "\x1b[1;32m[DNS-ALLOW]\x1b[0m"
+                        } else {
+                            "[DNS-ALLOW]"
+                        };
+                        (b, "ALLOWED")
+                    }
+                    DnsAction::BlockedNxDomain => {
+                        let b = if ansi {
+                            "\x1b[1;31m[DNS-BLOCK]\x1b[0m"
+                        } else {
+                            "[DNS-BLOCK]"
+                        };
+                        (b, "NXDOMAIN")
+                    }
+                    DnsAction::BlockedSinkhole => {
+                        let b = if ansi {
+                            "\x1b[1;33m[DNS-SINK]\x1b[0m "
+                        } else {
+                            "[DNS-SINK] "
+                        };
+                        (b, "SINKHOLE")
+                    }
+                    DnsAction::Malformed => {
+                        let b = if ansi {
+                            "\x1b[1;35m[DNS-MALF]\x1b[0m "
+                        } else {
+                            "[DNS-MALF] "
+                        };
+                        (b, "FORMERR")
+                    }
+                    DnsAction::Overloaded => {
+                        let b = if ansi {
+                            "\x1b[1;31m[DNS-SHED]\x1b[0m "
+                        } else {
+                            "[DNS-SHED] "
+                        };
+                        (b, "SERVFAIL")
+                    }
+                };
+                let pid_str = match d.client_pid {
+                    Some(pid) => pid.to_string(),
+                    None => "-".to_string(),
+                };
+                let comm_str = match &d.client_comm {
+                    Some(c) => c.as_str(),
+                    None => "-",
+                };
+                format!(
+                    "[{}] {:<11} PID: {:<6} COMM: {:<5} Q: {} ({}) -> {} ({}µs)",
+                    ts, badge, pid_str, comm_str, d.domain, d.qtype_name(), action_str, d.latency_us
+                )
+            }
+        }
+    }
+}
+
+impl fmt::Display for TelemetryRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.format_plain())
+    }
+}
+
+impl From<ProcessEvent> for TelemetryRecord {
+    fn from(e: ProcessEvent) -> Self {
+        Self::ProcessExec(e)
+    }
+}
+
+impl From<ProcessExitEvent> for TelemetryRecord {
+    fn from(e: ProcessExitEvent) -> Self {
+        Self::ProcessExit(e)
+    }
+}
+
+impl From<SocketEvent> for TelemetryRecord {
+    fn from(e: SocketEvent) -> Self {
+        Self::SocketState(e)
+    }
+}
+
+impl From<DnsEvent> for TelemetryRecord {
+    fn from(e: DnsEvent) -> Self {
+        Self::DnsQuery(e)
+    }
+}
+
+pub fn format_time(timestamp_ns: u64) -> String {
+    let total_secs = timestamp_ns / util::NANOS_PER_SEC;
+    let millis = (timestamp_ns % util::NANOS_PER_SEC) / util::NANOS_PER_MILLI;
+    let secs = total_secs % 60;
+    let mins = (total_secs / 60) % 60;
+    let hours = (total_secs / 3600) % 24;
+    format!("{:02}:{:02}:{:02}.{:03}", hours, mins, secs, millis)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    #[test]
+    fn test_process_exec_ndjson_roundtrip() {
+        let json_data = r#"{
+            "event_type": "process_exec",
+            "data": {
+                "pid": 28419,
+                "ppid": 1420,
+                "uid": 1000,
+                "gid": 1000,
+                "comm": "curl",
+                "filename": "/usr/bin/curl",
+                "exe_hash": "4f9b8c5a2789d6e812f6c91a3b5c7d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c",
+                "timestamp_ns": 1718049281002938472
+            }
+        }"#;
+
+        let record: TelemetryRecord = serde_json::from_str(json_data).expect("deserialize process_exec");
+        assert_eq!(record.event_type(), EventType::ProcessExec);
+        assert_eq!(record.timestamp_ns(), 1718049281002938472);
+
+        if let TelemetryRecord::ProcessExec(p) = &record {
+            assert_eq!(p.pid, 28419);
+            assert_eq!(p.ppid, 1420);
+            assert_eq!(p.comm, "curl");
+            assert_eq!(p.filename, "/usr/bin/curl");
+            let hash_bytes = p.exe_hash_bytes().expect("valid hash bytes");
+            assert_eq!(hash_bytes[0], 0x4f);
+            assert_eq!(hash_bytes[31], 0x6c);
+        } else {
+            panic!("expected ProcessExec variant");
+        }
+
+        let serialized = serde_json::to_string(&record).expect("serialize process_exec");
+        let roundtrip: TelemetryRecord = serde_json::from_str(&serialized).expect("roundtrip");
+        assert_eq!(record, roundtrip);
+    }
+
+    #[test]
+    fn test_process_exit_ndjson_roundtrip() {
+        let json_data = r#"{
+            "event_type": "process_exit",
+            "data": {
+                "pid": 28419,
+                "exit_code": 0,
+                "timestamp_ns": 1718049281504938102
+            }
+        }"#;
+
+        let record: TelemetryRecord = serde_json::from_str(json_data).expect("deserialize process_exit");
+        assert_eq!(record.event_type(), EventType::ProcessExit);
+
+        if let TelemetryRecord::ProcessExit(e) = &record {
+            assert_eq!(e.pid, 28419);
+            assert_eq!(e.exit_code, 0);
+            assert_eq!(e.duration_ms, None);
+        } else {
+            panic!("expected ProcessExit variant");
+        }
+
+        // Test with duration_ms
+        let with_dur = TelemetryRecord::ProcessExit(ProcessExitEvent::with_duration(
+            28419,
+            0,
+            502,
+            1718049281504938102,
+        ));
+        let serialized = serde_json::to_string(&with_dur).expect("serialize with duration");
+        assert!(serialized.contains(r#""duration_ms":502"#));
+        let roundtrip: TelemetryRecord = serde_json::from_str(&serialized).expect("roundtrip with duration");
+        assert_eq!(with_dur, roundtrip);
+    }
+
+    #[test]
+    fn test_socket_state_ndjson_roundtrip() {
+        let json_data = r#"{
+            "event_type": "socket_state",
+            "data": {
+                "pid": 28419,
+                "protocol": 6,
+                "family": 2,
+                "saddr": "192.168.1.105",
+                "daddr": "93.184.216.34",
+                "sport": 48922,
+                "dport": 443,
+                "old_state": 1,
+                "new_state": 7,
+                "timestamp_ns": 1718049281105829104
+            }
+        }"#;
+
+        let record: TelemetryRecord = serde_json::from_str(json_data).expect("deserialize socket_state");
+        assert_eq!(record.event_type(), EventType::SocketState);
+
+        if let TelemetryRecord::SocketState(s) = &record {
+            assert_eq!(s.pid, 28419);
+            assert_eq!(s.protocol, 6);
+            assert_eq!(s.protocol_name(), "TCP");
+            assert_eq!(SocketEvent::tcp_state_name(s.old_state), "ESTABLISHED");
+            assert_eq!(SocketEvent::tcp_state_name(s.new_state), "CLOSE");
+            assert_eq!(s.sport, 48922);
+            assert_eq!(s.dport, 443);
+        } else {
+            panic!("expected SocketState variant");
+        }
+
+        let serialized = serde_json::to_string(&record).expect("serialize socket_state");
+        let roundtrip: TelemetryRecord = serde_json::from_str(&serialized).expect("roundtrip");
+        assert_eq!(record, roundtrip);
+    }
+
+    #[test]
+    fn test_dns_query_ndjson_roundtrip() {
+        let json_data = r#"{
+            "event_type": "dns_query",
+            "data": {
+                "client_addr": "127.0.0.1:48920",
+                "client_pid": 28419,
+                "client_comm": "curl",
+                "domain": "tracker.adservice.net",
+                "qtype": 1,
+                "action": "blocked_nx_domain",
+                "latency_us": 42,
+                "timestamp_ns": 1718049281050192837
+            }
+        }"#;
+
+        let record: TelemetryRecord = serde_json::from_str(json_data).expect("deserialize dns_query");
+        assert_eq!(record.event_type(), EventType::DnsQuery);
+
+        if let TelemetryRecord::DnsQuery(d) = &record {
+            assert_eq!(d.client_addr, SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 48920)));
+            assert_eq!(d.client_pid, Some(28419));
+            assert_eq!(d.client_comm.as_deref(), Some("curl"));
+            assert_eq!(d.domain, "tracker.adservice.net");
+            assert_eq!(d.qtype, 1);
+            assert_eq!(d.qtype_name(), "A");
+            assert_eq!(d.action, DnsAction::BlockedNxDomain);
+            assert_eq!(d.latency_us, 42);
+        } else {
+            panic!("expected DnsQuery variant");
+        }
+
+        let serialized = serde_json::to_string(&record).expect("serialize dns_query");
+        let roundtrip: TelemetryRecord = serde_json::from_str(&serialized).expect("roundtrip");
+        assert_eq!(record, roundtrip);
+    }
+
+    #[test]
+    fn test_exe_hash_bytes_conversion() {
+        let mut event = ProcessEvent {
+            pid: 100,
+            ppid: 1,
+            uid: 0,
+            gid: 0,
+            comm: "init".to_string(),
+            filename: "/sbin/init".to_string(),
+            exe_hash: None,
+            exe_path: None,
+            timestamp_ns: 1000,
+        };
+
+        assert_eq!(event.exe_hash_bytes(), None);
+
+        let raw_hash = [0xabu8; 32];
+        event.set_exe_hash_from_bytes(&raw_hash);
+        assert_eq!(
+            event.exe_hash.as_deref(),
+            Some("abababababababababababababababababababababababababababababababab")
+        );
+        assert_eq!(event.exe_hash_bytes(), Some(raw_hash));
+    }
+
+    #[test]
+    fn test_exe_hash_bytes_rejects_invalid_hex() {
+        let mut event = ProcessEvent {
+            pid: 100,
+            ppid: 1,
+            uid: 0,
+            gid: 0,
+            comm: "init".to_string(),
+            filename: "/sbin/init".to_string(),
+            exe_hash: Some("zz".repeat(32)),
+            exe_path: None,
+            timestamp_ns: 1000,
+        };
+        assert_eq!(event.exe_hash_bytes(), None);
+
+        event.exe_hash = Some("ab".repeat(31));
+        assert_eq!(event.exe_hash_bytes(), None);
+    }
+
+    #[test]
+    fn test_formatting_outputs() {
+        let exec = TelemetryRecord::ProcessExec(ProcessEvent {
+            pid: 28419,
+            ppid: 1420,
+            uid: 1000,
+            gid: 1000,
+            comm: "curl".to_string(),
+            filename: "/usr/bin/curl".to_string(),
+            exe_hash: Some("4f9b8c5a2789d6e812f6c91a3b5c7d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c".to_string()),
+            exe_path: None,
+            timestamp_ns: 1718049281002938472,
+        });
+
+        let plain = exec.format_plain();
+        assert_eq!(
+            plain,
+            "[19:54:41.002] [EXEC]      PID: 28419  PPID: 1420  COMM: curl         PATH: /usr/bin/curl [blake3:4f9b8c5a...]"
+        );
+        assert_eq!(format!("{}", exec), plain);
+
+        let ansi = exec.format_ansi();
+        assert_eq!(
+            ansi,
+            "[19:54:41.002] \x1b[1;36m[EXEC]\x1b[0m      PID: 28419  PPID: 1420  COMM: curl         PATH: /usr/bin/curl [blake3:4f9b8c5a...]"
+        );
+
+        let exec_short = TelemetryRecord::ProcessExec(ProcessEvent {
+            pid: 28419,
+            ppid: 1420,
+            uid: 1000,
+            gid: 1000,
+            comm: "curl".to_string(),
+            filename: "/usr/bin/curl".to_string(),
+            exe_hash: Some("abcd".to_string()),
+            exe_path: None,
+            timestamp_ns: 1718049281002938472,
+        });
+        assert_eq!(
+            exec_short.format_plain(),
+            "[19:54:41.002] [EXEC]      PID: 28419  PPID: 1420  COMM: curl         PATH: /usr/bin/curl [blake3:abcd]"
+        );
+        assert_eq!(format!("{}", exec_short), exec_short.format_plain());
+
+        let exec_none = TelemetryRecord::ProcessExec(ProcessEvent {
+            pid: 28419,
+            ppid: 1420,
+            uid: 1000,
+            gid: 1000,
+            comm: "curl".to_string(),
+            filename: "/usr/bin/curl".to_string(),
+            exe_hash: None,
+            exe_path: None,
+            timestamp_ns: 1718049281002938472,
+        });
+        assert_eq!(
+            exec_none.format_plain(),
+            "[19:54:41.002] [EXEC]      PID: 28419  PPID: 1420  COMM: curl         PATH: /usr/bin/curl"
+        );
+        assert_eq!(format!("{}", exec_none), exec_none.format_plain());
+
+        let dns = TelemetryRecord::DnsQuery(DnsEvent {
+            client_addr: "127.0.0.1:48920".parse().unwrap(),
+            client_pid: Some(28419),
+            client_comm: Some("curl".to_string()),
+            domain: "tracker.adservice.net".to_string(),
+            qtype: 1,
+            action: DnsAction::BlockedNxDomain,
+            latency_us: 42,
+            timestamp_ns: 1718049281050192837,
+            answers: Vec::new(),
+        });
+        let dns_plain = dns.format_plain();
+        assert_eq!(
+            dns_plain,
+            "[19:54:41.050] [DNS-BLOCK] PID: 28419  COMM: curl  Q: tracker.adservice.net (A) -> NXDOMAIN (42µs)"
+        );
+        assert_eq!(format!("{}", dns), dns_plain);
+
+        let dns_ansi = dns.format_ansi();
+        assert_eq!(
+            dns_ansi,
+            "[19:54:41.050] \x1b[1;31m[DNS-BLOCK]\x1b[0m PID: 28419  COMM: curl  Q: tracker.adservice.net (A) -> NXDOMAIN (42µs)"
+        );
+    }
+
+
+    #[test]
+    fn test_optional_enrichment_fields_omitted_and_defaulted() {
+        let dns = TelemetryRecord::DnsQuery(DnsEvent {
+            client_addr: "127.0.0.1:48920".parse().unwrap(),
+            client_pid: Some(28419),
+            client_comm: Some("curl".to_string()),
+            domain: "example.com".to_string(),
+            qtype: 1,
+            action: DnsAction::Allowed,
+            latency_us: 100,
+            timestamp_ns: 1718049281050192837,
+            answers: Vec::new(),
+        });
+        let dns_json = serde_json::to_string(&dns).expect("serialize dns_query");
+        assert!(!dns_json.contains("\"answers\""));
+
+        let sock = TelemetryRecord::SocketState(SocketEvent {
+            pid: 28419,
+            protocol: 6,
+            family: 2,
+            saddr: "192.168.1.105".parse().unwrap(),
+            daddr: "93.184.216.34".parse().unwrap(),
+            sport: 48922,
+            dport: 443,
+            old_state: 1,
+            new_state: 7,
+            timestamp_ns: 1718049281105829104,
+            remote_domain: None,
+        });
+        let sock_json = serde_json::to_string(&sock).expect("serialize socket_state");
+        assert!(!sock_json.contains("\"remote_domain\""));
+
+        let dns_with_answers_json = r#"{
+            "event_type": "dns_query",
+            "data": {
+                "client_addr": "127.0.0.1:48920",
+                "client_pid": 28419,
+                "client_comm": "curl",
+                "domain": "one.one.one.one",
+                "qtype": 1,
+                "action": "allowed",
+                "latency_us": 850,
+                "timestamp_ns": 1794119344008500000,
+                "answers": ["1.1.1.1", "2606:4700::1111"]
+            }
+        }"#;
+        let dns_record: TelemetryRecord =
+            serde_json::from_str(dns_with_answers_json).expect("deserialize dns_query with answers");
+        if let TelemetryRecord::DnsQuery(d) = dns_record {
+            let expected: Vec<IpAddr> = vec![
+                "1.1.1.1".parse().unwrap(),
+                "2606:4700::1111".parse().unwrap(),
+            ];
+            assert_eq!(d.answers, expected);
+        } else {
+            panic!("expected DnsQuery");
+        }
+
+        let sock_with_domain_json = r#"{
+            "event_type": "socket_state",
+            "data": {
+                "pid": 4242,
+                "protocol": 6,
+                "family": 2,
+                "saddr": "10.0.0.5",
+                "daddr": "1.1.1.1",
+                "sport": 40001,
+                "dport": 443,
+                "old_state": 2,
+                "new_state": 1,
+                "timestamp_ns": 1794119344009000000,
+                "remote_domain": "one.one.one.one"
+            }
+        }"#;
+        let sock_record: TelemetryRecord =
+            serde_json::from_str(sock_with_domain_json).expect("deserialize socket_state with remote_domain");
+        if let TelemetryRecord::SocketState(s) = sock_record {
+            assert_eq!(s.remote_domain, Some("one.one.one.one".to_string()));
+        } else {
+            panic!("expected SocketState");
+        }
+    }
+
+    #[test]
+    fn test_format_plain_ipv6_brackets() {
+        let sock = TelemetryRecord::SocketState(SocketEvent {
+            pid: 100,
+            protocol: proto::IPPROTO_TCP,
+            family: proto::AF_INET6,
+            saddr: "::1".parse().unwrap(),
+            daddr: "::2".parse().unwrap(),
+            sport: 443,
+            dport: 80,
+            old_state: proto::TCP_SYN_SENT,
+            new_state: proto::TCP_ESTABLISHED,
+            timestamp_ns: 1_000_000_000,
+            remote_domain: None,
+        });
+        let plain = sock.format_plain();
+        assert!(plain.contains("[::1]:443 -> [::2]:80"));
+    }
+
+    #[test]
+    fn test_name_tables_distinct_with_unknown_fallback() {
+        let tcp_states = [
+            proto::TCP_ESTABLISHED,
+            proto::TCP_SYN_SENT,
+            proto::TCP_SYN_RECV,
+            proto::TCP_FIN_WAIT1,
+            proto::TCP_FIN_WAIT2,
+            proto::TCP_TIME_WAIT,
+            proto::TCP_CLOSE,
+            proto::TCP_CLOSE_WAIT,
+            proto::TCP_LAST_ACK,
+            proto::TCP_LISTEN,
+            proto::TCP_CLOSING,
+            proto::TCP_NEW_SYN_RECV,
+        ];
+        let mut tcp_names = std::collections::HashSet::new();
+        for &st in &tcp_states {
+            let name = SocketEvent::tcp_state_name(st);
+            assert_ne!(name, "UNKNOWN");
+            assert!(tcp_names.insert(name), "duplicate tcp state name: {name}");
+        }
+        assert_eq!(tcp_names.len(), 12);
+        assert_eq!(SocketEvent::tcp_state_name(0), "UNKNOWN");
+        assert_eq!(SocketEvent::tcp_state_name(99), "UNKNOWN");
+
+        let qtypes = [
+            proto::QTYPE_A,
+            proto::QTYPE_NS,
+            proto::QTYPE_CNAME,
+            proto::QTYPE_SOA,
+            proto::QTYPE_PTR,
+            proto::QTYPE_MX,
+            proto::QTYPE_TXT,
+            proto::QTYPE_AAAA,
+            proto::QTYPE_ANY,
+        ];
+        let mut qtype_names = std::collections::HashSet::new();
+        for &qt in &qtypes {
+            let ev = DnsEvent {
+                client_addr: "127.0.0.1:53".parse().unwrap(),
+                domain: "test".to_string(),
+                qtype: qt,
+                action: DnsAction::Allowed,
+                client_pid: None,
+                client_comm: None,
+                latency_us: 0,
+                answers: vec![],
+                timestamp_ns: 0,
+            };
+            let name = ev.qtype_name();
+            assert_ne!(name, "UNKNOWN");
+            assert!(qtype_names.insert(name), "duplicate qtype name: {name}");
+        }
+        assert_eq!(qtype_names.len(), 9);
+
+        let unknown_ev = DnsEvent {
+            client_addr: "127.0.0.1:53".parse().unwrap(),
+            domain: "test".to_string(),
+            qtype: 999,
+            action: DnsAction::Allowed,
+            client_pid: None,
+            client_comm: None,
+            latency_us: 0,
+            answers: vec![],
+            timestamp_ns: 0,
+        };
+        assert_eq!(unknown_ev.qtype_name(), "UNKNOWN");
+
+        let tcp_proto = proto::protocol_name(proto::IPPROTO_TCP);
+        let udp_proto = proto::protocol_name(proto::IPPROTO_UDP);
+        assert_ne!(tcp_proto, "UNKNOWN");
+        assert_ne!(udp_proto, "UNKNOWN");
+        assert_ne!(tcp_proto, udp_proto);
+        assert_eq!(proto::protocol_name(0), "UNKNOWN");
+    }
+
+    #[test]
+    fn test_format_plain_exit_and_socket_domain() {
+        let exit_record = TelemetryRecord::ProcessExit(ProcessExitEvent {
+            pid: 12345,
+            exit_code: 42,
+            duration_ms: Some(150),
+            timestamp_ns: 1_000_000_000,
+        });
+        let exit_plain = exit_record.format_plain();
+        assert_eq!(
+            exit_plain,
+            "[00:00:01.000] [EXIT]      PID: 12345  EXIT_CODE: 42  DURATION: 150ms"
+        );
+        let exit_ansi = exit_record.format_ansi();
+        assert_eq!(
+            exit_ansi,
+            "[00:00:01.000] \x1b[0;90m[EXIT]\x1b[0m      PID: 12345  EXIT_CODE: 42  DURATION: 150ms"
+        );
+        assert_eq!(format!("{}", exit_record), exit_plain);
+
+        let exit_no_duration = TelemetryRecord::ProcessExit(ProcessExitEvent {
+            pid: 12345,
+            exit_code: 0,
+            duration_ms: None,
+            timestamp_ns: 1_000_000_000,
+        });
+        assert_eq!(
+            exit_no_duration.format_plain(),
+            "[00:00:01.000] [EXIT]      PID: 12345  EXIT_CODE: 0"
+        );
+
+        let sock_record = TelemetryRecord::SocketState(SocketEvent {
+            pid: 200,
+            protocol: proto::IPPROTO_TCP,
+            family: proto::AF_INET,
+            saddr: "127.0.0.1".parse().unwrap(),
+            daddr: "127.0.0.1".parse().unwrap(),
+            sport: 1000,
+            dport: 80,
+            old_state: proto::TCP_SYN_SENT,
+            new_state: proto::TCP_ESTABLISHED,
+            timestamp_ns: 1_000_000_000,
+            remote_domain: Some("example.org".to_string()),
+        });
+        let sock_plain = sock_record.format_plain();
+        assert_eq!(
+            sock_plain,
+            "[00:00:01.000] [SOCK]      PID: 200    TCP 127.0.0.1:1000 -> 127.0.0.1:80 [SYN_SENT -> ESTABLISHED]"
+        );
+        let sock_ansi = sock_record.format_ansi();
+        assert_eq!(
+            sock_ansi,
+            "[00:00:01.000] \x1b[0;35m[SOCK]\x1b[0m      PID: 200    TCP 127.0.0.1:1000 -> 127.0.0.1:80 [SYN_SENT -> ESTABLISHED]"
+        );
+        assert_eq!(format!("{}", sock_record), sock_plain);
+    }
+
+    #[test]
+    fn test_event_type_as_str() {
+        assert_eq!(EventType::ProcessExec.as_str(), "process_exec");
+        assert_eq!(EventType::ProcessExit.as_str(), "process_exit");
+        assert_eq!(EventType::SocketState.as_str(), "socket_state");
+        assert_eq!(EventType::DnsQuery.as_str(), "dns_query");
+    }
+
+    #[test]
+    fn test_dns_action_as_str() {
+        assert_eq!(DnsAction::Allowed.as_str(), "allowed");
+        assert_eq!(DnsAction::BlockedNxDomain.as_str(), "blocked_nx_domain");
+        assert_eq!(DnsAction::BlockedSinkhole.as_str(), "blocked_sinkhole");
+        assert_eq!(DnsAction::Malformed.as_str(), "malformed");
+        assert_eq!(DnsAction::Overloaded.as_str(), "overloaded");
+    }
+
+    #[test]
+    fn test_event_type_display() {
+        assert_eq!(format!("{}", EventType::ProcessExec), "process_exec");
+        assert_eq!(format!("{}", EventType::ProcessExit), "process_exit");
+        assert_eq!(format!("{}", EventType::SocketState), "socket_state");
+        assert_eq!(format!("{}", EventType::DnsQuery), "dns_query");
+    }
+
+    #[test]
+    fn test_dns_action_display() {
+        assert_eq!(format!("{}", DnsAction::Allowed), "allowed");
+        assert_eq!(format!("{}", DnsAction::BlockedNxDomain), "blocked_nx_domain");
+        assert_eq!(format!("{}", DnsAction::BlockedSinkhole), "blocked_sinkhole");
+        assert_eq!(format!("{}", DnsAction::Malformed), "malformed");
+        assert_eq!(format!("{}", DnsAction::Overloaded), "overloaded");
+    }
+
+    #[test]
+    fn test_dns_action_is_blocked() {
+        assert!(!DnsAction::Allowed.is_blocked());
+        assert!(DnsAction::BlockedNxDomain.is_blocked());
+        assert!(DnsAction::BlockedSinkhole.is_blocked());
+        assert!(!DnsAction::Malformed.is_blocked());
+        assert!(!DnsAction::Overloaded.is_blocked());
+    }
+
+    #[test]
+    fn test_format_internal_short_exe_hash() {
+        let exec = TelemetryRecord::ProcessExec(ProcessEvent {
+            pid: 100,
+            ppid: 1,
+            uid: 0,
+            gid: 0,
+            comm: "short".to_string(),
+            filename: "/bin/short".to_string(),
+            exe_hash: Some("abcd".to_string()),
+            exe_path: None,
+            timestamp_ns: 1_000_000_000,
+        });
+        let plain = exec.format_plain();
+        assert!(plain.contains("[blake3:abcd]"));
+        assert!(!plain.contains("..."));
+    }
+
+    #[test]
+    fn test_format_internal_non_char_boundary_hash() {
+        let hash = "1234567\u{1f980}".to_string();
+        assert_eq!(hash.len(), 11);
+        assert!(!hash.is_char_boundary(8));
+        let exec = TelemetryRecord::ProcessExec(ProcessEvent {
+            pid: 100,
+            ppid: 1,
+            uid: 0,
+            gid: 0,
+            comm: "test".to_string(),
+            filename: "/bin/test".to_string(),
+            exe_hash: Some(hash.clone()),
+            exe_path: None,
+            timestamp_ns: 1_000_000_000,
+        });
+        let plain = exec.format_plain();
+        assert!(plain.contains(&format!("[blake3:{}]", hash)));
+        assert!(!plain.contains("..."));
+    }
+
+    #[test]
+    fn test_telemetry_record_display() {
+        let exit_record = TelemetryRecord::ProcessExit(ProcessExitEvent {
+            pid: 12345,
+            exit_code: 42,
+            duration_ms: Some(150),
+            timestamp_ns: 1_000_000_000,
+        });
+        let display_str = format!("{}", exit_record);
+        assert!(!display_str.is_empty());
+        assert_eq!(display_str, exit_record.format_plain());
+    }
+}

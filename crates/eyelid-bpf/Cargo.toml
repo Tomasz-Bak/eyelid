@@ -1,0 +1,14 @@
+[package]
+name = "eyelid-bpf"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Kernel eBPF probes for process and socket lifecycle tracking"
+
+[build-dependencies]
+
+[dependencies]
+libc = "0.2"
+eyelid-common = { path = "../eyelid-common" }

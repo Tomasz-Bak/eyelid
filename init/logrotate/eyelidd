@@ -1,0 +1,10 @@
+/var/log/eyelid/eyelidd.ndjson /var/log/eyelid/eyelidd.err {
+    weekly
+    rotate 4
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su eyelid eyelid
+}

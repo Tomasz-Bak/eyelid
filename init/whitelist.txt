@@ -1,0 +1,7 @@
+# Eyelid Trusted Binary Whitelist (/etc/eyelid/whitelist.txt)
+# Format: <blake3-hash>  <path>
+# Trusted binaries are suppressed from process telemetry output to prevent high-frequency log spam.
+# Lines beginning with '#' and empty lines are ignored.
+
+7f1e0a5c3c65bb804672ca5f3cf75a2f4f61c5ce3a5e06fc17299099e9775ac1  /usr/bin/sleep
+021627e143adbbafcaa078b43f535671688df36962befe103086188adb69ae36  /usr/bin/date

@@ -1,0 +1,11 @@
+[package]
+name = "eyelid-dns"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Embedded zero-dependency DNS proxy and policy enforcement library for Eyelid"
+
+[dependencies]
+eyelid-common = { path = "../eyelid-common" }

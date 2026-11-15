@@ -1,0 +1,20 @@
+[package]
+name = "eyelid-daemon"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Modular system monitor and DNS filter daemon"
+
+[dependencies]
+eyelid-common = { path = "../eyelid-common" }
+eyelid-dns = { path = "../eyelid-dns" }
+eyelid-bpf = { path = "../eyelid-bpf" }
+eyelid-telemetry = { path = "../eyelid-telemetry" }
+libc = "0.2"
+serde_json = { workspace = true }
+
+[[bin]]
+name = "eyelidd"
+path = "src/main.rs"

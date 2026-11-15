@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# eBPF compiled ELF bytecode artifacts
+*.bpf.o
+**/*.bpf.o
+
+# Log files and runtime outputs
+*.log
+*.ndjson
+
+# IDE and editor artifacts
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Operating system artifacts
+.DS_Store
+Thumbs.db

@@ -1,0 +1,17 @@
+[package]
+name = "eyelid-tui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Terminal dashboard for eyelidd telemetry"
+
+[dependencies]
+eyelid-common = { path = "../eyelid-common" }
+libc = "0.2"
+serde_json = { workspace = true }
+
+[[bin]]
+name = "eyelid-top"
+path = "src/main.rs"
