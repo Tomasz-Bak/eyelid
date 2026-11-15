@@ -184,12 +184,14 @@ impl Coordinator {
 
         let format = self.config.format;
         let record_domains = self.taps.is_some();
+        let fib_attached = self.taps.as_ref().is_some_and(|t| t.fib_attached());
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let observer_handle = self.capture.take().map(|socket| {
-            // Attribution needs the tap thread's socket table; without taps nothing could
-            // ever resolve, so events are never held back waiting for it.
-            let attribution_grace = if record_domains {
+            // Attribution needs the tap thread's socket table, filled by the optional fib
+            // probes; without them nothing could ever resolve, so events are never held back
+            // waiting for it.
+            let attribution_grace = if fib_attached {
                 Duration::from_millis(ATTRIBUTION_GRACE_MS)
             } else {
                 Duration::ZERO

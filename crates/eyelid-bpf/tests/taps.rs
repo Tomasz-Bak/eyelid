@@ -307,6 +307,7 @@ fn root_thread_exit_not_reported() {
 #[ignore = "requires root"]
 fn root_udp_dns_routing_lookup_event() {
     let mut taps = Taps::load().expect("Taps::load");
+    assert!(taps.fib_attached(), "fib probes attach on this kernel");
     let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind udp socket");
     let sport = sock.local_addr().expect("local addr").port();
     let _ = sock.send_to(b"q", "127.0.0.1:53");

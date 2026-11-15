@@ -106,7 +106,9 @@ pub struct Observer<R: PidResolver> {
     /// Pending queries by question; kept in lockstep with `pending` by `remove_pending`.
     by_question: HashMap<QuestionKey, Key>,
     /// Keys of exchanges completed within the last `timeout`: later copies are duplicates.
-    recent: HashMap<Key, Instant>,
+    /// The flag is false for unsolicited responses: those only suppress later copies of the
+    /// same response, never a genuine query reusing the key.
+    recent: HashMap<Key, (Instant, bool)>,
     recent_order: VecDeque<(Key, Instant)>,
     /// Events waiting for the socket table to learn their client, with their deadline.
     parked: VecDeque<(DnsEvent, Instant)>,
@@ -197,7 +199,7 @@ impl<R: PidResolver> Observer<R> {
         let key = Key { client: d.src, server: d.dst, id };
         // A retransmission keeps the first sighting so latency covers the whole wait; a copy of
         // an answered query is a duplicate capture of the same packet.
-        if self.pending.contains_key(&key) || self.is_recent(&key, now) {
+        if self.pending.contains_key(&key) || self.is_recent(&key, now, true) {
             return;
         }
         let question = QuestionKey { server: d.dst, id, domain: question.domain, qtype: question.qtype };
@@ -227,9 +229,9 @@ impl<R: PidResolver> Observer<R> {
         let answers = wire::parse_answer_addrs(d.payload);
         let (client, server, domain, qtype, latency_us, timestamp_ns, unsolicited) = match self.match_response(d, header.id, now) {
             Match::Paired { key, alias, pending } => {
-                self.remember(key.clone(), now);
+                self.remember(key.clone(), now, true);
                 if let Some(alias) = alias {
-                    self.remember(alias, now);
+                    self.remember(alias, now, true);
                 }
                 if !answers.is_empty() {
                     self.fresh_answers.push((pending.question.domain.clone(), answers.clone(), pending.timestamp_ns));
@@ -267,7 +269,7 @@ impl<R: PidResolver> Observer<R> {
         if let Some(pending) = self.remove_pending(&key) {
             return Match::Paired { key, alias: None, pending };
         }
-        if self.is_recent(&key, now) {
+        if self.is_recent(&key, now, false) {
             return Match::Duplicate;
         }
         let Ok(q) = wire::parse_question(d.payload, wire::DNS_HEADER_LEN) else {
@@ -286,6 +288,7 @@ impl<R: PidResolver> Observer<R> {
                 return Match::Paired { key: original, alias: Some(key), pending };
             }
         }
+        self.remember(key, now, false);
         Match::Unsolicited(question)
     }
 
@@ -299,22 +302,25 @@ impl<R: PidResolver> Observer<R> {
     }
 
     /// Whether `key` completed an exchange less than `timeout` ago.
-    fn is_recent(&self, key: &Key, now: Instant) -> bool {
-        self.recent.get(key).is_some_and(|at| now.saturating_duration_since(*at) < self.timeout)
+    /// With `solicited_only`, entries left by unsolicited responses do not count.
+    fn is_recent(&self, key: &Key, now: Instant, solicited_only: bool) -> bool {
+        self.recent
+            .get(key)
+            .is_some_and(|(at, solicited)| (*solicited || !solicited_only) && now.saturating_duration_since(*at) < self.timeout)
     }
 
-    fn remember(&mut self, key: Key, now: Instant) {
+    fn remember(&mut self, key: Key, now: Instant, solicited: bool) {
         while self.recent_order.len() >= 4 * MAX_PENDING {
             self.pop_recent();
         }
         self.recent_order.push_back((key.clone(), now));
-        self.recent.insert(key, now);
+        self.recent.insert(key, (now, solicited));
     }
 
     /// Drops the oldest `recent_order` entry (and its map entry unless it was refreshed since).
     fn pop_recent(&mut self) {
         if let Some((key, at)) = self.recent_order.pop_front() {
-            if self.recent.get(&key) == Some(&at) {
+            if self.recent.get(&key).is_some_and(|(t, _)| *t == at) {
                 self.recent.remove(&key);
             }
         }
@@ -1017,6 +1023,27 @@ mod tests {
         assert_eq!(evs.len(), 1);
         assert!(!evs[0].unsolicited);
         assert_eq!(evs[0].client_addr, sa("172.17.0.2:40000"));
+    }
+
+    #[test]
+    fn test_duplicate_copies_of_an_unsolicited_response_are_one_event_and_do_not_block_a_later_query() {
+        let mut o = observer(&[]);
+        let q = wire::build_query(0x55, "late.test", 1, true);
+        let r = response(&q, 0, Some([10, 0, 0, 9]));
+        let t = Instant::now();
+
+        let first = o.on_datagram(&dg(SERVER, CLIENT, &r), t, 1_000);
+        let copy = o.on_datagram(&dg(SERVER, CLIENT, &r), t, 2_000);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].unsolicited);
+        assert!(copy.is_empty(), "second capture of the same response is a duplicate");
+
+        // A genuine query with the same key afterwards is still tracked and pairs normally.
+        o.on_datagram(&dg(CLIENT, SERVER, &q), t, 3_000);
+        assert_eq!(o.pending_len(), 1);
+        let evs = o.on_datagram(&dg(SERVER, CLIENT, &r), t, 4_000);
+        assert_eq!(evs.len(), 1);
+        assert!(!evs[0].unsolicited);
     }
 
     #[test]

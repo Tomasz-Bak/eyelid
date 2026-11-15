@@ -49,12 +49,14 @@ Issues are classified into:
 | FIX-34 | P1 | `crates/eyelid-bpf/src/bpf/socket.bpf.c`, `vmlinux_defs.h` | The fib probes filtered only on protocol and port, so route lookups for received or forwarded packets (softirq, unrelated current task) credited an unrelated process with a remote client's port (formerly OPEN-13). Resolved by keeping only lookups with `iif == LOOPBACK_IFINDEX` (locally originated). | Fixed |
 | FIX-35 | P1 | `crates/eyelid-dns/src/pid.rs`, `crates/eyelid-telemetry/src/socket_table.rs`, `observer.rs` | Attribution matched the client port only, so a query from another host or container with the same source port was credited to a local socket (formerly OPEN-14). Resolved by `PidResolver::resolve_udp_client(port, server)`, which requires the socket's last routed destination to equal the query's server. | Fixed |
 | FIX-36 | P2 | `crates/eyelid-dns/src/observer.rs`, `coordinator.rs` | The PID was looked up at pairing time, before the tap thread might have drained the fib event (formerly OPEN-15). Resolved by parking unattributed events for up to 250 ms (bounded at `MAX_PENDING`) and retrying; the domain cache is fed at pairing time so labelling is not delayed. | Fixed (see OPEN-24) |
-| FIX-37 | P2 | `crates/eyelid-dns/src/observer.rs` | Bridged, container and NAT traffic produced duplicate and unsolicited events (formerly OPEN-16). Resolved by a `recent` set of completed keys and a `by_question` index. A NAT copy's client address is recorded on the pending query as an alias, and a response pairs through `by_question` only when addressed to a recorded alias, so an off-path host cannot pair a forged response by guessing the 16-bit id. | Fixed (see OPEN-23) |
+| FIX-37 | P2 | `crates/eyelid-dns/src/observer.rs` | Bridged, container and NAT traffic produced duplicate and unsolicited events (formerly OPEN-16). Resolved by a `recent` set of completed keys and a `by_question` index. A NAT copy's client address is recorded on the pending query as an alias, and a response pairs through `by_question` only when addressed to a recorded alias, so an off-path host cannot pair a forged response by guessing the 16-bit id. | Fixed (see FIX-43) |
 | FIX-38 | P2 | `crates/eyelid-dns/src/observer.rs`, `coordinator.rs` | Every unparseable port-53 datagram emitted a `Malformed` event, flooding on VPNs tunnelled over port 53 (formerly OPEN-17). Resolved by one event per (client, server) flow per 60 s and a periodic notice with the suppressed count. | Fixed |
 | FIX-39 | P3 | `crates/eyelid-dns/src/capture.rs`, `observer.rs` | Timestamps and latency came from userspace read time (formerly OPEN-18). Resolved by `SO_TIMESTAMPNS` and `recvmsg` with `SCM_TIMESTAMPNS`; `Captured.timestamp_ns` drives event time and latency. | Fixed (see OPEN-25) |
 | FIX-40 | P2 | `crates/eyelid-common/src/events.rs`, `crates/eyelid-telemetry/src/domain_cache.rs`, `coordinator.rs` | Unsolicited responses fed the IP-to-domain cache, letting a forged port-53 datagram relabel later connections (formerly OPEN-19). Resolved by `DomainCache::record` called only from paired exchanges (`Observer::take_fresh_answers`) and an `unsolicited` field on `DnsEvent`. | Fixed |
 | FIX-41 | P3 | `crates/eyelid-common/src/events.rs`, `crates/eyelid-tui/src/ui/views/dns.rs` | Responses with the TC flag looked complete (formerly OPEN-20). Resolved by a `truncated` field shown as `NOERROR+TC` in plain/ANSI output and `eyelid-top`. | Fixed |
 | FIX-42 | P3 | `crates/eyelid-dns/tests/capture.rs`, `docker/stages.sh` | IPv6 capture had no root test (formerly OPEN-21). Resolved by `exchange_on_ipv6_loopback_is_captured_once_and_paired` over `[::1]:53`; the e2e stage also gains a netns client. | Fixed |
+| FIX-43 | P3 | `crates/eyelid-dns/src/observer.rs` | Several captured copies of one unsolicited response each emitted an `unsolicited` event (formerly OPEN-23). Resolved by remembering unsolicited response keys in `recent` flagged as unsolicited: they suppress later copies but never a genuine query with the same key. | Fixed |
+| FIX-44 | P3 | `crates/eyelid-bpf/src/lib.rs`, `crates/eyelid-daemon/src/coordinator.rs` | The 250 ms attribution grace was paid even when the optional fib probes failed to attach and nothing could ever be attributed. Resolved by `Taps::fib_attached()`, which gates the grace. | Fixed (residual: OPEN-24) |
 
 ### Constants Introduced & Redundancy Eliminated
 
@@ -84,17 +86,11 @@ The following items are confirmed structural or architectural limitations that r
 - **Description:** An IPv4 and an IPv6 socket of the same protocol bound to the same port overwrite each other's entry, so one of them loses attribution. Rare with ephemeral ports.
 - **Decision:** Not scheduled. Revisit if attribution gaps are observed; the fix is keying by family as well.
 
-### OPEN-23: Duplicate Copies of Unsolicited Responses Are Not Collapsed
-- **Location:** `crates/eyelid-dns/src/observer.rs` (`on_response`, `recent`)
+### OPEN-24: Short-Lived Clients Can Exit Before Attribution Is Retried
+- **Location:** `crates/eyelid-dns/src/observer.rs` (`expire`, parked events), `crates/eyelid-telemetry/src/processor.rs` (`remove_pid` on `ProcessExit`)
 - **Severity:** P3
-- **Description:** Only paired exchanges enter `recent`, so a response with no matching query seen on several interfaces (veth, bridge, uplink) yields one `unsolicited` event per copy.
-- **Decision:** Not scheduled. The fix is a separate short-lived set keyed by the response key; reusing `recent` would drop a later legitimate query with the same key.
-
-### OPEN-24: Attribution Grace Is Paid Even When No fib Probe Is Attached
-- **Location:** `crates/eyelid-daemon/src/coordinator.rs` (grace chosen from `taps.is_some()`), `crates/eyelid-bpf/src/lib.rs` (`is_optional` fib programs)
-- **Severity:** P3
-- **Description:** The fib probes are optional. With taps loaded but no fib tracepoint, no UDP client is ever attributed and every event is still held 250 ms. A short-lived client (`dig`) can also exit, and have its socket entry removed, before the retry.
-- **Decision:** Not scheduled. Expose from `Taps` whether a fib program attached and pass a zero grace when none did.
+- **Description:** A client such as `dig` can exit, and `ProcessExit` remove its `SocketTable` entry, before the parked event's retry runs, so the exchange is logged without a PID. The 250 ms grace only fixes the case where the socket is learned late, not where it is forgotten early. The grace is now skipped when no fib probe attached (FIX-44).
+- **Decision:** Not scheduled. A fix would keep removed UDP entries for a short tombstone period (or resolve at pairing time from a recent-exits cache).
 
 ### OPEN-25: Kernel Receive Timestamps on Loopback Are Not Monotonic
 - **Location:** `crates/eyelid-dns/src/capture.rs` (`recv`, `kernel_timestamp_ns`), `crates/eyelid-dns/src/observer.rs` (latency in `on_response`)

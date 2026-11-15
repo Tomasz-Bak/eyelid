@@ -52,6 +52,7 @@ pub struct Taps {
     pub(crate) epoll_fd: OwnedFd,
     pub(crate) realtime_offset_ns: u64,
     pub(crate) seed: Result<seed::SeedStats, String>,
+    pub(crate) fib_attached: bool,
 }
 
 unsafe impl Send for Taps {}
@@ -144,6 +145,7 @@ impl Taps {
 
         let mut prog_fds = Vec::new();
         let mut perf_fds = Vec::new();
+        let mut fib_attached = false;
 
         for obj in [&mut proc_obj, &mut sock_obj] {
             for prog in &mut obj.programs {
@@ -216,6 +218,7 @@ impl Taps {
                     ));
                 }
 
+                fib_attached |= is_optional;
                 prog_fds.push(prog_fd);
                 perf_fds.push(perf_fd);
             }
@@ -258,7 +261,14 @@ impl Taps {
             epoll_fd,
             realtime_offset_ns,
             seed,
+            fib_attached,
         })
+    }
+
+    /// Whether a `fib`/`fib6` routing-lookup program attached. These are optional; without one
+    /// no UDP client is ever attributed to a process.
+    pub fn fib_attached(&self) -> bool {
+        self.fib_attached
     }
 
     pub fn seed_result(&self) -> Result<SeedStats, &str> {
@@ -346,6 +356,7 @@ mod tests {
             epoll_fd,
             realtime_offset_ns: 0,
             seed: Err(String::new()),
+            fib_attached: false,
         };
 
         let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -403,6 +414,7 @@ mod tests {
             epoll_fd,
             realtime_offset_ns: 0,
             seed: Err(String::new()),
+            fib_attached: false,
         };
 
         let res = taps.poll(0, |_| {});
@@ -425,6 +437,7 @@ mod tests {
             epoll_fd,
             realtime_offset_ns: 0,
             seed: Err("seed failure".to_string()),
+            fib_attached: false,
         };
         assert_eq!(taps.seed_result(), Err("seed failure"));
 
@@ -455,6 +468,7 @@ mod tests {
             epoll_fd,
             realtime_offset_ns: 0,
             seed: Err(String::new()),
+            fib_attached: false,
         };
 
         let res = taps.poll(0, |_| {});
