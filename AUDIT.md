@@ -46,6 +46,15 @@ Issues are classified into:
 | FIX-31 | P3 | `crates/eyelid-bpf/src/bpf/*.bpf.c`, `crates/eyelid-bpf/src/lib.rs` | Event timestamps were `bpf_ktime_get_ns()` (`CLOCK_MONOTONIC`, stopped during suspend) plus a `REALTIME - MONOTONIC` offset sampled once at load, so after a suspend of `S` seconds every absolute timestamp was `S` seconds in the past (formerly OPEN-10; durations were unaffected). Resolved by timestamping in the probes with `bpf_ktime_get_boot_ns()` (`CLOCK_BOOTTIME`, counts suspend; kernel 5.8+) and converting with `realtime_boot_offset_ns()` (`REALTIME - BOOTTIME`), resampled on every `Taps::poll` so wall-clock steps are followed too. Events already queued across a clock step carry an error of the step size. Verified by a unit test and a root test against a real exec event; no real suspend/resume was exercised. | Fixed |
 | FIX-32 | P2 | `crates/eyelid-dns/src/proxy.rs`, `crates/eyelid-common/src/events.rs`, daemon config | One thread served every DNS query and `forward_to_upstream` blocked it for up to `timeout_ms` (2 s), so a slow or dead upstream stalled all clients, including queries answered locally from the blocklist (formerly OPEN-11). Resolved: `run_with_shutdown` keeps receive, policy and blocklist answers on the calling thread and hands allowed queries to `workers` forwarding threads (default 4, `[dns] workers` / `--workers`, 1-64) through a bounded queue (16 per worker). A full queue, or shutdown with queries still queued, answers SERVFAIL immediately and emits a `DnsEvent` with the new `DnsAction::Overloaded` (`"overloaded"`, `[DNS-SHED]`, `SHED` in `eyelid-top`; not counted as blocked), so shed load is visible per query. Each forward still uses its own socket and random source port. Known limits: more than `workers` simultaneously stalled queries still delay forwarding (not blocklist answers); a flood of distinct names can fill the queue and cause shedding. | Fixed |
 | FIX-33 | P1 | `crates/eyelid-dns/src/{capture,packet,observer}.rs`, `crates/eyelid-telemetry/src/encrypted_dns.rs`, daemon | The DNS proxy only saw queries that clients chose to send it. Making it the host resolver meant rewriting `/etc/resolv.conf` (a resolver guard that fights VPN and DHCP clients for the file, formerly OPEN-12), and a daemon crash or stall took name resolution down with it (formerly OPEN-11, FIX-32's worker pool). Replaced by a passive observer: an `AF_PACKET` socket with a locked classic-BPF filter for UDP port 53 (opened before the privilege drop; `CAP_NET_RAW`) feeds a pairing table that emits one `DnsEvent` per exchange with the resolver address, `rcode`, latency and attribution. Loopback's double delivery is collapsed, fragments and IPv6 extension headers are rejected, the pending table is bounded and kernel drops are reported. The proxy, forwarder, resolver guard, `listen`/`upstream`/`action`/`timeout_ms`/`workers` settings and `--set-resolver` are removed; blocklist matches are only tagged (`DnsAction::Listed`). Encrypted DNS is logged as `encrypted_dns` records from socket events (TCP/UDP 853, known DoH endpoints). `install.sh` removes the legacy `nameserver 127.0.0.1` entry before the new daemon starts. Verified by unit tests, root capture tests against the real kernel and a Docker end-to-end run. Known blind spots: DNS over TCP, DoH to unlisted resolvers, HTTP/3. | Fixed |
+| FIX-34 | P1 | `crates/eyelid-bpf/src/bpf/socket.bpf.c`, `vmlinux_defs.h` | The fib probes filtered only on protocol and port, so route lookups for received or forwarded packets (softirq, unrelated current task) credited an unrelated process with a remote client's port (formerly OPEN-13). Resolved by keeping only lookups with `iif == LOOPBACK_IFINDEX` (locally originated). | Fixed |
+| FIX-35 | P1 | `crates/eyelid-dns/src/pid.rs`, `crates/eyelid-telemetry/src/socket_table.rs`, `observer.rs` | Attribution matched the client port only, so a query from another host or container with the same source port was credited to a local socket (formerly OPEN-14). Resolved by `PidResolver::resolve_udp_client(port, server)`, which requires the socket's last routed destination to equal the query's server. | Fixed |
+| FIX-36 | P2 | `crates/eyelid-dns/src/observer.rs`, `coordinator.rs` | The PID was looked up at pairing time, before the tap thread might have drained the fib event (formerly OPEN-15). Resolved by parking unattributed events for up to 250 ms (bounded at `MAX_PENDING`) and retrying; the domain cache is fed at pairing time so labelling is not delayed. | Fixed (see OPEN-24) |
+| FIX-37 | P2 | `crates/eyelid-dns/src/observer.rs` | Bridged, container and NAT traffic produced duplicate and unsolicited events (formerly OPEN-16). Resolved by a `recent` set of completed keys and a `by_question` index. A NAT copy's client address is recorded on the pending query as an alias, and a response pairs through `by_question` only when addressed to a recorded alias, so an off-path host cannot pair a forged response by guessing the 16-bit id. | Fixed (see OPEN-23) |
+| FIX-38 | P2 | `crates/eyelid-dns/src/observer.rs`, `coordinator.rs` | Every unparseable port-53 datagram emitted a `Malformed` event, flooding on VPNs tunnelled over port 53 (formerly OPEN-17). Resolved by one event per (client, server) flow per 60 s and a periodic notice with the suppressed count. | Fixed |
+| FIX-39 | P3 | `crates/eyelid-dns/src/capture.rs`, `observer.rs` | Timestamps and latency came from userspace read time (formerly OPEN-18). Resolved by `SO_TIMESTAMPNS` and `recvmsg` with `SCM_TIMESTAMPNS`; `Captured.timestamp_ns` drives event time and latency. | Fixed (see OPEN-25) |
+| FIX-40 | P2 | `crates/eyelid-common/src/events.rs`, `crates/eyelid-telemetry/src/domain_cache.rs`, `coordinator.rs` | Unsolicited responses fed the IP-to-domain cache, letting a forged port-53 datagram relabel later connections (formerly OPEN-19). Resolved by `DomainCache::record` called only from paired exchanges (`Observer::take_fresh_answers`) and an `unsolicited` field on `DnsEvent`. | Fixed |
+| FIX-41 | P3 | `crates/eyelid-common/src/events.rs`, `crates/eyelid-tui/src/ui/views/dns.rs` | Responses with the TC flag looked complete (formerly OPEN-20). Resolved by a `truncated` field shown as `NOERROR+TC` in plain/ANSI output and `eyelid-top`. | Fixed |
+| FIX-42 | P3 | `crates/eyelid-dns/tests/capture.rs`, `docker/stages.sh` | IPv6 capture had no root test (formerly OPEN-21). Resolved by `exchange_on_ipv6_loopback_is_captured_once_and_paired` over `[::1]:53`; the e2e stage also gains a netns client. | Fixed |
 
 ### Constants Introduced & Redundancy Eliminated
 
@@ -69,65 +78,29 @@ The following items are confirmed structural or architectural limitations that r
   1. Maintain an auxiliary generation/LRU queue for O(1) eviction.
   2. Batch-evict the oldest quarter per pass, as `TapProcessor` does (FIX-23).
 
-### OPEN-13: fib Probes Attribute Input and Forwarded Route Lookups to Unrelated Processes
-- **Location:** `crates/eyelid-bpf/src/bpf/socket.bpf.c` (`trace_fib_table_lookup`, `trace_fib6_table_lookup`)
-- **Severity:** P1
-- **Description:** The probes filter only on protocol and destination port. Route lookups for received or forwarded packets (a LAN host querying a DNS server on this machine, Docker containers) also hit the tracepoint, in softirq context, where `bpf_get_current_pid_tgid()` is whatever task was interrupted. The result is a `SocketTable` entry crediting that unrelated process with the remote client's port, which the observer then reports as `client_pid`.
-- **Planned fix:** Keep only locally originated output lookups (`ctx->iif == LOOPBACK_IFINDEX`). Plan: `docs/plans/dns-data-edge-cases.md`, Slice A.
-
-### OPEN-14: DNS Attribution Matches on Client Port Only
-- **Location:** `crates/eyelid-telemetry/src/socket_table.rs` (`impl PidResolver for SocketTable`), `crates/eyelid-dns/src/observer.rs` (`finish`, `malformed`)
-- **Severity:** P1
-- **Description:** `resolve_pid(UDP, client_port)` ignores the addresses. A query from another host or a container whose source port equals a local UDP socket's port is credited to the local process.
-- **Planned fix:** Attribute only when the socket's last routed destination equals the query's server address (`resolve_udp_client(client_port, server)`). Plan: Slice C1.
-
-### OPEN-15: Attribution Races the Tap Thread
-- **Location:** `crates/eyelid-dns/src/observer.rs` (`finish`)
-- **Severity:** P2
-- **Description:** The PID is looked up the moment a response pairs. On loopback or a fast LAN the response can arrive before the tap thread has drained the fib event from the ring buffer, so the exchange is logged without a PID.
-- **Planned fix:** Park an unattributed exchange for up to 250 ms and retry the lookup. Feed the domain cache at pairing time so connection labelling is not delayed. Plan: Slices C4 and C5.
-
-### OPEN-16: Bridged, Container and NAT Traffic Produces Duplicate Events
-- **Location:** `crates/eyelid-dns/src/observer.rs` (`on_query`, `on_response`), `crates/eyelid-dns/src/capture.rs`
-- **Severity:** P2
-- **Description:** The capture covers every interface, so a container's query is seen on its veth, the bridge (`docker0`, `br-*`) and the uplink after NAT. Query copies with the same key are merged, but extra response copies become `unsolicited` events, and the NAT copy forms a second exchange under the host's address. Only the loopback double delivery is suppressed today.
-- **Planned fix:** Keep recently completed keys to drop later copies. Match NAT copies by (server, id, name, type). Plan: Slice C6.
-
-### OPEN-17: Non-DNS Traffic on UDP Port 53 Floods Malformed Events
-- **Location:** `crates/eyelid-dns/src/observer.rs` (`on_datagram`, `malformed`)
-- **Severity:** P2
-- **Description:** Every unparseable port-53 datagram emits a `Malformed` event. VPNs that tunnel over port 53 (Mullvad's automatic anti-censorship mode may pick it; this host runs Mullvad with anti-censorship `auto`) would emit one event per tunnel packet.
-- **Planned fix:** At most one `Malformed` event per (client, server) flow per 60 s, plus a periodic `notice` with the number suppressed. Plan: Slice C7.
-
-### OPEN-18: Timestamps and Latency Come from Userspace Read Time
-- **Location:** `crates/eyelid-dns/src/observer.rs` (`run`, `now_ns`, latency in `on_response`), `crates/eyelid-dns/src/capture.rs` (`recv`)
-- **Severity:** P3
-- **Description:** Packets are stamped with `SystemTime::now()`, and latency is measured with `Instant` when the daemon reads them. Under load, a query and its response read in the same batch show about 0 µs, and timestamps lag the wire.
-- **Planned fix:** Use kernel receive timestamps (`SO_TIMESTAMPNS`, `SCM_TIMESTAMPNS` via `recvmsg`). Plan: Slice C2.
-
-### OPEN-19: Unsolicited Responses Feed the IP-to-Domain Cache
-- **Location:** `crates/eyelid-daemon/src/coordinator.rs` (observer emit closure), `crates/eyelid-telemetry/src/domain_cache.rs` (`record_event`)
-- **Severity:** P2
-- **Description:** A response with no matching query still produces a `DnsEvent` with answers, and `record_event` caches them. Anyone able to put a forged port-53 datagram on a captured interface can therefore make later connections to an address show a chosen domain. The event also does not say that the query was never seen.
-- **Planned fix:** Cache answers only from paired exchanges, and add an `unsolicited` field to `DnsEvent`. Plan: Slices B and C3–C4.
-
-### OPEN-20: Truncated Responses Look Complete
-- **Location:** `crates/eyelid-dns/src/observer.rs` (`on_response`), `crates/eyelid-common/src/events.rs` (`DnsEvent`)
-- **Severity:** P3
-- **Description:** A response with the TC flag set is logged as a normal answer, often `NOERROR` with no addresses. The client's retry over TCP is not captured (DNS over TCP is out of scope), so the record understates what was resolved.
-- **Planned fix:** Add a `truncated` field (`NOERROR+TC` in ANSI output and `eyelid-top`). Plan: Slices B and C3.
-
-### OPEN-21: IPv6 Capture Has No Root Test
-- **Location:** `crates/eyelid-dns/tests/capture.rs`, `docker/stages.sh` (`stage_taps`)
-- **Severity:** P3
-- **Description:** The root capture tests and the end-to-end stage exercise IPv4 only. The IPv6 decode path is unit-tested on byte fixtures but has never run against the kernel (loopback double delivery, filter offsets at byte 40/42).
-- **Planned fix:** Add `exchange_on_ipv6_loopback_is_captured_once_and_paired` over `[::1]:53`. Plan: Slice C8.
-
 ### OPEN-22: SocketTable Keys IPv4 and IPv6 Sockets by Port Alone (Accepted for Now)
 - **Location:** `crates/eyelid-telemetry/src/socket_table.rs` (`by_endpoint: HashMap<(u8, u16), SocketEntry>`)
 - **Severity:** P3
 - **Description:** An IPv4 and an IPv6 socket of the same protocol bound to the same port overwrite each other's entry, so one of them loses attribution. Rare with ephemeral ports.
 - **Decision:** Not scheduled. Revisit if attribution gaps are observed; the fix is keying by family as well.
+
+### OPEN-23: Duplicate Copies of Unsolicited Responses Are Not Collapsed
+- **Location:** `crates/eyelid-dns/src/observer.rs` (`on_response`, `recent`)
+- **Severity:** P3
+- **Description:** Only paired exchanges enter `recent`, so a response with no matching query seen on several interfaces (veth, bridge, uplink) yields one `unsolicited` event per copy.
+- **Decision:** Not scheduled. The fix is a separate short-lived set keyed by the response key; reusing `recent` would drop a later legitimate query with the same key.
+
+### OPEN-24: Attribution Grace Is Paid Even When No fib Probe Is Attached
+- **Location:** `crates/eyelid-daemon/src/coordinator.rs` (grace chosen from `taps.is_some()`), `crates/eyelid-bpf/src/lib.rs` (`is_optional` fib programs)
+- **Severity:** P3
+- **Description:** The fib probes are optional. With taps loaded but no fib tracepoint, no UDP client is ever attributed and every event is still held 250 ms. A short-lived client (`dig`) can also exit, and have its socket entry removed, before the retry.
+- **Decision:** Not scheduled. Expose from `Taps` whether a fib program attached and pass a zero grace when none did.
+
+### OPEN-25: Kernel Receive Timestamps on Loopback Are Not Monotonic
+- **Location:** `crates/eyelid-dns/src/capture.rs` (`recv`, `kernel_timestamp_ns`), `crates/eyelid-dns/src/observer.rs` (latency in `on_response`)
+- **Severity:** P3
+- **Description:** In the root loopback tests the query's `SCM_TIMESTAMPNS` was observed 100-200 µs later than its response's, so latency saturates to 0 µs. The e2e check (`ok.example`, `latency_us > 0`) passed in three consecutive runs, but loopback latencies are unreliable.
+- **Decision:** Not scheduled. Cause not established (possibly the stamp is taken at a different tap point for the incoming query copy).
 
 ---
 

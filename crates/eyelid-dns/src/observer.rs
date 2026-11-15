@@ -64,7 +64,13 @@ struct Pending {
     question: QuestionKey,
     seen_at: Instant,
     timestamp_ns: u64,
+    /// Client addresses of NAT/bridge copies of this query seen within `NAT_COPY_WINDOW`: the
+    /// only other destinations a response to it may legitimately carry.
+    aliases: Vec<SocketAddr>,
 }
+
+/// Bound on `Pending::aliases`: one per hop between the client and the uplink is plenty.
+const MAX_ALIASES: usize = 4;
 
 /// Everything an event is built from.
 struct Exchange {
@@ -195,14 +201,17 @@ impl<R: PidResolver> Observer<R> {
             return;
         }
         let question = QuestionKey { server: d.dst, id, domain: question.domain, qtype: question.qtype };
-        // The same question moments after another client's: NAT/bridge copy of one query.
-        let nat_copy = self
-            .by_question
-            .get(&question)
-            .and_then(|k| self.pending.get(k))
-            .is_some_and(|p| now.saturating_duration_since(p.seen_at) < NAT_COPY_WINDOW);
-        if nat_copy {
-            return;
+        // The same question moments after another client's: NAT/bridge copy of one query. Its
+        // client address is remembered so the NAT'd response can be paired (and only that one).
+        if let Some(original) = self.by_question.get(&question) {
+            if let Some(p) = self.pending.get_mut(original) {
+                if now.saturating_duration_since(p.seen_at) < NAT_COPY_WINDOW {
+                    if p.aliases.len() < MAX_ALIASES && !p.aliases.contains(&d.src) {
+                        p.aliases.push(d.src);
+                    }
+                    return;
+                }
+            }
         }
         while self.pending.len() >= MAX_PENDING {
             if !self.pop_oldest(now, out) {
@@ -211,7 +220,7 @@ impl<R: PidResolver> Observer<R> {
         }
         self.order.push_back((key.clone(), now));
         self.by_question.insert(QuestionKey { domain: question.domain.clone(), ..question }, key.clone());
-        self.pending.insert(key, Pending { question, seen_at: now, timestamp_ns: now_ns });
+        self.pending.insert(key, Pending { question, seen_at: now, timestamp_ns: now_ns, aliases: Vec::new() });
     }
 
     fn on_response(&mut self, d: &Datagram<'_>, header: &DnsHeader, now: Instant, now_ns: u64, out: &mut Vec<DnsEvent>) {
@@ -265,7 +274,14 @@ impl<R: PidResolver> Observer<R> {
             return Match::Unusable;
         };
         let question = QuestionKey { server: d.src, id, domain: q.domain, qtype: q.qtype };
-        if let Some(original) = self.by_question.get(&question).cloned() {
+        // Only a response addressed to a recorded NAT copy of the query pairs here: matching on
+        // (server, id, name, type) alone would let an off-path host guess the 16-bit id.
+        let original = self
+            .by_question
+            .get(&question)
+            .filter(|k| self.pending.get(*k).is_some_and(|p| p.aliases.contains(&d.dst)))
+            .cloned();
+        if let Some(original) = original {
             if let Some(pending) = self.remove_pending(&original) {
                 return Match::Paired { key: original, alias: Some(key), pending };
             }
@@ -978,6 +994,29 @@ mod tests {
         assert_eq!(e.answers, vec!["10.0.0.8".parse::<IpAddr>().unwrap()]);
         assert_eq!(o.pending_len(), 0);
         assert!(o.by_question.is_empty());
+    }
+
+    #[test]
+    fn test_forged_response_to_an_unrelated_address_does_not_pair_or_feed_the_cache() {
+        let mut o = observer(&[]);
+        let q = wire::build_query(0x99, "spoof.test", 1, true);
+        let forged = response(&q, 0, Some([6, 6, 6, 6]));
+        let t = Instant::now();
+
+        o.on_datagram(&dg("172.17.0.2:40000", SERVER, &q), t, 1_000);
+        o.on_datagram(&dg("192.168.1.5:61000", SERVER, &q), t, 2_000);
+        // Right server, id and question, but addressed to a host that never sent the query.
+        let evs = o.on_datagram(&dg(SERVER, "192.168.1.77:5555", &forged), t, 3_000);
+        assert_eq!(evs.len(), 1);
+        assert!(evs[0].unsolicited);
+        assert_eq!(evs[0].client_addr, sa("192.168.1.77:5555"));
+        assert!(o.take_fresh_answers().is_empty(), "forged answers must not reach the domain cache");
+        assert_eq!(o.pending_len(), 1, "the real query is still waiting");
+
+        let evs = o.on_datagram(&dg(SERVER, "192.168.1.5:61000", &response(&q, 0, Some([10, 0, 0, 8]))), t, 4_000);
+        assert_eq!(evs.len(), 1);
+        assert!(!evs[0].unsolicited);
+        assert_eq!(evs[0].client_addr, sa("172.17.0.2:40000"));
     }
 
     #[test]
