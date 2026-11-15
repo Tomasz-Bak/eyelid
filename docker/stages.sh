@@ -317,6 +317,7 @@ stage_e2e() {
     wait_ns 127.0.0.1 50 || guard_fail "resolver guard did not take over resolv.conf"
     grep -qx 'search lab.example' "$rc_file" || guard_fail "guard dropped non-nameserver lines"
     grep -qxF '# eyelid-managed: route DNS through eyelidd' "$rc_file" || guard_fail "guard did not mark resolv.conf"
+    grep -qxF '# eyelid-replaced 1: nameserver 9.9.9.9' "$rc_file" || guard_fail "the replaced nameserver was not kept as a comment"
     wait_guard_event '.event_type=="resolver_change" and .action=="enforced" and .found==["9.9.9.9"] and .wrote==["127.0.0.1"]' \
         || guard_fail "takeover was not reported as a resolver_change record"
     echo "e2e check ok: resolver guard takes over resolv.conf"
@@ -365,6 +366,31 @@ stage_e2e() {
     for _ in $(seq 1 30); do kill -0 "$guard_pid" 2>/dev/null || { gone=1; break; }; sleep 0.1; done
     [ "$gone" -eq 1 ] || guard_fail "resolver guard outlived a SIGKILLed eyelidd"
     echo "e2e check ok: resolver guard restores resolv.conf after a daemon crash"
+
+    # Guard memory loss: if the guard itself dies, the replaced nameserver must still be in the file,
+    # and a new guard must be able to put it back from there.
+    printf 'nameserver 9.9.9.9\nsearch lab.example\n' > "$rc_file"
+    : > "$work/guard.out"
+    "$EYELIDD_BIN" "${guard_args[@]}" >"$work/guard.out" 2>"$work/guard.err" &
+    daemon3_pid=$!
+    wait_ns 127.0.0.1 50 || guard_fail "third takeover failed"
+    guard_pid="$(pgrep -P "$daemon3_pid" | head -n 1 || true)"
+    [ -n "$guard_pid" ] || guard_fail "resolver guard process not found (guard-loss test)"
+    kill -9 "$guard_pid"
+    wait_guard_event '.event_type=="notice" and ((.message|tostring)|test("resolver guard lost"))' || guard_fail "daemon did not report the lost resolver guard"
+    kill -TERM "$daemon3_pid"
+    { wait "$daemon3_pid"; } 2>/dev/null || true
+    [ "$(ns_of)" = "127.0.0.1" ] || guard_fail "expected resolv.conf to stay managed after the guard died (got: $(ns_of))"
+    grep -qxF '# eyelid-replaced 1: nameserver 9.9.9.9' "$rc_file" || guard_fail "the replaced nameserver was lost from the file"
+    : > "$work/guard.out"
+    "$EYELIDD_BIN" "${guard_args[@]}" >"$work/guard.out" 2>"$work/guard.err" &
+    daemon3_pid=$!
+    sleep 1
+    kill -TERM "$daemon3_pid"
+    { wait "$daemon3_pid"; } 2>/dev/null || true
+    [ "$(ns_of)" = "9.9.9.9" ] || guard_fail "a new guard did not recover the original from the comments (got: $(ns_of))"
+    grep -qF 'eyelid-' "$rc_file" && guard_fail "recovery left eyelid markers or comments behind"
+    echo "e2e check ok: resolver guard recovers the original nameserver from the file after losing its state"
 
     # A symlinked resolv.conf (systemd-resolved, NetworkManager) is managed elsewhere: report, never touch.
     printf 'nameserver 127.0.0.53\n' > "$work/stub-resolv.conf"
