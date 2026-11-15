@@ -34,11 +34,9 @@ const SECS_PER_DAY: u64 = 86400;
 /// Returns the ANSI foreground color sequence for a DNS action.
 pub fn dns_action_color(a: DnsAction) -> &'static str {
     match a {
-        DnsAction::Allowed => FG_GREEN,
-        DnsAction::BlockedNxDomain => FG_RED,
-        DnsAction::BlockedSinkhole => FG_YELLOW,
+        DnsAction::Observed => FG_GREEN,
+        DnsAction::Listed => FG_RED,
         DnsAction::Malformed => FG_MAGENTA,
-        DnsAction::Overloaded => FG_RED,
     }
 }
 

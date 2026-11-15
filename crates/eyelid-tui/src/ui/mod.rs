@@ -235,36 +235,42 @@ mod tests {
         model.apply(TelemetryRecord::SocketState(s1));
         model.apply(TelemetryRecord::SocketState(s2));
 
-        // 3 DNS events, including one blocked
+        // 3 DNS events, including one on the blocklist
         let d1 = DnsEvent {
             client_addr: SocketAddr::from(([127, 0, 0, 1], 53000)),
+            server_addr: None,
             client_pid: Some(100),
             client_comm: Some("proc1".to_string()),
             domain: "example.com".to_string(),
             qtype: 1,
-            action: DnsAction::Allowed,
+            action: DnsAction::Observed,
+            rcode: Some(0),
             latency_us: 100,
             timestamp_ns: 6_000_000_000,
             answers: Vec::new(),
         };
         let d2 = DnsEvent {
             client_addr: SocketAddr::from(([127, 0, 0, 1], 53001)),
+            server_addr: None,
             client_pid: Some(101),
             client_comm: Some("proc2".to_string()),
             domain: "blocked.com".to_string(),
             qtype: 1,
-            action: DnsAction::BlockedNxDomain,
+            action: DnsAction::Listed,
+            rcode: Some(0),
             latency_us: 50,
             timestamp_ns: 7_000_000_000,
             answers: Vec::new(),
         };
         let d3 = DnsEvent {
             client_addr: SocketAddr::from(([127, 0, 0, 1], 53002)),
+            server_addr: None,
             client_pid: None,
             client_comm: None,
             domain: "other.com".to_string(),
             qtype: 28,
-            action: DnsAction::Allowed,
+            action: DnsAction::Observed,
+            rcode: Some(0),
             latency_us: 200,
             timestamp_ns: 8_000_000_000,
             answers: Vec::new(),
@@ -620,11 +626,13 @@ mod tests {
         // 1. Direct pid and comm
         let d1 = DnsEvent {
             client_addr: SocketAddr::from(([127, 0, 0, 1], 53001)),
+            server_addr: None,
             client_pid: Some(4242),
             client_comm: Some("curl".to_string()),
             domain: "direct.com".to_string(),
             qtype: 1,
-            action: DnsAction::Allowed,
+            action: DnsAction::Observed,
+            rcode: Some(0),
             latency_us: 100,
             timestamp_ns: 2_000_000_000,
             answers: Vec::new(),
@@ -632,11 +640,13 @@ mod tests {
         // 2. Direct pid with missing comm -> fallback to model.procs
         let d2 = DnsEvent {
             client_addr: SocketAddr::from(([127, 0, 0, 1], 53002)),
+            server_addr: None,
             client_pid: Some(7777),
             client_comm: None,
             domain: "fallback.com".to_string(),
             qtype: 1,
-            action: DnsAction::Allowed,
+            action: DnsAction::Observed,
+            rcode: Some(0),
             latency_us: 150,
             timestamp_ns: 3_000_000_000,
             answers: Vec::new(),
@@ -644,11 +654,13 @@ mod tests {
         // 3. No pid, no comm
         let d3 = DnsEvent {
             client_addr: SocketAddr::from(([127, 0, 0, 1], 53003)),
+            server_addr: None,
             client_pid: None,
             client_comm: None,
             domain: "unknown.com".to_string(),
             qtype: 1,
-            action: DnsAction::Allowed,
+            action: DnsAction::Observed,
+            rcode: Some(0),
             latency_us: 200,
             timestamp_ns: 4_000_000_000,
             answers: Vec::new(),
@@ -805,11 +817,13 @@ mod tests {
         let mut model = Model::new();
         let query = DnsEvent {
             client_addr: SocketAddr::from(([127, 0, 0, 1], 53000)),
+            server_addr: None,
             client_pid: Some(100),
             client_comm: Some("probe".to_string()),
             domain: "example.org".to_string(),
             qtype: 1,
-            action: DnsAction::Allowed,
+            action: DnsAction::Observed,
+            rcode: Some(0),
             latency_us: 100,
             timestamp_ns: 1_000_000_000,
             answers: Vec::new(),
@@ -896,30 +910,40 @@ mod tests {
     }
 
     #[test]
-    fn test_dns_view_shows_shed_queries_and_does_not_count_them_as_blocked() {
+    fn test_dns_view_shows_server_rcode_and_unanswered_queries() {
         let mut model = Model::new();
-        for (action, domain) in [(DnsAction::Overloaded, "shed.example"), (DnsAction::Allowed, "ok.example")] {
+        for (action, rcode, domain) in [
+            (DnsAction::Observed, Some(0), "seen.example"),
+            (DnsAction::Listed, Some(3), "list.example"),
+            (DnsAction::Observed, None, "silent.example"),
+        ] {
             model.apply(TelemetryRecord::DnsQuery(DnsEvent {
                 client_addr: SocketAddr::from(([127, 0, 0, 1], 53001)),
+                server_addr: Some(SocketAddr::from(([192, 168, 1, 1], 53))),
                 client_pid: None,
                 client_comm: None,
                 domain: domain.to_string(),
                 qtype: 1,
                 action,
+                rcode,
                 latency_us: 5,
                 timestamp_ns: 1_000_000_000,
                 answers: Vec::new(),
             }));
         }
-        assert_eq!(model.counters.dns, 2);
-        assert_eq!(model.counters.dns_blocked, 0);
+        assert_eq!(model.counters.dns, 3);
+        assert_eq!(model.counters.dns_listed, 1);
 
-        let frame = Frame { label: "test", status: "LIVE", rate: 0.0, now_ns: 2_000_000_000, cols: 120, rows: 20 };
+        let frame = Frame { label: "test", status: "LIVE", rate: 0.0, now_ns: 2_000_000_000, cols: 140, rows: 20 };
         let view = View { tab: Tab::Dns, ..Default::default() };
         let r = render(&model, &view, &frame);
         let joined = r.lines.iter().map(|l| strip_ansi(l)).collect::<Vec<_>>().join("\n");
-        let shed_line = joined.lines().find(|l| l.contains("shed.example")).expect("shed row");
-        assert!(shed_line.contains("SHED"));
-        assert!(!joined.lines().find(|l| l.contains("ok.example")).unwrap().contains("SHED"));
+        let row = |name: &str| joined.lines().find(|l| l.contains(name) && l.contains("192.168.1.1")).unwrap_or_else(|| panic!("row for {name}")).to_string();
+        let seen = row("seen.example");
+        assert!(seen.contains("SEEN") && seen.contains("NOERROR") && seen.contains("192.168.1.1:53") && seen.contains("5us"), "{seen}");
+        let listed = row("list.example");
+        assert!(listed.contains("LISTED") && listed.contains("NXDOMAIN"), "{listed}");
+        let silent = row("silent.example");
+        assert!(silent.contains("NO-RESPONSE") && !silent.contains("5us"), "{silent}");
     }
 }

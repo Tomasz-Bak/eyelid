@@ -11,7 +11,7 @@
 //!    marks itself non-dumpable so the same-uid daemon cannot ptrace it or read its memory;
 //! 4. verifies the result from `/proc/self/status` and enters the serve loop.
 //!
-//! It stays a separate process, never a privileged thread: the DNS proxy parses untrusted
+//! It stays a separate process, never a privileged thread: the DNS observer parses untrusted
 //! packets in the daemon's address space.
 
 use std::io;

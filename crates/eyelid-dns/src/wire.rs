@@ -1,7 +1,7 @@
-//! RFC 1035 DNS wire protocol parser and response synthesizer.
+//! RFC 1035 DNS wire protocol parser.
 //!
-//! Provides zero-dependency parsing of DNS headers and questions, as well as
-//! synthesis of NXDOMAIN, Sinkhole, and error responses.
+//! Provides zero-dependency parsing of DNS headers, questions and answer addresses, plus a
+//! query builder for tests and clients.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -420,156 +420,20 @@ pub fn build_query(id: u16, domain: &str, qtype: u16, rd: bool) -> Vec<u8> {
     buf
 }
 
-/// Appends a 12-byte DNS header with NSCOUNT=0 and ARCOUNT=0 to the buffer.
-fn push_header(buf: &mut Vec<u8>, id: u16, flags: u16, qdcount: u16, ancount: u16) {
-    buf.extend_from_slice(&id.to_be_bytes());
-    buf.extend_from_slice(&flags.to_be_bytes());
-    buf.extend_from_slice(&qdcount.to_be_bytes());
-    buf.extend_from_slice(&ancount.to_be_bytes());
-    buf.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
-    buf.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
-}
-
-/// Builds an RFC 1035 NXDOMAIN response packet mirroring the original query question.
-pub fn build_nxdomain_response(
-    query_packet: &[u8],
-    question_len: usize,
-) -> Result<Vec<u8>, DnsWireError> {
-    if query_packet.len() < DNS_HEADER_LEN + question_len {
-        return Err(DnsWireError::TruncatedPacket);
-    }
-
-    let id = u16::from_be_bytes([query_packet[0], query_packet[1]]);
-    let orig_flags = u16::from_be_bytes([query_packet[2], query_packet[3]]);
-    let (_, opcode, _, _, rd, _, _, _) = unpack_flags(orig_flags);
-
-    // Response Flags: QR=1, AA=1, RD=mirrored, RA=1, RCODE=3 (NXDOMAIN)
-    let flags = pack_flags(true, opcode, true, false, rd, true, 0, RCODE_NXDOMAIN);
-
-    let mut resp = Vec::with_capacity(DNS_HEADER_LEN + question_len);
-    push_header(&mut resp, id, flags, 1, 0);
-    resp.extend_from_slice(&query_packet[DNS_HEADER_LEN..DNS_HEADER_LEN + question_len]);
-
-    Ok(resp)
-}
-
-/// Builds an RFC 1035 Sinkhole response packet returning a sinkhole IP address (default 0.0.0.0 / ::).
-pub fn build_sinkhole_response(
-    query_packet: &[u8],
-    question_len: usize,
-    qtype: u16,
-    ttl: u32,
-) -> Result<Vec<u8>, DnsWireError> {
-    build_sinkhole_response_with_ip(
-        query_packet,
-        question_len,
-        qtype,
-        ttl,
-        Ipv4Addr::new(0, 0, 0, 0),
-        Ipv6Addr::UNSPECIFIED,
-    )
-}
-
-/// Builds an RFC 1035 Sinkhole response packet with specified IPv4 and IPv6 sinkhole addresses.
-pub fn build_sinkhole_response_with_ip(
-    query_packet: &[u8],
-    question_len: usize,
-    qtype: u16,
-    ttl: u32,
-    sinkhole_ipv4: Ipv4Addr,
-    sinkhole_ipv6: Ipv6Addr,
-) -> Result<Vec<u8>, DnsWireError> {
-    if query_packet.len() < DNS_HEADER_LEN + question_len {
-        return Err(DnsWireError::TruncatedPacket);
-    }
-
-    let id = u16::from_be_bytes([query_packet[0], query_packet[1]]);
-    let orig_flags = u16::from_be_bytes([query_packet[2], query_packet[3]]);
-    let (_, opcode, _, _, rd, _, _, _) = unpack_flags(orig_flags);
-
-    let has_answer = qtype == QTYPE_A || qtype == QTYPE_AAAA;
-    let ancount: u16 = if has_answer { 1 } else { 0 };
-
-    // Flags: QR=1, AA=1, RD=mirrored, RA=1, RCODE=0 (NOERROR)
-    let flags = pack_flags(true, opcode, true, false, rd, true, 0, RCODE_NOERROR);
-
-    let answer_len = if qtype == QTYPE_A {
-        QNAME_PTR.len() + RR_FIXED_LEN + 4
-    } else if qtype == QTYPE_AAAA {
-        QNAME_PTR.len() + RR_FIXED_LEN + 16
-    } else {
-        0
-    };
-
-    let mut resp = Vec::with_capacity(DNS_HEADER_LEN + question_len + answer_len);
-    push_header(&mut resp, id, flags, 1, ancount);
-    resp.extend_from_slice(&query_packet[DNS_HEADER_LEN..DNS_HEADER_LEN + question_len]);
-
-    if qtype == QTYPE_A {
-        // Name pointer 0xC00C -> offset 12 (Question domain)
-        resp.extend_from_slice(&QNAME_PTR);
-        resp.extend_from_slice(&QTYPE_A.to_be_bytes());
-        resp.extend_from_slice(&QCLASS_IN.to_be_bytes());
-        resp.extend_from_slice(&ttl.to_be_bytes());
-        resp.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH = 4
-        resp.extend_from_slice(&sinkhole_ipv4.octets());
-    } else if qtype == QTYPE_AAAA {
-        resp.extend_from_slice(&QNAME_PTR);
-        resp.extend_from_slice(&QTYPE_AAAA.to_be_bytes());
-        resp.extend_from_slice(&QCLASS_IN.to_be_bytes());
-        resp.extend_from_slice(&ttl.to_be_bytes());
-        resp.extend_from_slice(&16u16.to_be_bytes()); // RDLENGTH = 16
-        resp.extend_from_slice(&sinkhole_ipv6.octets());
-    }
-
-    Ok(resp)
-}
-
-/// Builds an RFC 1035 SERVFAIL (RCODE=2) response packet.
-pub fn build_servfail_response(query_packet: &[u8]) -> Result<Vec<u8>, DnsWireError> {
-    if query_packet.len() < DNS_HEADER_LEN {
-        return Err(DnsWireError::PacketTooShort);
-    }
-
-    let id = u16::from_be_bytes([query_packet[0], query_packet[1]]);
-    let orig_flags = u16::from_be_bytes([query_packet[2], query_packet[3]]);
-    let (_, opcode, _, _, rd, _, _, _) = unpack_flags(orig_flags);
-
-    let flags = pack_flags(true, opcode, false, false, rd, true, 0, RCODE_SERVFAIL);
-
-    let mut resp = Vec::with_capacity(query_packet.len());
-
-    // Try to mirror question if valid
-    if let Ok((_, question)) = parse_query(query_packet) {
-        push_header(&mut resp, id, flags, 1, 0);
-        resp.extend_from_slice(&query_packet[DNS_HEADER_LEN..DNS_HEADER_LEN + question.question_bytes_len]);
-    } else {
-        push_header(&mut resp, id, flags, 0, 0);
-    }
-
-    Ok(resp)
-}
-
-/// Builds an RFC 1035 FORMERR (RCODE=1) response packet.
-pub fn build_formerr_response(query_packet: &[u8]) -> Result<Vec<u8>, DnsWireError> {
-    let id = if query_packet.len() >= 2 {
-        u16::from_be_bytes([query_packet[0], query_packet[1]])
-    } else {
-        0
-    };
-
-    let flags = pack_flags(true, 0, false, false, false, true, 0, RCODE_FORMERR);
-
-    let mut resp = Vec::with_capacity(DNS_HEADER_LEN);
-    push_header(&mut resp, id, flags, 0, 0);
-
-    Ok(resp)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use eyelid_common::proto::*;
+
+    /// Appends a 12-byte DNS header with NSCOUNT=0 and ARCOUNT=0 to the buffer.
+    fn push_header(buf: &mut Vec<u8>, id: u16, flags: u16, qdcount: u16, ancount: u16) {
+        buf.extend_from_slice(&id.to_be_bytes());
+        buf.extend_from_slice(&flags.to_be_bytes());
+        buf.extend_from_slice(&qdcount.to_be_bytes());
+        buf.extend_from_slice(&ancount.to_be_bytes());
+        buf.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
+        buf.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
+    }
 
     #[test]
     fn test_parse_and_build_query() {
@@ -598,88 +462,6 @@ mod tests {
     }
 
     #[test]
-    fn test_nxdomain_synthesis() {
-        let query_bytes = build_query(0xAABB, "malware.evil.com", QTYPE_A, true);
-        let (_, question) = parse_query(&query_bytes).expect("valid query");
-
-        let resp_bytes = build_nxdomain_response(&query_bytes, question.question_bytes_len)
-            .expect("nxdomain builder should succeed");
-
-        let header = parse_header(&resp_bytes).expect("header parse");
-        assert_eq!(header.id, 0xAABB);
-        assert!(header.qr); // Response
-        assert!(header.aa); // Authoritative
-        assert!(header.ra); // Recursion Available
-        assert!(header.rd); // Recursion Desired (mirrored)
-        assert_eq!(header.rcode, RCODE_NXDOMAIN);
-        assert_eq!(header.qdcount, 1);
-        assert_eq!(header.ancount, 0);
-
-        // Parse question from response
-        let resp_question = parse_question(&resp_bytes, DNS_HEADER_LEN).expect("question parse");
-        assert_eq!(resp_question.domain, "malware.evil.com");
-        assert_eq!(resp_question.qtype, QTYPE_A);
-    }
-
-    #[test]
-    fn test_sinkhole_synthesis_ipv4() {
-        let query_bytes = build_query(0xCAFE, "adservice.tracker.org", QTYPE_A, true);
-        let (_, question) = parse_query(&query_bytes).expect("valid query");
-
-        let resp_bytes = build_sinkhole_response(&query_bytes, question.question_bytes_len, question.qtype, 300)
-            .expect("sinkhole builder should succeed");
-
-        let header = parse_header(&resp_bytes).expect("header parse");
-        assert_eq!(header.id, 0xCAFE);
-        assert!(header.qr);
-        assert_eq!(header.rcode, RCODE_NOERROR);
-        assert_eq!(header.qdcount, 1);
-        assert_eq!(header.ancount, 1);
-
-        // Check Answer section bytes at the end
-        // Last 4 bytes of IPv4 answer record should be 0.0.0.0
-        let len = resp_bytes.len();
-        assert_eq!(&resp_bytes[len - 4..len], &[0, 0, 0, 0]);
-
-        // Pointer at start of answer record should be 0xC00C
-        let answer_start = DNS_HEADER_LEN + question.question_bytes_len;
-        assert_eq!(&resp_bytes[answer_start..answer_start + 2], &QNAME_PTR);
-    }
-
-    #[test]
-    fn test_sinkhole_synthesis_ipv6() {
-        let query_bytes = build_query(0xBEEF, "tracker6.org", QTYPE_AAAA, true);
-        let (_, question) = parse_query(&query_bytes).expect("valid query");
-
-        let resp_bytes = build_sinkhole_response(&query_bytes, question.question_bytes_len, question.qtype, 300)
-            .expect("sinkhole builder should succeed");
-
-        let header = parse_header(&resp_bytes).expect("header parse");
-        assert_eq!(header.id, 0xBEEF);
-        assert!(header.qr);
-        assert_eq!(header.rcode, RCODE_NOERROR);
-        assert_eq!(header.ancount, 1);
-
-        // Last 16 bytes should be 0 (::)
-        let len = resp_bytes.len();
-        assert_eq!(&resp_bytes[len - 16..len], &[0u8; 16]);
-    }
-
-    #[test]
-    fn test_sinkhole_non_ip_query() {
-        // Query for TXT record
-        let query_bytes = build_query(0x1122, "example.com", QTYPE_TXT, true);
-        let (_, question) = parse_query(&query_bytes).expect("valid query");
-
-        let resp_bytes = build_sinkhole_response(&query_bytes, question.question_bytes_len, question.qtype, 300)
-            .expect("sinkhole builder should succeed");
-
-        let header = parse_header(&resp_bytes).expect("header parse");
-        assert_eq!(header.rcode, RCODE_NOERROR);
-        assert_eq!(header.ancount, 0); // NODATA
-    }
-
-    #[test]
     fn test_reject_short_packet() {
         let short = [0u8; 8];
         assert_eq!(parse_query(&short), Err(DnsWireError::PacketTooShort));
@@ -699,20 +481,6 @@ mod tests {
         // Replace label length with 0xC0 pointer
         query[12] = 0xC0;
         assert_eq!(parse_query(&query), Err(DnsWireError::CompressionInQuestion));
-    }
-
-    #[test]
-    fn test_servfail_and_formerr() {
-        let query_bytes = build_query(0x7777, "servfail.test", QTYPE_A, true);
-        let sf = build_servfail_response(&query_bytes).expect("servfail response");
-        let sf_hdr = parse_header(&sf).expect("sf header");
-        assert_eq!(sf_hdr.id, 0x7777);
-        assert_eq!(sf_hdr.rcode, RCODE_SERVFAIL);
-
-        let fe = build_formerr_response(&query_bytes).expect("formerr response");
-        let fe_hdr = parse_header(&fe).expect("fe header");
-        assert_eq!(fe_hdr.id, 0x7777);
-        assert_eq!(fe_hdr.rcode, RCODE_FORMERR);
     }
 
     fn build_cname_a_aaaa_response() -> (Vec<u8>, IpAddr, IpAddr) {
@@ -780,8 +548,10 @@ mod tests {
         let query = build_query(0x1001, "example.com", QTYPE_A, true);
         assert!(parse_answer_addrs(&query).is_empty());
 
-        let q_len = parse_query(&query).unwrap().1.question_bytes_len;
-        let nxdomain = build_nxdomain_response(&query, q_len).unwrap();
+        // An error response carries no usable answers.
+        let mut nxdomain = query.clone();
+        nxdomain[2] |= 0x80; // QR
+        nxdomain[3] |= RCODE_NXDOMAIN;
         assert!(parse_answer_addrs(&nxdomain).is_empty());
     }
 
@@ -956,62 +726,6 @@ mod tests {
 
         let addrs = parse_answer_addrs(&pkt);
         assert_eq!(addrs, vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]);
-    }
-
-    #[test]
-    fn test_build_responses_reject_truncated_query() {
-        let q = build_query(0x9999, "example.com", QTYPE_A, true);
-        let (_, question) = parse_query(&q).expect("query should parse");
-        let qlen = question.question_bytes_len;
-
-        assert_eq!(
-            build_nxdomain_response(&q[..14], qlen),
-            Err(DnsWireError::TruncatedPacket)
-        );
-        assert_eq!(
-            build_sinkhole_response(&q[..14], qlen, QTYPE_A, 300),
-            Err(DnsWireError::TruncatedPacket)
-        );
-    }
-
-    #[test]
-    fn test_formerr_from_empty_packet() {
-        let resp = build_formerr_response(&[]).expect("empty packet formerr should succeed");
-        assert_eq!(resp.len(), DNS_HEADER_LEN);
-
-        let header = parse_header(&resp).expect("parse header");
-        assert_eq!(header.id, 0);
-        assert!(header.qr);
-        assert_eq!(header.rcode, RCODE_FORMERR);
-        assert_eq!(header.qdcount, 0);
-        assert_eq!(header.ancount, 0);
-    }
-
-    #[test]
-    fn test_servfail_header_only_for_unparseable_query() {
-        // Case 1: 12 bytes with id 0x8888 and qdcount 0
-        let mut pkt1 = [0u8; DNS_HEADER_LEN];
-        pkt1[0..2].copy_from_slice(&0x8888u16.to_be_bytes());
-        let resp1 = build_servfail_response(&pkt1).expect("servfail response for qdcount 0");
-        assert_eq!(resp1.len(), DNS_HEADER_LEN);
-        let hdr1 = parse_header(&resp1).expect("parse header");
-        assert_eq!(hdr1.id, 0x8888);
-        assert_eq!(hdr1.rcode, RCODE_SERVFAIL);
-        assert_eq!(hdr1.qdcount, 0);
-        assert_eq!(hdr1.ancount, 0);
-        assert!(hdr1.qr);
-
-        // Case 2: build_query(0x9999, "x.test", QTYPE_A, true) with byte 2 |= 0x80
-        let mut pkt2 = build_query(0x9999, "x.test", QTYPE_A, true);
-        pkt2[2] |= 0x80;
-        let resp2 = build_servfail_response(&pkt2).expect("servfail response for QR set");
-        assert_eq!(resp2.len(), DNS_HEADER_LEN);
-        let hdr2 = parse_header(&resp2).expect("parse header");
-        assert_eq!(hdr2.id, 0x9999);
-        assert_eq!(hdr2.rcode, RCODE_SERVFAIL);
-        assert_eq!(hdr2.qdcount, 0);
-        assert_eq!(hdr2.ancount, 0);
-        assert!(hdr2.qr);
     }
 
     #[test]

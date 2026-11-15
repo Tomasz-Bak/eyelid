@@ -33,11 +33,12 @@ impl DomainCache {
 
     /// Records DNS query answers into the IP-to-domain map.
     ///
-    /// Ignores non-allowed queries, queries with empty answers, or unspecified addresses.
+    /// Ignores malformed queries, queries with empty answers, or unspecified addresses. Answers
+    /// for listed names are kept: they label connections to those names.
     /// Overwrites existing IP mappings (newest timestamp wins). If at capacity, evicts
     /// the entry with the oldest `seen_ns`.
     pub fn record_event(&self, event: &DnsEvent) {
-        if event.action != DnsAction::Allowed || event.answers.is_empty() || self.capacity == 0 {
+        if event.action == DnsAction::Malformed || event.answers.is_empty() || self.capacity == 0 {
             return;
         }
 
@@ -121,11 +122,13 @@ mod tests {
     ) -> DnsEvent {
         DnsEvent {
             client_addr: SocketAddr::from(([127, 0, 0, 1], 53000)),
+            server_addr: None,
             client_pid: Some(100),
             client_comm: Some("curl".into()),
             domain: domain.to_string(),
             qtype: 1,
             action,
+            rcode: Some(0),
             latency_us: 100,
             timestamp_ns,
             answers,
@@ -137,7 +140,7 @@ mod tests {
         let cache = DomainCache::new(10);
         let ip1: IpAddr = "93.184.215.14".parse().unwrap();
         let ip2: IpAddr = "2606:2800:21f:cb07:6820:80da:af6b:8b2c".parse().unwrap();
-        let event = make_dns_event("example.com", DnsAction::Allowed, vec![ip1, ip2], 1000);
+        let event = make_dns_event("example.com", DnsAction::Observed, vec![ip1, ip2], 1000);
         cache.record_event(&event);
 
         assert!(!cache.is_empty());
@@ -147,18 +150,23 @@ mod tests {
     }
 
     #[test]
-    fn test_blocked_and_empty_answers_ignored() {
+    fn test_malformed_and_empty_answers_ignored_but_listed_answers_are_kept() {
         let cache = DomainCache::new(10);
         let ip: IpAddr = "1.2.3.4".parse().unwrap();
 
-        let blocked_event = make_dns_event("bad.com", DnsAction::BlockedNxDomain, vec![ip], 1000);
-        cache.record_event(&blocked_event);
+        let malformed = make_dns_event("bad.com", DnsAction::Malformed, vec![ip], 1000);
+        cache.record_event(&malformed);
         assert!(cache.is_empty());
         assert_eq!(cache.lookup(ip), None);
 
-        let empty_event = make_dns_event("example.com", DnsAction::Allowed, vec![], 1000);
+        let empty_event = make_dns_event("example.com", DnsAction::Observed, vec![], 1000);
         cache.record_event(&empty_event);
         assert!(cache.is_empty());
+
+        // A listed name is only tagged, never blocked, and its addresses label connections.
+        let listed = make_dns_event("tracker.com", DnsAction::Listed, vec![ip], 1000);
+        cache.record_event(&listed);
+        assert_eq!(cache.lookup(ip), Some("tracker.com".into()));
     }
 
     #[test]
@@ -170,7 +178,7 @@ mod tests {
 
         let event = make_dns_event(
             "example.com",
-            DnsAction::Allowed,
+            DnsAction::Observed,
             vec![v4_unspec, v6_unspec, valid_ip],
             1000,
         );
@@ -187,11 +195,11 @@ mod tests {
         let cache = DomainCache::new(10);
         let ip: IpAddr = "93.184.215.14".parse().unwrap();
 
-        let event1 = make_dns_event("old.com", DnsAction::Allowed, vec![ip], 1000);
+        let event1 = make_dns_event("old.com", DnsAction::Observed, vec![ip], 1000);
         cache.record_event(&event1);
         assert_eq!(cache.lookup(ip), Some("old.com".into()));
 
-        let event2 = make_dns_event("new.com", DnsAction::Allowed, vec![ip], 2000);
+        let event2 = make_dns_event("new.com", DnsAction::Observed, vec![ip], 2000);
         cache.record_event(&event2);
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.lookup(ip), Some("new.com".into()));
@@ -204,12 +212,12 @@ mod tests {
         let ip2: IpAddr = "2.2.2.2".parse().unwrap();
         let ip3: IpAddr = "3.3.3.3".parse().unwrap();
 
-        cache.record_event(&make_dns_event("first.com", DnsAction::Allowed, vec![ip1], 100));
-        cache.record_event(&make_dns_event("second.com", DnsAction::Allowed, vec![ip2], 200));
+        cache.record_event(&make_dns_event("first.com", DnsAction::Observed, vec![ip1], 100));
+        cache.record_event(&make_dns_event("second.com", DnsAction::Observed, vec![ip2], 200));
         assert_eq!(cache.len(), 2);
 
         // Inserting 3rd entry at capacity 2 should evict ip1 (seen_ns: 100)
-        cache.record_event(&make_dns_event("third.com", DnsAction::Allowed, vec![ip3], 300));
+        cache.record_event(&make_dns_event("third.com", DnsAction::Observed, vec![ip3], 300));
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.lookup(ip1), None);
         assert_eq!(cache.lookup(ip2), Some("second.com".into()));
@@ -222,7 +230,7 @@ mod tests {
         let v4: IpAddr = "1.1.1.1".parse().unwrap();
         let v6_mapped: IpAddr = "::ffff:1.1.1.1".parse().unwrap();
 
-        cache.record_event(&make_dns_event("one.one.one.one", DnsAction::Allowed, vec![v4], 1000));
+        cache.record_event(&make_dns_event("one.one.one.one", DnsAction::Observed, vec![v4], 1000));
         assert_eq!(cache.lookup(v6_mapped), Some("one.one.one.one".into()));
     }
 
@@ -231,7 +239,7 @@ mod tests {
         let cache = DomainCache::new(0);
         let ip1: IpAddr = "1.2.3.4".parse().unwrap();
         let ip2: IpAddr = "5.6.7.8".parse().unwrap();
-        let event = make_dns_event("example.com", DnsAction::Allowed, vec![ip1, ip2], 1000);
+        let event = make_dns_event("example.com", DnsAction::Observed, vec![ip1, ip2], 1000);
         cache.record_event(&event);
 
         assert_eq!(cache.len(), 0);
@@ -245,7 +253,7 @@ mod tests {
         let ip1: IpAddr = "1.1.1.1".parse().unwrap();
         let ip2: IpAddr = "2.2.2.2".parse().unwrap();
         let ip3: IpAddr = "3.3.3.3".parse().unwrap();
-        let event = make_dns_event("multi.com", DnsAction::Allowed, vec![ip1, ip2, ip3], 1000);
+        let event = make_dns_event("multi.com", DnsAction::Observed, vec![ip1, ip2, ip3], 1000);
         cache.record_event(&event);
 
         assert_eq!(cache.len(), 2);

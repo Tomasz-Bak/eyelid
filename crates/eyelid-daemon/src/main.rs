@@ -1,8 +1,8 @@
 //! Eyelid daemon standalone executable (`eyelidd`).
 //!
-//! Modular Linux system monitor and DNS filter daemon integrating
-//! in-kernel eBPF observability, cryptographic executable hashing,
-//! and RFC 1035 UDP DNS interception with client process attribution.
+//! Modular Linux system monitor integrating in-kernel eBPF observability, cryptographic
+//! executable hashing, and passive DNS observation (plaintext queries and responses, plus
+//! encrypted-DNS detection) with client process attribution.
 
 use std::process;
 
@@ -53,18 +53,6 @@ fn main() {
             process::exit(0);
         } else {
             eprintln!("\n{}", report.format_remediation());
-            process::exit(1);
-        }
-    }
-
-    // Unprivileged capability enforcement check:
-    // If running unprivileged on a privileged port (< 1024) and missing capabilities,
-    // exit immediately with actionable remediation advice.
-    // Unprivileged execution on port >= 1024 is permitted for local testing.
-    if !privileges::is_root() && privileges::is_privileged_port(config.listen_addr.port()) {
-        let report = privileges::check_capabilities();
-        if !report.has_required() {
-            eprintln!("{}", report.format_remediation());
             process::exit(1);
         }
     }

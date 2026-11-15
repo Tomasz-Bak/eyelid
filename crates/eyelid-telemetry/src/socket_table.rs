@@ -1,7 +1,7 @@
 //! Thread-safe active socket table tracking open sockets and mapping client ports to PIDs.
 //!
 //! Provides the underlying lookup mechanism for [`eyelid_dns::PidResolver`], allowing the
-//! DNS proxy to attribute DNS queries to local processes based on client ephemeral ports.
+//! DNS observer to attribute DNS queries to local processes based on client ephemeral ports.
 
 use eyelid_common::events::SocketEvent;
 use std::collections::HashMap;

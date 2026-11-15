@@ -1,11 +1,9 @@
 //! Daemon configuration loading, CLI argument parsing, and TOML ingestion.
 
 use std::fmt;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use eyelid_common::DnsAction;
 
 /// Telemetry and log output formatting style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,32 +96,22 @@ impl From<std::io::Error> for ConfigError {
 /// Complete runtime configuration for the Eyelid daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonConfig {
-    /// UDP listen address for DNS proxy listener (default: `127.0.0.1:53`).
-    pub listen_addr: SocketAddr,
-    /// Upstream DNS resolver socket address (default: `1.1.1.1:53`).
-    pub upstream_addr: SocketAddr,
     /// Output streaming format.
     pub format: OutputFormat,
     /// Optional path to domain blocklist or hosts file.
     pub blocklist_path: Option<PathBuf>,
     /// Optional path to trusted binary checksum whitelist.
     pub whitelist_path: Option<PathBuf>,
-    /// Policy action for blocked domains (default: NXDOMAIN).
-    pub action: DnsAction,
     /// Target unprivileged user for privilege dropping if started as root.
     pub user: Option<String>,
     /// Target unprivileged group for privilege dropping if started as root.
     pub group: Option<String>,
     /// Path to daemon PID lock file.
     pub pidfile: Option<PathBuf>,
-    /// Upstream query timeout in milliseconds (default: 2000).
-    pub timeout_ms: u64,
-    /// DNS forwarding worker threads (default: 4, range 1-64).
-    pub workers: usize,
-    /// Keep the resolver configuration pointing at this daemon (default: false).
-    pub resolver_guard: bool,
-    /// File the resolver guard maintains (default: `/etc/resolv.conf`).
-    pub resolv_conf_path: PathBuf,
+    /// Observe plaintext DNS passively (default: true; needs `CAP_NET_RAW`).
+    pub observe: bool,
+    /// How long a query waits for its response before it is reported unanswered (default: 5000).
+    pub response_timeout_ms: u64,
     /// Inode cache capacity for BLAKE3 hash cache (default: 4096).
     pub hash_cache_capacity: usize,
     /// Stale socket eviction timeout in seconds (default: 120).
@@ -148,19 +136,14 @@ pub const DEFAULT_STALE_SOCKET_TIMEOUT_SECS: u64 = 120;
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
-            listen_addr: SocketAddr::from(([127, 0, 0, 1], 53)),
-            upstream_addr: SocketAddr::from(([1, 1, 1, 1], 53)),
             format: OutputFormat::detect(),
             blocklist_path: None,
             whitelist_path: None,
-            action: DnsAction::BlockedNxDomain,
             user: None,
             group: None,
             pidfile: None,
-            timeout_ms: eyelid_dns::proxy::DEFAULT_UPSTREAM_TIMEOUT_MS,
-            workers: eyelid_dns::proxy::DEFAULT_WORKERS,
-            resolver_guard: false,
-            resolv_conf_path: PathBuf::from("/etc/resolv.conf"),
+            response_timeout_ms: eyelid_dns::DEFAULT_RESPONSE_TIMEOUT_MS,
+            observe: true,
             hash_cache_capacity: eyelid_telemetry::DEFAULT_HASH_CACHE_CAPACITY,
             stale_socket_timeout_secs: DEFAULT_STALE_SOCKET_TIMEOUT_SECS,
             bpf: true,
@@ -178,16 +161,12 @@ struct RawCli {
     config_path: Option<PathBuf>,
     format: Option<OutputFormat>,
     foreground: Option<bool>,
-    listen_addr: Option<SocketAddr>,
-    upstream_addr: Option<SocketAddr>,
     blocklist_path: Option<PathBuf>,
     whitelist_path: Option<PathBuf>,
-    action: Option<DnsAction>,
     user: Option<String>,
     group: Option<String>,
     pidfile: Option<PathBuf>,
-    workers: Option<usize>,
-    guard_resolver: bool,
+    no_observe: bool,
     check_caps: bool,
     show_help: bool,
     show_version: bool,
@@ -241,11 +220,11 @@ impl DaemonConfig {
                     }
                     raw_cli.no_bpf = true;
                 }
-                "--guard-resolver" => {
+                "--no-observe" => {
                     if inline.is_some() {
                         return Err(ConfigError::UnknownArgument(arg));
                     }
-                    raw_cli.guard_resolver = true;
+                    raw_cli.no_observe = true;
                 }
                 "-f" | "--foreground" => {
                     if inline.is_some() {
@@ -261,14 +240,6 @@ impl DaemonConfig {
                     let val = take_value(&flag, inline, &mut raw_args)?;
                     raw_cli.hash_paths.push(PathBuf::from(val));
                 }
-                "-l" | "--listen" => {
-                    let val = take_value(&flag, inline, &mut raw_args)?;
-                    raw_cli.listen_addr = Some(parse_socket_addr("listen", &val)?);
-                }
-                "-u" | "--upstream" => {
-                    let val = take_value(&flag, inline, &mut raw_args)?;
-                    raw_cli.upstream_addr = Some(parse_socket_addr("upstream", &val)?);
-                }
                 "-b" | "--blocklist" => {
                     let val = take_value(&flag, inline, &mut raw_args)?;
                     raw_cli.blocklist_path = Some(PathBuf::from(val));
@@ -281,10 +252,6 @@ impl DaemonConfig {
                     let val = take_value(&flag, inline, &mut raw_args)?;
                     raw_cli.format = Some(val.parse()?);
                 }
-                "-a" | "--action" => {
-                    let val = take_value(&flag, inline, &mut raw_args)?;
-                    raw_cli.action = Some(parse_dns_action(&val)?);
-                }
                 "--user" => {
                     let val = take_value(&flag, inline, &mut raw_args)?;
                     raw_cli.user = Some(val);
@@ -296,10 +263,6 @@ impl DaemonConfig {
                 "-p" | "--pidfile" => {
                     let val = take_value(&flag, inline, &mut raw_args)?;
                     raw_cli.pidfile = Some(PathBuf::from(val));
-                }
-                "--workers" => {
-                    let val = take_value(&flag, inline, &mut raw_args)?;
-                    raw_cli.workers = Some(parse_workers("workers", &val)?);
                 }
                 _ => return Err(ConfigError::UnknownArgument(arg)),
             }
@@ -325,20 +288,11 @@ impl DaemonConfig {
         if let Some(foreground) = raw_cli.foreground {
             config.foreground = foreground;
         }
-        if let Some(listen) = raw_cli.listen_addr {
-            config.listen_addr = listen;
-        }
-        if let Some(upstream) = raw_cli.upstream_addr {
-            config.upstream_addr = upstream;
-        }
         if let Some(blocklist) = raw_cli.blocklist_path {
             config.blocklist_path = Some(blocklist);
         }
         if let Some(whitelist) = raw_cli.whitelist_path {
             config.whitelist_path = Some(whitelist);
-        }
-        if let Some(action) = raw_cli.action {
-            config.action = action;
         }
         if let Some(user) = raw_cli.user {
             config.user = Some(user);
@@ -349,14 +303,11 @@ impl DaemonConfig {
         if let Some(pidfile) = raw_cli.pidfile {
             config.pidfile = Some(pidfile);
         }
-        if let Some(workers) = raw_cli.workers {
-            config.workers = workers;
-        }
-        if raw_cli.guard_resolver {
-            config.resolver_guard = true;
-        }
         if raw_cli.no_bpf {
             config.bpf = false;
+        }
+        if raw_cli.no_observe {
+            config.observe = false;
         }
         config.check_caps = raw_cli.check_caps;
         config.hash_paths = raw_cli.hash_paths;
@@ -401,36 +352,21 @@ impl DaemonConfig {
                     ("daemon", "foreground") => {
                         self.foreground = parse_bool("daemon.foreground", val)?;
                     }
-                    ("dns", "listen") => {
-                        self.listen_addr = parse_socket_addr("dns.listen", val)?;
-                    }
-                    ("dns", "upstream") => {
-                        self.upstream_addr = parse_socket_addr("dns.upstream", val)?;
+                    ("dns", "observe") => {
+                        self.observe = parse_bool("dns.observe", val)?;
                     }
                     ("dns", "blocklist") => {
                         self.blocklist_path = Some(PathBuf::from(val));
                     }
-                    ("dns", "action") => {
-                        self.action = parse_dns_action(val)?;
-                    }
-                    ("dns", "timeout_ms") => {
-                        let timeout: u64 = parse_num("dns.timeout_ms", val)?;
+                    ("dns", "response_timeout_ms") => {
+                        let timeout: u64 = parse_num("dns.response_timeout_ms", val)?;
                         if timeout == 0 {
                             return Err(ConfigError::InvalidValue {
-                                key: "dns.timeout_ms".to_string(),
+                                key: "dns.response_timeout_ms".to_string(),
                                 message: "must be greater than 0".to_string(),
                             });
                         }
-                        self.timeout_ms = timeout;
-                    }
-                    ("dns", "workers") => {
-                        self.workers = parse_workers("dns.workers", val)?;
-                    }
-                    ("resolver", "guard") => {
-                        self.resolver_guard = parse_bool("resolver.guard", val)?;
-                    }
-                    ("resolver", "path") => {
-                        self.resolv_conf_path = PathBuf::from(val);
+                        self.response_timeout_ms = timeout;
                     }
                     ("telemetry", "hash_cache_capacity") => {
                         self.hash_cache_capacity =
@@ -470,20 +406,15 @@ impl DaemonConfig {
             "  -c, --config <PATH>           Path to TOML configuration file [default: /etc/eyelid/eyelid.toml]\n",
             "      --format <ansi|ndjson>    Telemetry output format [default: auto (ansi on TTY, ndjson on pipe)]\n",
             "  -f, --foreground              Run daemon in foreground [default: true in standalone]\n",
-            "  -l, --listen <SOCKET_ADDR>    DNS proxy listen socket address [default: 127.0.0.1:53]\n",
-            "  -u, --upstream <SOCKET_ADDR>  Upstream DNS resolver socket address [default: 1.1.1.1:53]\n",
             "  -b, --blocklist <PATH>        Path to domain blocklist or /etc/hosts file\n",
             "  -w, --whitelist <PATH>        Path to trusted binary checksum whitelist\n",
-            "  -a, --action <nxdomain|sinkhole>\n",
-            "                                Enforcement policy action for blocked domains [default: nxdomain]\n",
             "      --user <NAME|UID>         Target unprivileged user (name, or numeric UID if no such name) for privilege dropping if started as root\n",
             "      --group <NAME|GID>        Target unprivileged group (name, or numeric GID if no such name) for privilege dropping if started as root\n",
             "  -p, --pidfile <PATH>          Path to process lock and PID file\n",
-            "      --workers <N>             DNS forwarding worker threads, 1-64 [default: 4]\n",
-            "      --guard-resolver          Keep /etc/resolv.conf pointing at this daemon; restore it on exit (needs root start and DNS on port 53)\n",
             "      --check-caps              Inspect and display process capabilities, then exit\n",
             "      --hash <PATH>             Print '<blake3>  <PATH>' whitelist line(s) and exit (repeatable)\n",
-            "      --no-bpf                  Disable eBPF process/socket taps (DNS proxy only; no root needed)\n",
+            "      --no-bpf                  Disable eBPF process/socket taps (DNS observer only; needs CAP_NET_RAW instead of root)\n",
+            "      --no-observe              Disable the passive DNS observer (taps only)\n",
             "  -h, --help                    Print help information and exit\n",
             "  -V, --version                 Print version information and exit\n"
         )
@@ -503,13 +434,6 @@ fn take_value(
     }
 }
 
-fn parse_socket_addr(key: &str, val: &str) -> Result<SocketAddr, ConfigError> {
-    val.parse().map_err(|e| ConfigError::InvalidValue {
-        key: key.to_string(),
-        message: format!("invalid socket address '{val}': {e}"),
-    })
-}
-
 fn parse_num<T: FromStr>(key: &str, val: &str) -> Result<T, ConfigError>
 where
     T::Err: fmt::Display,
@@ -520,38 +444,11 @@ where
     })
 }
 
-/// Parses a forwarding worker count, which must be within `1..=MAX_WORKERS`.
-fn parse_workers(key: &str, val: &str) -> Result<usize, ConfigError> {
-    let n: usize = parse_num(key, val)?;
-    if !(1..=eyelid_dns::proxy::MAX_WORKERS).contains(&n) {
-        return Err(ConfigError::InvalidValue {
-            key: key.to_string(),
-            message: format!("must be between 1 and {}", eyelid_dns::proxy::MAX_WORKERS),
-        });
-    }
-    Ok(n)
-}
-
 fn parse_bool(key: &str, val: &str) -> Result<bool, ConfigError> {
     val.parse().map_err(|e| ConfigError::InvalidValue {
         key: key.to_string(),
         message: format!("invalid boolean '{val}': {e}"),
     })
-}
-
-fn parse_dns_action(s: &str) -> Result<DnsAction, ConfigError> {
-    match s.to_ascii_lowercase().as_str() {
-        "nxdomain" | "blocked_nxdomain" => Ok(DnsAction::BlockedNxDomain),
-        "sinkhole" | "blocked_sinkhole" => Ok(DnsAction::BlockedSinkhole),
-        "allowed" => Ok(DnsAction::Allowed),
-        other => Err(ConfigError::InvalidValue {
-            key: "action".into(),
-            message: format!(
-                "unknown DNS action '{}', expected 'nxdomain' or 'sinkhole'",
-                other
-            ),
-        }),
-    }
 }
 
 fn strip_inline_comment(s: &str) -> &str {
@@ -608,18 +505,12 @@ mod tests {
     fn test_cli_argument_parsing() {
         let args = vec![
             "eyelidd".to_string(),
-            "--listen".to_string(),
-            "127.0.0.1:5353".to_string(),
-            "--upstream".to_string(),
-            "9.9.9.9:53".to_string(),
             "--format".to_string(),
             "ansi".to_string(),
             "--blocklist".to_string(),
             "/tmp/blocklist.txt".to_string(),
             "-w".to_string(),
             "/tmp/whitelist.txt".to_string(),
-            "--action".to_string(),
-            "sinkhole".to_string(),
             "--user".to_string(),
             "eyelid".to_string(),
             "--group".to_string(),
@@ -630,14 +521,6 @@ mod tests {
         ];
 
         let config = DaemonConfig::from_args_and_file(args).unwrap();
-        assert_eq!(
-            config.listen_addr,
-            "127.0.0.1:5353".parse::<SocketAddr>().unwrap()
-        );
-        assert_eq!(
-            config.upstream_addr,
-            "9.9.9.9:53".parse::<SocketAddr>().unwrap()
-        );
         assert_eq!(config.format, OutputFormat::Ansi);
         assert_eq!(
             config.blocklist_path,
@@ -647,11 +530,11 @@ mod tests {
             config.whitelist_path,
             Some(PathBuf::from("/tmp/whitelist.txt"))
         );
-        assert_eq!(config.action, DnsAction::BlockedSinkhole);
         assert_eq!(config.user.as_deref(), Some("eyelid"));
         assert_eq!(config.group.as_deref(), Some("eyelid"));
         assert_eq!(config.pidfile, Some(PathBuf::from("/run/eyelidd.pid")));
         assert!(config.foreground);
+        assert!(config.observe);
         assert!(!config.check_caps);
         assert!(!config.show_help);
         assert!(!config.show_version);
@@ -660,14 +543,8 @@ mod tests {
     #[test]
     fn test_cli_flags_shortcuts_and_equals() {
         let args = vec![
-            "-l=127.0.0.1:1053".to_string(), // wait, we support --listen= or -l
-            "--listen=127.0.0.1:1053".to_string(),
-            "-u".to_string(),
-            "8.8.8.8:53".to_string(),
             "-b".to_string(),
             "/etc/hosts".to_string(),
-            "-a".to_string(),
-            "nxdomain".to_string(),
             "-p".to_string(),
             "/tmp/eyelid.pid".to_string(),
             "--check-caps".to_string(),
@@ -676,16 +553,7 @@ mod tests {
         ];
 
         let config = DaemonConfig::from_args_and_file(args).unwrap();
-        assert_eq!(
-            config.listen_addr,
-            "127.0.0.1:1053".parse::<SocketAddr>().unwrap()
-        );
-        assert_eq!(
-            config.upstream_addr,
-            "8.8.8.8:53".parse::<SocketAddr>().unwrap()
-        );
         assert_eq!(config.blocklist_path, Some(PathBuf::from("/etc/hosts")));
-        assert_eq!(config.action, DnsAction::BlockedNxDomain);
         assert_eq!(config.pidfile, Some(PathBuf::from("/tmp/eyelid.pid")));
         assert!(config.check_caps);
         assert!(config.show_help);
@@ -703,11 +571,9 @@ user = "testuser"
 group = "testgroup"
 
 [dns]
-listen = "127.0.0.53:53"
-upstream = "1.0.0.1:53"
+observe = false
 blocklist = "/etc/eyelid/blocklist.txt"
-action = "sinkhole"
-timeout_ms = 3500
+response_timeout_ms = 3500
 
 [telemetry]
 hash_cache_capacity = 8192
@@ -722,20 +588,12 @@ whitelist = "/etc/eyelid/whitelist.txt"
         assert_eq!(config.pidfile, Some(PathBuf::from("/run/test.pid")));
         assert_eq!(config.user.as_deref(), Some("testuser"));
         assert_eq!(config.group.as_deref(), Some("testgroup"));
-        assert_eq!(
-            config.listen_addr,
-            "127.0.0.53:53".parse::<SocketAddr>().unwrap()
-        );
-        assert_eq!(
-            config.upstream_addr,
-            "1.0.0.1:53".parse::<SocketAddr>().unwrap()
-        );
+        assert!(!config.observe);
         assert_eq!(
             config.blocklist_path,
             Some(PathBuf::from("/etc/eyelid/blocklist.txt"))
         );
-        assert_eq!(config.action, DnsAction::BlockedSinkhole);
-        assert_eq!(config.timeout_ms, 3500);
+        assert_eq!(config.response_timeout_ms, 3500);
         assert_eq!(config.whitelist_path, Some(PathBuf::from("/etc/eyelid/whitelist.txt")));
         assert_eq!(config.hash_cache_capacity, 8192);
         assert_eq!(config.stale_socket_timeout_secs, 240);
@@ -748,8 +606,7 @@ whitelist = "/etc/eyelid/whitelist.txt"
 format = "ndjson"
 
 [dns]
-listen = "127.0.0.1:53"
-action = "nxdomain"
+observe = true
 "#;
         let temp = crate::test_support::TempTestFile::new("config_test", toml_content.as_bytes());
         let args = vec![
@@ -758,19 +615,13 @@ action = "nxdomain"
             temp.path.to_str().unwrap().to_string(),
             "--format".to_string(),
             "ansi".to_string(),
-            "--action".to_string(),
-            "sinkhole".to_string(),
+            "--no-observe".to_string(),
         ];
 
         let config = DaemonConfig::from_args_and_file(args).unwrap();
         // Overrides should take precedence
         assert_eq!(config.format, OutputFormat::Ansi);
-        assert_eq!(config.action, DnsAction::BlockedSinkhole);
-        assert_eq!(
-            config.listen_addr,
-            "127.0.0.1:53".parse::<SocketAddr>().unwrap()
-        );
-
+        assert!(!config.observe);
     }
 
     #[test]
@@ -854,13 +705,10 @@ action = "nxdomain"
 
     #[test]
     fn test_toml_section_header_inline_comment() {
-        let toml = "[dns] # resolver configuration\nlisten = \"127.0.0.1:5354\"\n";
+        let toml = "[dns] # observer configuration\nobserve = false\n";
         let mut config = DaemonConfig::default();
         config.apply_toml_str(toml).unwrap();
-        assert_eq!(
-            config.listen_addr,
-            "127.0.0.1:5354".parse::<SocketAddr>().unwrap()
-        );
+        assert!(!config.observe);
     }
 
     #[test]
@@ -887,68 +735,57 @@ action = "nxdomain"
     }
 
     #[test]
-    fn test_timeout_ms_zero_rejected() {
-        let toml = "[dns]\ntimeout_ms = 0\n";
-        let mut config = DaemonConfig::default();
-        let err = config.apply_toml_str(toml).unwrap_err();
-        match err {
-            ConfigError::InvalidValue { key, message } => {
-                assert_eq!(key, "dns.timeout_ms");
-                assert_eq!(message, "must be greater than 0");
+    fn test_response_timeout_default_toml_and_validation() {
+        assert_eq!(DaemonConfig::default().response_timeout_ms, eyelid_dns::DEFAULT_RESPONSE_TIMEOUT_MS);
+
+        let mut cfg = DaemonConfig::default();
+        cfg.apply_toml_str("[dns]\nresponse_timeout_ms = 1500\n").unwrap();
+        assert_eq!(cfg.response_timeout_ms, 1500);
+
+        for (bad, message) in [("0", "must be greater than 0"), ("-1", "invalid integer '-1'"), ("soon", "invalid integer 'soon'")] {
+            let mut cfg = DaemonConfig::default();
+            let err = cfg.apply_toml_str(&format!("[dns]\nresponse_timeout_ms = {bad}\n")).unwrap_err();
+            match err {
+                ConfigError::InvalidValue { key, message: m } => {
+                    assert_eq!(key, "dns.response_timeout_ms");
+                    assert!(m.starts_with(message), "{bad}: {m}");
+                }
+                other => panic!("expected InvalidValue, got {other:?}"),
             }
-            other => panic!("expected InvalidValue, got {:?}", other),
         }
     }
 
     #[test]
-    fn test_workers_default_toml_cli_and_range() {
-        assert_eq!(DaemonConfig::default().workers, eyelid_dns::proxy::DEFAULT_WORKERS);
+    fn test_observe_defaults_toml_and_cli_precedence() {
+        assert!(DaemonConfig::default().observe);
 
         let mut cfg = DaemonConfig::default();
-        cfg.apply_toml_str("[dns]\nworkers = 8\n").unwrap();
-        assert_eq!(cfg.workers, 8);
+        cfg.apply_toml_str("[dns]\nobserve = false\n").unwrap();
+        assert!(!cfg.observe);
+        let err = cfg.apply_toml_str("[dns]\nobserve = maybe\n").unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidValue { ref key, .. } if key == "dns.observe"), "{err:?}");
 
-        let temp = crate::test_support::TempTestFile::new("workers_cfg", b"[dns]\nworkers = 8\n");
-        let args = |extra: &[&str]| {
-            let mut v = vec!["eyelidd".to_string(), "--config".to_string(), temp.path.to_str().unwrap().to_string()];
+        let temp = crate::test_support::TempTestFile::new("observe_cfg", b"[dns]\nobserve = true\n");
+        let path = temp.path.to_str().unwrap().to_string();
+        let base = |extra: &[&str]| {
+            let mut v = vec!["eyelidd".to_string(), "--config".to_string(), path.clone()];
             v.extend(extra.iter().map(|s| s.to_string()));
             v
         };
-        assert_eq!(DaemonConfig::from_args_and_file(args(&[])).unwrap().workers, 8);
-        assert_eq!(DaemonConfig::from_args_and_file(args(&["--workers", "2"])).unwrap().workers, 2);
-        assert_eq!(DaemonConfig::from_args_and_file(args(&["--workers=16"])).unwrap().workers, 16);
-
-        for bad in ["0", "65", "-1", "many"] {
-            let mut cfg = DaemonConfig::default();
-            let err = cfg.apply_toml_str(&format!("[dns]\nworkers = {bad}\n")).unwrap_err();
-            assert!(matches!(err, ConfigError::InvalidValue { ref key, .. } if key == "dns.workers"), "{bad}: {err:?}");
-            let err = DaemonConfig::from_args_and_file(args(&["--workers", bad])).unwrap_err();
-            assert!(matches!(err, ConfigError::InvalidValue { ref key, .. } if key == "workers"), "{bad}: {err:?}");
-        }
+        assert!(DaemonConfig::from_args_and_file(base(&[])).unwrap().observe);
+        assert!(!DaemonConfig::from_args_and_file(base(&["--no-observe"])).unwrap().observe);
+        assert!(matches!(
+            DaemonConfig::from_args_and_file(base(&["--no-observe=1"])),
+            Err(ConfigError::UnknownArgument(_))
+        ));
     }
 
     #[test]
-    fn test_resolver_guard_defaults_toml_and_cli() {
-        let d = DaemonConfig::default();
-        assert!(!d.resolver_guard, "the guard is opt-in");
-        assert_eq!(d.resolv_conf_path, PathBuf::from("/etc/resolv.conf"));
-
+    fn test_legacy_proxy_and_resolver_toml_keys_are_ignored() {
+        let toml = "[dns]\nlisten = \"127.0.0.1:53\"\nupstream = \"1.1.1.1:53\"\naction = \"sinkhole\"\ntimeout_ms = 2000\nworkers = 4\n[resolver]\nguard = true\npath = \"/etc/resolv.conf\"\n";
         let mut cfg = DaemonConfig::default();
-        cfg.apply_toml_str("[resolver] # guard\nguard = true\npath = \"/run/test/resolv.conf\"\n").unwrap();
-        assert!(cfg.resolver_guard);
-        assert_eq!(cfg.resolv_conf_path, PathBuf::from("/run/test/resolv.conf"));
-
-        let cli = DaemonConfig::from_args_and_file(vec!["eyelidd".into(), "--config".into(), "/dev/null".into(), "--guard-resolver".into()]).unwrap();
-        assert!(cli.resolver_guard);
-
-        let mut cfg = DaemonConfig::default();
-        let err = cfg.apply_toml_str("[resolver]\nguard = maybe\n").unwrap_err();
-        assert!(matches!(err, ConfigError::InvalidValue { ref key, .. } if key == "resolver.guard"), "{err:?}");
-
-        assert!(matches!(
-            DaemonConfig::from_args_and_file(vec!["eyelidd".into(), "--guard-resolver=yes".into()]),
-            Err(ConfigError::UnknownArgument(_))
-        ));
+        cfg.apply_toml_str(toml).expect("an old config file must still load");
+        assert_eq!(cfg, DaemonConfig { format: cfg.format, ..DaemonConfig::default() });
     }
 
     #[test]
@@ -980,16 +817,10 @@ action = "nxdomain"
     }
 
     #[test]
-    fn test_invalid_listen_address_rejected() {
-        let args = vec![
-            "eyelidd".to_string(),
-            "--listen".to_string(),
-            "999.1.1.1:53".to_string(),
-        ];
-        let err = DaemonConfig::from_args_and_file(args).unwrap_err();
-        match err {
-            ConfigError::InvalidValue { key, .. } => assert_eq!(key, "listen"),
-            other => panic!("expected InvalidValue, got {:?}", other),
+    fn test_removed_proxy_flags_are_rejected_not_ignored() {
+        for flag in ["--listen=127.0.0.1:53", "-l", "--upstream=1.1.1.1:53", "-u", "--action=sinkhole", "-a", "--workers=4", "--guard-resolver"] {
+            let err = DaemonConfig::from_args_and_file(vec!["eyelidd".into(), flag.into()]).unwrap_err();
+            assert!(matches!(err, ConfigError::UnknownArgument(_)), "{flag}: {err:?}");
         }
     }
 
@@ -1004,15 +835,12 @@ action = "nxdomain"
     fn test_toml_hash_inside_quotes_preserved() {
         let toml = r#"
 [dns]
-upstream = "9.9.9.9:53" # c
+observe = false # c
 blocklist = "/tmp/a#b.txt"
 "#;
         let mut config = DaemonConfig::default();
         config.apply_toml_str(toml).unwrap();
-        assert_eq!(
-            config.upstream_addr,
-            "9.9.9.9:53".parse::<SocketAddr>().unwrap()
-        );
+        assert!(!config.observe);
         assert_eq!(
             config.blocklist_path,
             Some(PathBuf::from("/tmp/a#b.txt"))
