@@ -136,7 +136,6 @@ Eyelid supports two execution models:
 To make `eyelidd` the host's resolver and keep it that way, start it as root with `--guard-resolver` (or `[resolver] guard = true`) while it listens on port 53. A small guard process then keeps `/etc/resolv.conf` naming only the daemon's address, keeps its `search`/`domain`/`options` lines, and watches it for changes. When another program (DHCP client, VPN, NetworkManager) rewrites the file, the guard records what it set as a `resolver_change` record, puts the daemon's address back, and remembers the other nameservers. When the daemon stops, or crashes, the guard puts the last remembered nameservers back, so the host keeps resolving.
 
 - Only a regular file is managed. A symlinked `resolv.conf` (systemd-resolved, NetworkManager) is reported as `failed` and left untouched.
-- The nameservers it replaces are kept in the file as `# eyelid-replaced <n>: nameserver <addr>` comments, so they survive even if the guard's own state is lost; a restarted guard restores the newest set from them, and a clean shutdown removes the comments.
 - The nameservers another program sets are recorded, not adopted: the proxy keeps forwarding to the configured `upstream` until you change it and reload.
 - `eyelid-top` shows a `resolv N` counter and turns its header red if the guard fails or the file is contested.
 - The guard process keeps uid 0 with no capabilities. `[resolver] path` points it at another file, which is how the end-to-end tests run it.
