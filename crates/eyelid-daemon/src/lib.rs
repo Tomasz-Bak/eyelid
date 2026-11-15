@@ -8,6 +8,8 @@ pub mod coordinator;
 pub mod exe_helper;
 pub mod pidfile;
 pub mod privileges;
+pub mod resolv;
+pub mod resolv_guard;
 pub mod signals;
 #[cfg(test)]
 pub(crate) mod test_support;

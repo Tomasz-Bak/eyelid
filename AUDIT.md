@@ -68,6 +68,14 @@ The following items are confirmed structural or architectural limitations that r
   1. Maintain an auxiliary generation/LRU queue for O(1) eviction.
   2. Batch-evict the oldest quarter per pass, as `TapProcessor` does (FIX-23).
 
+### OPEN-12: Resolver Guard Cannot Attribute the Writer or Adopt Trusted Upstream Changes
+- **Location:** `crates/eyelid-daemon/src/resolv.rs`, `resolv_guard.rs`
+- **Severity:** P3
+- **Description:** The guard (`--guard-resolver`) detects a foreign rewrite of `resolv.conf` through inotify, which does not say who wrote it. The `resolver_change` record therefore shows what was set but not by which program, and the nameservers a legitimate DHCP or VPN client sets are only recorded, never adopted as the proxy's upstream (the upstream stays as configured until the operator changes it and reloads). Known limits of phase 1: the guard keeps uid 0 (no capabilities) so it owns the files it must replace; `SIGKILL` of the guard process itself leaves `resolv.conf` pointing at a dead daemon; a program that rewrites the file faster than every 100 ms is reverted each time and reported as `contested` once per 10 s.
+- **Design Options:**
+  1. Attribute the writer with fanotify (`FAN_CLOSE_WRITE`/`FAN_MOVED_TO` carry the PID; needs `CAP_SYS_ADMIN` in the guard) and resolve its executable through the exe helper's hashing.
+  2. Adopt captured nameservers as the new upstream only when the attributed writer's executable matches the trusted-binary whitelist (for example dhcpcd), which needs `DnsProxyConfig.upstream_addr` to become runtime-mutable.
+
 ---
 
 ## 3. Rejected Claims (Verified False or Benign)

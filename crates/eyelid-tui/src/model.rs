@@ -54,6 +54,7 @@ pub struct Counters {
     pub dns: u64,
     pub dns_blocked: u64,
     pub reloads: u64,
+    pub resolver: u64,
     pub skipped: u64,
 }
 
@@ -94,6 +95,21 @@ fn parse_notice(line: &str) -> Option<String> {
     }
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
     value.get("message")?.as_str().map(str::to_owned)
+}
+
+/// Parses a daemon `{"event_type":"resolver_change"}` line into (is it a failure, one-line summary).
+fn parse_resolver_change(line: &str) -> Option<(bool, String)> {
+    if !(line.contains("\"event_type\":\"resolver_change\"") || line.contains(r#""event_type": "resolver_change""#)) {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let action = value.get("action")?.as_str()?;
+    let failing = matches!(action, "failed" | "contested");
+    let summary = match value.get("error").and_then(|e| e.as_str()) {
+        Some(error) => format!("resolv.conf {action}: {error}"),
+        None => format!("resolv.conf {action}"),
+    };
+    Some((failing, summary))
 }
 
 impl Model {
@@ -156,6 +172,11 @@ impl Model {
                     || trimmed_end.contains(r#""event_type": "reload""#)
                 {
                     self.counters.reloads += 1;
+                } else if let Some((failing, summary)) = parse_resolver_change(trimmed_end) {
+                    self.counters.resolver += 1;
+                    if failing {
+                        self.notice = Some(summary);
+                    }
                 } else if let Some(message) = parse_notice(trimmed_end) {
                     self.notice = Some(message);
                 } else {
@@ -819,5 +840,24 @@ mod tests {
         model.ingest_line(r#"{"event_type":"notice","message":7}"#);
         assert_eq!(model.notice.as_deref(), Some("second"));
         assert_eq!(model.counters.skipped, 1);
+    }
+
+    #[test]
+    fn test_resolver_change_lines_are_counted_and_only_failures_raise_the_notice() {
+        let mut model = Model::new();
+        model.ingest_line(r#"{"event_type":"resolver_change","timestamp_ns":1,"action":"reverted","found":["10.8.0.1"],"wrote":["127.0.0.1"]}"#);
+        model.ingest_line(r#"{"event_type":"resolver_change","timestamp_ns":2,"action":"enforced","found":[],"wrote":["127.0.0.1"]}"#);
+        assert_eq!(model.counters.resolver, 2);
+        assert_eq!(model.notice, None, "a successful revert is not an alarm");
+        assert_eq!(model.counters.skipped, 0);
+
+        model.ingest_line(r#"{"event_type":"resolver_change","timestamp_ns":3,"action":"failed","found":[],"wrote":[],"error":"cannot write /etc/resolv.conf: denied"}"#);
+        assert_eq!(model.counters.resolver, 3);
+        assert_eq!(model.notice.as_deref(), Some("resolv.conf failed: cannot write /etc/resolv.conf: denied"));
+
+        // Not a resolver record: falls through to skipped.
+        model.ingest_line(r#"{"event_type":"resolver_change","action":7}"#);
+        assert_eq!(model.counters.skipped, 1);
+        assert_eq!(model.counters.resolver, 3);
     }
 }

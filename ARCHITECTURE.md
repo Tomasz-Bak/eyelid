@@ -64,7 +64,14 @@ The `eyelidd` daemon is managed under OpenRC using `supervise-daemon`. Its execu
    - Protocol: fixed-layout request (`pid`, `comm`) and response (`status`, BLAKE3, path) over a `SOCK_SEQPACKET` socketpair. The helper opens `/proc/<pid>/exe`, checks the PID's comm still matches the exec event (guards PID reuse and a second exec), reads the path from the open descriptor and hashes that descriptor, so the digest belongs to the file that actually ran. This resolves relative execs, `/proc/self/exe` re-execs, memfd/fexecve, mode-0111 binaries and other mount namespaces.
    - `TapProcessor` resolution order: helper result, else hash by absolute non-pseudo path (the pre-helper behavior), else unresolved (never trusted). If the helper dies, times out (5 s) or breaks the protocol, the daemon logs once, emits a `notice` record and degrades to the path-hash fallback.
 
-4. **Thread Architecture:**
+4. **Resolver Guard Process (`resolv_guard::spawn`, opt-in `--guard-resolver`):**
+   - Needs a root start and the DNS listener on port 53 (`resolv.conf` cannot name a port). Forked from `Coordinator::new` while root and single-threaded, like the exe helper, because rewriting a root-owned file needs privilege the daemon gives up.
+   - Stays uid 0 so it owns the files it replaces, but drops every capability (bounding, effective, permitted, inheritable, ambient), sets `NO_NEW_PRIVS` and is non-dumpable; it verifies `CapEff`/`CapPrm` are zero before serving.
+   - Policy is strict: the file names exactly one nameserver, the daemon's listener. `search`, `domain`, `options` and comments are kept. Nameservers another program wrote are reported in a `resolver_change` record and remembered, not lost.
+   - Watches the directory with inotify (writers replace the file by rename) with a 100 ms debounce and a 5 s periodic recheck, replaces the file atomically with owner and mode preserved (in place when a rename is refused, as for a bind mount), never follows or modifies a symlink, and reports repeated rewrites as `contested`.
+   - Unlike the exe helper it is not tied to the daemon's signals. It exits only when the daemon's socket closes, cleanly or by crash, and first restores the most recently captured nameservers so a dead daemon never leaves the host without DNS. The daemon waits (up to 5 s) for that restore on shutdown.
+
+5. **Thread Architecture:**
    - **Main Coordinator Tick:** Periodically checks shutdown signals (`SIGINT`, `SIGTERM`), processes hot-reloads on `SIGHUP` (atomically reloading blocklists and whitelists), and evicts expired socket entries from `SocketTable` every 5 seconds.
    - **DNS Proxy (`dns-proxy` receive thread + `workers` forwarding threads):** `DnsProxy::run_with_shutdown` receives UDP DNS queries on port 53, evaluates blocklist rules, queries the socket table for client PID correlation and answers blocked queries itself, so they never wait on the upstream. Permitted queries go through a bounded queue (16 per worker) to the forwarding workers, each of which forwards over its own socket and random source port and emits the `DnsEvent`. A full queue answers SERVFAIL immediately and emits an `overloaded` event.
    - **BPF Tap Poller Thread (`taps-poller`):** Continuously drains events from the 8 MiB kernel ring buffer using `libc::poll` and `RingBuf::drain`, passes raw events through `decode_event`, and feeds them into `TapProcessor` for binary hashing, whitelist suppression, and socket table maintenance.
@@ -249,6 +256,16 @@ Operator-visible warnings from the daemon (currently: the exe helper was lost) a
 
 In ANSI mode this prints as `[WARN]     <message>`, and the daemon also writes `Warning: <message>` to stderr.
 
+### Out-of-Band Resolver Record
+
+With `--guard-resolver`, every action the guard takes on `resolv.conf` is emitted as an unnested record. `found` lists the nameservers present when the guard looked (for a revert, the ones the other program set), `wrote` what the guard wrote, and `error` appears only for `failed` and `contested`.
+
+```json
+{"event_type": "resolver_change", "timestamp_ns": 1700000000000000000, "action": "reverted", "found": ["10.8.0.1"], "wrote": ["127.0.0.1"]}
+```
+
+`action` is one of `enforced` (first takeover), `reverted` (a foreign change was undone), `restored` (shutdown put the last captured nameservers back), `failed` (unreadable, unwritable, or a symlink left alone) or `contested` (rewritten five or more times in 10 s). `eyelid-top` counts these as `resolv N` in its counters line and raises the red header notice for `failed` and `contested`. In ANSI mode this prints as `[RESOLV]   resolv.conf <action>: ...`, and failures also go to stderr as `Warning: ...`.
+
 ## 7. Configuration
 
 Configurations are loaded from `/etc/eyelid/eyelid.toml` and can be overridden by command-line arguments.
@@ -266,6 +283,8 @@ Configurations are loaded from `/etc/eyelid/eyelid.toml` and can be overridden b
 | `[dns]` | `action` | string | `"nxdomain"` | `-a, --action <ACTION>` | Enforcement action (`nxdomain` or `sinkhole`) |
 | `[dns]` | `timeout_ms` | integer (u64) | `2000` | N/A | Upstream query timeout in milliseconds (> 0) |
 | `[dns]` | `workers` | integer (usize) | `4` | `--workers <N>` | DNS forwarding worker threads, 1-64. Blocked-domain answers never wait on them |
+| `[resolver]` | `guard` | bool | `false` | `--guard-resolver` | Keep `resolv.conf` pointing at this daemon (root start, DNS listener on port 53) |
+| `[resolver]` | `path` | string | `"/etc/resolv.conf"` | N/A | File the resolver guard maintains |
 | `[telemetry]` | `hash_cache_capacity` | integer (usize) | `4096` | N/A | Max entries in BLAKE3 `(dev, inode, mtime)` cache |
 | `[telemetry]` | `stale_socket_timeout_secs` | integer (u64) | `120` | N/A | Stale socket tracking eviction threshold |
 | `[telemetry]` | `whitelist` | string | `None` | `-w, --whitelist <PATH>` | Trusted executable hash whitelist path |

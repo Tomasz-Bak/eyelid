@@ -39,3 +39,9 @@ whitelist = "/etc/eyelid/whitelist.txt"
 
 # Load eBPF process/socket taps (requires starting as root; privileges drop to [daemon] user/group after loading)
 bpf = true
+
+# Optional: make eyelidd the host resolver and keep /etc/resolv.conf pointing at it.
+# Needs a root start and the DNS listener above on port 53. See README "Resolver Guard".
+# [resolver]
+# guard = true
+# path = "/etc/resolv.conf"

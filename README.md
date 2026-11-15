@@ -92,6 +92,7 @@ Options:
       --group <NAME|GID>        Target unprivileged group (name, or numeric GID if no such name) for privilege dropping if started as root
   -p, --pidfile <PATH>          Path to process lock and PID file
       --workers <N>             DNS forwarding worker threads, 1-64 [default: 4]
+      --guard-resolver          Keep /etc/resolv.conf pointing at this daemon; restore it on exit (needs root start and DNS on port 53)
       --check-caps              Inspect and display process capabilities, then exit
       --hash <PATH>             Print '<blake3>  <PATH>' whitelist line(s) and exit (repeatable)
       --no-bpf                  Disable eBPF process/socket taps (DNS proxy only; no root needed)
@@ -129,6 +130,16 @@ Eyelid supports two execution models:
    sudo setcap cap_net_bind_service=+ep /usr/local/bin/eyelidd
    ```
    Process capabilities can be inspected with `eyelidd --check-caps`.
+
+## Resolver Guard (opt-in)
+
+To make `eyelidd` the host's resolver and keep it that way, start it as root with `--guard-resolver` (or `[resolver] guard = true`) while it listens on port 53. A small guard process then keeps `/etc/resolv.conf` naming only the daemon's address, keeps its `search`/`domain`/`options` lines, and watches it for changes. When another program (DHCP client, VPN, NetworkManager) rewrites the file, the guard records what it set as a `resolver_change` record, puts the daemon's address back, and remembers the other nameservers. When the daemon stops, or crashes, the guard puts the last remembered nameservers back, so the host keeps resolving.
+
+- Only a regular file is managed. A symlinked `resolv.conf` (systemd-resolved, NetworkManager) is reported as `failed` and left untouched.
+- The nameservers another program sets are recorded, not adopted: the proxy keeps forwarding to the configured `upstream` until you change it and reload.
+- `eyelid-top` shows a `resolv N` counter and turns its header red if the guard fails or the file is contested.
+- The guard process keeps uid 0 with no capabilities. `[resolver] path` points it at another file, which is how the end-to-end tests run it.
+
 ## POSIX Signals & Dynamic Reload
 
 - **Graceful Shutdown (`SIGINT` / `SIGTERM`):**

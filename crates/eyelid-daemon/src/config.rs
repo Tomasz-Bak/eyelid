@@ -120,6 +120,10 @@ pub struct DaemonConfig {
     pub timeout_ms: u64,
     /// DNS forwarding worker threads (default: 4, range 1-64).
     pub workers: usize,
+    /// Keep the resolver configuration pointing at this daemon (default: false).
+    pub resolver_guard: bool,
+    /// File the resolver guard maintains (default: `/etc/resolv.conf`).
+    pub resolv_conf_path: PathBuf,
     /// Inode cache capacity for BLAKE3 hash cache (default: 4096).
     pub hash_cache_capacity: usize,
     /// Stale socket eviction timeout in seconds (default: 120).
@@ -155,6 +159,8 @@ impl Default for DaemonConfig {
             pidfile: None,
             timeout_ms: eyelid_dns::proxy::DEFAULT_UPSTREAM_TIMEOUT_MS,
             workers: eyelid_dns::proxy::DEFAULT_WORKERS,
+            resolver_guard: false,
+            resolv_conf_path: PathBuf::from("/etc/resolv.conf"),
             hash_cache_capacity: eyelid_telemetry::DEFAULT_HASH_CACHE_CAPACITY,
             stale_socket_timeout_secs: DEFAULT_STALE_SOCKET_TIMEOUT_SECS,
             bpf: true,
@@ -181,6 +187,7 @@ struct RawCli {
     group: Option<String>,
     pidfile: Option<PathBuf>,
     workers: Option<usize>,
+    guard_resolver: bool,
     check_caps: bool,
     show_help: bool,
     show_version: bool,
@@ -233,6 +240,12 @@ impl DaemonConfig {
                         return Err(ConfigError::UnknownArgument(arg));
                     }
                     raw_cli.no_bpf = true;
+                }
+                "--guard-resolver" => {
+                    if inline.is_some() {
+                        return Err(ConfigError::UnknownArgument(arg));
+                    }
+                    raw_cli.guard_resolver = true;
                 }
                 "-f" | "--foreground" => {
                     if inline.is_some() {
@@ -339,6 +352,9 @@ impl DaemonConfig {
         if let Some(workers) = raw_cli.workers {
             config.workers = workers;
         }
+        if raw_cli.guard_resolver {
+            config.resolver_guard = true;
+        }
         if raw_cli.no_bpf {
             config.bpf = false;
         }
@@ -410,6 +426,12 @@ impl DaemonConfig {
                     ("dns", "workers") => {
                         self.workers = parse_workers("dns.workers", val)?;
                     }
+                    ("resolver", "guard") => {
+                        self.resolver_guard = parse_bool("resolver.guard", val)?;
+                    }
+                    ("resolver", "path") => {
+                        self.resolv_conf_path = PathBuf::from(val);
+                    }
                     ("telemetry", "hash_cache_capacity") => {
                         self.hash_cache_capacity =
                             parse_num("telemetry.hash_cache_capacity", val)?;
@@ -458,6 +480,7 @@ impl DaemonConfig {
             "      --group <NAME|GID>        Target unprivileged group (name, or numeric GID if no such name) for privilege dropping if started as root\n",
             "  -p, --pidfile <PATH>          Path to process lock and PID file\n",
             "      --workers <N>             DNS forwarding worker threads, 1-64 [default: 4]\n",
+            "      --guard-resolver          Keep /etc/resolv.conf pointing at this daemon; restore it on exit (needs root start and DNS on port 53)\n",
             "      --check-caps              Inspect and display process capabilities, then exit\n",
             "      --hash <PATH>             Print '<blake3>  <PATH>' whitelist line(s) and exit (repeatable)\n",
             "      --no-bpf                  Disable eBPF process/socket taps (DNS proxy only; no root needed)\n",
@@ -902,6 +925,30 @@ action = "nxdomain"
             let err = DaemonConfig::from_args_and_file(args(&["--workers", bad])).unwrap_err();
             assert!(matches!(err, ConfigError::InvalidValue { ref key, .. } if key == "workers"), "{bad}: {err:?}");
         }
+    }
+
+    #[test]
+    fn test_resolver_guard_defaults_toml_and_cli() {
+        let d = DaemonConfig::default();
+        assert!(!d.resolver_guard, "the guard is opt-in");
+        assert_eq!(d.resolv_conf_path, PathBuf::from("/etc/resolv.conf"));
+
+        let mut cfg = DaemonConfig::default();
+        cfg.apply_toml_str("[resolver] # guard\nguard = true\npath = \"/run/test/resolv.conf\"\n").unwrap();
+        assert!(cfg.resolver_guard);
+        assert_eq!(cfg.resolv_conf_path, PathBuf::from("/run/test/resolv.conf"));
+
+        let cli = DaemonConfig::from_args_and_file(vec!["eyelidd".into(), "--config".into(), "/dev/null".into(), "--guard-resolver".into()]).unwrap();
+        assert!(cli.resolver_guard);
+
+        let mut cfg = DaemonConfig::default();
+        let err = cfg.apply_toml_str("[resolver]\nguard = maybe\n").unwrap_err();
+        assert!(matches!(err, ConfigError::InvalidValue { ref key, .. } if key == "resolver.guard"), "{err:?}");
+
+        assert!(matches!(
+            DaemonConfig::from_args_and_file(vec!["eyelidd".into(), "--guard-resolver=yes".into()]),
+            Err(ConfigError::UnknownArgument(_))
+        ));
     }
 
     #[test]

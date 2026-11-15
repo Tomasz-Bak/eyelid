@@ -67,7 +67,7 @@ stage_e2e() {
     chmod 0755 "$work"
     daemon_pid=""
     nc_pid=""
-    trap 'kill "${daemon_pid:-}" "${daemon2_pid:-}" "${nc_pid:-}" 2>/dev/null || true; sleep 0.1; kill -9 "${daemon_pid:-}" "${daemon2_pid:-}" "${nc_pid:-}" 2>/dev/null || true; rm -rf "$work"' EXIT
+    trap 'kill "${daemon_pid:-}" "${daemon2_pid:-}" "${daemon3_pid:-}" "${nc_pid:-}" 2>/dev/null || true; sleep 0.1; kill -9 "${daemon_pid:-}" "${daemon2_pid:-}" "${daemon3_pid:-}" "${nc_pid:-}" 2>/dev/null || true; rm -rf "$work"' EXIT
 
     HELPER_CAPS=0000000000080004 # CAP_DAC_READ_SEARCH (2) | CAP_SYS_PTRACE (19)
     proc_field() { awk -v k="$2:" '$1==k{$1=""; sub(/^ /,""); print}' "/proc/$1/status" 2>/dev/null; }
@@ -295,6 +295,90 @@ stage_e2e() {
     done
     [ "$helper2_gone" -eq 1 ] || fail "exe helper outlived a SIGKILLed eyelidd"
     echo "e2e check ok: exe helper dies with the daemon"
+
+    # Resolver guard: keep resolv.conf on the daemon, capture and revert foreign changes, restore on exit.
+    rc_file="$work/resolv.conf"
+    rc_conf="$work/guard.toml"
+    printf '[resolver]\nguard = true\npath = "%s"\n' "$rc_file" > "$rc_conf"
+    guard_args=(--config "$rc_conf" --no-bpf --listen 127.0.0.1:53 --upstream 127.0.0.1:9 --format ndjson --user tester --group tester)
+    ns_of() { awk '$1=="nameserver"{print $2}' "$rc_file" 2>/dev/null | paste -sd, -; }
+    wait_ns() { local i; for i in $(seq 1 "$2"); do [ "$(ns_of)" = "$1" ] && return 0; sleep 0.1; done; return 1; }
+    wait_guard_event() { local i; for i in $(seq 1 30); do jq -e -s "any(.[]; $1)" "$work/guard.out" >/dev/null 2>&1 && return 0; sleep 0.1; done; return 1; }
+    guard_fail() { cat "$work/guard.err" >&2; echo "--- resolv.conf:" >&2; cat "$rc_file" >&2 2>/dev/null || true; echo "--- events:" >&2; grep resolver_change "$work/guard.out" >&2 || true; fail "$1"; }
+
+    e2e_reject "resolver guard needs port 53" "port 53" \
+        "$EYELIDD_BIN" --config "$rc_conf" --no-bpf --listen 127.0.0.1:5303 --upstream 127.0.0.1:9 --format ndjson --user tester --group tester
+
+    printf 'nameserver 9.9.9.9\nsearch lab.example\n' > "$rc_file"
+    chmod 0644 "$rc_file"
+    : > "$work/guard.out"
+    "$EYELIDD_BIN" "${guard_args[@]}" >"$work/guard.out" 2>"$work/guard.err" &
+    daemon3_pid=$!
+    wait_ns 127.0.0.1 50 || guard_fail "resolver guard did not take over resolv.conf"
+    grep -qx 'search lab.example' "$rc_file" || guard_fail "guard dropped non-nameserver lines"
+    grep -qxF '# eyelid-managed: route DNS through eyelidd' "$rc_file" || guard_fail "guard did not mark resolv.conf"
+    wait_guard_event '.event_type=="resolver_change" and .action=="enforced" and .found==["9.9.9.9"] and .wrote==["127.0.0.1"]' \
+        || guard_fail "takeover was not reported as a resolver_change record"
+    echo "e2e check ok: resolver guard takes over resolv.conf"
+
+    guard_pid="$(pgrep -P "$daemon3_pid" | head -n 1 || true)"
+    [ -n "$guard_pid" ] || guard_fail "resolver guard process not found"
+    if [ "$(proc_field "$guard_pid" CapEff)" = "0000000000000000" ] && [ "$(proc_field "$guard_pid" CapPrm)" = "0000000000000000" ] && \
+       [ "$(proc_field "$guard_pid" NoNewPrivs)" = "1" ] && [ "$(proc_field "$guard_pid" Uid)" = "0 0 0 0" ]; then
+        echo "e2e check ok: resolver guard holds no capabilities"
+    else
+        cat "/proc/$guard_pid/status" >&2; guard_fail "resolver guard is not confined (expected uid 0, no capabilities, NoNewPrivs)"
+    fi
+
+    # Another program replaces the file atomically (the way dhcpcd and resolvconf do).
+    printf 'nameserver 8.8.8.8\n' > "$work/replacement.conf"
+    mv "$work/replacement.conf" "$rc_file"
+    wait_ns 127.0.0.1 30 || guard_fail "atomic replacement of resolv.conf was not reverted"
+    wait_guard_event '.action=="reverted" and .found==["8.8.8.8"]' || guard_fail "reverted replacement did not report what the other program set"
+    echo "e2e check ok: resolver guard reverts an atomic replacement and reports it"
+
+    # Another program appends in place.
+    echo 'nameserver 1.2.3.4' >> "$rc_file"
+    wait_ns 127.0.0.1 30 || guard_fail "in-place append to resolv.conf was not reverted"
+    wait_guard_event '.action=="reverted" and ((.found|index("1.2.3.4"))!=null)' || guard_fail "reverted append was not reported"
+    echo "e2e check ok: resolver guard reverts an in-place edit"
+
+    kill -TERM "$daemon3_pid"
+    { wait "$daemon3_pid"; } 2>/dev/null || true
+    [ "$(ns_of)" = "1.2.3.4" ] || guard_fail "clean shutdown did not restore the last captured nameserver (got: $(ns_of))"
+    grep -qF 'eyelid-managed' "$rc_file" && guard_fail "restore left the eyelid marker behind"
+    kill -0 "$guard_pid" 2>/dev/null && guard_fail "resolver guard still running after eyelidd exited"
+    echo "e2e check ok: resolver guard restores resolv.conf on clean shutdown"
+
+    # Crash: SIGKILL gives the daemon no chance to clean up; the guard must restore anyway.
+    printf 'nameserver 9.9.9.9\nsearch lab.example\n' > "$rc_file"
+    : > "$work/guard.out"
+    "$EYELIDD_BIN" "${guard_args[@]}" >"$work/guard.out" 2>"$work/guard.err" &
+    daemon3_pid=$!
+    wait_ns 127.0.0.1 50 || guard_fail "second takeover failed"
+    guard_pid="$(pgrep -P "$daemon3_pid" | head -n 1 || true)"
+    [ -n "$guard_pid" ] || guard_fail "resolver guard process not found (crash test)"
+    kill -9 "$daemon3_pid"
+    { wait "$daemon3_pid"; } 2>/dev/null || true
+    wait_ns 9.9.9.9 50 || guard_fail "guard did not restore resolv.conf after eyelidd was SIGKILLed (got: $(ns_of))"
+    gone=0
+    for _ in $(seq 1 30); do kill -0 "$guard_pid" 2>/dev/null || { gone=1; break; }; sleep 0.1; done
+    [ "$gone" -eq 1 ] || guard_fail "resolver guard outlived a SIGKILLed eyelidd"
+    echo "e2e check ok: resolver guard restores resolv.conf after a daemon crash"
+
+    # A symlinked resolv.conf (systemd-resolved, NetworkManager) is managed elsewhere: report, never touch.
+    printf 'nameserver 127.0.0.53\n' > "$work/stub-resolv.conf"
+    rm -f "$rc_file"
+    ln -s "$work/stub-resolv.conf" "$rc_file"
+    : > "$work/guard.out"
+    "$EYELIDD_BIN" "${guard_args[@]}" >"$work/guard.out" 2>"$work/guard.err" &
+    daemon3_pid=$!
+    wait_guard_event '.action=="failed" and ((.error|tostring)|test("symlink"))' || guard_fail "symlinked resolv.conf was not reported"
+    [ "$(cat "$work/stub-resolv.conf")" = "nameserver 127.0.0.53" ] || guard_fail "guard modified the symlink target"
+    kill -TERM "$daemon3_pid"
+    { wait "$daemon3_pid"; } 2>/dev/null || true
+    daemon3_pid=""
+    echo "e2e check ok: resolver guard leaves a symlinked resolv.conf alone"
 
     echo "PASS: e2e"
 }

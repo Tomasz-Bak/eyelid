@@ -1,7 +1,7 @@
 //! Coordinator engine orchestrating DNS proxying, telemetry tracking, and POSIX signal handling.
 
 use std::io::Write as _;
-use std::net::UdpSocket;
+use std::net::{IpAddr, UdpSocket};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -16,12 +16,15 @@ const SOCKET_CLEANUP_INTERVAL: Duration = Duration::from_secs(5);
 const TAP_POLL_TIMEOUT_MS: i32 = 100;
 
 use eyelid_common::events::{DnsEvent, TelemetryRecord};
+use eyelid_common::proto::DNS_PORT;
 use eyelid_dns::{Blocklist, DnsProxy, DnsProxyConfig};
 use eyelid_telemetry::{DomainCache, SocketTable, TapProcessor, Whitelist, DEFAULT_DOMAIN_CACHE_CAPACITY};
 use eyelid_telemetry::helper::HelperClient;
 
 use crate::config::{DaemonConfig, OutputFormat};
 use crate::exe_helper::{self, HelperProcess};
+use crate::resolv::{Action as ResolvAction, Report};
+use crate::resolv_guard::{self, GuardClient, GuardProcess};
 use crate::privileges;
 use crate::signals;
 
@@ -43,6 +46,8 @@ pub struct Coordinator {
     pub taps: Option<eyelid_bpf::Taps>,
     /// Exe helper connection and process (forked while root; moved into the tap processor by `run`).
     pub exe_helper: Option<(HelperClient, HelperProcess)>,
+    /// Resolver guard connection and process (forked while root; polled by `run`).
+    pub resolv_guard: Option<(GuardClient, GuardProcess)>,
     /// Interval between periodic stale socket cleanups (default `SOCKET_CLEANUP_INTERVAL`).
     pub cleanup_interval: Duration,
 }
@@ -116,6 +121,12 @@ impl Coordinator {
         } else {
             eprintln!("eyelidd: no [telemetry] whitelist configured; process events are not filtered");
         }
+        // Fork the resolver guard while still root and single-threaded.
+        let resolv_guard = if config.resolver_guard {
+            Some(spawn_resolver_guard(&config)?)
+        } else {
+            None
+        };
         let mut exe_helper: Option<(HelperClient, HelperProcess)> = None;
         let taps = if config.bpf {
             if !privileges::is_root() {
@@ -154,6 +165,7 @@ impl Coordinator {
             whitelist,
             taps,
             exe_helper,
+            resolv_guard,
             cleanup_interval: SOCKET_CLEANUP_INTERVAL,
         })
     }
@@ -222,6 +234,13 @@ impl Coordinator {
             Some((client, proc)) => (Some(client), Some(proc)),
             None => (None, None),
         };
+        // Bound so the client drops before the process handle: the guard restores resolv.conf
+        // when it sees the socket close, and `GuardProcess` then waits for that to finish
+        // (also on early returns). Bindings drop in reverse order, so the client goes first.
+        let (_guard_proc, mut guard_client) = match self.resolv_guard.take() {
+            Some((client, proc)) => (Some(proc), Some(client)),
+            None => (None, None),
+        };
         let tap_handle: Option<thread::JoinHandle<std::io::Result<()>>> =
             if let Some(mut taps) = self.taps.take() {
                 let mut processor = TapProcessor::new(
@@ -253,6 +272,23 @@ impl Coordinator {
 
         while !signals::is_shutdown_requested() {
             thread::sleep(MAIN_TICK);
+
+            // Findings from the resolver guard (resolv.conf enforced, reverted, restored, ...)
+            match guard_client.as_mut().map(|c| c.poll()) {
+                Some(Ok(reports)) => {
+                    for report in &reports {
+                        emit_resolver_report(self.config.format, report);
+                    }
+                }
+                Some(Err(e)) => {
+                    guard_client = None;
+                    emit_notice(
+                        self.config.format,
+                        &format!("resolver guard lost ({e}): resolv.conf is no longer enforced"),
+                    );
+                }
+                None => {}
+            }
 
             // Dynamic blocklist reload check (SIGHUP)
             if signals::check_and_clear_reload_requested() {
@@ -382,9 +418,7 @@ fn handle_tap_record(processor: &mut TapProcessor, format: OutputFormat, mut rec
         emit_record(format, &rec);
     }
     if let Some(message) = processor.take_notice() {
-        eprintln!("Warning: {message}");
-        println!("{}", notice_line(format, &message));
-        let _ = std::io::stdout().flush();
+        emit_notice(format, &message);
     }
 }
 
@@ -400,6 +434,59 @@ fn notice_line(format: OutputFormat, message: &str) -> String {
         })
         .to_string(),
     }
+}
+
+/// Prints an operator-visible warning to stderr and the telemetry stream.
+fn emit_notice(format: OutputFormat, message: &str) {
+    eprintln!("Warning: {message}");
+    println!("{}", notice_line(format, message));
+    let _ = std::io::stdout().flush();
+}
+
+/// Emits one `resolver_change` record (NDJSON) or its ANSI line; failures also go to stderr.
+fn emit_resolver_report(format: OutputFormat, report: &Report) {
+    let failing = matches!(report.action, ResolvAction::Failed | ResolvAction::Contested);
+    if failing {
+        eprintln!("Warning: {}", report.summary());
+    }
+    let line = match format {
+        OutputFormat::Ndjson => report.to_json(),
+        OutputFormat::Ansi => {
+            let color = match report.action {
+                ResolvAction::Failed | ResolvAction::Contested => "\x1b[1;31m",
+                ResolvAction::Reverted => "\x1b[1;33m",
+                ResolvAction::Enforced | ResolvAction::Restored => "\x1b[1;36m",
+            };
+            format!("{color}[RESOLV]\x1b[0m   {}", report.summary())
+        }
+    };
+    println!("{line}");
+    let _ = std::io::stdout().flush();
+}
+
+/// Forks the resolver guard for `--guard-resolver` / `[resolver] guard = true`.
+fn spawn_resolver_guard(config: &DaemonConfig) -> std::io::Result<(GuardClient, GuardProcess)> {
+    if config.listen_addr.port() != DNS_PORT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "the resolver guard needs the DNS listener on port {DNS_PORT} (resolv.conf cannot name a port), but it is {}",
+                config.listen_addr
+            ),
+        ));
+    }
+    if !privileges::is_root() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the resolver guard rewrites a root-owned file: start eyelidd as root (it drops privileges afterwards) or disable the guard",
+        ));
+    }
+    let ours = match config.listen_addr.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => "127.0.0.1".to_string(),
+        IpAddr::V6(v6) if v6.is_unspecified() => "::1".to_string(),
+        other => other.to_string(),
+    };
+    resolv_guard::spawn(config.resolv_conf_path.clone(), ours)
 }
 
 fn reload_line(
@@ -591,6 +678,45 @@ mod tests {
     fn test_notice_line_ansi_carries_message() {
         let line = notice_line(OutputFormat::Ansi, "exe helper lost");
         assert!(line.contains("[WARN]") && line.contains("exe helper lost"));
+    }
+
+    #[test]
+    fn test_resolver_guard_rejects_non_dns_port_before_anything_else() {
+        let config = DaemonConfig {
+            listen_addr: "127.0.0.1:5353".parse().unwrap(),
+            resolver_guard: true,
+            ..Default::default()
+        };
+        let err = spawn_resolver_guard(&config).err().expect("port 5353 must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("port 53"), "{err}");
+    }
+
+    #[test]
+    fn test_resolver_guard_requires_root_start() {
+        if privileges::is_root() {
+            return;
+        }
+        let config = DaemonConfig {
+            listen_addr: "127.0.0.1:53".parse().unwrap(),
+            resolver_guard: true,
+            ..Default::default()
+        };
+        let err = spawn_resolver_guard(&config).err().expect("non-root start must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("root"), "{err}");
+    }
+
+    #[test]
+    fn test_coordinator_new_surfaces_resolver_guard_errors() {
+        let config = DaemonConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            bpf: false,
+            resolver_guard: true,
+            ..Default::default()
+        };
+        let err = Coordinator::new(config).err().expect("guard on a non-53 listener must fail startup");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[test]
