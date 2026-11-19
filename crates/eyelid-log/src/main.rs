@@ -5,6 +5,7 @@ use eyelid_log::filter::{Filter, ProcIndex};
 use eyelid_log::reader::{self, DEFAULT_LOG_PATH, Line, LogReader};
 use eyelid_log::summary::SummaryBuilder;
 use eyelid_log::time::parse_time;
+use eyelid_log::report::ReportBuilder;
 use eyelid_log::timeline::{self, Selector, TimelineBuilder};
 
 const USAGE: &str = "\
@@ -20,9 +21,11 @@ Filtering (all subcommands):
 filter:   --ndjson (raw records) | --color (ANSI badges), --limit N
 summary:  --top N (default 10), --json
 timeline: --exe SUBSTR (plus --pid/--comm/--exe-hash as selectors; at least one required), --json
+          --pid N --at T [--window 5m]   point-in-time report: process, ancestry, children, siblings, sockets, events
   -h, --help / -V, --version";
 
 const DEFAULT_TOP: usize = 10;
+const DEFAULT_WINDOW_NS: u64 = 300 * 1_000_000_000;
 
 /// Output format for `filter`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +40,7 @@ enum Command {
     Filter { format: Format, limit: Option<usize> },
     Summary { top: usize, json: bool },
     Timeline { selector: Selector, json: bool },
+    Report { pid: u32, at_ns: u64, window_ns: u64, json: bool },
 }
 
 #[derive(Debug)]
@@ -96,6 +100,20 @@ fn parse_num<T: std::str::FromStr>(name: &str, val: &str) -> Result<T, UsageErro
         .map_err(|_| usage(format!("invalid value '{val}' for {name}")))
 }
 
+/// `--window` takes only the relative `<n>{s,m,h,d}` form; its length is `now - parse_time`.
+fn parse_window(val: &str, now_ns: u64) -> Result<u64, UsageError> {
+    let digits = val.get(..val.len().saturating_sub(1)).unwrap_or("");
+    let relative = matches!(val.as_bytes().last(), Some(b's' | b'm' | b'h' | b'd'))
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit());
+    if !relative {
+        return Err(usage(format!(
+            "invalid --window '{val}' (use <n>s, <n>m, <n>h or <n>d)"
+        )));
+    }
+    Ok(now_ns - parse_time(val, now_ns).map_err(usage)?)
+}
+
 fn parse_args<I: IntoIterator<Item = String>>(args: I, now_ns: u64) -> Result<Cli, UsageError> {
     let mut iter = args.into_iter();
     let first = iter.next().ok_or_else(|| usage(""))?;
@@ -116,6 +134,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I, now_ns: u64) -> Result<Cl
     let mut limit: Option<usize> = None;
     let mut top: Option<usize> = None;
     let mut exe: Option<String> = None;
+    let mut at_ns: Option<u64> = None;
+    let mut window_ns: Option<u64> = None;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -139,7 +159,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I, now_ns: u64) -> Result<Cl
                         }
                     }
                     "--type" | "--pid" | "--comm" | "--domain" | "--exe-hash" | "--since"
-                    | "--until" | "--limit" | "--top" | "--exe" => {
+                    | "--until" | "--limit" | "--top" | "--exe" | "--at" | "--window" => {
                         let val = match inline {
                             Some(v) => v,
                             None => iter
@@ -160,6 +180,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I, now_ns: u64) -> Result<Cl
                             }
                             "--limit" => limit = Some(parse_num(name, &val)?),
                             "--top" => top = Some(parse_num(name, &val)?),
+                            "--at" => at_ns = Some(parse_time(&val, now_ns).map_err(usage)?),
+                            "--window" => window_ns = Some(parse_window(&val, now_ns)?),
                             _ => exe = Some(val),
                         }
                     }
@@ -181,6 +203,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I, now_ns: u64) -> Result<Cl
 
     let command = match sub {
         Sub::Filter => {
+            reject(at_ns.is_some(), "--at")?;
+            reject(window_ns.is_some(), "--window")?;
             reject(top.is_some(), "--top")?;
             reject(json, "--json")?;
             reject(exe.is_some(), "--exe")?;
@@ -197,6 +221,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I, now_ns: u64) -> Result<Cl
             Command::Filter { format, limit }
         }
         Sub::Summary => {
+            reject(at_ns.is_some(), "--at")?;
+            reject(window_ns.is_some(), "--window")?;
             reject(ndjson, "--ndjson")?;
             reject(color, "--color")?;
             reject(limit.is_some(), "--limit")?;
@@ -211,16 +237,43 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I, now_ns: u64) -> Result<Cl
             reject(color, "--color")?;
             reject(limit.is_some(), "--limit")?;
             reject(top.is_some(), "--top")?;
-            let selector = Selector {
-                pid: filter.pid.take(),
-                comm: filter.comm.take(),
-                exe,
-                exe_hash: filter.exe_hash.take(),
-            };
-            if selector.is_empty() {
-                return Err(usage("timeline needs --pid, --comm, --exe or --exe-hash"));
+            if window_ns.is_some() && at_ns.is_none() {
+                return Err(usage("--window needs --at"));
             }
-            Command::Timeline { selector, json }
+            if let Some(at_ns) = at_ns {
+                let Some(pid) = filter.pid else {
+                    return Err(usage("--at needs --pid"));
+                };
+                let combined = [
+                    (filter.comm.is_some(), "--comm"),
+                    (exe.is_some(), "--exe"),
+                    (filter.exe_hash.is_some(), "--exe-hash"),
+                    (!filter.types.is_empty(), "--type"),
+                    (filter.domain.is_some(), "--domain"),
+                    (filter.since_ns.is_some(), "--since"),
+                    (filter.until_ns.is_some(), "--until"),
+                ];
+                if let Some((_, opt)) = combined.iter().find(|(present, _)| *present) {
+                    return Err(usage(format!("--at cannot be combined with {opt}")));
+                }
+                Command::Report {
+                    pid,
+                    at_ns,
+                    window_ns: window_ns.unwrap_or(DEFAULT_WINDOW_NS),
+                    json,
+                }
+            } else {
+                let selector = Selector {
+                    pid: filter.pid.take(),
+                    comm: filter.comm.take(),
+                    exe,
+                    exe_hash: filter.exe_hash.take(),
+                };
+                if selector.is_empty() {
+                    return Err(usage("timeline needs --pid, --comm, --exe or --exe-hash"));
+                }
+                Command::Timeline { selector, json }
+            }
         }
     };
 
@@ -417,6 +470,27 @@ fn run(run: Run) -> Result<(), Fail> {
             out.flush()?;
             return Ok(());
         }
+        Command::Report { pid, at_ns, window_ns, json } => {
+            let mut builder = ReportBuilder::new(pid, at_ns, window_ns);
+            scan(&paths, &mut skips, |_, _, line, _| {
+                if let Line::Record(rec) = line {
+                    builder.add(rec);
+                }
+                Ok(Flow::Continue)
+            })?;
+            let report = builder.finish();
+            if report.target.is_none() {
+                drop(out);
+                skips.report();
+                return Err(Fail::Exit(1, format!("eyelid-log: no instance of pid {pid} found")));
+            }
+            if json {
+                serde_json::to_writer_pretty(&mut out, &report)?;
+                out.write_all(b"\n")?;
+            } else {
+                report.render_text(&mut out)?;
+            }
+        }
         Command::Timeline { selector, json } => {
             let event_filter = Filter {
                 types: filter.types,
@@ -570,6 +644,68 @@ mod tests {
         assert_eq!(selector.comm.as_deref(), Some("grep"));
         assert_eq!(r.filter.types, vec![EventType::ProcessExit]);
         assert!(r.filter.comm.is_none());
+    }
+
+    #[test]
+    fn at_report_options() {
+        let min = 60 * 1_000_000_000u64;
+        let r = run_of(&["timeline", "--pid", "42", "--at", "2026-11-19T17:00:00"]);
+        let Command::Report { pid, at_ns, window_ns, json } = r.command else {
+            panic!("expected report");
+        };
+        assert_eq!((pid, json), (42, false));
+        assert_eq!(at_ns, 1_795_107_600_000_000_000);
+        assert_eq!(window_ns, 5 * min);
+
+        let r = run_of(&["timeline", "--pid=42", "--at=30m", "--window=90s", "--json"]);
+        let Command::Report { at_ns, window_ns, json, .. } = r.command else {
+            panic!("expected report");
+        };
+        assert_eq!(at_ns, NOW - 30 * min);
+        assert_eq!(window_ns, 90 * 1_000_000_000);
+        assert!(json);
+    }
+
+    #[test]
+    fn at_requires_pid_and_window_requires_at() {
+        let err = parse(&["timeline", "--at", "30m"]).unwrap_err();
+        assert_eq!(err.0, "--at needs --pid");
+        let err = parse(&["timeline", "--pid", "1", "--window", "5m"]).unwrap_err();
+        assert_eq!(err.0, "--window needs --at");
+        assert!(parse(&["timeline", "--comm", "x", "--window", "5m"]).is_err());
+    }
+
+    #[test]
+    fn at_cannot_be_combined_with_selectors_or_filters() {
+        for (opt, val) in [
+            ("--comm", "x"),
+            ("--exe", "x"),
+            ("--exe-hash", "ab"),
+            ("--type", "dns_query"),
+            ("--domain", "x.com"),
+            ("--since", "1h"),
+            ("--until", "1h"),
+        ] {
+            let err = parse(&["timeline", "--pid", "1", "--at", "30m", opt, val]).unwrap_err();
+            assert_eq!(err.0, format!("--at cannot be combined with {opt}"));
+        }
+    }
+
+    #[test]
+    fn window_syntax_and_subcommand_scope() {
+        for bad in ["5", "m", "5x", "1.5m", "2026-01-01", "-5m", ""] {
+            assert!(
+                parse(&["timeline", "--pid", "1", "--at", "30m", "--window", bad]).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(parse(&["filter", "--at", "30m"]).is_err());
+        assert!(parse(&["summary", "--window", "5m"]).is_err());
+        // Without --at, timeline is unchanged.
+        assert!(matches!(
+            run_of(&["timeline", "--pid", "1"]).command,
+            Command::Timeline { .. }
+        ));
     }
 
     #[test]

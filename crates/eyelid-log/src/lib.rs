@@ -2,6 +2,7 @@
 
 pub mod filter;
 pub mod reader;
+pub mod report;
 pub mod summary;
 pub mod time;
 pub mod timeline;
