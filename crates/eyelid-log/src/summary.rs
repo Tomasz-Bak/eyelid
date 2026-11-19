@@ -1,0 +1,719 @@
+//! Aggregate statistics over a stream of log lines, with a text and a JSON rendering.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use eyelid_common::{DnsAction, EventType, TelemetryRecord, proto};
+use serde::Serialize;
+
+use crate::filter::{ProcIndex, record_pid};
+use crate::reader::Line;
+use crate::time::format_utc;
+
+/// Event types in the fixed order used by `by_type` and `malformed_by_type`.
+const ALL_TYPES: [EventType; 5] = [
+    EventType::ProcessExec,
+    EventType::ProcessExit,
+    EventType::SocketState,
+    EventType::DnsQuery,
+    EventType::EncryptedDns,
+];
+
+/// How many example locations are kept for unparsed and malformed lines.
+const MAX_EXAMPLES: usize = 5;
+
+fn type_index(t: EventType) -> usize {
+    match t {
+        EventType::ProcessExec => 0,
+        EventType::ProcessExit => 1,
+        EventType::SocketState => 2,
+        EventType::DnsQuery => 3,
+        EventType::EncryptedDns => 4,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Count {
+    pub key: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnparsedExample {
+    pub source: String,
+    pub line: u64,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MalformedExample {
+    pub source: String,
+    pub line: u64,
+    pub event_type: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Latency {
+    pub p50: u64,
+    pub p95: u64,
+    pub max: u64,
+    pub samples: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Summary {
+    pub first_ns: Option<u64>,
+    pub last_ns: Option<u64>,
+    pub records: u64,
+    pub by_type: Vec<Count>,
+    pub malformed: u64,
+    pub malformed_by_type: Vec<Count>,
+    pub malformed_examples: Vec<MalformedExample>,
+    pub unparsed: u64,
+    pub unparsed_examples: Vec<UnparsedExample>,
+    pub notices: Vec<String>,
+    pub reloads: u64,
+    pub top_exec_paths: Vec<Count>,
+    pub top_exec_comms: Vec<Count>,
+    pub exit_codes: Vec<Count>,
+    pub top_failing_comms: Vec<Count>,
+    pub top_domains: Vec<Count>,
+    pub top_dns_clients: Vec<Count>,
+    pub rcodes: Vec<Count>,
+    pub listed_domains: Vec<Count>,
+    /// Decoded records whose `action` is `malformed` (a bad DNS datagram); unrelated to
+    /// [`Summary::malformed`], which counts log lines that failed the schema.
+    pub dns_malformed: u64,
+    pub dns_unsolicited: u64,
+    pub dns_truncated: u64,
+    pub dns_latency_us: Option<Latency>,
+    pub top_remote_endpoints: Vec<Count>,
+    pub top_connecting_comms: Vec<Count>,
+    pub unattributed_sockets: u64,
+    pub encrypted_dns: Vec<Count>,
+}
+
+/// Key -> count map that avoids allocating when the key already exists.
+#[derive(Debug, Default)]
+struct Tally(HashMap<String, u64>);
+
+impl Tally {
+    fn add(&mut self, key: &str) {
+        if let Some(c) = self.0.get_mut(key) {
+            *c += 1;
+        } else {
+            self.0.insert(key.to_owned(), 1);
+        }
+    }
+
+    /// Count descending, then key ascending; truncated to `limit` when given.
+    fn into_sorted(self, limit: Option<usize>) -> Vec<Count> {
+        let mut v: Vec<Count> = self
+            .0
+            .into_iter()
+            .map(|(key, count)| Count { key, count })
+            .collect();
+        v.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
+        if let Some(n) = limit {
+            v.truncate(n);
+        }
+        v
+    }
+}
+
+pub struct SummaryBuilder {
+    top_n: usize,
+    first_ns: Option<u64>,
+    last_ns: Option<u64>,
+    records: u64,
+    by_type: [u64; 5],
+    malformed_by_type: [u64; 5],
+    malformed_examples: Vec<MalformedExample>,
+    unparsed: u64,
+    unparsed_examples: Vec<UnparsedExample>,
+    notices: Vec<String>,
+    reloads: u64,
+    exec_paths: Tally,
+    exec_comms: Tally,
+    exit_codes: Tally,
+    failing_comms: Tally,
+    domains: Tally,
+    dns_clients: Tally,
+    rcodes: Tally,
+    listed_domains: Tally,
+    dns_malformed: u64,
+    dns_unsolicited: u64,
+    dns_truncated: u64,
+    latencies: Vec<u64>,
+    remote_endpoints: Tally,
+    connecting_comms: Tally,
+    unattributed_sockets: u64,
+    encrypted_dns: Tally,
+}
+
+impl SummaryBuilder {
+    pub fn new(top_n: usize) -> Self {
+        Self {
+            top_n,
+            first_ns: None,
+            last_ns: None,
+            records: 0,
+            by_type: [0; 5],
+            malformed_by_type: [0; 5],
+            malformed_examples: Vec::new(),
+            unparsed: 0,
+            unparsed_examples: Vec::new(),
+            notices: Vec::new(),
+            reloads: 0,
+            exec_paths: Tally::default(),
+            exec_comms: Tally::default(),
+            exit_codes: Tally::default(),
+            failing_comms: Tally::default(),
+            domains: Tally::default(),
+            dns_clients: Tally::default(),
+            rcodes: Tally::default(),
+            listed_domains: Tally::default(),
+            dns_malformed: 0,
+            dns_unsolicited: 0,
+            dns_truncated: 0,
+            latencies: Vec::new(),
+            remote_endpoints: Tally::default(),
+            connecting_comms: Tally::default(),
+            unattributed_sockets: 0,
+            encrypted_dns: Tally::default(),
+        }
+    }
+
+    /// Counts notices, reloads, malformed and unparsed lines. `Line::Record` is ignored here:
+    /// records need the process index and the caller's filter, so they go through
+    /// [`SummaryBuilder::add_record`].
+    pub fn add_line(&mut self, line: &Line) {
+        match line {
+            Line::Record(_) => {}
+            Line::Notice { message, .. } => self.notices.push(message.clone()),
+            Line::Reload => self.reloads += 1,
+            Line::Malformed { event_type, .. } => {
+                self.malformed_by_type[type_index(*event_type)] += 1;
+            }
+            Line::Unparsed { .. } => self.unparsed += 1,
+        }
+    }
+
+    /// Remembers where an unparsed line was seen; only the first few are kept.
+    pub fn add_unparsed_location(&mut self, source: &str, line_no: u64, error: &str) {
+        if self.unparsed_examples.len() < MAX_EXAMPLES {
+            self.unparsed_examples.push(UnparsedExample {
+                source: source.to_owned(),
+                line: line_no,
+                error: error.to_owned(),
+            });
+        }
+    }
+
+    /// Remembers where a malformed line was seen; only the first few are kept.
+    pub fn add_malformed_location(
+        &mut self,
+        source: &str,
+        line_no: u64,
+        event_type: EventType,
+        error: &str,
+    ) {
+        if self.malformed_examples.len() < MAX_EXAMPLES {
+            self.malformed_examples.push(MalformedExample {
+                source: source.to_owned(),
+                line: line_no,
+                event_type: event_type.as_str().to_owned(),
+                error: error.to_owned(),
+            });
+        }
+    }
+
+    /// The caller has already applied its filter; `procs` must have observed `rec`.
+    pub fn add_record(&mut self, rec: &TelemetryRecord, procs: &ProcIndex) {
+        let ts = rec.timestamp_ns();
+        self.first_ns = Some(self.first_ns.map_or(ts, |f| f.min(ts)));
+        self.last_ns = Some(self.last_ns.map_or(ts, |l| l.max(ts)));
+        self.records += 1;
+        self.by_type[type_index(rec.event_type())] += 1;
+        let comm_of = |pid: u32| -> &str {
+            procs.get(pid).map_or("?", |p| p.comm.as_str())
+        };
+
+        match rec {
+            TelemetryRecord::ProcessExec(e) => {
+                self.exec_paths
+                    .add(e.exe_path.as_deref().unwrap_or(&e.filename));
+                self.exec_comms.add(&e.comm);
+            }
+            TelemetryRecord::ProcessExit(e) => {
+                if e.exit_code != 0 {
+                    self.exit_codes.add(&e.exit_code.to_string());
+                    self.failing_comms.add(comm_of(e.pid));
+                }
+            }
+            TelemetryRecord::DnsQuery(e) => {
+                self.domains.add(&e.domain);
+                let client = e
+                    .client_comm
+                    .as_deref()
+                    .or_else(|| record_pid(rec).and_then(|p| procs.get(p)).map(|p| p.comm.as_str()))
+                    .unwrap_or("?");
+                self.dns_clients.add(client);
+                self.rcodes.add(e.rcode_name());
+                if e.action.is_listed() {
+                    self.listed_domains.add(&e.domain);
+                }
+                if e.action == DnsAction::Malformed {
+                    self.dns_malformed += 1;
+                }
+                if e.unsolicited {
+                    self.dns_unsolicited += 1;
+                }
+                if e.truncated {
+                    self.dns_truncated += 1;
+                }
+                if e.rcode.is_some() && !e.unsolicited {
+                    self.latencies.push(e.latency_us);
+                }
+            }
+            TelemetryRecord::SocketState(e) => {
+                if e.pid == 0 {
+                    self.unattributed_sockets += 1;
+                }
+                if e.new_state == proto::TCP_ESTABLISHED {
+                    let key = match &e.remote_domain {
+                        Some(d) => format!("{}:{} ({})", e.daddr, e.dport, d),
+                        None => format!("{}:{}", e.daddr, e.dport),
+                    };
+                    self.remote_endpoints.add(&key);
+                    self.connecting_comms.add(if e.pid == 0 { "?" } else { comm_of(e.pid) });
+                }
+            }
+            TelemetryRecord::EncryptedDns(e) => {
+                let key = format!(
+                    "{} {} -> {}:{} [{}]",
+                    e.kind.as_str(),
+                    e.comm.as_deref().unwrap_or("?"),
+                    e.daddr,
+                    e.dport,
+                    e.basis
+                );
+                self.encrypted_dns.add(&key);
+            }
+        }
+    }
+
+    pub fn finish(mut self) -> Summary {
+        let top = Some(self.top_n);
+        let counts = |arr: [u64; 5]| -> Vec<Count> {
+            ALL_TYPES
+                .iter()
+                .map(|t| Count {
+                    key: t.as_str().to_owned(),
+                    count: arr[type_index(*t)],
+                })
+                .collect()
+        };
+        self.latencies.sort_unstable();
+        let dns_latency_us = latency(&self.latencies);
+        Summary {
+            first_ns: self.first_ns,
+            last_ns: self.last_ns,
+            records: self.records,
+            by_type: counts(self.by_type),
+            malformed: self.malformed_by_type.iter().sum(),
+            malformed_by_type: counts(self.malformed_by_type),
+            malformed_examples: self.malformed_examples,
+            unparsed: self.unparsed,
+            unparsed_examples: self.unparsed_examples,
+            notices: self.notices,
+            reloads: self.reloads,
+            top_exec_paths: self.exec_paths.into_sorted(top),
+            top_exec_comms: self.exec_comms.into_sorted(top),
+            exit_codes: self.exit_codes.into_sorted(None),
+            top_failing_comms: self.failing_comms.into_sorted(top),
+            top_domains: self.domains.into_sorted(top),
+            top_dns_clients: self.dns_clients.into_sorted(top),
+            rcodes: self.rcodes.into_sorted(top),
+            listed_domains: self.listed_domains.into_sorted(None),
+            dns_malformed: self.dns_malformed,
+            dns_unsolicited: self.dns_unsolicited,
+            dns_truncated: self.dns_truncated,
+            dns_latency_us,
+            top_remote_endpoints: self.remote_endpoints.into_sorted(top),
+            top_connecting_comms: self.connecting_comms.into_sorted(top),
+            unattributed_sockets: self.unattributed_sockets,
+            encrypted_dns: self.encrypted_dns.into_sorted(top),
+        }
+    }
+}
+
+/// Nearest-rank percentiles over an already sorted slice.
+fn latency(sorted: &[u64]) -> Option<Latency> {
+    let n = sorted.len();
+    if n == 0 {
+        return None;
+    }
+    let rank = |p: usize| sorted[(p * n).div_ceil(100).max(1) - 1];
+    Some(Latency {
+        p50: rank(50),
+        p95: rank(95),
+        max: sorted[n - 1],
+        samples: n as u64,
+    })
+}
+
+fn section(f: &mut fmt::Formatter<'_>, title: &str, rows: &[Count]) -> fmt::Result {
+    writeln!(f, "\n{title}")?;
+    if rows.is_empty() {
+        return writeln!(f, "  (none)");
+    }
+    for r in rows {
+        writeln!(f, "  {:>10}  {}", r.count, r.key)?;
+    }
+    Ok(())
+}
+
+fn count_row(f: &mut fmt::Formatter<'_>, count: u64, label: &str) -> fmt::Result {
+    writeln!(f, "  {count:>10}  {label}")
+}
+
+impl fmt::Display for Summary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.first_ns, self.last_ns) {
+            (Some(a), Some(b)) => writeln!(f, "Span: {} .. {}", format_utc(a), format_utc(b))?,
+            _ => writeln!(f, "Span: (no records)")?,
+        }
+
+        section(f, "Records", &self.by_type)?;
+
+        writeln!(f, "\nMalformed records")?;
+        if self.malformed == 0 {
+            writeln!(f, "  (none)")?;
+        } else {
+            for r in self.malformed_by_type.iter().filter(|r| r.count > 0) {
+                count_row(f, r.count, &r.key)?;
+            }
+            for e in &self.malformed_examples {
+                writeln!(f, "  {}:{}  {}: {}", e.source, e.line, e.event_type, e.error)?;
+            }
+        }
+
+        writeln!(f, "\nUnparsed lines")?;
+        if self.unparsed == 0 {
+            writeln!(f, "  (none)")?;
+        } else {
+            count_row(f, self.unparsed, "lines")?;
+            for e in &self.unparsed_examples {
+                writeln!(f, "  {}:{}  {}", e.source, e.line, e.error)?;
+            }
+        }
+
+        writeln!(f, "\nNotices")?;
+        if self.notices.is_empty() {
+            writeln!(f, "  (none)")?;
+        }
+        for n in &self.notices {
+            writeln!(f, "  {n}")?;
+        }
+        writeln!(f, "\nReloads")?;
+        count_row(f, self.reloads, "reload markers")?;
+
+        section(f, "Top exec paths", &self.top_exec_paths)?;
+        section(f, "Top exec comms", &self.top_exec_comms)?;
+        section(f, "Exit codes (non-zero)", &self.exit_codes)?;
+        section(f, "Top failing comms", &self.top_failing_comms)?;
+
+        section(f, "Top DNS domains", &self.top_domains)?;
+        section(f, "Top DNS clients", &self.top_dns_clients)?;
+        section(f, "DNS response codes", &self.rcodes)?;
+        section(f, "Listed domains", &self.listed_domains)?;
+        writeln!(f, "\nDNS anomalies")?;
+        count_row(f, self.dns_malformed, "malformed datagrams")?;
+        count_row(f, self.dns_unsolicited, "unsolicited responses")?;
+        count_row(f, self.dns_truncated, "truncated responses")?;
+        writeln!(f, "\nDNS latency (us)")?;
+        match &self.dns_latency_us {
+            Some(l) => writeln!(
+                f,
+                "  p50 {}  p95 {}  max {}  samples {}",
+                l.p50, l.p95, l.max, l.samples
+            )?,
+            None => writeln!(f, "  (none)")?,
+        }
+
+        section(f, "Top remote endpoints (established)", &self.top_remote_endpoints)?;
+        section(f, "Top connecting comms", &self.top_connecting_comms)?;
+        writeln!(f, "\nUnattributed sockets")?;
+        count_row(f, self.unattributed_sockets, "pid 0")?;
+
+        section(f, "Encrypted DNS", &self.encrypted_dns)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reader::parse_line;
+
+    fn rec(json: &str) -> TelemetryRecord {
+        match parse_line(json) {
+            Some(Line::Record(r)) => r,
+            other => panic!("not a record: {other:?} for {json}"),
+        }
+    }
+
+    fn exec(pid: u32, comm: &str, path: &str, ts: u64) -> TelemetryRecord {
+        rec(&format!(
+            r#"{{"event_type":"process_exec","data":{{"pid":{pid},"ppid":1,"uid":0,"gid":0,"comm":"{comm}","filename":"{path}","timestamp_ns":{ts}}}}}"#
+        ))
+    }
+
+    fn exit(pid: u32, code: i32, ts: u64) -> TelemetryRecord {
+        rec(&format!(
+            r#"{{"event_type":"process_exit","data":{{"pid":{pid},"exit_code":{code},"timestamp_ns":{ts}}}}}"#
+        ))
+    }
+
+    fn sock(pid: u32, new_state: u8, daddr: &str, dport: u16, dom: Option<&str>, ts: u64) -> TelemetryRecord {
+        let dom = dom.map_or(String::new(), |d| format!(r#","remote_domain":"{d}""#));
+        rec(&format!(
+            r#"{{"event_type":"socket_state","data":{{"pid":{pid},"protocol":6,"family":2,"saddr":"10.0.0.1","daddr":"{daddr}","sport":4000,"dport":{dport},"old_state":2,"new_state":{new_state},"timestamp_ns":{ts}{dom}}}}}"#
+        ))
+    }
+
+    fn dns(domain: &str, pid: Option<u32>, comm: Option<&str>, latency_us: u64, extra: &str, ts: u64) -> TelemetryRecord {
+        let pid = pid.map_or(String::new(), |p| format!(r#""client_pid":{p},"#));
+        let comm = comm.map_or(String::new(), |c| format!(r#""client_comm":"{c}","#));
+        rec(&format!(
+            r#"{{"event_type":"dns_query","data":{{"client_addr":"127.0.0.1:5000",{pid}{comm}"domain":"{domain}","qtype":1,"action":"observed","timestamp_ns":{ts},"latency_us":{latency_us}{extra}}}}}"#
+        ))
+    }
+
+    fn feed(b: &mut SummaryBuilder, procs: &mut ProcIndex, r: &TelemetryRecord) {
+        procs.observe(r);
+        b.add_record(r, procs);
+    }
+
+    fn get<'a>(v: &'a [Count], key: &str) -> Option<&'a Count> {
+        v.iter().find(|c| c.key == key)
+    }
+
+    #[test]
+    fn counts_ordering_and_exit_join() {
+        let mut b = SummaryBuilder::new(2);
+        let mut p = ProcIndex::default();
+        let recs = [
+            exec(10, "curl", "/usr/bin/curl", 100),
+            exec(11, "curl", "/usr/bin/curl", 200),
+            exec(12, "bash", "/bin/bash", 300),
+            exec(13, "awk", "/usr/bin/awk", 400),
+            exit(10, 0, 500),
+            exit(11, 22, 600),
+            exit(12, 22, 700),
+            exit(12, 1, 800),
+            exit(99, 1, 900),
+        ];
+        for r in &recs {
+            feed(&mut b, &mut p, r);
+        }
+        let s = b.finish();
+        assert_eq!(s.records, 9);
+        assert_eq!((s.first_ns, s.last_ns), (Some(100), Some(900)));
+        assert_eq!(s.by_type.len(), 5);
+        assert_eq!(s.by_type[0].key, "process_exec");
+        assert_eq!(s.by_type[0].count, 4);
+        assert_eq!(s.by_type[1].count, 5);
+        assert_eq!(s.by_type[4].key, "encrypted_dns");
+
+        // curl=2 first; ties (1 each) broken by key ascending; truncated to top_n=2.
+        let paths: Vec<_> = s.top_exec_paths.iter().map(|c| (c.key.as_str(), c.count)).collect();
+        assert_eq!(paths, [("/usr/bin/curl", 2), ("/bin/bash", 1)]);
+        assert_eq!(s.top_exec_comms.len(), 2);
+
+        // Exit codes are not truncated: 22 x2, 1 x2 -> tie broken by key ("1" < "22").
+        let codes: Vec<_> = s.exit_codes.iter().map(|c| (c.key.as_str(), c.count)).collect();
+        assert_eq!(codes, [("1", 2), ("22", 2)]);
+        // Failing comms via the ProcIndex join: bash x2, curl x1, "?" x1 -> top 2.
+        let failing: Vec<_> = s.top_failing_comms.iter().map(|c| (c.key.as_str(), c.count)).collect();
+        assert_eq!(failing, [("bash", 2), ("?", 1)]);
+    }
+
+    #[test]
+    fn exec_prefers_exe_path() {
+        let mut b = SummaryBuilder::new(5);
+        let mut p = ProcIndex::default();
+        let r = rec(
+            r#"{"event_type":"process_exec","data":{"pid":5,"ppid":1,"uid":0,"gid":0,"comm":"x","filename":"./x","exe_path":"/opt/x","timestamp_ns":1}}"#,
+        );
+        feed(&mut b, &mut p, &r);
+        let s = b.finish();
+        assert_eq!(s.top_exec_paths[0].key, "/opt/x");
+    }
+
+    #[test]
+    fn dns_latency_excludes_unanswered_and_unsolicited() {
+        let mut b = SummaryBuilder::new(10);
+        let mut p = ProcIndex::default();
+        feed(&mut b, &mut p, &exec(7, "curl", "/usr/bin/curl", 1));
+        // 10 answered queries with latency 100..=1000.
+        for i in 1..=10u64 {
+            let r = dns(
+                "a.example.com",
+                Some(7),
+                None,
+                i * 100,
+                r#","rcode":0"#,
+                10 + i,
+            );
+            feed(&mut b, &mut p, &r);
+        }
+        // No response: excluded. Unsolicited: excluded.
+        feed(&mut b, &mut p, &dns("b.example.com", None, None, 0, "", 30));
+        feed(
+            &mut b,
+            &mut p,
+            &dns("c.example.com", None, Some("dig"), 0, r#","rcode":3,"unsolicited":true,"truncated":true"#, 31),
+        );
+        let s = b.finish();
+        let l = s.dns_latency_us.expect("latency");
+        assert_eq!(l.samples, 10);
+        assert_eq!(l.p50, 500);
+        assert_eq!(l.p95, 1000);
+        assert_eq!(l.max, 1000);
+        assert_eq!(s.dns_unsolicited, 1);
+        assert_eq!(s.dns_truncated, 1);
+        assert_eq!(get(&s.rcodes, "NOERROR").unwrap().count, 10);
+        assert_eq!(get(&s.rcodes, "NO-RESPONSE").unwrap().count, 1);
+        assert_eq!(get(&s.rcodes, "NXDOMAIN").unwrap().count, 1);
+        // Client attribution: record's own comm, else ProcIndex, else "?".
+        assert_eq!(get(&s.top_dns_clients, "curl").unwrap().count, 10);
+        assert_eq!(get(&s.top_dns_clients, "dig").unwrap().count, 1);
+        assert_eq!(get(&s.top_dns_clients, "?").unwrap().count, 1);
+    }
+
+    #[test]
+    fn dns_actions_listed_and_malformed() {
+        let mut b = SummaryBuilder::new(10);
+        let mut p = ProcIndex::default();
+        let listed = rec(
+            r#"{"event_type":"dns_query","data":{"client_addr":"127.0.0.1:1","domain":"bad.test","qtype":1,"action":"listed","latency_us":0,"timestamp_ns":1}}"#,
+        );
+        let bad = rec(
+            r#"{"event_type":"dns_query","data":{"client_addr":"127.0.0.1:1","domain":"","qtype":0,"action":"malformed","latency_us":0,"timestamp_ns":2}}"#,
+        );
+        feed(&mut b, &mut p, &listed);
+        feed(&mut b, &mut p, &listed);
+        feed(&mut b, &mut p, &bad);
+        let s = b.finish();
+        assert_eq!(s.listed_domains.len(), 1);
+        assert_eq!(s.listed_domains[0].count, 2);
+        assert_eq!(s.dns_malformed, 1);
+        assert_eq!(s.malformed, 0);
+        assert!(s.dns_latency_us.is_none());
+    }
+
+    #[test]
+    fn sockets_only_established_counted_as_endpoints() {
+        let mut b = SummaryBuilder::new(10);
+        let mut p = ProcIndex::default();
+        feed(&mut b, &mut p, &exec(20, "ssh", "/usr/bin/ssh", 1));
+        let est = proto::TCP_ESTABLISHED;
+        feed(&mut b, &mut p, &sock(20, est, "1.2.3.4", 22, None, 2));
+        feed(&mut b, &mut p, &sock(20, est, "140.82.0.1", 443, Some("github.com"), 3));
+        feed(&mut b, &mut p, &sock(0, est, "140.82.0.1", 443, Some("github.com"), 4));
+        feed(&mut b, &mut p, &sock(20, 7, "1.2.3.4", 22, None, 5));
+        feed(&mut b, &mut p, &sock(0, 7, "1.2.3.4", 22, None, 6));
+        let s = b.finish();
+        let eps: Vec<_> = s.top_remote_endpoints.iter().map(|c| (c.key.as_str(), c.count)).collect();
+        assert_eq!(eps, [("140.82.0.1:443 (github.com)", 2), ("1.2.3.4:22", 1)]);
+        let comms: Vec<_> = s.top_connecting_comms.iter().map(|c| (c.key.as_str(), c.count)).collect();
+        assert_eq!(comms, [("ssh", 2), ("?", 1)]);
+        assert_eq!(s.unattributed_sockets, 2);
+    }
+
+    #[test]
+    fn encrypted_dns_key() {
+        let mut b = SummaryBuilder::new(10);
+        let mut p = ProcIndex::default();
+        let r = rec(
+            r#"{"event_type":"encrypted_dns","data":{"pid":3,"comm":"firefox","kind":"doh","protocol":6,"daddr":"1.1.1.1","dport":443,"basis":"known_address","timestamp_ns":1}}"#,
+        );
+        let anon = rec(
+            r#"{"event_type":"encrypted_dns","data":{"pid":0,"kind":"dot","protocol":6,"daddr":"9.9.9.9","dport":853,"basis":"port","timestamp_ns":2}}"#,
+        );
+        feed(&mut b, &mut p, &r);
+        feed(&mut b, &mut p, &anon);
+        let s = b.finish();
+        assert!(get(&s.encrypted_dns, "doh firefox -> 1.1.1.1:443 [known_address]").is_some());
+        assert!(get(&s.encrypted_dns, "dot ? -> 9.9.9.9:853 [port]").is_some());
+    }
+
+    #[test]
+    fn lines_are_counted_separately_from_records() {
+        let mut b = SummaryBuilder::new(5);
+        let malformed = Line::Malformed {
+            event_type: EventType::DnsQuery,
+            error: "unknown variant `allowed`".into(),
+        };
+        b.add_line(&malformed);
+        b.add_line(&malformed);
+        b.add_malformed_location("log", 3, EventType::DnsQuery, "unknown variant `allowed`");
+        b.add_line(&Line::Unparsed { error: "expected value".into() });
+        b.add_unparsed_location("log", 9, "expected value");
+        b.add_line(&Line::Reload);
+        b.add_line(&Line::Notice {
+            level: Some("warning".into()),
+            message: "queue full".into(),
+        });
+        let s = b.finish();
+        assert_eq!(s.records, 0);
+        assert_eq!(s.first_ns, None);
+        assert_eq!(s.malformed, 2);
+        assert_eq!(get(&s.malformed_by_type, "dns_query").unwrap().count, 2);
+        assert_eq!(s.malformed_by_type.len(), 5);
+        assert_eq!(s.malformed_examples.len(), 1);
+        assert_eq!(s.malformed_examples[0].event_type, "dns_query");
+        assert_eq!(s.unparsed, 1);
+        assert_eq!(s.unparsed_examples[0].line, 9);
+        assert_eq!(s.reloads, 1);
+        assert_eq!(s.notices, ["queue full"]);
+        assert!(s.by_type.iter().all(|c| c.count == 0));
+    }
+
+    #[test]
+    fn examples_are_capped() {
+        let mut b = SummaryBuilder::new(5);
+        for i in 0..20 {
+            b.add_unparsed_location("log", i, "e");
+            b.add_malformed_location("log", i, EventType::ProcessExit, "e");
+        }
+        let s = b.finish();
+        assert_eq!(s.unparsed_examples.len(), 5);
+        assert_eq!(s.malformed_examples.len(), 5);
+        assert_eq!(s.unparsed_examples[0].line, 0);
+    }
+
+    #[test]
+    fn display_and_json_render() {
+        let mut b = SummaryBuilder::new(5);
+        let mut p = ProcIndex::default();
+        feed(&mut b, &mut p, &exec(1, "init", "/sbin/init", 1_795_107_715_248_111_855));
+        b.add_line(&Line::Malformed {
+            event_type: EventType::DnsQuery,
+            error: "bad".into(),
+        });
+        b.add_malformed_location("log", 4, EventType::DnsQuery, "bad");
+        let s = b.finish();
+        let text = s.to_string();
+        assert!(text.starts_with("Span: 2026-11-19T17:01:55.248Z .. 2026-11-19T17:01:55.248Z"));
+        assert!(text.contains("Records\n"));
+        assert!(text.contains("Malformed records\n"));
+        assert!(text.contains("  log:4  dns_query: bad"));
+        assert!(text.contains("Unparsed lines\n  (none)"));
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""malformed":1"#));
+        assert!(json.contains(r#""dns_latency_us":null"#));
+    }
+}

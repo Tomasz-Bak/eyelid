@@ -89,6 +89,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "eyelid-log"
+version = "0.1.0"
+dependencies = [
+ "eyelid-common",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "eyelid-telemetry"
 version = "0.1.0"
 dependencies = [
