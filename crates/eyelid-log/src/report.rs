@@ -53,6 +53,9 @@ struct Life {
     snapshot: bool,
     /// Index into `ReportBuilder::sessions` of the daemon start that scanned this process.
     session: Option<u32>,
+    /// Index into `ReportBuilder::sessions` of the daemon run current when the lifetime was
+    /// created (live or snapshot). Only used to tell whether a re-scan is in the same boot.
+    created_session: Option<u32>,
 }
 
 impl Life {
@@ -204,9 +207,18 @@ impl ReportBuilder {
         }
         if let Some(&idx) = self.open.get(&p.pid) {
             let life = &mut self.lives[idx];
+            // A lifetime that survives into another system boot is a different process even
+            // when pid, ppid and comm repeat (pid 1 on every boot): ppid+comm only merge within
+            // one boot, and never when the run that created the lifetime is unknown.
+            let same_boot_run = match (life.created_session, self.sessions.last()) {
+                (Some(c), Some(cur)) => same_boot(&self.sessions[c as usize], cur),
+                _ => false,
+            };
             if p.snapshot
                 && (p.timestamp_ns <= life.start()
-                    || (life.ppid == Some(p.ppid) && life.comm.as_deref() == Some(p.comm.as_str())))
+                    || (same_boot_run
+                        && life.ppid == Some(p.ppid)
+                        && life.comm.as_deref() == Some(p.comm.as_str())))
             {
                 // A later daemon start scanned a process that is already tracked. Scan start
                 // times drift between daemon starts (boot time re-read, clock steps; without a
@@ -267,6 +279,7 @@ impl ReportBuilder {
             } else {
                 None
             },
+            created_session: self.sessions.len().checked_sub(1).map(|i| i as u32),
         });
         self.by_pid.entry(p.pid).or_default().push(idx);
         self.by_ppid.entry(p.ppid).or_default().push(idx);
@@ -295,6 +308,7 @@ impl ReportBuilder {
                 duration_ms: e.duration_ms,
                 snapshot: false,
                 session: None,
+                created_session: None,
             });
             self.by_pid.entry(e.pid).or_default().push(idx);
         }
@@ -354,6 +368,7 @@ impl ReportBuilder {
                     duration_ms: None,
                     snapshot: false,
                     session: None,
+                    created_session: None,
                 });
                 self.by_pid.entry(pid).or_default().push(idx);
                 Some((idx, true))
@@ -1893,6 +1908,40 @@ mod tests {
             let t = r.target.as_ref().unwrap();
             assert_eq!((t.comm.as_deref(), t.start_ns), (Some(comm), Some(120)));
         }
+    }
+
+    #[test]
+    fn identical_snapshot_process_on_the_next_boot_is_a_new_lifetime() {
+        // pid 1 / ppid 0 / systemd repeats on every boot and its lifetime is still open.
+        let mut b = builder(1, 4_950);
+        b.add_boot(&bm(Some("aaaaaaaa"), Some(900), 1_000));
+        b.add(&snap(1, 0, "systemd", 880));
+        b.add_boot(&bm(Some("bbbbbbbb"), Some(4_900), 5_000));
+        b.add(&snap(1, 0, "systemd", 4_890));
+        assert_eq!(b.lives.len(), 2);
+        let r = b.finish();
+        let t = r.target.as_ref().unwrap();
+        assert_eq!(t.start_ns, Some(4_890));
+        assert_eq!(r.boot.as_ref().unwrap().system_boot_ns, Some(4_900));
+
+        // The first boot's lifetime was closed where the new one starts.
+        let mut b = builder(1, 1_500);
+        b.add_boot(&bm(Some("aaaaaaaa"), Some(900), 1_000));
+        b.add(&snap(1, 0, "systemd", 880));
+        b.add_boot(&bm(Some("bbbbbbbb"), Some(4_900), 5_000));
+        b.add(&snap(1, 0, "systemd", 4_890));
+        let t = b.finish().target.unwrap();
+        assert_eq!((t.start_ns, t.end_ns), (Some(880), Some(4_890)));
+    }
+
+    #[test]
+    fn lifetime_without_a_known_run_is_not_merged_on_ppid_and_comm() {
+        // Created before any boot marker: nothing says it is in the scanning daemon's boot.
+        let mut b = builder(10, 500);
+        b.add(&exec(10, 1, "svc", 100));
+        b.add_boot(&bm(Some("a"), Some(1), 300));
+        b.add(&snap(10, 1, "svc", 150));
+        assert_eq!(b.lives.len(), 2);
     }
 
     #[test]
