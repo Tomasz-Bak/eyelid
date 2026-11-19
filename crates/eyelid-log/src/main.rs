@@ -5,7 +5,7 @@ use eyelid_log::filter::{Filter, ProcIndex};
 use eyelid_log::reader::{self, DEFAULT_LOG_PATH, Line, LogReader};
 use eyelid_log::summary::SummaryBuilder;
 use eyelid_log::time::parse_time;
-use eyelid_log::report::ReportBuilder;
+use eyelid_log::report::{DEFAULT_DEPTH, MAX_DEPTH, ReportBuilder};
 use eyelid_log::timeline::{self, Selector, TimelineBuilder};
 
 const USAGE: &str = "\
@@ -21,7 +21,7 @@ Filtering (all subcommands):
 filter:   --ndjson (raw records) | --color (ANSI badges), --limit N
 summary:  --top N (default 10), --json
 timeline: --exe SUBSTR (plus --pid/--comm/--exe-hash as selectors; at least one required), --json
-          --pid N --at T [--window 5m]   point-in-time report: process, ancestry, children, siblings, sockets, events
+          --pid N --at T [--window 5m] [--depth N]   point-in-time report: process, ancestry, children, siblings, sockets, events
   -h, --help / -V, --version";
 
 const DEFAULT_TOP: usize = 10;
@@ -40,7 +40,7 @@ enum Command {
     Filter { format: Format, limit: Option<usize> },
     Summary { top: usize, json: bool },
     Timeline { selector: Selector, json: bool },
-    Report { pid: u32, at_ns: u64, window_ns: u64, json: bool },
+    Report { pid: u32, at_ns: u64, window_ns: u64, depth: usize, json: bool },
 }
 
 #[derive(Debug)]
@@ -136,6 +136,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I, now_ns: u64) -> Result<Cl
     let mut exe: Option<String> = None;
     let mut at_ns: Option<u64> = None;
     let mut window_ns: Option<u64> = None;
+    let mut depth: Option<usize> = None;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -159,7 +160,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I, now_ns: u64) -> Result<Cl
                         }
                     }
                     "--type" | "--pid" | "--comm" | "--domain" | "--exe-hash" | "--since"
-                    | "--until" | "--limit" | "--top" | "--exe" | "--at" | "--window" => {
+                    | "--until" | "--limit" | "--top" | "--exe" | "--at" | "--window"
+                    | "--depth" => {
                         let val = match inline {
                             Some(v) => v,
                             None => iter
@@ -182,6 +184,15 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I, now_ns: u64) -> Result<Cl
                             "--top" => top = Some(parse_num(name, &val)?),
                             "--at" => at_ns = Some(parse_time(&val, now_ns).map_err(usage)?),
                             "--window" => window_ns = Some(parse_window(&val, now_ns)?),
+                            "--depth" => {
+                                let d: usize = parse_num(name, &val)?;
+                                if !(1..=MAX_DEPTH).contains(&d) {
+                                    return Err(usage(format!(
+                                        "invalid value '{val}' for --depth (1..={MAX_DEPTH})"
+                                    )));
+                                }
+                                depth = Some(d);
+                            }
                             _ => exe = Some(val),
                         }
                     }
@@ -205,6 +216,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I, now_ns: u64) -> Result<Cl
         Sub::Filter => {
             reject(at_ns.is_some(), "--at")?;
             reject(window_ns.is_some(), "--window")?;
+            reject(depth.is_some(), "--depth")?;
             reject(top.is_some(), "--top")?;
             reject(json, "--json")?;
             reject(exe.is_some(), "--exe")?;
@@ -223,6 +235,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I, now_ns: u64) -> Result<Cl
         Sub::Summary => {
             reject(at_ns.is_some(), "--at")?;
             reject(window_ns.is_some(), "--window")?;
+            reject(depth.is_some(), "--depth")?;
             reject(ndjson, "--ndjson")?;
             reject(color, "--color")?;
             reject(limit.is_some(), "--limit")?;
@@ -239,6 +252,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I, now_ns: u64) -> Result<Cl
             reject(top.is_some(), "--top")?;
             if window_ns.is_some() && at_ns.is_none() {
                 return Err(usage("--window needs --at"));
+            }
+            if depth.is_some() && at_ns.is_none() {
+                return Err(usage("--depth needs --at"));
             }
             if let Some(at_ns) = at_ns {
                 let Some(pid) = filter.pid else {
@@ -260,6 +276,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I, now_ns: u64) -> Result<Cl
                     pid,
                     at_ns,
                     window_ns: window_ns.unwrap_or(DEFAULT_WINDOW_NS),
+                    depth: depth.unwrap_or(DEFAULT_DEPTH),
                     json,
                 }
             } else {
@@ -470,8 +487,8 @@ fn run(run: Run) -> Result<(), Fail> {
             out.flush()?;
             return Ok(());
         }
-        Command::Report { pid, at_ns, window_ns, json } => {
-            let mut builder = ReportBuilder::new(pid, at_ns, window_ns);
+        Command::Report { pid, at_ns, window_ns, depth, json } => {
+            let mut builder = ReportBuilder::new(pid, at_ns, window_ns).with_depth(depth);
             scan(&paths, &mut skips, |_, _, line, _| {
                 if let Line::Record(rec) = line {
                     builder.add(rec);
@@ -650,7 +667,7 @@ mod tests {
     fn at_report_options() {
         let min = 60 * 1_000_000_000u64;
         let r = run_of(&["timeline", "--pid", "42", "--at", "2026-11-19T17:00:00"]);
-        let Command::Report { pid, at_ns, window_ns, json } = r.command else {
+        let Command::Report { pid, at_ns, window_ns, json, .. } = r.command else {
             panic!("expected report");
         };
         assert_eq!((pid, json), (42, false));
@@ -706,6 +723,34 @@ mod tests {
             run_of(&["timeline", "--pid", "1"]).command,
             Command::Timeline { .. }
         ));
+    }
+
+    #[test]
+    fn depth_option() {
+        let r = run_of(&["timeline", "--pid", "42", "--at", "30m"]);
+        let Command::Report { depth, .. } = r.command else {
+            panic!("expected report");
+        };
+        assert_eq!(depth, DEFAULT_DEPTH);
+        assert_eq!(DEFAULT_DEPTH, 5);
+
+        let r = run_of(&["timeline", "--pid=42", "--at=30m", "--depth", "12"]);
+        let Command::Report { depth, .. } = r.command else {
+            panic!("expected report");
+        };
+        assert_eq!(depth, 12);
+        assert!(parse(&["timeline", "--pid", "42", "--at", "30m", "--depth=64"]).is_ok());
+
+        for bad in ["0", "65", "x", "-1", ""] {
+            assert!(
+                parse(&["timeline", "--pid", "42", "--at", "30m", "--depth", bad]).is_err(),
+                "{bad}"
+            );
+        }
+        let err = parse(&["timeline", "--pid", "42", "--depth", "3"]).unwrap_err();
+        assert_eq!(err.0, "--depth needs --at");
+        assert!(parse(&["filter", "--depth", "3"]).is_err());
+        assert!(parse(&["summary", "--depth", "3"]).is_err());
     }
 
     #[test]

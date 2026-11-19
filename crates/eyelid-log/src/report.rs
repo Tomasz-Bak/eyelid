@@ -15,9 +15,13 @@ use crate::filter::record_pid;
 use crate::time::format_utc;
 
 /// Children and siblings listed individually; the totals are always exact.
-const MAX_LISTED: usize = 50;
-/// Ancestry depth cap.
-const MAX_ANCESTRY: usize = 64;
+const MAX_CHILDREN: usize = 20;
+const MAX_SIBLINGS: usize = 20;
+/// Ancestry depth: default and upper bound for `ReportBuilder::with_depth`.
+pub const DEFAULT_DEPTH: usize = 5;
+pub const MAX_DEPTH: usize = 64;
+/// Lifetimes after a candidate boot reset that must also show the pid drop.
+const BOOT_CONFIRM: usize = 3;
 
 /// One process lifetime: an exec chain ending at an exit, or implicitly at the next exec of
 /// the same pid.
@@ -67,6 +71,9 @@ pub struct ReportBuilder {
     open: HashMap<u32, usize>,
     /// Every record whose pid is the target pid, in arrival order.
     events: Vec<TelemetryRecord>,
+    /// Earliest record timestamp seen: the start of the log.
+    first_ts: Option<u64>,
+    depth: usize,
 }
 
 impl ReportBuilder {
@@ -80,10 +87,20 @@ impl ReportBuilder {
             by_ppid: HashMap::new(),
             open: HashMap::new(),
             events: Vec::new(),
+            first_ts: None,
+            depth: DEFAULT_DEPTH,
         }
     }
 
+    /// Limits the ancestry chain to `depth` entries (clamped to `1..=MAX_DEPTH`).
+    pub fn with_depth(mut self, depth: usize) -> Self {
+        self.depth = depth.clamp(1, MAX_DEPTH);
+        self
+    }
+
     pub fn add(&mut self, rec: &TelemetryRecord) {
+        let ts = rec.timestamp_ns();
+        self.first_ts = Some(self.first_ts.map_or(ts, |f| f.min(ts)));
         match rec {
             TelemetryRecord::ProcessExec(p) => self.add_exec(p),
             TelemetryRecord::ProcessExit(e) => self.add_exit(e),
@@ -172,6 +189,16 @@ impl ReportBuilder {
             .or_else(|| latest(false).map(|i| (i, false)))
     }
 
+    /// The lifetime of `pid` with the greatest start at or before `ts`, covering `ts` or not.
+    fn latest_before(&self, pid: u32, ts: u64) -> Option<usize> {
+        self.by_pid
+            .get(&pid)?
+            .iter()
+            .copied()
+            .filter(|&i| self.lives[i].start() <= ts)
+            .max_by_key(|&i| (self.lives[i].start(), i))
+    }
+
     pub fn finish(mut self) -> Report {
         let (pid, at_ns, window_ns) = (self.pid, self.at_ns, self.window_ns);
         let mut events = std::mem::take(&mut self.events);
@@ -206,10 +233,14 @@ impl ReportBuilder {
                 nearest: false,
                 target: None,
                 ancestry: Vec::new(),
+                ancestry_depth: self.depth,
+                ancestry_truncated: false,
                 children_total: 0,
                 children: Vec::new(),
                 siblings_total: 0,
                 siblings: Vec::new(),
+                boot_start_ns: None,
+                boot_inferred: false,
                 sockets_at_t: Vec::new(),
                 events: Vec::new(),
                 events_before_window: 0,
@@ -274,8 +305,9 @@ impl ReportBuilder {
             }
         }
 
-        let ancestry = self.ancestry(idx, at_ns);
+        let (ancestry, ancestry_truncated) = self.ancestry(idx, at_ns);
 
+        // Children that started at or after T, within the target's lifetime.
         let mut kids: Vec<usize> = self
             .by_ppid
             .get(&pid)
@@ -284,26 +316,41 @@ impl ReportBuilder {
             .copied()
             .filter(|&i| {
                 let l = &self.lives[i];
-                i != idx && l.start_ns.is_some() && l.start() >= target.start() && l.start() <= target.end()
+                i != idx
+                    && l.start_ns.is_some()
+                    && l.start() >= at_ns
+                    && l.start() >= target.start()
+                    && l.start() <= target.end()
             })
             .collect();
         kids.sort_by_key(|&i| (self.lives[i].start(), i));
 
-        let mut sibs: Vec<usize> = match (target.ppid, target.start_ns) {
-            (Some(ppid), Some(start)) => {
-                let (s_lo, s_hi) = (start.saturating_sub(window_ns), start.saturating_add(window_ns));
-                self.by_ppid
-                    .get(&ppid)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter(|&i| {
-                        let l = &self.lives[i];
-                        i != idx && l.start_ns.is_some() && (s_lo..=s_hi).contains(&l.start())
-                    })
-                    .collect()
-            }
-            _ => Vec::new(),
+        // Siblings: same ppid, same inferred system run as the target.
+        let boots = detect_boots(&self.lives);
+        let boot_at = boots.iter().copied().filter(|&b| b <= target.start()).max();
+        let boot_start_ns = boot_at.or(self.first_ts);
+        let next_boot = boots
+            .iter()
+            .copied()
+            .filter(|&b| b > target.start())
+            .min()
+            .unwrap_or(u64::MAX);
+        let mut sibs: Vec<usize> = match target.ppid {
+            Some(ppid) => self
+                .by_ppid
+                .get(&ppid)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&i| {
+                    let l = &self.lives[i];
+                    i != idx
+                        && l.start_ns.is_some()
+                        && l.start() >= boot_start_ns.unwrap_or(0)
+                        && l.start() < next_boot
+                })
+                .collect(),
+            None => Vec::new(),
         };
         sibs.sort_by_key(|&i| (self.lives[i].start(), i));
 
@@ -314,10 +361,14 @@ impl ReportBuilder {
             nearest: !exact,
             target: Some(target_info),
             ancestry,
+            ancestry_depth: self.depth,
+            ancestry_truncated,
             children_total: kids.len(),
-            children: kids.iter().take(MAX_LISTED).map(|&i| self.proc_ref(i)).collect(),
+            children: kids.iter().take(MAX_CHILDREN).map(|&i| self.proc_ref(i)).collect(),
             siblings_total: sibs.len(),
-            siblings: sibs.iter().take(MAX_LISTED).map(|&i| self.proc_ref(i)).collect(),
+            siblings: sibs.iter().take(MAX_SIBLINGS).map(|&i| self.proc_ref(i)).collect(),
+            boot_start_ns,
+            boot_inferred: boot_at.is_some(),
             sockets_at_t,
             events: windowed,
             events_before_window,
@@ -336,51 +387,88 @@ impl ReportBuilder {
         }
     }
 
-    /// Parents from the target's parent upward. Stops after pid 1, at pid 0 or an unknown
-    /// ppid, on a missing record (emitting an `unknown` entry), on a cycle, or at the depth cap.
-    fn ancestry(&self, target: usize, at_ns: u64) -> Vec<AncestorInfo> {
+    /// Parents from the target's parent upward, each the lifetime of that ppid with the greatest
+    /// start at or before the child's start. Stops after pid 1, at pid 0 or an unknown ppid, on
+    /// a missing record (emitting an `unknown` entry), on a cycle, or at `self.depth` entries;
+    /// the flag says the depth limit cut the chain short.
+    fn ancestry(&self, target: usize, at_ns: u64) -> (Vec<AncestorInfo>, bool) {
         let mut out = Vec::new();
         let mut seen = HashSet::from([target]);
         let mut child = target;
-        while out.len() < MAX_ANCESTRY {
+        loop {
             let c = &self.lives[child];
-            let Some(ppid) = c.ppid.filter(|&p| p != 0) else { break };
-            match self.resolve(ppid, c.start_ns.unwrap_or(at_ns)) {
-                None => {
-                    out.push(AncestorInfo {
-                        pid: ppid,
-                        unknown: true,
-                        ppid: None,
-                        comm: None,
-                        exe: None,
-                        start_ns: None,
-                        end_ns: None,
-                    });
-                    break;
-                }
-                Some((pi, _)) => {
-                    if !seen.insert(pi) {
-                        break;
-                    }
-                    let p = &self.lives[pi];
-                    out.push(AncestorInfo {
-                        pid: ppid,
-                        unknown: false,
-                        ppid: p.ppid,
-                        comm: p.comm.clone(),
-                        exe: p.exe.clone(),
-                        start_ns: p.start_ns,
-                        end_ns: p.end_ns,
-                    });
-                    if ppid == 1 {
-                        break;
-                    }
-                    child = pi;
-                }
+            let Some(ppid) = c.ppid.filter(|&p| p != 0) else {
+                return (out, false);
+            };
+            if out.len() >= self.depth {
+                return (out, true);
             }
+            let Some(pi) = self.latest_before(ppid, c.start_ns.unwrap_or(at_ns)) else {
+                out.push(AncestorInfo {
+                    pid: ppid,
+                    unknown: true,
+                    ppid: None,
+                    comm: None,
+                    exe: None,
+                    start_ns: None,
+                    end_ns: None,
+                });
+                return (out, false);
+            };
+            if !seen.insert(pi) {
+                return (out, false);
+            }
+            let p = &self.lives[pi];
+            out.push(AncestorInfo {
+                pid: ppid,
+                unknown: false,
+                ppid: p.ppid,
+                comm: p.comm.clone(),
+                exe: p.exe.clone(),
+                start_ns: p.start_ns,
+                end_ns: p.end_ns,
+            });
+            if ppid == 1 {
+                return (out, false);
+            }
+            child = pi;
         }
-        out
     }
+}
+
+/// Inferred system-start timestamps (sorted), from the pid sequence of exec'd processes.
+///
+/// Pids grow monotonically within one boot, so a new lifetime whose pid is far below the
+/// running maximum (`pid < max / 2` and `max - pid > 1000`) marks a reset. To avoid being fooled
+/// by one old process re-exec'ing (a daemon re-exec, `systemd daemon-reexec`), the next
+/// `BOOT_CONFIRM` lifetimes must also be that far below the old maximum. Only lifetimes with a
+/// known exec are considered. Limits: a pid wrap (Linux `pid_max` is often 4194304, so only at
+/// very long uptime) looks like a boot; a boot after a session whose pids never exceeded ~1000
+/// above the new pids is missed; hosts that exec few processes may not be split reliably.
+fn detect_boots(lives: &[Life]) -> Vec<u64> {
+    let execs: Vec<(u32, u64)> = lives
+        .iter()
+        .filter_map(|l| l.start_ns.map(|s| (l.pid, s)))
+        .collect();
+    let dropped = |pid: u32, max: u32| pid < max / 2 && max - pid > 1000;
+    let mut boots = Vec::new();
+    let mut max_pid = 0u32;
+    for (i, &(pid, start)) in execs.iter().enumerate() {
+        if max_pid > 0
+            && dropped(pid, max_pid)
+            && execs[i + 1..]
+                .iter()
+                .take(BOOT_CONFIRM)
+                .all(|&(p, _)| dropped(p, max_pid))
+        {
+            boots.push(start);
+            max_pid = pid;
+        } else {
+            max_pid = max_pid.max(pid);
+        }
+    }
+    boots.sort_unstable();
+    boots
 }
 
 fn own_comm(rec: &TelemetryRecord) -> Option<&str> {
@@ -487,12 +575,21 @@ pub struct Report {
     /// No lifetime covered T; `target` is the nearest earlier one.
     pub nearest: bool,
     pub target: Option<TargetInfo>,
-    /// Parent first, then upward.
+    /// Parent first, then upward, at most `ancestry_depth` entries.
     pub ancestry: Vec<AncestorInfo>,
+    pub ancestry_depth: usize,
+    /// The depth limit cut the chain short (more ancestors exist).
+    pub ancestry_truncated: bool,
+    /// Lifetimes with this pid as parent that started at or after T, within the target's lifetime.
     pub children_total: usize,
     pub children: Vec<ProcRef>,
+    /// Other lifetimes with the target's ppid since `boot_start_ns` (see `detect_boots`).
     pub siblings_total: usize,
     pub siblings: Vec<ProcRef>,
+    /// Start of the system run the siblings are taken from: an inferred boot, else the first
+    /// record in the log.
+    pub boot_start_ns: Option<u64>,
+    pub boot_inferred: bool,
     pub sockets_at_t: Vec<OpenSocket>,
     /// Target-lifetime records with `at - window <= ts <= at + window`, sorted by time.
     pub events: Vec<TelemetryRecord>,
@@ -597,11 +694,19 @@ impl Report {
                 )?;
             }
         }
+        if self.ancestry_truncated {
+            writeln!(out, "  ... (truncated at depth {})", self.ancestry_depth)?;
+        }
 
         writeln!(out, "\nChildren")?;
         write_proc_refs(out, self.children_total, &self.children)?;
         writeln!(out, "\nSiblings")?;
         write_proc_refs(out, self.siblings_total, &self.siblings)?;
+        match (self.boot_start_ns, self.boot_inferred) {
+            (Some(b), true) => writeln!(out, "  since inferred boot {}  (boot inferred)", format_utc(b))?,
+            (Some(b), false) => writeln!(out, "  since start of log {}", format_utc(b))?,
+            (None, _) => writeln!(out, "  since start of log")?,
+        }
 
         writeln!(out, "\nSockets at T")?;
         if self.sockets_at_t.is_empty() {
@@ -796,21 +901,144 @@ mod tests {
             exec(20, 10, "target", 2_000),
             exec(21, 10, "near_sibling", 2_500),
             exec(22, 10, "far_sibling", 9_000),
+            exec(25, 20, "early_child", 2_200),
             exec(30, 20, "child", 3_000),
             exit(30, 7, 3_500),
             exit(20, 0, 4_000),
             exec(31, 20, "late_child", 5_000),
         ];
-        let r = build(20, 3_000, 1_000, &recs);
+        // T = 3000: the child spawned at 2200 (before T) is not listed; window is irrelevant.
+        let r = build(20, 3_000, 1, &recs);
         assert_eq!(r.children_total, 1);
         assert_eq!(r.children[0].pid, 30);
         assert_eq!(r.children[0].exit_code, Some(7));
-        assert_eq!(r.siblings_total, 1);
-        assert_eq!(r.siblings[0].pid, 21);
+        // Siblings: everything with the same ppid in this run, however far from the target.
+        assert_eq!(r.siblings_total, 2);
+        assert_eq!(r.siblings.iter().map(|s| s.pid).collect::<Vec<_>>(), [21, 22]);
         let out = text(&r);
         assert!(out.contains("pid 30  child"), "{out}");
         assert!(out.contains("pid 21  near_sibling"), "{out}");
-        assert!(!out.contains("far_sibling") && !out.contains("late_child"), "{out}");
+        assert!(out.contains("pid 22  far_sibling"), "{out}");
+        assert!(!out.contains("early_child") && !out.contains("late_child"), "{out}");
+        assert!(out.contains("since start of log"), "{out}");
+        assert!(!r.boot_inferred);
+        assert_eq!(r.boot_start_ns, Some(1_000));
+
+        // An earlier T lists the early child as well.
+        let r = build(20, 2_000, 1, &recs);
+        assert_eq!(r.children.iter().map(|c| c.pid).collect::<Vec<_>>(), [25, 30]);
+    }
+
+    #[test]
+    fn children_and_siblings_are_capped_with_exact_totals() {
+        let mut recs = vec![exec(10, 1, "parent", 1), exec(20, 10, "target", 2)];
+        for i in 0..30u32 {
+            recs.push(exec(100 + i, 20, "kid", 10 + u64::from(i)));
+            recs.push(exec(200 + i, 10, "sib", 10 + u64::from(i)));
+        }
+        let r = build(20, 5, 1, &recs);
+        assert_eq!((r.children_total, r.children.len()), (30, 20));
+        assert_eq!((r.siblings_total, r.siblings.len()), (30, 20));
+        assert_eq!(r.children[0].pid, 100);
+        assert!(text(&r).contains("... and 10 more"));
+    }
+
+    #[test]
+    fn ancestry_picks_latest_earlier_lifetime_of_reused_parent() {
+        let recs = [
+            exec(50, 1, "parent_a", 100),
+            exit(50, 0, 150),
+            exec(50, 1, "parent_b", 300),
+            exec(60, 50, "kid_a", 200),
+            exec(61, 50, "kid_b", 350),
+        ];
+        let r = build(60, 210, 1_000, &recs);
+        assert_eq!(r.ancestry[0].comm.as_deref(), Some("parent_a"));
+        let r = build(61, 360, 1_000, &recs);
+        assert_eq!(r.ancestry[0].comm.as_deref(), Some("parent_b"));
+
+        // Greatest start <= child start wins even when that lifetime ended before the child
+        // started and an older lifetime is nominally still open.
+        let recs = [
+            exec(50, 1, "old_open", 100),
+            exec(50, 2, "newer_ended", 300),
+            exit(50, 0, 350),
+            exec(62, 50, "kid", 500),
+        ];
+        let r = build(62, 510, 1_000, &recs);
+        assert_eq!(r.ancestry[0].comm.as_deref(), Some("newer_ended"));
+    }
+
+    #[test]
+    fn ancestry_truncates_at_depth() {
+        let mut recs = vec![exec(100, 0, "root", 1)];
+        for p in 101..=108u32 {
+            recs.push(exec(p, p - 1, "n", u64::from(p)));
+        }
+        let r = build(108, 200, 1_000, &recs);
+        assert_eq!(r.ancestry_depth, DEFAULT_DEPTH);
+        assert_eq!(
+            r.ancestry.iter().map(|a| a.pid).collect::<Vec<_>>(),
+            [107, 106, 105, 104, 103]
+        );
+        assert!(r.ancestry_truncated);
+        assert!(text(&r).contains("  ... (truncated at depth 5)"));
+
+        let mut b = ReportBuilder::new(108, 200, 1_000).with_depth(3);
+        recs.iter().for_each(|r| b.add(r));
+        let r = b.finish();
+        assert_eq!(r.ancestry.len(), 3);
+        assert!(r.ancestry_truncated);
+        assert!(text(&r).contains("  ... (truncated at depth 3)"));
+
+        // A chain that ends exactly at the limit is not truncated (root has ppid 0).
+        let mut b = ReportBuilder::new(108, 200, 1_000).with_depth(8);
+        recs.iter().for_each(|r| b.add(r));
+        let r = b.finish();
+        assert_eq!(r.ancestry.len(), 8);
+        assert!(!r.ancestry_truncated);
+        assert!(!text(&r).contains("truncated"));
+    }
+
+    #[test]
+    fn boot_detection_splits_siblings_across_a_pid_reset() {
+        let recs = [
+            exec(20_000, 7, "before_a", 100),
+            exec(20_001, 7, "before_b", 110),
+            exec(20_002, 9, "before_other_parent", 120),
+            // pid reset: a new boot.
+            exec(40, 7, "after_a", 1_000),
+            exec(41, 7, "after_target", 1_010),
+            exec(42, 7, "after_c", 1_020),
+            exec(43, 7, "after_d", 1_030),
+        ];
+        let r = build(41, 1_015, 1_000_000, &recs);
+        assert!(r.boot_inferred);
+        assert_eq!(r.boot_start_ns, Some(1_000));
+        assert_eq!(r.siblings.iter().map(|s| s.pid).collect::<Vec<_>>(), [40, 42, 43]);
+        assert!(text(&r).contains("since inferred boot 1970-01-01T00:00:00.000Z  (boot inferred)"));
+
+        // The earlier boot: siblings stop at the reset, and the start is the log start.
+        let r = build(20_000, 105, 1_000_000, &recs);
+        assert!(!r.boot_inferred);
+        assert_eq!(r.boot_start_ns, Some(100));
+        assert_eq!(r.siblings.iter().map(|s| s.pid).collect::<Vec<_>>(), [20_001]);
+        assert!(text(&r).contains("since start of log"));
+    }
+
+    #[test]
+    fn detect_boots_ignores_a_lone_low_pid_exec() {
+        let mut b = ReportBuilder::new(1, 0, 0);
+        for (i, pid) in [20_000u32, 20_001, 5, 20_002, 20_003, 20_004].into_iter().enumerate() {
+            b.add(&exec(pid, 1, "x", 10 + i as u64));
+        }
+        assert!(detect_boots(&b.lives).is_empty());
+
+        let mut b = ReportBuilder::new(1, 0, 0);
+        for (i, pid) in [20_000u32, 20_001, 5, 6, 7, 8].into_iter().enumerate() {
+            b.add(&exec(pid, 1, "x", 10 + i as u64));
+        }
+        assert_eq!(detect_boots(&b.lives), [12]);
     }
 
     #[test]
