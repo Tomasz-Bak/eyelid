@@ -172,6 +172,7 @@ The supported `event_type` variants are:
     }
   }
   ```
+  `"snapshot": true` appears only on records synthesized at daemon start for processes that were already running (see "Boot and Shutdown Records"); there `timestamp_ns` is the process start time. Live execs never carry the key.
 - `process_exit`: Emitted on process termination (`sched:sched_process_exit`).
   ```json
   {
@@ -270,6 +271,21 @@ Operator-visible warnings from the daemon (currently: the exe helper was lost) a
 ```
 
 In ANSI mode this prints as `[WARN]     <message>`, and the daemon also writes `Warning: <message>` to stderr.
+
+### Out-of-Band Boot and Shutdown Records
+
+`eyelidd` brackets each run in the NDJSON stream. Both lines are unnested like `notice` and `reload`, and `eyelid-top` ignores them (they are not counted as skipped).
+
+```json
+{"event_type":"boot","timestamp_ns":1795107000123456789,"boot_id":"0f1e2d3c-aaaa-bbbb-cccc-1234567890ab","boot_time_ns":1794000000000000000,"daemon_pid":4242,"version":"0.1.0","bpf":true,"observe":true}
+{"event_type":"shutdown","timestamp_ns":1795107999000000000,"boot_id":"0f1e2d3c-aaaa-bbbb-cccc-1234567890ab"}
+```
+
+- `boot` is the first stream line, written at the start of `Coordinator::run` after the privilege drop and before any tap or observer thread emits. `boot_time_ns` is the epoch time of system boot (`CLOCK_REALTIME - CLOCK_BOOTTIME`, `eyelid_bpf::realtime_boot_offset_ns`); `boot_id` is `/proc/sys/kernel/boot_id`, trimmed. Each of the two fields is omitted, not an error, when it cannot be read. `bpf` / `observe` say which collectors this run has.
+- `shutdown` is the last line of a clean stop (`SIGINT`/`SIGTERM`), written after the observer and tap threads have drained. It is absent after a crash, a `SIGKILL` or a tap-thread failure, so a `boot` with no `shutdown` before the next `boot` marks an unclean end.
+- In ANSI mode they print as `[BOOT]` / `[SHUTDOWN]` one-liners.
+
+**Boot-time snapshot.** Only with BPF taps enabled, right after the `boot` line and before live events, the daemon scans `/proc` once and emits one `process_exec` per already-running user-space process, in ascending pid order, with `"snapshot":true`. Fields come from `/proc/<pid>/stat` (`comm`, `ppid`, start time) and `status` (`uid`, `gid`); `filename` is the `/proc/<pid>/exe` link target, or, when that is unreadable after the privilege drop, a bracketed placeholder `[comm]` with `/` replaced by `_` (`comm` is process-controlled, so the fallback must never look like a path the processor would hash or whitelist). `timestamp_ns` is the process start time (`starttime` ticks / `CLK_TCK` + `boot_time_ns`), or the `boot` line's timestamp when that cannot be computed or lies in the future. Kernel threads and zombies are skipped; a process that vanishes mid-scan is skipped silently. The scan runs in the tap thread before it starts polling, and the DNS observer waits for it to finish, so no live event precedes the snapshot. Snapshot records pass through the `TapProcessor` exactly like live execs, so the exe helper adds `exe_hash` / `exe_path` and whitelist suppression applies. The count is not in the `boot` line (count the records). A process that execs between tap attachment and the scan can appear both as a snapshot and as a live exec. `eyelid-top` adds snapshot execs to its process table but not to its exec counter, event rate or feed.
 
 ## 7. Configuration
 
