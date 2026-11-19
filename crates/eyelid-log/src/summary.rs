@@ -7,7 +7,7 @@ use eyelid_common::{DnsAction, EventType, TelemetryRecord, proto};
 use serde::Serialize;
 
 use crate::filter::{ProcIndex, record_pid};
-use crate::reader::Line;
+use crate::reader::{BootMarker, Line, ShutdownMarker};
 use crate::time::format_utc;
 
 /// Event types in the fixed order used by `by_type` and `malformed_by_type`.
@@ -61,6 +61,26 @@ pub struct Latency {
     pub samples: u64,
 }
 
+/// How a daemon start relates to the run before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartKind {
+    /// No earlier boot or shutdown marker in the input.
+    First,
+    /// The previous run ended with a shutdown marker.
+    AfterShutdown,
+    /// The previous run was followed by another boot marker without a shutdown marker.
+    Unclean,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DaemonStart {
+    pub timestamp_ns: u64,
+    pub boot_id: Option<String>,
+    pub version: String,
+    pub previous: StartKind,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Summary {
     pub first_ns: Option<u64>,
@@ -74,6 +94,14 @@ pub struct Summary {
     pub unparsed_examples: Vec<UnparsedExample>,
     pub notices: Vec<String>,
     pub reloads: u64,
+    /// Daemon start markers, in log order.
+    pub daemon_starts: Vec<DaemonStart>,
+    /// Starts whose previous run left no shutdown marker.
+    pub unclean_starts: u64,
+    pub shutdowns: u64,
+    /// `process_exec` records synthesized from the `/proc` scan at daemon start. Counted in
+    /// `by_type` but excluded from `top_exec_paths` / `top_exec_comms`.
+    pub snapshot_execs: u64,
     pub top_exec_paths: Vec<Count>,
     pub top_exec_comms: Vec<Count>,
     pub exit_codes: Vec<Count>,
@@ -133,6 +161,11 @@ pub struct SummaryBuilder {
     unparsed: u64,
     unparsed_examples: Vec<UnparsedExample>,
     notices: Vec<String>,
+    daemon_starts: Vec<DaemonStart>,
+    shutdowns: u64,
+    snapshot_execs: u64,
+    /// Whether the most recent marker was a boot (`true`) or a shutdown (`false`).
+    last_marker_boot: Option<bool>,
     reloads: u64,
     exec_paths: Tally,
     exec_comms: Tally,
@@ -165,6 +198,10 @@ impl SummaryBuilder {
             unparsed: 0,
             unparsed_examples: Vec::new(),
             notices: Vec::new(),
+            daemon_starts: Vec::new(),
+            shutdowns: 0,
+            snapshot_execs: 0,
+            last_marker_boot: None,
             reloads: 0,
             exec_paths: Tally::default(),
             exec_comms: Tally::default(),
@@ -193,11 +230,33 @@ impl SummaryBuilder {
             Line::Record(_) => {}
             Line::Notice { message, .. } => self.notices.push(message.clone()),
             Line::Reload => self.reloads += 1,
+            Line::Boot(b) => self.add_boot(b),
+            Line::Shutdown(s) => self.add_shutdown(s),
             Line::Malformed { event_type, .. } => {
                 self.malformed_by_type[type_index(*event_type)] += 1;
             }
             Line::Unparsed { .. } => self.unparsed += 1,
         }
+    }
+
+    fn add_boot(&mut self, b: &BootMarker) {
+        let previous = match self.last_marker_boot {
+            None => StartKind::First,
+            Some(false) => StartKind::AfterShutdown,
+            Some(true) => StartKind::Unclean,
+        };
+        self.last_marker_boot = Some(true);
+        self.daemon_starts.push(DaemonStart {
+            timestamp_ns: b.timestamp_ns,
+            boot_id: b.boot_id.clone(),
+            version: b.version.clone(),
+            previous,
+        });
+    }
+
+    fn add_shutdown(&mut self, _s: &ShutdownMarker) {
+        self.last_marker_boot = Some(false);
+        self.shutdowns += 1;
     }
 
     /// Remembers where an unparsed line was seen; only the first few are kept.
@@ -242,9 +301,13 @@ impl SummaryBuilder {
 
         match rec {
             TelemetryRecord::ProcessExec(e) => {
-                self.exec_paths
-                    .add(e.exe_path.as_deref().unwrap_or(&e.filename));
-                self.exec_comms.add(&e.comm);
+                if e.snapshot {
+                    self.snapshot_execs += 1;
+                } else {
+                    self.exec_paths
+                        .add(e.exe_path.as_deref().unwrap_or(&e.filename));
+                    self.exec_comms.add(&e.comm);
+                }
             }
             TelemetryRecord::ProcessExit(e) => {
                 if e.exit_code != 0 {
@@ -329,6 +392,14 @@ impl SummaryBuilder {
             unparsed_examples: self.unparsed_examples,
             notices: self.notices,
             reloads: self.reloads,
+            unclean_starts: self
+                .daemon_starts
+                .iter()
+                .filter(|d| d.previous == StartKind::Unclean)
+                .count() as u64,
+            daemon_starts: self.daemon_starts,
+            shutdowns: self.shutdowns,
+            snapshot_execs: self.snapshot_execs,
             top_exec_paths: self.exec_paths.into_sorted(top),
             top_exec_comms: self.exec_comms.into_sorted(top),
             exit_codes: self.exit_codes.into_sorted(None),
@@ -419,6 +490,42 @@ impl fmt::Display for Summary {
         }
         writeln!(f, "\nReloads")?;
         count_row(f, self.reloads, "reload markers")?;
+
+        writeln!(f, "\nDaemon starts")?;
+        if self.daemon_starts.is_empty() {
+            writeln!(f, "  (none)")?;
+        } else {
+            writeln!(
+                f,
+                "  {} starts, {} unclean, {} clean shutdowns",
+                self.daemon_starts.len(),
+                self.unclean_starts,
+                self.shutdowns
+            )?;
+            for d in &self.daemon_starts {
+                let boot = d.boot_id.as_deref().map_or("?", |id| id.get(..8).unwrap_or(id));
+                let previous = match d.previous {
+                    StartKind::First => "first in log",
+                    StartKind::AfterShutdown => "after clean shutdown",
+                    StartKind::Unclean => "unclean: no shutdown recorded before this start",
+                };
+                writeln!(
+                    f,
+                    "  {}  boot {}  v{}  {}",
+                    format_utc(d.timestamp_ns),
+                    boot,
+                    d.version,
+                    previous
+                )?;
+            }
+        }
+
+        writeln!(f, "\nSnapshot execs")?;
+        count_row(
+            f,
+            self.snapshot_execs,
+            "already-running processes seen at daemon start (not in the exec lists below)",
+        )?;
 
         section(f, "Top exec paths", &self.top_exec_paths)?;
         section(f, "Top exec comms", &self.top_exec_comms)?;
@@ -680,6 +787,71 @@ mod tests {
         assert_eq!(s.reloads, 1);
         assert_eq!(s.notices, ["queue full"]);
         assert!(s.by_type.iter().all(|c| c.count == 0));
+    }
+
+    fn boot(ts: u64, id: &str) -> Line {
+        Line::Boot(BootMarker {
+            timestamp_ns: ts,
+            boot_id: Some(id.to_owned()),
+            boot_time_ns: None,
+            daemon_pid: 1,
+            version: "0.4.0".into(),
+            bpf: true,
+            observe: false,
+        })
+    }
+
+    #[test]
+    fn daemon_starts_detect_unclean_restarts() {
+        let mut b = SummaryBuilder::new(5);
+        b.add_line(&boot(1_000, "aaaaaaaa-1111"));
+        b.add_line(&Line::Shutdown(ShutdownMarker { timestamp_ns: 2_000, boot_id: None }));
+        b.add_line(&boot(3_000, "aaaaaaaa-1111")); // after a clean shutdown
+        b.add_line(&boot(4_000, "bbbbbbbb-2222")); // boot after boot: unclean
+        let s = b.finish();
+        let kinds: Vec<StartKind> = s.daemon_starts.iter().map(|d| d.previous).collect();
+        assert_eq!(kinds, [StartKind::First, StartKind::AfterShutdown, StartKind::Unclean]);
+        assert_eq!((s.unclean_starts, s.shutdowns), (1, 1));
+        assert_eq!(s.unparsed, 0);
+        assert_eq!(s.records, 0);
+
+        let text = s.to_string();
+        assert!(text.contains("3 starts, 1 unclean, 1 clean shutdowns"), "{text}");
+        assert!(text.contains("boot aaaaaaaa  v0.4.0  first in log"), "{text}");
+        assert!(text.contains("after clean shutdown"), "{text}");
+        assert!(text.contains("unclean: no shutdown recorded"), "{text}");
+
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["daemon_starts"].as_array().unwrap().len(), 3);
+        assert_eq!(json["daemon_starts"][2]["previous"], "unclean");
+        assert_eq!(json["unclean_starts"], 1);
+    }
+
+    #[test]
+    fn no_markers_prints_none() {
+        let text = SummaryBuilder::new(5).finish().to_string();
+        let (_, rest) = text.split_once("Daemon starts\n").unwrap();
+        assert!(rest.starts_with("  (none)\n"), "{text}");
+    }
+
+    #[test]
+    fn snapshot_execs_are_counted_but_not_ranked() {
+        let live = exec(10, "bash", "/bin/bash", 100);
+        let snap = rec(
+            r#"{"event_type":"process_exec","data":{"pid":1,"ppid":0,"uid":0,"gid":0,"comm":"systemd","filename":"/sbin/init","snapshot":true,"timestamp_ns":50}}"#,
+        );
+        let procs = ProcIndex::default();
+        let mut b = SummaryBuilder::new(5);
+        b.add_record(&live, &procs);
+        b.add_record(&snap, &procs);
+        b.add_record(&snap, &procs);
+        let s = b.finish();
+        assert_eq!(s.snapshot_execs, 2);
+        assert_eq!(get(&s.by_type, "process_exec").unwrap().count, 3);
+        assert_eq!(s.top_exec_paths.len(), 1);
+        assert_eq!(s.top_exec_paths[0].key, "/bin/bash");
+        assert!(s.top_exec_comms.iter().all(|c| c.key != "systemd"));
+        assert!(s.to_string().contains("Snapshot execs\n"));
     }
 
     #[test]

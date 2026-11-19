@@ -404,7 +404,7 @@ where
                         skips.first_unparsed = Some((path.clone(), line_no, error.clone()));
                     }
                 }
-                Line::Notice { .. } | Line::Reload => {}
+                Line::Notice { .. } | Line::Reload | Line::Boot(_) | Line::Shutdown(_) => {}
             }
             if let Flow::Stop = on_line(path, line_no, &line, &procs)? {
                 return Ok(());
@@ -469,7 +469,8 @@ fn run(run: Run) -> Result<(), Fail> {
                     Line::Malformed { event_type, error } => {
                         builder.add_malformed_location(path, line_no, *event_type, error);
                     }
-                    Line::Notice { .. } | Line::Reload => {}
+                    // Boot/shutdown markers are counted by `add_line` above.
+                    Line::Notice { .. } | Line::Reload | Line::Boot(_) | Line::Shutdown(_) => {}
                 }
                 Ok(Flow::Continue)
             })?;
@@ -490,8 +491,11 @@ fn run(run: Run) -> Result<(), Fail> {
         Command::Report { pid, at_ns, window_ns, depth, json } => {
             let mut builder = ReportBuilder::new(pid, at_ns, window_ns).with_depth(depth);
             scan(&paths, &mut skips, |_, _, line, _| {
-                if let Line::Record(rec) = line {
-                    builder.add(rec);
+                match line {
+                    Line::Record(rec) => builder.add(rec),
+                    Line::Boot(b) => builder.add_boot(b),
+                    Line::Shutdown(s) => builder.add_shutdown(s),
+                    _ => {}
                 }
                 Ok(Flow::Continue)
             })?;

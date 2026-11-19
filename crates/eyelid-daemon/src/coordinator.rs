@@ -24,6 +24,7 @@ use crate::config::{DaemonConfig, OutputFormat};
 use crate::exe_helper::{self, HelperProcess};
 use crate::privileges;
 use crate::signals;
+use crate::snapshot;
 
 /// Master runtime coordinator managing subsystems and lifecycle.
 pub struct Coordinator {
@@ -187,6 +188,34 @@ impl Coordinator {
         let fib_attached = self.taps.as_ref().is_some_and(|t| t.fib_attached());
         let shutdown = Arc::new(AtomicBool::new(false));
 
+        // The boot line is the first thing on the stream: nothing below emits before it.
+        let boot = BootInfo::capture(self.config.bpf, self.config.observe);
+        emit_line(&boot_line(format, &boot));
+
+        let (helper_client, mut helper_proc) = match self.exe_helper.take() {
+            Some((client, proc)) => (Some(client), Some(proc)),
+            None => (None, None),
+        };
+        let processor = self.taps.is_some().then(|| {
+            let processor = TapProcessor::new(
+                Arc::clone(&self.socket_table),
+                Arc::clone(&self.domain_cache),
+                Arc::clone(&self.whitelist),
+                self.config.hash_cache_capacity,
+            );
+            match helper_client {
+                Some(client) => processor.with_exe_helper(client),
+                None => processor,
+            }
+        });
+
+        // The boot-time snapshot (BPF taps only) is emitted by the tap thread before it polls.
+        // The DNS observer waits on this channel until the snapshot is out (the tap thread drops
+        // the sender), so no live event precedes it; without taps there is nothing to wait for.
+        let (snapshot_done_tx, snapshot_done_rx) = std::sync::mpsc::channel::<()>();
+        let snapshot_gate = self.taps.is_some().then_some(snapshot_done_rx);
+        let snapshot_clock = (boot.boot_time_ns, boot.timestamp_ns);
+
         let observer_handle = self.capture.take().map(|socket| {
             // Attribution needs the tap thread's socket table, filled by the optional fib
             // probes; without them nothing could ever resolve, so events are never held back
@@ -205,6 +234,10 @@ impl Coordinator {
             let domain_cache = Arc::clone(&self.domain_cache);
             let shutdown = Arc::clone(&shutdown);
             thread::spawn(move || {
+                if let Some(gate) = snapshot_gate {
+                    // Returns on the tap thread's drop of the sender (also if it died early).
+                    let _ = gate.recv();
+                }
                 let result = eyelid_dns::observer::run(
                     &socket,
                     &mut observer,
@@ -226,22 +259,15 @@ impl Coordinator {
         });
 
         let tap_shutdown = Arc::clone(&shutdown);
-        let (helper_client, mut helper_proc) = match self.exe_helper.take() {
-            Some((client, proc)) => (Some(client), Some(proc)),
-            None => (None, None),
-        };
         let tap_handle: Option<thread::JoinHandle<std::io::Result<()>>> =
-            if let Some(mut taps) = self.taps.take() {
-                let mut processor = TapProcessor::new(
-                    Arc::clone(&self.socket_table),
-                    Arc::clone(&self.domain_cache),
-                    Arc::clone(&self.whitelist),
-                    self.config.hash_cache_capacity,
-                );
-                if let Some(client) = helper_client {
-                    processor = processor.with_exe_helper(client);
-                }
+            if let (Some(mut taps), Some(mut processor)) = (self.taps.take(), processor) {
                 Some(thread::spawn(move || {
+                    // Processes already running when the taps attached: same path as live execs.
+                    let clock = snapshot::ScanClock::system(snapshot_clock.0, snapshot_clock.1);
+                    for rec in snapshot::scan(Path::new("/proc"), &clock) {
+                        handle_tap_record(&mut processor, format, rec);
+                    }
+                    drop(snapshot_done_tx);
                     while !tap_shutdown.load(Ordering::Relaxed) {
                         if let Err(e) = taps.poll(TAP_POLL_TIMEOUT_MS, |rec| handle_tap_record(&mut processor, format, rec)) {
                             eprintln!("Error: eBPF tap poller failed: {e}");
@@ -366,6 +392,12 @@ impl Coordinator {
             }
         }
 
+        // Last line of a clean shutdown; a tap failure returned above without it.
+        emit_line(&shutdown_line(
+            format,
+            eyelid_common::util::now_epoch_ns(),
+            boot.boot_id.as_deref(),
+        ));
         Ok(())
     }
 }
@@ -381,6 +413,111 @@ fn emit_record(format: OutputFormat, record: &TelemetryRecord) {
                 println!("{}", json);
                 let _ = std::io::stdout().flush();
             }
+        }
+    }
+}
+
+/// Writes one pre-formatted stream line to stdout and flushes it.
+fn emit_line(line: &str) {
+    println!("{line}");
+    let _ = std::io::stdout().flush();
+}
+
+/// Path of the kernel's per-boot random id.
+const BOOT_ID_PATH: &str = "/proc/sys/kernel/boot_id";
+
+/// Reads the kernel boot id; `None` when unreadable or empty (the field is then omitted from
+/// the stream rather than failing startup).
+fn read_boot_id() -> Option<String> {
+    let id = std::fs::read_to_string(BOOT_ID_PATH).ok()?;
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// What the `boot` stream line reports about this daemon run.
+struct BootInfo {
+    /// Epoch nanoseconds at emit time.
+    timestamp_ns: u64,
+    boot_id: Option<String>,
+    /// Epoch nanoseconds of system boot (`CLOCK_REALTIME - CLOCK_BOOTTIME`); `None` if the
+    /// clocks could not be read, in which case the field is omitted.
+    boot_time_ns: Option<u64>,
+    daemon_pid: u32,
+    version: &'static str,
+    bpf: bool,
+    observe: bool,
+}
+
+impl BootInfo {
+    fn capture(bpf: bool, observe: bool) -> Self {
+        Self {
+            timestamp_ns: eyelid_common::util::now_epoch_ns(),
+            boot_id: read_boot_id(),
+            boot_time_ns: eyelid_bpf::realtime_boot_offset_ns().ok(),
+            daemon_pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION"),
+            bpf,
+            observe,
+        }
+    }
+}
+
+/// JSON string literal (quoted and escaped) for `s`.
+fn json_string(s: &str) -> String {
+    serde_json::Value::String(s.to_owned()).to_string()
+}
+
+/// Formats the `boot` line, the first line the daemon writes. In NDJSON:
+/// `{"event_type":"boot","timestamp_ns":..,"boot_id":"..","boot_time_ns":..,"daemon_pid":..,"version":"..","bpf":..,"observe":..}`
+/// with `boot_id` / `boot_time_ns` omitted when they could not be determined.
+fn boot_line(format: OutputFormat, boot: &BootInfo) -> String {
+    match format {
+        OutputFormat::Ansi => format!(
+            "\x1b[1;34m[BOOT]\x1b[0m     eyelidd {} pid {} boot_id {} bpf={} observe={}",
+            boot.version,
+            boot.daemon_pid,
+            boot.boot_id.as_deref().unwrap_or("-"),
+            boot.bpf,
+            boot.observe
+        ),
+        OutputFormat::Ndjson => {
+            let mut line = format!(
+                r#"{{"event_type":"boot","timestamp_ns":{}"#,
+                boot.timestamp_ns
+            );
+            if let Some(id) = &boot.boot_id {
+                line.push_str(&format!(r#","boot_id":{}"#, json_string(id)));
+            }
+            if let Some(ns) = boot.boot_time_ns {
+                line.push_str(&format!(r#","boot_time_ns":{ns}"#));
+            }
+            line.push_str(&format!(
+                r#","daemon_pid":{},"version":{},"bpf":{},"observe":{}}}"#,
+                boot.daemon_pid,
+                json_string(boot.version),
+                boot.bpf,
+                boot.observe
+            ));
+            line
+        }
+    }
+}
+
+/// Formats the `shutdown` line written last on a clean shutdown. In NDJSON:
+/// `{"event_type":"shutdown","timestamp_ns":..,"boot_id":".."}` (`boot_id` omitted when unknown).
+fn shutdown_line(format: OutputFormat, timestamp_ns: u64, boot_id: Option<&str>) -> String {
+    match format {
+        OutputFormat::Ansi => format!(
+            "\x1b[1;34m[SHUTDOWN]\x1b[0m eyelidd stopped, boot_id {}",
+            boot_id.unwrap_or("-")
+        ),
+        OutputFormat::Ndjson => {
+            let mut line = format!(r#"{{"event_type":"shutdown","timestamp_ns":{timestamp_ns}"#);
+            if let Some(id) = boot_id {
+                line.push_str(&format!(r#","boot_id":{}"#, json_string(id)));
+            }
+            line.push('}');
+            line
         }
     }
 }
@@ -602,6 +739,116 @@ mod tests {
     fn test_notice_line_ansi_carries_message() {
         let line = notice_line(OutputFormat::Ansi, "exe helper lost");
         assert!(line.contains("[WARN]") && line.contains("exe helper lost"));
+    }
+
+    fn boot_info() -> BootInfo {
+        BootInfo {
+            timestamp_ns: 1_795_000_000_123_456_789,
+            boot_id: Some("0f1e2d3c-aaaa-bbbb-cccc-1234567890ab".into()),
+            boot_time_ns: Some(1_794_000_000_000_000_000),
+            daemon_pid: 4242,
+            version: "0.1.0",
+            bpf: true,
+            observe: false,
+        }
+    }
+
+    #[test]
+    fn test_boot_line_ndjson_fields_and_order() {
+        let line = boot_line(OutputFormat::Ndjson, &boot_info());
+        assert_eq!(
+            line,
+            r#"{"event_type":"boot","timestamp_ns":1795000000123456789,"boot_id":"0f1e2d3c-aaaa-bbbb-cccc-1234567890ab","boot_time_ns":1794000000000000000,"daemon_pid":4242,"version":"0.1.0","bpf":true,"observe":false}"#
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        assert_eq!(parsed["event_type"], "boot");
+        assert_eq!(parsed["daemon_pid"], 4242);
+        assert_eq!(parsed["bpf"], true);
+        assert_eq!(parsed["observe"], false);
+    }
+
+    #[test]
+    fn test_boot_line_escapes_strings_and_omits_unknown_fields() {
+        let mut info = boot_info();
+        info.boot_id = Some("a\"b\\c\n".into());
+        let parsed: serde_json::Value =
+            serde_json::from_str(&boot_line(OutputFormat::Ndjson, &info)).expect("valid JSON");
+        assert_eq!(parsed["boot_id"], "a\"b\\c\n");
+
+        info.boot_id = None;
+        info.boot_time_ns = None;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&boot_line(OutputFormat::Ndjson, &info)).expect("valid JSON");
+        assert!(parsed.get("boot_id").is_none());
+        assert!(parsed.get("boot_time_ns").is_none());
+        assert_eq!(parsed["event_type"], "boot");
+        assert_eq!(parsed["version"], "0.1.0");
+    }
+
+    #[test]
+    fn test_boot_line_ansi_is_one_human_line() {
+        let line = boot_line(OutputFormat::Ansi, &boot_info());
+        assert!(line.contains("[BOOT]") && line.contains("pid 4242") && line.contains("0f1e2d3c"));
+        assert!(!line.contains('\n'));
+    }
+
+    #[test]
+    fn test_shutdown_line_ndjson_and_ansi() {
+        let line = shutdown_line(OutputFormat::Ndjson, 99, Some("id\"x"));
+        assert_eq!(line, r#"{"event_type":"shutdown","timestamp_ns":99,"boot_id":"id\"x"}"#);
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        assert_eq!(parsed["boot_id"], "id\"x");
+
+        let line = shutdown_line(OutputFormat::Ndjson, 99, None);
+        assert_eq!(line, r#"{"event_type":"shutdown","timestamp_ns":99}"#);
+
+        let line = shutdown_line(OutputFormat::Ansi, 99, Some("abc"));
+        assert!(line.contains("[SHUTDOWN]") && line.contains("abc"));
+    }
+
+    #[test]
+    fn test_boot_info_capture_reports_this_process() {
+        let info = BootInfo::capture(false, true);
+        assert_eq!(info.daemon_pid, std::process::id());
+        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+        assert!(info.timestamp_ns > 0);
+        assert!(!info.bpf && info.observe);
+        if let Some(boot) = info.boot_time_ns {
+            assert!(boot < info.timestamp_ns, "boot precedes now");
+        }
+    }
+
+    #[test]
+    fn test_snapshot_exec_goes_through_the_tap_processor_and_stays_flagged() {
+        let mut p = tap_processor();
+        let exec = TelemetryRecord::ProcessExec(eyelid_common::events::ProcessEvent {
+            pid: 77,
+            ppid: 1,
+            uid: 0,
+            gid: 0,
+            comm: "daemonx".into(),
+            filename: "[daemonx]".into(), // exe unreadable: non-path placeholder, nothing to hash
+            exe_hash: None,
+            exe_path: None,
+            snapshot: true,
+            timestamp_ns: 5,
+        });
+        let (out, notice) = process_tap_record(&mut p, exec);
+        assert_eq!(notice, None);
+        assert_eq!(out.len(), 1);
+        match &out[0] {
+            TelemetryRecord::ProcessExec(e) => {
+                assert!(e.snapshot && e.exe_hash.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // The exit that follows gets a duration measured from the process start time.
+        let exit = TelemetryRecord::ProcessExit(eyelid_common::events::ProcessExitEvent::new(77, 0, 5_000_005));
+        let (out, _) = process_tap_record(&mut p, exit);
+        match &out[0] {
+            TelemetryRecord::ProcessExit(e) => assert_eq!(e.duration_ms, Some(5)),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     fn tap_processor() -> TapProcessor {

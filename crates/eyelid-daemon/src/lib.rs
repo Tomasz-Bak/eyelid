@@ -9,6 +9,7 @@ pub mod exe_helper;
 pub mod pidfile;
 pub mod privileges;
 pub mod signals;
+pub mod snapshot;
 #[cfg(test)]
 pub(crate) mod test_support;
 

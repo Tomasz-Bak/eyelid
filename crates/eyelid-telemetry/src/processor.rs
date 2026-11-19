@@ -269,6 +269,7 @@ mod tests {
             filename: "/bin/test".into(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         });
         proc.process(&mut exec);
@@ -302,6 +303,7 @@ mod tests {
             filename: "/usr/bin/curl".into(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         });
         proc.process(&mut exec);
@@ -439,6 +441,7 @@ mod tests {
             filename: temp.path.to_str().unwrap().into(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         });
         proc.process(&mut exec);
@@ -532,6 +535,7 @@ mod tests {
             filename: path_str,
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         });
         let emit_exec_trusted = proc.process(&mut exec_trusted);
@@ -557,6 +561,7 @@ mod tests {
             filename: "/usr/bin/curl".into(),
             exe_hash: Some("1111111111111111111111111111111111111111111111111111111111111111".to_string()),
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         });
         let emit_exec_untrusted = proc.process(&mut exec_untrusted);
@@ -695,6 +700,7 @@ mod tests {
             filename: path1_str,
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         });
         assert!(!proc.process(&mut exec_trusted));
@@ -709,6 +715,7 @@ mod tests {
             filename: path2_str,
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 2_000_000_000,
         });
         assert!(proc.process(&mut exec_untrusted));
@@ -741,6 +748,7 @@ mod tests {
             filename: "/bin/skew".into(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 2_000,
         });
         proc.process(&mut exec);
@@ -777,6 +785,7 @@ mod tests {
             filename: "/nonexistent/eyelid-bin".into(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         });
         let emitted = proc.process(&mut exec);
@@ -959,6 +968,7 @@ mod tests {
                 filename: "rel".into(), // not absolute: skips hashing
                 exe_hash: None,
                 exe_path: None,
+                snapshot: false,
                 timestamp_ns: pid as u64 * 1_000_000,
             })
         };
@@ -1002,6 +1012,7 @@ mod tests {
                 filename: filename.into(),
                 exe_hash: None,
                 exe_path: None,
+                snapshot: false,
                 timestamp_ns: 1,
             });
             assert!(proc.process(&mut exec));
@@ -1028,6 +1039,7 @@ mod tests {
             filename: filename.into(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000,
         })
     }
@@ -1099,6 +1111,7 @@ mod tests {
             filename: temp.path.to_str().unwrap().into(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000,
         });
         proc.process(&mut exec);
@@ -1132,6 +1145,7 @@ mod tests {
                 filename: temp.path.to_str().unwrap().into(),
                 exe_hash: None,
                 exe_path: None,
+                snapshot: false,
                 timestamp_ns: 1_000,
             })
         };

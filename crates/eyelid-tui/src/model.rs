@@ -97,6 +97,22 @@ fn parse_notice(line: &str) -> Option<String> {
     value.get("message")?.as_str().map(str::to_owned)
 }
 
+/// True for the daemon's `{"event_type":"boot"}` / `{"event_type":"shutdown"}` lifecycle
+/// markers. They carry nothing the dashboard shows, so they are ignored (not counted as skipped).
+fn is_lifecycle_line(line: &str) -> bool {
+    let tagged = |kind: &str| {
+        line.contains(&format!("\"event_type\":\"{kind}\""))
+            || line.contains(&format!("\"event_type\": \"{kind}\""))
+    };
+    if !(tagged("boot") || tagged("shutdown")) {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .and_then(|v| v.get("event_type").and_then(|t| t.as_str()).map(|t| matches!(t, "boot" | "shutdown")))
+        .unwrap_or(false)
+}
+
 impl Model {
     pub fn new() -> Self {
         Self::default()
@@ -141,6 +157,24 @@ impl Model {
         }
     }
 
+    /// Records (or refreshes) the process table entry for an exec, evicting the oldest at capacity.
+    fn insert_proc(&mut self, e: &eyelid_common::ProcessEvent) {
+        evict_oldest(&mut self.procs, &e.pid, MAX_PROCS, |p| p.started_ns);
+        self.procs.insert(
+            e.pid,
+            Proc {
+                pid: e.pid,
+                ppid: e.ppid,
+                uid: e.uid,
+                comm: e.comm.clone(),
+                filename: e.filename.clone(),
+                exe_hash: e.exe_hash.clone(),
+                exe_path: e.exe_path.clone(),
+                started_ns: e.timestamp_ns,
+            },
+        );
+    }
+
     pub fn total_events(&self) -> u64 {
         self.counters.exec
             + self.counters.exit
@@ -161,6 +195,8 @@ impl Model {
                     || trimmed_end.contains(r#""event_type": "reload""#)
                 {
                     self.counters.reloads += 1;
+                } else if is_lifecycle_line(trimmed_end) {
+                    // Daemon boot/shutdown markers: nothing to show, and not a parse error.
                 } else if let Some(message) = parse_notice(trimmed_end) {
                     self.notice = Some(message);
                 } else {
@@ -172,22 +208,16 @@ impl Model {
 
     pub fn apply(&mut self, rec: TelemetryRecord) {
         match &rec {
+            TelemetryRecord::ProcessExec(e) if e.snapshot => {
+                // A boot-time `/proc` snapshot entry: the process table needs it, but it is
+                // not a live exec, so it stays out of the exec counter (and thereby the event
+                // rate) and out of the event feed (a few hundred rows would flood it).
+                self.insert_proc(e);
+                return;
+            }
             TelemetryRecord::ProcessExec(e) => {
                 self.counters.exec += 1;
-                evict_oldest(&mut self.procs, &e.pid, MAX_PROCS, |p| p.started_ns);
-                self.procs.insert(
-                    e.pid,
-                    Proc {
-                        pid: e.pid,
-                        ppid: e.ppid,
-                        uid: e.uid,
-                        comm: e.comm.clone(),
-                        filename: e.filename.clone(),
-                        exe_hash: e.exe_hash.clone(),
-                        exe_path: e.exe_path.clone(),
-                        started_ns: e.timestamp_ns,
-                    },
-                );
+                self.insert_proc(e);
             }
             TelemetryRecord::ProcessExit(e) => {
                 self.counters.exit += 1;
@@ -271,6 +301,7 @@ mod tests {
             filename: "/usr/bin/curl".to_string(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000,
         });
         model.apply(exec_rec);
@@ -530,6 +561,7 @@ mod tests {
             filename: "/sbin/init".to_string(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 100,
         });
         let exec_json = serde_json::to_string(&exec_rec).expect("serialize exec");
@@ -567,6 +599,7 @@ mod tests {
                 filename: "/bin/p".to_string(),
                 exe_hash: None,
                 exe_path: None,
+                snapshot: false,
                 timestamp_ns: (i + 1) as u64,
             });
             model.apply(e);
@@ -584,6 +617,7 @@ mod tests {
             filename: "/bin/new".to_string(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000_000,
         });
         model.apply(e_new);
@@ -884,5 +918,52 @@ mod tests {
         model.ingest_line(r#"{"event_type":"resolver_change","timestamp_ns":1,"action":"reverted","found":[],"wrote":[]}"#);
         assert_eq!(model.counters.skipped, 1);
         assert_eq!(model.notice, None);
+    }
+
+    #[test]
+    fn test_boot_and_shutdown_lines_are_ignored_not_skipped() {
+        let mut model = Model::new();
+        model.ingest_line(r#"{"event_type":"boot","timestamp_ns":5,"boot_id":"b","boot_time_ns":1,"daemon_pid":9,"version":"0.1.0","bpf":true,"observe":true}"#);
+        model.ingest_line(r#"{"event_type": "shutdown", "timestamp_ns": 6, "boot_id": "b"}"#);
+        assert_eq!(model.counters, Counters::default());
+        assert_eq!(model.notice, None);
+        assert!(model.events.is_empty());
+        // A notice whose message merely mentions the word is still a notice.
+        model.ingest_line(r#"{"event_type":"notice","message":"\"event_type\":\"boot\""}"#);
+        assert_eq!(model.counters.skipped, 0);
+        assert!(model.notice.is_some());
+        // An unknown type that is not boot/shutdown is still skipped.
+        model.ingest_line(r#"{"event_type":"bootleg"}"#);
+        assert_eq!(model.counters.skipped, 1);
+    }
+
+    #[test]
+    fn test_snapshot_exec_fills_process_table_without_inflating_counters() {
+        let mut model = Model::new();
+        let exec = |pid: u32, snapshot: bool| {
+            TelemetryRecord::ProcessExec(ProcessEvent {
+                pid,
+                ppid: 1,
+                uid: 0,
+                gid: 0,
+                comm: "sshd".to_string(),
+                filename: "/usr/bin/sshd".to_string(),
+                exe_hash: None,
+                exe_path: None,
+                snapshot,
+                timestamp_ns: 10,
+            })
+        };
+        model.ingest_line(&serde_json::to_string(&exec(5, true)).unwrap());
+        assert!(model.procs.contains_key(&5));
+        assert_eq!(model.counters.exec, 0);
+        assert_eq!(model.total_events(), 0);
+        assert!(model.events.is_empty());
+        assert_eq!(model.counters.skipped, 0);
+
+        model.ingest_line(&serde_json::to_string(&exec(6, false)).unwrap());
+        assert_eq!(model.counters.exec, 1);
+        assert_eq!(model.events.len(), 1);
+        assert_eq!(model.procs.len(), 2);
     }
 }

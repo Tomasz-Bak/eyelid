@@ -61,7 +61,7 @@ unsafe impl Send for Taps {}
 /// (`bpf_ktime_get_boot_ns`) it yields wall-clock epoch time. Unlike `CLOCK_MONOTONIC`,
 /// `CLOCK_BOOTTIME` keeps counting while the host is suspended, so the offset does not drift
 /// across suspend.
-pub(crate) fn realtime_boot_offset_ns() -> std::io::Result<u64> {
+pub fn realtime_boot_offset_ns() -> std::io::Result<u64> {
     let now_ns = |clock: libc::clockid_t| -> std::io::Result<u64> {
         let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {

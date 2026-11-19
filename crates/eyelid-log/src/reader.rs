@@ -16,10 +16,51 @@ pub enum Line {
     Notice { level: Option<String>, message: String },
     /// A daemon `reload` marker.
     Reload,
+    /// Daemon start marker; precedes the process snapshot records of that start.
+    Boot(BootMarker),
+    /// Clean daemon shutdown marker.
+    Shutdown(ShutdownMarker),
     /// Valid JSON with a known record `event_type` whose payload fails the current schema.
     Malformed { event_type: EventType, error: String },
     /// Not JSON, or an unknown/missing `event_type`.
     Unparsed { error: String },
+}
+
+/// `{"event_type":"boot",...}`: written once per daemon start. Only `timestamp_ns` is
+/// required; older or reduced daemons may omit the rest.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BootMarker {
+    pub timestamp_ns: u64,
+    /// Kernel boot id (identifies one system boot across daemon restarts).
+    #[serde(default)]
+    pub boot_id: Option<String>,
+    /// Epoch time the system booted, when the daemon could determine it.
+    #[serde(default)]
+    pub boot_time_ns: Option<u64>,
+    #[serde(default)]
+    pub daemon_pid: u32,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub bpf: bool,
+    #[serde(default)]
+    pub observe: bool,
+}
+
+/// `{"event_type":"shutdown",...}`: written when the daemon stops cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ShutdownMarker {
+    pub timestamp_ns: u64,
+    #[serde(default)]
+    pub boot_id: Option<String>,
+}
+
+/// Decodes a marker line; a missing or non-numeric `timestamp_ns` is unparseable.
+fn marker<T: serde::de::DeserializeOwned>(value: serde_json::Value, what: &str) -> Result<T, String> {
+    if value["timestamp_ns"].as_u64().is_none() {
+        return Err(format!("{what} line without numeric timestamp_ns"));
+    }
+    serde_json::from_value(value).map_err(|e| format!("invalid {what} line: {e}"))
 }
 
 /// Classifies one line. Returns `None` for blank or whitespace-only lines.
@@ -48,6 +89,18 @@ pub fn parse_line(line: &str) -> Option<Line> {
             });
         }
         Some("reload") => return Some(Line::Reload),
+        Some("boot") => {
+            return Some(match marker(value, "boot") {
+                Ok(b) => Line::Boot(b),
+                Err(error) => Line::Unparsed { error },
+            });
+        }
+        Some("shutdown") => {
+            return Some(match marker(value, "shutdown") {
+                Ok(s) => Line::Shutdown(s),
+                Err(error) => Line::Unparsed { error },
+            });
+        }
         _ => {}
     }
     match serde_json::from_value::<EventType>(tag.clone()) {
@@ -177,6 +230,56 @@ mod tests {
         ));
         assert!(matches!(parse_line(r#"{"event_type":"notice","message":7}"#), Some(Line::Unparsed { .. })));
         assert_eq!(parse_line(r#"{"event_type":"reload","timestamp_ns":1}"#), Some(Line::Reload));
+    }
+
+    #[test]
+    fn boot_and_shutdown_markers() {
+        let full = r#"{"event_type":"boot","timestamp_ns":1000,"boot_id":"abc-123","boot_time_ns":900,"daemon_pid":42,"version":"0.4.0","bpf":true,"observe":false}"#;
+        match parse_line(full) {
+            Some(Line::Boot(b)) => {
+                assert_eq!(b.timestamp_ns, 1000);
+                assert_eq!(b.boot_id.as_deref(), Some("abc-123"));
+                assert_eq!(b.boot_time_ns, Some(900));
+                assert_eq!((b.daemon_pid, b.version.as_str(), b.bpf, b.observe), (42, "0.4.0", true, false));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_line(r#"{"event_type":"shutdown","timestamp_ns":2000,"boot_id":"abc-123"}"#) {
+            Some(Line::Shutdown(s)) => {
+                assert_eq!(s.timestamp_ns, 2000);
+                assert_eq!(s.boot_id.as_deref(), Some("abc-123"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn boot_without_optional_fields_is_still_a_boot() {
+        let line = r#"{"event_type":"boot","timestamp_ns":5,"daemon_pid":1,"version":"x","bpf":false,"observe":true}"#;
+        match parse_line(line) {
+            Some(Line::Boot(b)) => assert_eq!((b.boot_id, b.boot_time_ns), (None, None)),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            parse_line(r#"{"event_type":"shutdown","timestamp_ns":9}"#),
+            Some(Line::Shutdown(ShutdownMarker { boot_id: None, .. }))
+        ));
+    }
+
+    #[test]
+    fn markers_without_timestamp_are_unparsed_with_a_clear_error() {
+        for line in [
+            r#"{"event_type":"boot","boot_id":"x"}"#,
+            r#"{"event_type":"shutdown"}"#,
+            r#"{"event_type":"boot","timestamp_ns":"soon"}"#,
+        ] {
+            match parse_line(line) {
+                Some(Line::Unparsed { error }) => {
+                    assert!(error.contains("timestamp_ns"), "{error}");
+                }
+                other => panic!("unexpected {other:?} for {line}"),
+            }
+        }
     }
 
     #[test]

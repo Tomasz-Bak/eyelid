@@ -84,6 +84,11 @@ pub struct ProcessEvent {
     /// argument, which may be relative or a `/proc/self/*` pseudo-path).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub exe_path: Option<String>,
+    /// True for records synthesized from a `/proc` scan at daemon start (processes that were
+    /// already running), not observed live. `timestamp_ns` is then the process start time.
+    /// Absent from the JSON when false, so live execs serialize exactly as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snapshot: bool,
     pub timestamp_ns: u64,
 }
 
@@ -342,9 +347,10 @@ impl TelemetryRecord {
                     Some(h) => format!(" [blake3:{}]", h),
                     None => String::new(),
                 };
+                let snapshot_str = if p.snapshot { " [snapshot]" } else { "" };
                 format!(
-                    "[{}] {} PID: {:<6} PPID: {:<5} COMM: {:<12} PATH: {}{}",
-                    ts, badge, p.pid, p.ppid, p.comm, p.filename, hash_str
+                    "[{}] {} PID: {:<6} PPID: {:<5} COMM: {:<12} PATH: {}{}{}",
+                    ts, badge, p.pid, p.ppid, p.comm, p.filename, hash_str, snapshot_str
                 )
             }
             Self::ProcessExit(e) => {
@@ -670,6 +676,7 @@ mod tests {
             filename: "/sbin/init".to_string(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1000,
         };
 
@@ -695,6 +702,7 @@ mod tests {
             filename: "/sbin/init".to_string(),
             exe_hash: Some("zz".repeat(32)),
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1000,
         };
         assert_eq!(event.exe_hash_bytes(), None);
@@ -714,6 +722,7 @@ mod tests {
             filename: "/usr/bin/curl".to_string(),
             exe_hash: Some("4f9b8c5a2789d6e812f6c91a3b5c7d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c".to_string()),
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1718049281002938472,
         });
 
@@ -739,6 +748,7 @@ mod tests {
             filename: "/usr/bin/curl".to_string(),
             exe_hash: Some("abcd".to_string()),
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1718049281002938472,
         });
         assert_eq!(
@@ -756,6 +766,7 @@ mod tests {
             filename: "/usr/bin/curl".to_string(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1718049281002938472,
         });
         assert_eq!(
@@ -1240,6 +1251,7 @@ mod tests {
             filename: "/bin/short".to_string(),
             exe_hash: Some("abcd".to_string()),
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         });
         let plain = exec.format_plain();
@@ -1261,6 +1273,7 @@ mod tests {
             filename: "/bin/test".to_string(),
             exe_hash: Some(hash.clone()),
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         });
         let plain = exec.format_plain();
@@ -1279,5 +1292,50 @@ mod tests {
         let display_str = format!("{}", exit_record);
         assert!(!display_str.is_empty());
         assert_eq!(display_str, exit_record.format_plain());
+    }
+
+    fn snapshot_exec(snapshot: bool) -> TelemetryRecord {
+        TelemetryRecord::ProcessExec(ProcessEvent {
+            pid: 7,
+            ppid: 1,
+            uid: 0,
+            gid: 0,
+            comm: "sshd".to_string(),
+            filename: "/usr/bin/sshd".to_string(),
+            exe_hash: None,
+            exe_path: None,
+            snapshot,
+            timestamp_ns: 1_000_000_000,
+        })
+    }
+
+    #[test]
+    fn test_snapshot_flag_absent_from_json_when_false() {
+        let json = serde_json::to_string(&snapshot_exec(false)).unwrap();
+        assert!(!json.contains("snapshot"), "{json}");
+        assert_eq!(
+            json,
+            r#"{"event_type":"process_exec","data":{"pid":7,"ppid":1,"uid":0,"gid":0,"comm":"sshd","filename":"/usr/bin/sshd","timestamp_ns":1000000000}}"#
+        );
+        // Records written before the field existed still decode, as live execs.
+        match serde_json::from_str::<TelemetryRecord>(&json).unwrap() {
+            TelemetryRecord::ProcessExec(e) => assert!(!e.snapshot),
+            other => panic!("unexpected record {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_snapshot_flag_roundtrip_when_true() {
+        let rec = snapshot_exec(true);
+        let json = serde_json::to_string(&rec).unwrap();
+        assert!(json.contains(r#""snapshot":true"#), "{json}");
+        assert_eq!(serde_json::from_str::<TelemetryRecord>(&json).unwrap(), rec);
+    }
+
+    #[test]
+    fn test_snapshot_marker_in_formatted_output_only_when_true() {
+        assert!(snapshot_exec(true).format_plain().ends_with(" [snapshot]"));
+        assert!(snapshot_exec(true).format_ansi().ends_with(" [snapshot]"));
+        assert!(!snapshot_exec(false).format_plain().contains("snapshot"));
     }
 }

@@ -177,6 +177,7 @@ mod tests {
             filename: "/bin/proc1".to_string(),
             exe_hash: Some("1234567890abcdef".to_string()),
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         };
         let p2 = ProcessEvent {
@@ -188,6 +189,7 @@ mod tests {
             filename: "/bin/proc2".to_string(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 2_000_000_000,
         };
         let p3 = ProcessEvent {
@@ -199,6 +201,7 @@ mod tests {
             filename: "/bin/proc3".to_string(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 3_000_000_000,
         };
         model.apply(TelemetryRecord::ProcessExec(p1));
@@ -339,6 +342,7 @@ mod tests {
             filename: "/bin/evil".to_string(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         };
         model.apply(TelemetryRecord::ProcessExec(p));
@@ -389,6 +393,7 @@ mod tests {
             filename: "/bin/curl".to_string(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         };
         let p2 = ProcessEvent {
@@ -400,6 +405,7 @@ mod tests {
             filename: "/bin/bash".to_string(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 2_000_000_000,
         };
         model.apply(TelemetryRecord::ProcessExec(p1));
@@ -572,6 +578,7 @@ mod tests {
                 filename: "/proc/self/exe".to_string(),
                 exe_hash: None,
                 exe_path: None,
+                snapshot: false,
                 timestamp_ns: ts,
             })
         };
@@ -625,6 +632,7 @@ mod tests {
             filename: "/bin/fallbackproc".to_string(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         });
         model.apply(proc_rec);
@@ -728,6 +736,7 @@ mod tests {
             filename: format!("/bin/{comm}"),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: ts,
         }
     }
@@ -915,6 +924,7 @@ mod tests {
             filename: "./daemon".to_string(),
             exe_hash: None,
             exe_path: Some("/opt/app/daemon".to_string()),
+            snapshot: false,
             timestamp_ns: 1,
         }));
         let r = render(&model, &view, &frame);

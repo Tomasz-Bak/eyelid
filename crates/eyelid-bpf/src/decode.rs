@@ -61,6 +61,7 @@ pub fn decode_event(sample: &[u8], realtime_offset_ns: u64) -> Option<TelemetryR
                 filename,
                 exe_hash: None,
                 exe_path: None,
+                snapshot: false,
                 timestamp_ns,
             }))
         }
@@ -164,6 +165,7 @@ mod tests {
                 exe_hash: None,
                 timestamp_ns: 1_005_000,
                 exe_path: None,
+                snapshot: false,
             })
         );
     }
@@ -370,6 +372,7 @@ mod tests {
                 exe_hash: None,
                 timestamp_ns: 1_005_000,
                 exe_path: None,
+                snapshot: false,
             })
         );
     }

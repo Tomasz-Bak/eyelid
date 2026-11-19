@@ -3,6 +3,9 @@
 //!
 //! One pass over the log. Every exec/exit of every pid goes into a compact lifetime index
 //! (needed for ancestry, children and siblings); full records are kept only for the target pid.
+//!
+//! Daemon `boot`/`shutdown` markers give the system-boot boundaries (grouped by boot id) and the
+//! periods the daemon was down. Logs without markers fall back to a pid-drop heuristic.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
@@ -12,6 +15,7 @@ use eyelid_common::{ProcessEvent, ProcessExitEvent, SocketEvent, TelemetryRecord
 use serde::Serialize;
 
 use crate::filter::record_pid;
+use crate::reader::{BootMarker, ShutdownMarker};
 use crate::time::format_utc;
 
 /// Children and siblings listed individually; the totals are always exact.
@@ -22,6 +26,12 @@ pub const DEFAULT_DEPTH: usize = 5;
 pub const MAX_DEPTH: usize = 64;
 /// Lifetimes after a candidate boot reset that must also show the pid drop.
 const BOOT_CONFIRM: usize = 3;
+/// Exec-in-place images kept per lifetime; older middle steps are dropped (and counted).
+const MAX_EXEC_STEPS: usize = 64;
+/// Daemon-down periods listed individually; the total is always exact.
+const MAX_GAPS: usize = 10;
+/// Boot markers without a shared boot id are one system boot when their boot times are this close.
+const BOOT_TIME_TOLERANCE_NS: u64 = 2_000_000_000;
 
 /// One process lifetime: an exec chain ending at an exit, or implicitly at the next exec of
 /// the same pid.
@@ -39,6 +49,10 @@ struct Life {
     end_ns: Option<u64>,
     exit_code: Option<i32>,
     duration_ms: Option<u64>,
+    /// The first exec is a daemon-start `/proc` scan record: the process predates that start.
+    snapshot: bool,
+    /// Index into `ReportBuilder::sessions` of the daemon start that scanned this process.
+    session: Option<u32>,
 }
 
 impl Life {
@@ -59,6 +73,39 @@ fn exe_of(p: &ProcessEvent) -> String {
     p.exe_path.clone().unwrap_or_else(|| p.filename.clone())
 }
 
+/// One image of a process that exec'd in place.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecStep {
+    pub timestamp_ns: u64,
+    pub comm: String,
+    pub exe: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exe_hash: Option<String>,
+}
+
+/// Successive images of a lifetime that exec'd in place with a different comm or exe; kept
+/// only for those lifetimes (the first image is `steps[0]`).
+#[derive(Debug, Default)]
+struct ExecTrail {
+    steps: Vec<ExecStep>,
+    /// Middle steps dropped once `MAX_EXEC_STEPS` was reached.
+    dropped: u64,
+}
+
+/// One daemon run, from a `boot` marker to its `shutdown` marker, the next `boot` marker
+/// (unclean end) or the end of the log (still running).
+#[derive(Debug)]
+struct Session {
+    start_ns: u64,
+    end_ns: Option<u64>,
+    /// Ended by a shutdown marker.
+    clean: bool,
+    boot_id: Option<String>,
+    boot_time_ns: Option<u64>,
+    /// Earliest start time among this run's snapshot execs.
+    snapshot_min_ns: Option<u64>,
+}
+
 /// Streaming builder; feed every record in log order, then `finish`.
 pub struct ReportBuilder {
     pid: u32,
@@ -69,10 +116,16 @@ pub struct ReportBuilder {
     by_ppid: HashMap<u32, Vec<usize>>,
     /// Pid -> index of its currently open lifetime.
     open: HashMap<u32, usize>,
+    /// Lifetime index -> images, only for lifetimes that exec'd in place into another image.
+    trails: HashMap<usize, ExecTrail>,
+    /// Daemon runs in log order (one per boot marker).
+    sessions: Vec<Session>,
     /// Every record whose pid is the target pid, in arrival order.
     events: Vec<TelemetryRecord>,
     /// Earliest record timestamp seen: the start of the log.
     first_ts: Option<u64>,
+    /// Latest record timestamp seen; the estimated end of a daemon run without a shutdown marker.
+    last_ts: u64,
     depth: usize,
 }
 
@@ -86,8 +139,11 @@ impl ReportBuilder {
             by_pid: HashMap::new(),
             by_ppid: HashMap::new(),
             open: HashMap::new(),
+            trails: HashMap::new(),
+            sessions: Vec::new(),
             events: Vec::new(),
             first_ts: None,
+            last_ts: 0,
             depth: DEFAULT_DEPTH,
         }
     }
@@ -98,9 +154,38 @@ impl ReportBuilder {
         self
     }
 
+    /// A daemon start. A previous run that has no shutdown marker is closed here, at the latest
+    /// record seen so far.
+    pub fn add_boot(&mut self, b: &BootMarker) {
+        if let Some(prev) = self.sessions.last_mut() {
+            if prev.end_ns.is_none() {
+                prev.end_ns = Some(self.last_ts.min(b.timestamp_ns).max(prev.start_ns));
+            }
+        }
+        self.sessions.push(Session {
+            start_ns: b.timestamp_ns,
+            end_ns: None,
+            clean: false,
+            boot_id: b.boot_id.clone(),
+            boot_time_ns: b.boot_time_ns,
+            snapshot_min_ns: None,
+        });
+    }
+
+    /// A clean daemon stop, closing the current run.
+    pub fn add_shutdown(&mut self, s: &ShutdownMarker) {
+        if let Some(cur) = self.sessions.last_mut() {
+            if cur.end_ns.is_none() {
+                cur.end_ns = Some(s.timestamp_ns.max(cur.start_ns));
+                cur.clean = true;
+            }
+        }
+    }
+
     pub fn add(&mut self, rec: &TelemetryRecord) {
         let ts = rec.timestamp_ns();
         self.first_ts = Some(self.first_ts.map_or(ts, |f| f.min(ts)));
+        self.last_ts = self.last_ts.max(ts);
         match rec {
             TelemetryRecord::ProcessExec(p) => self.add_exec(p),
             TelemetryRecord::ProcessExit(e) => self.add_exit(e),
@@ -112,17 +197,57 @@ impl ReportBuilder {
     }
 
     fn add_exec(&mut self, p: &ProcessEvent) {
+        if p.snapshot {
+            if let Some(s) = self.sessions.last_mut() {
+                s.snapshot_min_ns = Some(s.snapshot_min_ns.map_or(p.timestamp_ns, |m| m.min(p.timestamp_ns)));
+            }
+        }
         if let Some(&idx) = self.open.get(&p.pid) {
             let life = &mut self.lives[idx];
-            if life.ppid == Some(p.ppid) {
+            if p.snapshot
+                && (p.timestamp_ns <= life.start()
+                    || (life.ppid == Some(p.ppid) && life.comm.as_deref() == Some(p.comm.as_str())))
+            {
+                // A later daemon start scanned a process that is already tracked. Scan start
+                // times drift between daemon starts (boot time re-read, clock steps; without a
+                // boot time the boot marker is used), so a later start with the same parent and
+                // comm is still the same process. Keep the earliest start seen.
+                if p.timestamp_ns < life.start() {
+                    life.start_ns = Some(p.timestamp_ns);
+                }
+                return;
+            }
+            if !p.snapshot && life.ppid == Some(p.ppid) {
                 // Exec chain inside one process: same lifetime, newer image.
+                let exe = exe_of(p);
+                if life.comm.as_deref() != Some(p.comm.as_str()) || life.exe.as_deref() != Some(exe.as_str()) {
+                    let trail = self.trails.entry(idx).or_insert_with(|| ExecTrail {
+                        steps: vec![ExecStep {
+                            timestamp_ns: life.start(),
+                            comm: life.comm.clone().unwrap_or_default(),
+                            exe: life.exe.clone().unwrap_or_default(),
+                            exe_hash: life.exe_hash.clone(),
+                        }],
+                        dropped: 0,
+                    });
+                    if trail.steps.len() >= MAX_EXEC_STEPS {
+                        trail.steps.remove(1);
+                        trail.dropped += 1;
+                    }
+                    trail.steps.push(ExecStep {
+                        timestamp_ns: p.timestamp_ns,
+                        comm: p.comm.clone(),
+                        exe: exe.clone(),
+                        exe_hash: p.exe_hash.clone(),
+                    });
+                }
                 life.comm = Some(p.comm.clone());
-                life.exe = Some(exe_of(p));
+                life.exe = Some(exe);
                 life.exe_hash = p.exe_hash.clone();
                 return;
             }
-            // Same pid, different parent, no exit seen: the pid was reused. Close the old
-            // lifetime where the new one starts.
+            // Same pid, different parent (or a newer process found by a scan), no exit seen:
+            // the pid was reused. Close the old lifetime where the new one starts.
             life.end_ns = Some(p.timestamp_ns);
         }
         let idx = self.lives.len();
@@ -136,6 +261,12 @@ impl ReportBuilder {
             end_ns: None,
             exit_code: None,
             duration_ms: None,
+            snapshot: p.snapshot,
+            session: if p.snapshot {
+                self.sessions.len().checked_sub(1).map(|i| i as u32)
+            } else {
+                None
+            },
         });
         self.by_pid.entry(p.pid).or_default().push(idx);
         self.by_ppid.entry(p.ppid).or_default().push(idx);
@@ -162,6 +293,8 @@ impl ReportBuilder {
                 end_ns: Some(e.timestamp_ns),
                 exit_code: Some(e.exit_code),
                 duration_ms: e.duration_ms,
+                snapshot: false,
+                session: None,
             });
             self.by_pid.entry(e.pid).or_default().push(idx);
         }
@@ -219,6 +352,8 @@ impl ReportBuilder {
                     end_ns: None,
                     exit_code: None,
                     duration_ms: None,
+                    snapshot: false,
+                    session: None,
                 });
                 self.by_pid.entry(pid).or_default().push(idx);
                 Some((idx, true))
@@ -232,9 +367,11 @@ impl ReportBuilder {
                 window_ns,
                 nearest: false,
                 target: None,
+                boot: None,
                 ancestry: Vec::new(),
                 ancestry_depth: self.depth,
                 ancestry_truncated: false,
+                exec_chain: Vec::new(),
                 children_total: 0,
                 children: Vec::new(),
                 siblings_total: 0,
@@ -305,7 +442,17 @@ impl ReportBuilder {
             }
         }
 
-        let (ancestry, ancestry_truncated) = self.ancestry(idx, at_ns);
+        let (anc, ancestry_truncated) = self.ancestry(idx, at_ns);
+        let ancestry: Vec<AncestorInfo> = anc.iter().map(|a| self.ancestor_info(a)).collect();
+        let exec_chain: Vec<ExecHop> = anc
+            .iter()
+            .rev()
+            .map(|a| match *a {
+                Anc::Known(i) => self.life_hop(i),
+                Anc::Unknown(pid) => ExecHop::unknown(pid),
+            })
+            .chain(std::iter::once(self.life_hop(idx)))
+            .collect();
 
         // Children that started at or after T, within the target's lifetime.
         let mut kids: Vec<usize> = self
@@ -325,16 +472,42 @@ impl ReportBuilder {
             .collect();
         kids.sort_by_key(|&i| (self.lives[i].start(), i));
 
-        // Siblings: same ppid, same inferred system run as the target.
-        let boots = detect_boots(&self.lives);
-        let boot_at = boots.iter().copied().filter(|&b| b <= target.start()).max();
-        let boot_start_ns = boot_at.or(self.first_ts);
-        let next_boot = boots
-            .iter()
-            .copied()
-            .filter(|&b| b > target.start())
-            .min()
-            .unwrap_or(u64::MAX);
+        // Siblings: same ppid, same system run as the target. With boot markers the run is the
+        // system boot (snapshot lifetimes belong to the boot of the daemon start that scanned
+        // them); without, an inferred boot from the pid sequence.
+        let model = (!self.sessions.is_empty()).then(|| BootModel::new(&self.sessions));
+        let (boot_start_ns, boot_inferred, next_boot, target_boot) = match &model {
+            Some(m) => {
+                let tb = match (target.snapshot, target.session) {
+                    (true, Some(s)) => Some(m.session_boot[s as usize]),
+                    _ => m.boot_at(target.start_ns.unwrap_or(at_ns)),
+                };
+                // Before the first marker: from the start of the log up to the first boot.
+                let start = tb.map(|b| m.sys[b].start_ns).or(self.first_ts);
+                let next = match tb {
+                    Some(b) => m.sys.get(b + 1),
+                    None => m.sys.first(),
+                };
+                (start, false, next.map_or(u64::MAX, |b| b.start_ns), tb)
+            }
+            None => {
+                let boots = detect_boots(&self.lives);
+                let boot_at = boots.iter().copied().filter(|&b| b <= target.start()).max();
+                let next = boots
+                    .iter()
+                    .copied()
+                    .filter(|&b| b > target.start())
+                    .min()
+                    .unwrap_or(u64::MAX);
+                (boot_at.or(self.first_ts), boot_at.is_some(), next, None)
+            }
+        };
+        let in_scope = |l: &Life| -> bool {
+            if let (Some(m), true, Some(s)) = (&model, l.snapshot, l.session) {
+                return Some(m.session_boot[s as usize]) == target_boot;
+            }
+            l.start() >= boot_start_ns.unwrap_or(0) && l.start() < next_boot
+        };
         let mut sibs: Vec<usize> = match target.ppid {
             Some(ppid) => self
                 .by_ppid
@@ -344,15 +517,37 @@ impl ReportBuilder {
                 .copied()
                 .filter(|&i| {
                     let l = &self.lives[i];
-                    i != idx
-                        && l.start_ns.is_some()
-                        && l.start() >= boot_start_ns.unwrap_or(0)
-                        && l.start() < next_boot
+                    i != idx && l.start_ns.is_some() && in_scope(l)
                 })
                 .collect(),
             None => Vec::new(),
         };
         sibs.sort_by_key(|&i| (self.lives[i].start(), i));
+
+        let boot = model.as_ref().map(|m| {
+            let sb = target_boot.map(|b| &m.sys[b]);
+            let (t_lo, t_hi) = (target.start_ns.unwrap_or(at_ns), target.end());
+            let hits: Vec<&DaemonGap> = m
+                .gaps
+                .iter()
+                .filter(|g| g.contains(at_ns) || (g.from_ns < t_hi && g.to_ns.is_none_or(|to| to > t_lo)))
+                .collect();
+            BootInfo {
+                system_boot_ns: sb.map(|b| b.start_ns),
+                boot_id: sb.and_then(|b| b.boot_id.clone()),
+                daemon_starts: sb.map_or(0, |b| b.daemon_starts),
+                origin: target.start_ns.map(|_| {
+                    if target.snapshot {
+                        TargetOrigin::Snapshot
+                    } else {
+                        TargetOrigin::Live
+                    }
+                }),
+                daemon_down_at_t: m.gaps.iter().any(|g| g.contains(at_ns)),
+                gaps_total: hits.len(),
+                gaps: hits.into_iter().take(MAX_GAPS).cloned().collect(),
+            }
+        });
 
         Report {
             pid,
@@ -360,15 +555,17 @@ impl ReportBuilder {
             window_ns,
             nearest: !exact,
             target: Some(target_info),
+            boot,
             ancestry,
             ancestry_depth: self.depth,
             ancestry_truncated,
+            exec_chain,
             children_total: kids.len(),
             children: kids.iter().take(MAX_CHILDREN).map(|&i| self.proc_ref(i)).collect(),
             siblings_total: sibs.len(),
             siblings: sibs.iter().take(MAX_SIBLINGS).map(|&i| self.proc_ref(i)).collect(),
             boot_start_ns,
-            boot_inferred: boot_at.is_some(),
+            boot_inferred,
             sockets_at_t,
             events: windowed,
             events_before_window,
@@ -387,11 +584,67 @@ impl ReportBuilder {
         }
     }
 
+    fn ancestor_info(&self, a: &Anc) -> AncestorInfo {
+        match *a {
+            Anc::Unknown(pid) => AncestorInfo {
+                pid,
+                unknown: true,
+                ppid: None,
+                comm: None,
+                exe: None,
+                start_ns: None,
+                end_ns: None,
+            },
+            Anc::Known(i) => {
+                let p = &self.lives[i];
+                AncestorInfo {
+                    pid: p.pid,
+                    unknown: false,
+                    ppid: p.ppid,
+                    comm: p.comm.clone(),
+                    exe: p.exe.clone(),
+                    start_ns: p.start_ns,
+                    end_ns: p.end_ns,
+                }
+            }
+        }
+    }
+
+    /// A chain hop for one lifetime: its first image, then the later in-place images.
+    fn life_hop(&self, idx: usize) -> ExecHop {
+        let l = &self.lives[idx];
+        let (comm, exe, exe_hash, execs, execs_dropped) = match self.trails.get(&idx) {
+            Some(t) if !t.steps.is_empty() => {
+                let first = &t.steps[0];
+                (
+                    Some(first.comm.clone()),
+                    Some(first.exe.clone()),
+                    first.exe_hash.clone(),
+                    t.steps[1..].to_vec(),
+                    t.dropped,
+                )
+            }
+            _ => (l.comm.clone(), l.exe.clone(), l.exe_hash.clone(), Vec::new(), 0),
+        };
+        ExecHop {
+            pid: l.pid,
+            unknown: false,
+            comm,
+            exe,
+            exe_hash,
+            start_ns: l.start_ns,
+            snapshot: l.snapshot,
+            execs,
+            execs_dropped,
+        }
+    }
+
     /// Parents from the target's parent upward, each the lifetime of that ppid with the greatest
     /// start at or before the child's start. Stops after pid 1, at pid 0 or an unknown ppid, on
-    /// a missing record (emitting an `unknown` entry), on a cycle, or at `self.depth` entries;
-    /// the flag says the depth limit cut the chain short.
-    fn ancestry(&self, target: usize, at_ns: u64) -> (Vec<AncestorInfo>, bool) {
+    /// a missing record (emitting an `unknown` entry, except below a snapshot lifetime: its
+    /// parent predates the daemon and is simply not part of the scan, so it is a real root), on
+    /// a cycle, or at `self.depth` entries; the flag says the depth limit cut the chain short.
+    fn ancestry(&self, target: usize, at_ns: u64) -> (Vec<Anc>, bool) {
         let mut out = Vec::new();
         let mut seen = HashSet::from([target]);
         let mut child = target;
@@ -404,35 +657,133 @@ impl ReportBuilder {
                 return (out, true);
             }
             let Some(pi) = self.latest_before(ppid, c.start_ns.unwrap_or(at_ns)) else {
-                out.push(AncestorInfo {
-                    pid: ppid,
-                    unknown: true,
-                    ppid: None,
-                    comm: None,
-                    exe: None,
-                    start_ns: None,
-                    end_ns: None,
-                });
+                if !c.snapshot {
+                    out.push(Anc::Unknown(ppid));
+                }
                 return (out, false);
             };
             if !seen.insert(pi) {
                 return (out, false);
             }
-            let p = &self.lives[pi];
-            out.push(AncestorInfo {
-                pid: ppid,
-                unknown: false,
-                ppid: p.ppid,
-                comm: p.comm.clone(),
-                exe: p.exe.clone(),
-                start_ns: p.start_ns,
-                end_ns: p.end_ns,
-            });
+            out.push(Anc::Known(pi));
             if ppid == 1 {
                 return (out, false);
             }
             child = pi;
         }
+    }
+}
+
+/// One step up the ancestry: a tracked lifetime or a ppid with no record.
+enum Anc {
+    Known(usize),
+    Unknown(u32),
+}
+
+/// A system boot: consecutive daemon runs with the same boot id (daemon restarts within one boot).
+#[derive(Debug)]
+struct SysBoot {
+    start_ns: u64,
+    boot_id: Option<String>,
+    daemon_starts: usize,
+}
+
+/// Boot boundaries and daemon-down periods derived from the daemon runs.
+#[derive(Debug)]
+struct BootModel {
+    /// Sorted by start.
+    sys: Vec<SysBoot>,
+    /// Session index -> index into `sys`.
+    session_boot: Vec<usize>,
+    gaps: Vec<DaemonGap>,
+}
+
+fn same_boot(a: &Session, b: &Session) -> bool {
+    match (&a.boot_id, &b.boot_id) {
+        (Some(x), Some(y)) => x == y,
+        _ => matches!(
+            (a.boot_time_ns, b.boot_time_ns),
+            (Some(x), Some(y)) if x.abs_diff(y) <= BOOT_TIME_TOLERANCE_NS
+        ),
+    }
+}
+
+impl BootModel {
+    /// Markers that carry neither a matching boot id nor a matching boot time cannot be tied to
+    /// the previous run, so each starts its own system boot. A system boot starts at the boot
+    /// time the daemon reported, else at the earliest of its first marker and its snapshot
+    /// execs (those can predate the marker).
+    fn new(sessions: &[Session]) -> Self {
+        struct Group {
+            boot_id: Option<String>,
+            fixed: Option<u64>,
+            observed_min: u64,
+            starts: usize,
+        }
+        let mut groups: Vec<Group> = Vec::new();
+        let mut raw_boot: Vec<usize> = Vec::with_capacity(sessions.len());
+        for (i, s) in sessions.iter().enumerate() {
+            let observed = s.snapshot_min_ns.map_or(s.start_ns, |m| m.min(s.start_ns));
+            if i > 0 && same_boot(&sessions[i - 1], s) {
+                let g = groups.last_mut().expect("a previous session has a group");
+                g.fixed = g.fixed.or(s.boot_time_ns);
+                g.boot_id = g.boot_id.take().or_else(|| s.boot_id.clone());
+                g.observed_min = g.observed_min.min(observed);
+                g.starts += 1;
+            } else {
+                groups.push(Group {
+                    boot_id: s.boot_id.clone(),
+                    fixed: s.boot_time_ns,
+                    observed_min: observed,
+                    starts: 1,
+                });
+            }
+            raw_boot.push(groups.len() - 1);
+        }
+
+        let mut order: Vec<usize> = (0..groups.len()).collect();
+        order.sort_by_key(|&g| groups[g].fixed.unwrap_or(groups[g].observed_min));
+        let mut rank = vec![0; groups.len()];
+        for (new, &old) in order.iter().enumerate() {
+            rank[old] = new;
+        }
+        let sys = order
+            .iter()
+            .map(|&g| {
+                let g = &groups[g];
+                SysBoot {
+                    start_ns: g.fixed.unwrap_or(g.observed_min),
+                    boot_id: g.boot_id.clone(),
+                    daemon_starts: g.starts,
+                }
+            })
+            .collect();
+
+        let mut gaps = Vec::new();
+        for (i, s) in sessions.iter().enumerate() {
+            // Only the last run can still be open (running at the end of the log).
+            let Some(end) = s.end_ns else { continue };
+            match sessions.get(i + 1) {
+                Some(next) if end < next.start_ns => gaps.push(DaemonGap {
+                    from_ns: end,
+                    to_ns: Some(next.start_ns),
+                    unclean: !s.clean,
+                }),
+                Some(_) => {}
+                None => gaps.push(DaemonGap { from_ns: end, to_ns: None, unclean: !s.clean }),
+            }
+        }
+
+        Self {
+            sys,
+            session_boot: raw_boot.into_iter().map(|g| rank[g]).collect(),
+            gaps,
+        }
+    }
+
+    /// The system boot with the greatest start at or before `ts`.
+    fn boot_at(&self, ts: u64) -> Option<usize> {
+        self.sys.iter().rposition(|b| b.start_ns <= ts)
     }
 }
 
@@ -546,6 +897,95 @@ pub struct AncestorInfo {
     pub end_ns: Option<u64>,
 }
 
+/// One hop of the exec chain (root-most known ancestor first, target last): the lifetime's
+/// first image, then the images it exec'd into in place.
+#[derive(Debug, Serialize)]
+pub struct ExecHop {
+    pub pid: u32,
+    /// No exec/exit record for this parent exists in the log.
+    pub unknown: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comm: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exe_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_ns: Option<u64>,
+    /// The process predates the daemon; its start is the real process start time.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub snapshot: bool,
+    /// Later images of this process (exec in place with a different comm or exe).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub execs: Vec<ExecStep>,
+    /// Middle steps dropped from `execs` (per-lifetime cap).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub execs_dropped: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+impl ExecHop {
+    fn unknown(pid: u32) -> Self {
+        Self {
+            pid,
+            unknown: true,
+            comm: None,
+            exe: None,
+            exe_hash: None,
+            start_ns: None,
+            snapshot: false,
+            execs: Vec::new(),
+            execs_dropped: 0,
+        }
+    }
+}
+
+/// How the target's first exec came to be in the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetOrigin {
+    /// Seen by the daemon's start-up `/proc` scan: the process predates that daemon start.
+    Snapshot,
+    /// Observed live, after a daemon start.
+    Live,
+}
+
+/// A period with no daemon running (between a shutdown or unclean end and the next boot marker).
+#[derive(Debug, Clone, Serialize)]
+pub struct DaemonGap {
+    pub from_ns: u64,
+    /// `None`: the daemon was still down at the end of the log.
+    pub to_ns: Option<u64>,
+    /// The run before the gap had no shutdown marker; `from_ns` is the last record it wrote.
+    pub unclean: bool,
+}
+
+impl DaemonGap {
+    fn contains(&self, ts: u64) -> bool {
+        self.from_ns <= ts && self.to_ns.is_none_or(|to| ts < to)
+    }
+}
+
+/// The system boot and daemon coverage around the target; present when the log has boot markers.
+#[derive(Debug, Serialize)]
+pub struct BootInfo {
+    /// `None`: the target predates the first boot marker.
+    pub system_boot_ns: Option<u64>,
+    pub boot_id: Option<String>,
+    /// Daemon starts (boot markers) within this system boot.
+    pub daemon_starts: usize,
+    /// `None` when the target's start is unknown.
+    pub origin: Option<TargetOrigin>,
+    /// T falls in a period with the daemon down.
+    pub daemon_down_at_t: bool,
+    /// Daemon-down periods that overlap the target's lifetime or contain T.
+    pub gaps_total: usize,
+    pub gaps: Vec<DaemonGap>,
+}
+
 /// A child or sibling process.
 #[derive(Debug, Serialize)]
 pub struct ProcRef {
@@ -575,20 +1015,25 @@ pub struct Report {
     /// No lifetime covered T; `target` is the nearest earlier one.
     pub nearest: bool,
     pub target: Option<TargetInfo>,
+    /// System boot and daemon coverage (boot markers); `None` for logs without markers.
+    pub boot: Option<BootInfo>,
     /// Parent first, then upward, at most `ancestry_depth` entries.
     pub ancestry: Vec<AncestorInfo>,
     pub ancestry_depth: usize,
     /// The depth limit cut the chain short (more ancestors exist).
     pub ancestry_truncated: bool,
+    /// Root-most known ancestor first, the target last; cut at `ancestry_depth` ancestors.
+    pub exec_chain: Vec<ExecHop>,
     /// Lifetimes with this pid as parent that started at or after T, within the target's lifetime.
     pub children_total: usize,
     pub children: Vec<ProcRef>,
     /// Other lifetimes with the target's ppid since `boot_start_ns` (see `detect_boots`).
     pub siblings_total: usize,
     pub siblings: Vec<ProcRef>,
-    /// Start of the system run the siblings are taken from: an inferred boot, else the first
-    /// record in the log.
+    /// Start of the system run the siblings are taken from: the system boot (boot markers), an
+    /// inferred boot, else the first record in the log.
     pub boot_start_ns: Option<u64>,
+    /// `boot_start_ns` came from the pid-drop heuristic (logs without boot markers only).
     pub boot_inferred: bool,
     pub sockets_at_t: Vec<OpenSocket>,
     /// Target-lifetime records with `at - window <= ts <= at + window`, sorted by time.
@@ -674,6 +1119,44 @@ impl Report {
         } else {
             writeln!(out, "  not alive at {}", format_utc(self.at_ns))?;
         }
+        if let Some(b) = &self.boot {
+            match (b.system_boot_ns, &b.boot_id) {
+                (Some(ns), id) => writeln!(
+                    out,
+                    "  boot {}  id {}  {} daemon start(s) in this boot",
+                    format_utc(ns),
+                    id.as_deref().map_or("?", |id| id.get(..8).unwrap_or(id)),
+                    b.daemon_starts
+                )?,
+                (None, _) => writeln!(out, "  boot: before the first daemon boot marker")?,
+            }
+            match b.origin {
+                Some(TargetOrigin::Snapshot) => writeln!(out, "  started before daemon (snapshot)")?,
+                Some(TargetOrigin::Live) if b.system_boot_ns.is_some() => {
+                    writeln!(out, "  started after daemon start")?
+                }
+                _ => {}
+            }
+            if b.daemon_down_at_t {
+                writeln!(
+                    out,
+                    "  note: daemon not running at T ({}); activity around T may be missing",
+                    format_utc(self.at_ns)
+                )?;
+            }
+            for g in &b.gaps {
+                writeln!(
+                    out,
+                    "  daemon down {} .. {}{}",
+                    format_utc(g.from_ns),
+                    g.to_ns.map_or_else(|| "end of log".to_owned(), format_utc),
+                    if g.unclean { "  (unclean stop; start of gap is the last record seen)" } else { "" },
+                )?;
+            }
+            if b.gaps_total > b.gaps.len() {
+                writeln!(out, "  ... and {} more daemon-down periods", b.gaps_total - b.gaps.len())?;
+            }
+        }
 
         writeln!(out, "\nAncestry")?;
         if self.ancestry.is_empty() {
@@ -698,14 +1181,50 @@ impl Report {
             writeln!(out, "  ... (truncated at depth {})", self.ancestry_depth)?;
         }
 
+        writeln!(out, "\nExec chain")?;
+        if self.ancestry_truncated {
+            writeln!(out, "  ... (truncated at depth {})", self.ancestry_depth)?;
+        }
+        for h in &self.exec_chain {
+            if h.unknown {
+                writeln!(out, "  pid {}  ?  ?  ?  (no exec/exit record in log)", h.pid)?;
+                continue;
+            }
+            write!(
+                out,
+                "  pid {}  {}  {}  {}  {}",
+                h.pid,
+                or_q(&h.comm),
+                or_q(&h.exe),
+                h.exe_hash.as_deref().map_or("?", |x| x.get(..8).unwrap_or(x)),
+                ts_or_q(h.start_ns),
+            )?;
+            if h.snapshot {
+                write!(out, "  [snapshot]")?;
+            }
+            writeln!(out)?;
+            if h.execs_dropped > 0 {
+                writeln!(out, "      ... {} intermediate execs omitted", h.execs_dropped)?;
+            }
+            for s in &h.execs {
+                writeln!(out, "      exec -> {}  {}  {}", s.exe, s.comm, format_utc(s.timestamp_ns))?;
+            }
+        }
+
         writeln!(out, "\nChildren")?;
         write_proc_refs(out, self.children_total, &self.children)?;
         writeln!(out, "\nSiblings")?;
         write_proc_refs(out, self.siblings_total, &self.siblings)?;
-        match (self.boot_start_ns, self.boot_inferred) {
-            (Some(b), true) => writeln!(out, "  since inferred boot {}  (boot inferred)", format_utc(b))?,
-            (Some(b), false) => writeln!(out, "  since start of log {}", format_utc(b))?,
-            (None, _) => writeln!(out, "  since start of log")?,
+        match (&self.boot, self.boot_start_ns, self.boot_inferred) {
+            (Some(BootInfo { system_boot_ns: Some(b), boot_id, .. }), _, _) => writeln!(
+                out,
+                "  since system boot {}  (boot {})",
+                format_utc(*b),
+                boot_id.as_deref().map_or("?", |id| id.get(..8).unwrap_or(id))
+            )?,
+            (_, Some(b), true) => writeln!(out, "  since inferred boot {}  (boot inferred)", format_utc(b))?,
+            (_, Some(b), false) => writeln!(out, "  since start of log {}", format_utc(b))?,
+            (_, None, _) => writeln!(out, "  since start of log")?,
         }
 
         writeln!(out, "\nSockets at T")?;
@@ -1129,5 +1648,399 @@ mod tests {
         let t = r.target.as_ref().unwrap();
         assert!(t.alive_at_t && t.start_ns.is_none());
         assert_eq!(r.sockets_at_t.len(), 1);
+    }
+
+    fn snap(pid: u32, ppid: u32, comm: &str, ts: u64) -> TelemetryRecord {
+        rec(&format!(
+            r#"{{"event_type":"process_exec","data":{{"pid":{pid},"ppid":{ppid},"uid":0,"gid":0,"comm":"{comm}","filename":"/bin/{comm}","snapshot":true,"timestamp_ns":{ts}}}}}"#
+        ))
+    }
+
+    fn bm(id: Option<&str>, boot_time_ns: Option<u64>, ts: u64) -> BootMarker {
+        BootMarker {
+            timestamp_ns: ts,
+            boot_id: id.map(str::to_owned),
+            boot_time_ns,
+            daemon_pid: 1,
+            version: "t".into(),
+            bpf: true,
+            observe: false,
+        }
+    }
+
+    fn sd(ts: u64) -> ShutdownMarker {
+        ShutdownMarker { timestamp_ns: ts, boot_id: None }
+    }
+
+    fn builder(pid: u32, at: u64) -> ReportBuilder {
+        ReportBuilder::new(pid, at, 1_000)
+    }
+
+    #[test]
+    fn daemon_restart_in_same_boot_id_is_one_system_boot() {
+        let feed = |pid: u32, at: u64| {
+            let mut b = builder(pid, at);
+            b.add_boot(&bm(Some("aaaaaaaa-1"), Some(900), 1_000));
+            b.add(&exec(40, 7, "a", 1_100));
+            b.add_boot(&bm(Some("aaaaaaaa-1"), Some(900), 2_000)); // restart, same system boot
+            b.add(&exec(41, 7, "target", 2_100));
+            b.add_boot(&bm(Some("bbbbbbbb-2"), Some(4_900), 5_000)); // reboot
+            b.add(&exec(42, 7, "c", 5_100));
+            b.finish()
+        };
+        let r = feed(41, 2_150);
+        assert_eq!(r.siblings.iter().map(|s| s.pid).collect::<Vec<_>>(), [40]);
+        assert!(!r.boot_inferred);
+        assert_eq!(r.boot_start_ns, Some(900));
+        let b = r.boot.as_ref().unwrap();
+        assert_eq!((b.system_boot_ns, b.daemon_starts), (Some(900), 2));
+        assert_eq!(b.boot_id.as_deref(), Some("aaaaaaaa-1"));
+        assert_eq!(b.origin, Some(TargetOrigin::Live));
+        let out = text(&r);
+        assert!(out.contains("  boot 1970-01-01T00:00:00.000Z  id aaaaaaaa  2 daemon start(s) in this boot"), "{out}");
+        assert!(out.contains("started after daemon start"), "{out}");
+        assert!(out.contains("since system boot 1970-01-01T00:00:00.000Z  (boot aaaaaaaa)"), "{out}");
+        assert!(!out.contains("boot inferred"), "{out}");
+
+        let r = feed(42, 5_150);
+        assert!(r.siblings.is_empty());
+        let b = r.boot.as_ref().unwrap();
+        assert_eq!((b.system_boot_ns, b.daemon_starts), (Some(4_900), 1));
+        assert_eq!(r.boot_start_ns, Some(4_900));
+
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["boot"]["origin"], "live");
+        assert_eq!(json["boot_inferred"], false);
+    }
+
+    #[test]
+    fn markers_without_id_or_boot_time_cannot_be_merged() {
+        let mut b = builder(41, 2_150);
+        b.add_boot(&bm(None, None, 1_000));
+        b.add(&exec(40, 7, "a", 1_100));
+        b.add_boot(&bm(None, None, 2_000));
+        b.add(&exec(41, 7, "target", 2_100));
+        let r = b.finish();
+        assert!(r.siblings.is_empty());
+        assert_eq!(r.boot.as_ref().unwrap().daemon_starts, 1);
+
+        // Matching boot times (within tolerance) merge even without an id.
+        let mut b = builder(41, 2_150);
+        b.add_boot(&bm(None, Some(500), 1_000));
+        b.add(&exec(40, 7, "a", 1_100));
+        b.add_boot(&bm(None, Some(500 + 1_000_000_000), 2_000));
+        b.add(&exec(41, 7, "target", 2_100));
+        let r = b.finish();
+        assert_eq!(r.siblings.iter().map(|s| s.pid).collect::<Vec<_>>(), [40]);
+    }
+
+    #[test]
+    fn markers_take_precedence_and_old_logs_fall_back_to_the_heuristic() {
+        let recs = [
+            exec(20_000, 7, "before_a", 100),
+            exec(20_001, 7, "before_b", 110),
+            exec(40, 7, "after_a", 1_000),
+            exec(41, 7, "after_target", 1_010),
+            exec(42, 7, "after_c", 1_020),
+            exec(43, 7, "after_d", 1_030),
+        ];
+        // No markers: inferred boot, no Boot block.
+        let r = build(41, 1_015, 1_000_000, &recs);
+        assert!(r.boot_inferred && r.boot.is_none());
+        assert!(!text(&r).contains("started after daemon start"));
+
+        // With a marker the heuristic is not consulted: one system boot starting at the marker
+        // covers every sibling, and nothing is reported as inferred.
+        let mut b = builder(41, 1_015);
+        b.add_boot(&bm(Some("a"), Some(1), 50));
+        for r in &recs {
+            b.add(r);
+        }
+        let r = b.finish();
+        assert!(!r.boot_inferred);
+        assert_eq!(r.boot_start_ns, Some(1));
+        assert_eq!(r.siblings.iter().map(|s| s.pid).collect::<Vec<_>>(), [20_000, 20_001, 40, 42, 43]);
+        assert!(!text(&r).contains("boot inferred"));
+    }
+
+    #[test]
+    fn records_before_the_first_marker_form_their_own_period() {
+        let mut b = builder(30, 150);
+        b.add(&exec(30, 7, "old", 100));
+        b.add(&exec(31, 7, "old_sib", 120));
+        b.add_boot(&bm(Some("a"), Some(1_000), 1_000));
+        b.add(&exec(32, 7, "new_sib", 1_100));
+        let r = b.finish();
+        assert_eq!(r.boot_start_ns, Some(100));
+        assert_eq!(r.siblings.iter().map(|s| s.pid).collect::<Vec<_>>(), [31]);
+        let bi = r.boot.as_ref().unwrap();
+        assert_eq!(bi.system_boot_ns, None);
+        let out = text(&r);
+        assert!(out.contains("boot: before the first daemon boot marker"), "{out}");
+        assert!(!out.contains("started after daemon start"), "{out}");
+    }
+
+    #[test]
+    fn snapshot_target_is_flagged_and_stays_in_its_boot() {
+        let mut b = builder(32, 5_200);
+        b.add_boot(&bm(Some("aaaaaaaa"), Some(900), 1_000));
+        b.add(&snap(30, 7, "snap_a", 880)); // started slightly before the reported boot time
+        b.add(&exec(31, 7, "live_a", 1_100));
+        b.add_boot(&bm(Some("bbbbbbbb"), Some(4_900), 5_000));
+        b.add(&snap(32, 7, "target", 4_890));
+        let r = b.finish();
+        let bi = r.boot.as_ref().unwrap();
+        assert_eq!(bi.origin, Some(TargetOrigin::Snapshot));
+        assert_eq!(bi.system_boot_ns, Some(4_900));
+        assert!(r.siblings.is_empty(), "boot A processes are not siblings");
+        assert!(r.exec_chain.last().unwrap().snapshot);
+        let out = text(&r);
+        assert!(out.contains("started before daemon (snapshot)"), "{out}");
+        assert!(!out.contains("started after daemon start"), "{out}");
+        assert_eq!(serde_json::to_value(&r).unwrap()["boot"]["origin"], "snapshot");
+
+        // Snapshot lifetimes of the same boot are siblings of a live target.
+        let mut b = builder(31, 1_150);
+        b.add_boot(&bm(Some("aaaaaaaa"), Some(900), 1_000));
+        b.add(&snap(30, 7, "snap_a", 880));
+        b.add(&exec(31, 7, "live_a", 1_100));
+        b.add_boot(&bm(Some("bbbbbbbb"), Some(4_900), 5_000));
+        b.add(&snap(32, 7, "snap_b", 4_890));
+        let r = b.finish();
+        assert_eq!(r.siblings.iter().map(|s| s.pid).collect::<Vec<_>>(), [30]);
+    }
+
+    #[test]
+    fn snapshot_start_without_boot_time_extends_the_boot_back() {
+        let mut b = builder(10, 500);
+        b.add_boot(&bm(Some("a"), None, 100));
+        b.add(&snap(10, 1, "svc", 50));
+        let r = b.finish();
+        assert_eq!(r.boot.as_ref().unwrap().system_boot_ns, Some(50));
+        assert!(r.target.as_ref().unwrap().alive_at_t);
+    }
+
+    #[test]
+    fn rescan_of_a_tracked_process_is_not_a_new_lifetime() {
+        let mut b = builder(10, 170);
+        b.add_boot(&bm(Some("a"), Some(1), 50));
+        b.add(&exec(10, 1, "svc", 100));
+        b.add_boot(&bm(Some("a"), Some(1), 150));
+        b.add(&snap(10, 1, "svc", 90)); // real start precedes our first sighting: same process
+        let r = b.finish();
+        let t = r.target.as_ref().unwrap();
+        assert_eq!((t.start_ns, t.end_ns), (Some(90), None)); // earliest start wins
+        assert_eq!(r.boot.as_ref().unwrap().origin, Some(TargetOrigin::Live));
+        let hop = r.exec_chain.last().unwrap();
+        assert!(!hop.snapshot && hop.execs.is_empty());
+
+        // A scanned process that started after our last sighting is a different process
+        // (missed exit while the daemon was down): the old lifetime closes at its start.
+        let mut b = builder(10, 170);
+        b.add_boot(&bm(Some("a"), Some(1), 50));
+        b.add(&exec(10, 1, "svc", 100));
+        b.add_boot(&bm(Some("a"), Some(1), 150));
+        b.add(&snap(10, 1, "newer", 120));
+        let r = b.finish();
+        let t = r.target.as_ref().unwrap();
+        assert_eq!((t.comm.as_deref(), t.start_ns), (Some("newer"), Some(120)));
+        assert_eq!(r.boot.as_ref().unwrap().origin, Some(TargetOrigin::Snapshot));
+    }
+
+    #[test]
+    fn rescan_with_drifted_start_is_the_same_lifetime() {
+        // Scan start times drift between daemon starts: slightly later, same ppid and comm.
+        let mut b = builder(10, 500);
+        b.add_boot(&bm(Some("a"), Some(1), 50));
+        b.add(&snap(10, 1, "svc", 100));
+        b.add_boot(&bm(Some("a"), Some(1), 300));
+        b.add(&snap(10, 1, "svc", 107));
+        assert_eq!(b.lives.len(), 1);
+        let r = b.finish();
+        let t = r.target.as_ref().unwrap();
+        assert_eq!((t.start_ns, t.end_ns), (Some(100), None));
+        assert_eq!(r.boot.as_ref().unwrap().origin, Some(TargetOrigin::Snapshot));
+
+        // Without a boot time the fallback start is the boot marker, which is always later.
+        let mut b = builder(10, 500);
+        b.add_boot(&bm(Some("a"), None, 150));
+        b.add(&snap(10, 1, "svc", 150));
+        b.add_boot(&bm(Some("a"), None, 400));
+        b.add(&snap(10, 1, "svc", 400));
+        assert_eq!(b.lives.len(), 1);
+        let r = b.finish();
+        let t = r.target.as_ref().unwrap();
+        assert_eq!((t.start_ns, t.end_ns), (Some(150), None));
+
+        // A lower start on a later scan moves the lifetime back.
+        let mut b = builder(10, 500);
+        b.add(&snap(10, 1, "svc", 120));
+        b.add(&snap(10, 1, "svc", 100));
+        assert_eq!(b.lives.len(), 1);
+        assert_eq!(b.finish().target.unwrap().start_ns, Some(100));
+    }
+
+    #[test]
+    fn rescan_with_changed_ppid_or_comm_opens_a_new_lifetime() {
+        for (ppid, comm) in [(2u32, "svc"), (1, "other")] {
+            let mut b = builder(10, 500);
+            b.add_boot(&bm(Some("a"), Some(1), 50));
+            b.add(&snap(10, 1, "svc", 100));
+            b.add_boot(&bm(Some("a"), Some(1), 300));
+            b.add(&snap(10, ppid, comm, 120));
+            assert_eq!(b.lives.len(), 2, "{ppid} {comm}");
+            let r = b.finish();
+            let t = r.target.as_ref().unwrap();
+            assert_eq!((t.comm.as_deref(), t.start_ns), (Some(comm), Some(120)));
+        }
+    }
+
+    #[test]
+    fn daemon_down_gap_is_noted_at_t() {
+        let feed = |pid: u32, at: u64| {
+            let mut b = builder(pid, at);
+            b.add_boot(&bm(Some("a"), Some(1), 100));
+            b.add(&exec(10, 1, "svc", 120));
+            b.add_shutdown(&sd(200));
+            b.add_boot(&bm(Some("a"), Some(1), 400));
+            b.add(&exec(11, 1, "late", 450));
+            b.finish()
+        };
+        // T inside the gap.
+        let r = feed(10, 300);
+        let bi = r.boot.as_ref().unwrap();
+        assert!(bi.daemon_down_at_t);
+        assert_eq!(bi.gaps_total, 1);
+        assert_eq!((bi.gaps[0].from_ns, bi.gaps[0].to_ns, bi.gaps[0].unclean), (200, Some(400), false));
+        let out = text(&r);
+        assert!(out.contains("daemon not running at T"), "{out}");
+        assert!(out.contains("daemon down 1970-01-01T00:00:00.000Z .. 1970-01-01T00:00:00.000Z"), "{out}");
+        assert!(!out.contains("unclean stop"), "{out}");
+
+        // T outside, but the target lived through the gap: listed, no note.
+        let r = feed(10, 130);
+        let bi = r.boot.as_ref().unwrap();
+        assert!(!bi.daemon_down_at_t);
+        assert_eq!(bi.gaps_total, 1);
+        assert!(!text(&r).contains("daemon not running at T"));
+
+        // A process started after the restart never overlaps the gap.
+        let r = feed(11, 500);
+        let bi = r.boot.as_ref().unwrap();
+        assert!(!bi.daemon_down_at_t);
+        assert_eq!(bi.gaps_total, 0);
+        assert!(!text(&r).contains("daemon down"));
+    }
+
+    #[test]
+    fn unclean_end_uses_the_last_record_and_open_gap_runs_to_end_of_log() {
+        let mut b = builder(10, 300);
+        b.add_boot(&bm(Some("a"), Some(1), 100));
+        b.add(&exec(10, 1, "svc", 120));
+        b.add(&sock(10, 80, proto::TCP_ESTABLISHED, 150));
+        b.add_boot(&bm(Some("a"), Some(1), 400)); // no shutdown marker in between
+        let r = b.finish();
+        let bi = r.boot.as_ref().unwrap();
+        assert!(bi.daemon_down_at_t);
+        assert_eq!((bi.gaps[0].from_ns, bi.gaps[0].to_ns, bi.gaps[0].unclean), (150, Some(400), true));
+        assert!(text(&r).contains("unclean stop"));
+
+        // Clean shutdown as the last marker: down until the end of the log.
+        let mut b = builder(10, 300);
+        b.add_boot(&bm(Some("a"), Some(1), 100));
+        b.add(&exec(10, 1, "svc", 120));
+        b.add_shutdown(&sd(200));
+        let r = b.finish();
+        let bi = r.boot.as_ref().unwrap();
+        assert!(bi.daemon_down_at_t);
+        assert_eq!(bi.gaps[0].to_ns, None);
+        assert!(text(&r).contains(".. end of log"));
+
+        // Still running at the end of the log: no gap at all.
+        let mut b = builder(10, 300);
+        b.add_boot(&bm(Some("a"), Some(1), 100));
+        b.add(&exec(10, 1, "svc", 120));
+        let bi = b.finish().boot.unwrap();
+        assert!(!bi.daemon_down_at_t && bi.gaps_total == 0);
+    }
+
+    #[test]
+    fn exec_chain_shows_in_place_execs_and_ends_at_a_snapshot_root() {
+        let mut b = builder(7, 250);
+        b.add_boot(&bm(Some("aaaaaaaa"), Some(1), 20));
+        b.add(&snap(5, 2, "sshd", 10)); // parent pid 2 is not part of the scan
+        b.add(&exec(6, 5, "sh", 100));
+        b.add(&exec(6, 5, "bash", 110)); // exec in place
+        b.add(&exec(6, 5, "bash", 115)); // same image again: no new step
+        b.add(&exec(7, 6, "target", 200));
+        let r = b.finish();
+        assert_eq!(r.ancestry.iter().map(|a| a.pid).collect::<Vec<_>>(), [6, 5]);
+        assert!(r.ancestry.iter().all(|a| !a.unknown), "snapshot root has no unknown marker");
+        let pids: Vec<u32> = r.exec_chain.iter().map(|h| h.pid).collect();
+        assert_eq!(pids, [5, 6, 7]);
+        assert!(r.exec_chain[0].snapshot && !r.exec_chain[1].snapshot);
+        let hop = &r.exec_chain[1];
+        assert_eq!(hop.exe.as_deref(), Some("/bin/sh"));
+        assert_eq!(hop.execs.len(), 1);
+        assert_eq!((hop.execs[0].exe.as_str(), hop.execs[0].timestamp_ns), ("/bin/bash", 110));
+        // The process itself reports its newest image.
+        let out = text(&r);
+        let chain = out.split_once("\nExec chain\n").unwrap().1.split_once("\nChildren").unwrap().0;
+        let lines: Vec<&str> = chain.lines().collect();
+        assert!(lines[0].starts_with("  pid 5  sshd  /bin/sshd  ?  ") && lines[0].ends_with("[snapshot]"), "{chain}");
+        assert!(lines[1].starts_with("  pid 6  sh  /bin/sh"), "{chain}");
+        assert!(lines[2].starts_with("      exec -> /bin/bash  bash  "), "{chain}");
+        assert!(lines[3].starts_with("  pid 7  target"), "{chain}");
+        assert_eq!(lines.len(), 4, "{chain}");
+
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["exec_chain"][0]["snapshot"], true);
+        assert_eq!(json["exec_chain"][1]["execs"][0]["exe"], "/bin/bash");
+        assert!(json["exec_chain"][2].get("execs").is_none());
+    }
+
+    #[test]
+    fn exec_chain_keeps_the_unknown_marker_for_a_missing_live_parent() {
+        let r = build(40, 160, 1_000, &[exec(40, 30, "orphan", 150)]);
+        assert_eq!(r.exec_chain.len(), 2);
+        assert!(r.exec_chain[0].unknown && r.exec_chain[0].pid == 30);
+        assert!(text(&r).contains("  pid 30  ?  ?  ?  (no exec/exit record in log)"));
+        assert!(r.ancestry[0].unknown);
+    }
+
+    #[test]
+    fn exec_chain_respects_the_depth_limit() {
+        let mut recs = vec![exec(100, 0, "root", 1)];
+        for p in 101..=108u32 {
+            recs.push(exec(p, p - 1, "n", u64::from(p)));
+        }
+        let mut b = ReportBuilder::new(108, 200, 1_000).with_depth(3);
+        recs.iter().for_each(|r| b.add(r));
+        let r = b.finish();
+        assert_eq!(
+            r.exec_chain.iter().map(|h| h.pid).collect::<Vec<_>>(),
+            [105, 106, 107, 108]
+        );
+        assert!(r.ancestry_truncated);
+
+        let r = build(108, 200, 1_000, &recs);
+        assert_eq!(r.exec_chain.len(), DEFAULT_DEPTH + 1);
+    }
+
+    #[test]
+    fn exec_trail_is_capped() {
+        let mut b = builder(10, 10_000);
+        b.add(&exec(10, 1, "p0", 100));
+        for i in 1..(MAX_EXEC_STEPS as u64 + 10) {
+            b.add(&exec(10, 1, &format!("p{i}"), 100 + i));
+        }
+        let r = b.finish();
+        let hop = r.exec_chain.last().unwrap();
+        // First image plus at most MAX_EXEC_STEPS - 1 later ones; the rest are counted.
+        assert_eq!(hop.execs.len() + 1, MAX_EXEC_STEPS);
+        assert_eq!(hop.execs_dropped, 10);
+        assert_eq!(hop.comm.as_deref(), Some("p0"));
+        assert_eq!(hop.execs.last().unwrap().comm, format!("p{}", MAX_EXEC_STEPS as u64 + 9));
+        assert_eq!(r.target.unwrap().comm.as_deref(), Some(format!("p{}", MAX_EXEC_STEPS as u64 + 9).as_str()));
     }
 }
