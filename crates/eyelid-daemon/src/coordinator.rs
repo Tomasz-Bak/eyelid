@@ -424,7 +424,7 @@ fn emit_line(line: &str) {
 }
 
 /// Path of the kernel's per-boot random id.
-const BOOT_ID_PATH: &str = "/proc/sys/kernel/boot_id";
+const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 
 /// Reads the kernel boot id; `None` when unreadable or empty (the field is then omitted from
 /// the stream rather than failing startup).

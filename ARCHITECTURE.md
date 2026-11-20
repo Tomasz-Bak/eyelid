@@ -282,7 +282,7 @@ In ANSI mode this prints as `[WARN]     <message>`, and the daemon also writes `
 {"event_type":"shutdown","timestamp_ns":1795107999000000000,"boot_id":"0f1e2d3c-aaaa-bbbb-cccc-1234567890ab"}
 ```
 
-- `boot` is the first stream line, written at the start of `Coordinator::run` after the privilege drop and before any tap or observer thread emits. `boot_time_ns` is the epoch time of system boot (`CLOCK_REALTIME - CLOCK_BOOTTIME`, `eyelid_bpf::realtime_boot_offset_ns`); `boot_id` is `/proc/sys/kernel/boot_id`, trimmed. Each of the two fields is omitted, not an error, when it cannot be read. `bpf` / `observe` say which collectors this run has.
+- `boot` is the first stream line, written at the start of `Coordinator::run` after the privilege drop and before any tap or observer thread emits. `boot_time_ns` is the epoch time of system boot (`CLOCK_REALTIME - CLOCK_BOOTTIME`, `eyelid_bpf::realtime_boot_offset_ns`); `boot_id` is `/proc/sys/kernel/random/boot_id`, trimmed. Each of the two fields is omitted, not an error, when it cannot be read. `bpf` / `observe` say which collectors this run has.
 - `shutdown` is the last line of a clean stop (`SIGINT`/`SIGTERM`), written after the observer and tap threads have drained. It is absent after a crash, a `SIGKILL` or a tap-thread failure, so a `boot` with no `shutdown` before the next `boot` marks an unclean end.
 - `boot` is written once per daemon start, not after log rotation. `init/logrotate/eyelidd` uses `copytruncate`, so a rotated or truncated file after the first has no `boot` line. `eyelid-log` falls back to its pid-drop boot heuristic on such a file; read the rotated files in order (`zcat … | eyelid-log … -`) to keep the markers.
 - In ANSI mode they print as `[BOOT]` / `[SHUTDOWN]` one-liners.
