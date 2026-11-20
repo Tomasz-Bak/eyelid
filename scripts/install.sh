@@ -36,12 +36,17 @@ fi
 
 # 3. Pre-flight checks (no system changes yet)
 if [ ! -f "$REPO/target/release/eyelidd" ]; then
-    echo "install.sh: missing $REPO/target/release/eyelidd; build first: cargo build --release -p eyelid-daemon -p eyelid-tui" >&2
+    echo "install.sh: missing $REPO/target/release/eyelidd; build first: cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log" >&2
     exit 1
 fi
 
 if [ ! -f "$REPO/target/release/eyelid-top" ]; then
-    echo "install.sh: missing $REPO/target/release/eyelid-top; build first: cargo build --release -p eyelid-daemon -p eyelid-tui" >&2
+    echo "install.sh: missing $REPO/target/release/eyelid-top; build first: cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log" >&2
+    exit 1
+fi
+
+if [ ! -f "$REPO/target/release/eyelid-log" ]; then
+    echo "install.sh: missing $REPO/target/release/eyelid-log; build first: cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log" >&2
     exit 1
 fi
 
@@ -111,6 +116,7 @@ fi
 # 5. Code-owned files (always overwrite)
 install -D -m 0755 -o root -g root "$REPO/target/release/eyelidd" /usr/local/bin/eyelidd
 install -D -m 0755 -o root -g root "$REPO/target/release/eyelid-top" /usr/local/bin/eyelid-top
+install -D -m 0755 -o root -g root "$REPO/target/release/eyelid-log" /usr/local/bin/eyelid-log
 install -D -m 0755 "$REPO/init/openrc/eyelidd.initd" /etc/init.d/eyelidd
 install -D -m 0644 "$REPO/init/logrotate/eyelidd" /etc/logrotate.d/eyelidd
 

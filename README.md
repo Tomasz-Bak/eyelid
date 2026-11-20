@@ -15,7 +15,8 @@ crates/
 ├── eyelid-bpf        # C eBPF kernel probes with build.rs compilation via Clang
 ├── eyelid-telemetry  # BLAKE3 hasher with inode cache & concurrent SocketTable
 ├── eyelid-daemon     # Master coordinator engine, standalone eyelidd binary, signals & privilege dropping
-└── eyelid-tui        # Terminal dashboard (eyelid-top)
+├── eyelid-tui        # Terminal dashboard (eyelid-top)
+└── eyelid-log        # NDJSON log parser: filter, summary, per-process timeline and point-in-time report (eyelid-log)
 init/
 ├── eyelid.toml       # Production configuration template
 ├── blocklist.txt     # Domain blocklist rules template
@@ -45,8 +46,8 @@ cargo check --workspace
 # Run all unit tests
 cargo test --workspace
 
-# Build daemon and TUI binaries in release mode
-cargo build --release -p eyelid-daemon -p eyelid-tui
+# Build daemon, TUI and log tool binaries in release mode
+cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log
 ```
 
 ### Docker test stages

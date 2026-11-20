@@ -31,6 +31,7 @@ graph TD
 | `eyelid-telemetry` | Process binary BLAKE3 hashing with inode cache, concurrent socket tracking table, domain cache, whitelist filtering, and event processor | `Blake3Hasher`, `DEFAULT_HASH_CACHE_CAPACITY`, `SocketTable`, `DomainCache`, `DEFAULT_DOMAIN_CACHE_CAPACITY`, `Whitelist`, `TapProcessor` | `libc`, `blake3` |
 | `eyelid-daemon` | Central coordinator daemon runtime, OpenRC lifecycle management, CLI and TOML configuration, Linux privilege dropping, signal handling, and output formatting (`eyelidd`) | `Coordinator`, `DaemonConfig`, `OutputFormat`, `ConfigError`, `privileges::drop_privileges`, `privileges::drop_capabilities` | `libc`, `serde_json` |
 | `eyelid-tui` | Terminal user interface dashboard (`eyelid-top`) for real-time telemetry monitoring | `LogSource`, `Model`, `Term`, `View`, `Tab` | `libc`, `serde_json` |
+| `eyelid-log` | NDJSON log parser library and `eyelid-log` CLI: filter, summary, process timeline, point-in-time report | `reader::parse_line`, `filter::Filter`, `summary::SummaryBuilder`, `timeline::TimelineBuilder`, `report::ReportBuilder` | `eyelid-common`, `libc`, `serde`, `serde_json` |
 
 Across the entire workspace, external dependencies are strictly confined to four trusted crates: `libc`, `serde`, `serde_json`, and `blake3`.
 
@@ -283,6 +284,7 @@ In ANSI mode this prints as `[WARN]     <message>`, and the daemon also writes `
 
 - `boot` is the first stream line, written at the start of `Coordinator::run` after the privilege drop and before any tap or observer thread emits. `boot_time_ns` is the epoch time of system boot (`CLOCK_REALTIME - CLOCK_BOOTTIME`, `eyelid_bpf::realtime_boot_offset_ns`); `boot_id` is `/proc/sys/kernel/boot_id`, trimmed. Each of the two fields is omitted, not an error, when it cannot be read. `bpf` / `observe` say which collectors this run has.
 - `shutdown` is the last line of a clean stop (`SIGINT`/`SIGTERM`), written after the observer and tap threads have drained. It is absent after a crash, a `SIGKILL` or a tap-thread failure, so a `boot` with no `shutdown` before the next `boot` marks an unclean end.
+- `boot` is written once per daemon start, not after log rotation. `init/logrotate/eyelidd` uses `copytruncate`, so a rotated or truncated file after the first has no `boot` line. `eyelid-log` falls back to its pid-drop boot heuristic on such a file; read the rotated files in order (`zcat … | eyelid-log … -`) to keep the markers.
 - In ANSI mode they print as `[BOOT]` / `[SHUTDOWN]` one-liners.
 
 **Boot-time snapshot.** Only with BPF taps enabled, right after the `boot` line and before live events, the daemon scans `/proc` once and emits one `process_exec` per already-running user-space process, in ascending pid order, with `"snapshot":true`. Fields come from `/proc/<pid>/stat` (`comm`, `ppid`, start time) and `status` (`uid`, `gid`); `filename` is the `/proc/<pid>/exe` link target, or, when that is unreadable after the privilege drop, a bracketed placeholder `[comm]` with `/` replaced by `_` (`comm` is process-controlled, so the fallback must never look like a path the processor would hash or whitelist). `timestamp_ns` is the process start time (`starttime` ticks / `CLK_TCK` + `boot_time_ns`), or the `boot` line's timestamp when that cannot be computed or lies in the future. Kernel threads and zombies are skipped; a process that vanishes mid-scan is skipped silently. The scan runs in the tap thread before it starts polling, and the DNS observer waits for it to finish, so no live event precedes the snapshot. Snapshot records pass through the `TapProcessor` exactly like live execs, so the exe helper adds `exe_hash` / `exe_path` and whitelist suppression applies. The count is not in the `boot` line (count the records). A process that execs between tap attachment and the scan can appear both as a snapshot and as a live exec. `eyelid-top` adds snapshot execs to its process table but not to its exec counter, event rate or feed.
@@ -321,6 +323,7 @@ The system installer (`scripts/install.sh`) installs and configures the followin
 |---|---|---|---|
 | `/usr/local/bin/eyelidd` | `0755` | `root:root` | Main daemon binary |
 | `/usr/local/bin/eyelid-top` | `0755` | `root:root` | Terminal dashboard binary |
+| `/usr/local/bin/eyelid-log` | `0755` | `root:root` | Log parser CLI |
 | `/etc/init.d/eyelidd` | `0755` | `root:root` | OpenRC service runscript (`supervise-daemon`) |
 | `/etc/conf.d/eyelidd` | `0644` | `root:root` | OpenRC daemon environment configuration |
 | `/etc/eyelid/eyelid.toml` | `0644` | `root:root` | Production daemon configuration file |

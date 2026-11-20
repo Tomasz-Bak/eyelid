@@ -60,7 +60,7 @@ if [ -e /etc/init.d/eyelidd ]; then
 fi
 
 # 4. Code-owned file removal
-rm -f /usr/local/bin/eyelidd /usr/local/bin/eyelid-top /etc/init.d/eyelidd /etc/logrotate.d/eyelidd
+rm -f /usr/local/bin/eyelidd /usr/local/bin/eyelid-top /usr/local/bin/eyelid-log /etc/init.d/eyelidd /etc/logrotate.d/eyelidd
 
 # 5. State handling
 if [ "$PURGE" -eq 1 ]; then
