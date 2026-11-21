@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-Eyelid is a lightweight, high-performance Linux system telemetry and DNS filtering suite composed of two primary binaries: `eyelidd` and `eyelid-top`. The daemon `eyelidd` combines kernel-level process and socket tracing via eBPF with an embedded zero-dependency UDP DNS proxy and policy enforcement engine. Socket lifecycle events and DNS queries are correlated in real time to attribute network traffic to specific process identities and cryptographic binary hashes. The companion tool `eyelid-top` provides an interactive terminal dashboard that ingests the streaming telemetry for live process, connection, and DNS inspection.
+Eyelid is a lightweight, high-performance Linux system telemetry and DNS observation suite composed of two primary binaries: `eyelidd` and `eyelid-top`. The daemon `eyelidd` combines kernel-level process and socket tracing via eBPF with a passive DNS observer that reads plaintext DNS off the wire and detects encrypted DNS from connection metadata. It never sits in the DNS path: nothing is forwarded, answered, blocked or reconfigured. Socket lifecycle events and DNS exchanges are correlated in real time to attribute network traffic to specific process identities and cryptographic binary hashes. The companion tool `eyelid-top` provides an interactive terminal dashboard that ingests the streaming telemetry for live process, connection, and DNS inspection.
 
 ## 2. Crate Map
 
@@ -25,12 +25,13 @@ graph TD
 
 | Crate | Responsibility | Key Public Types / Functions | External Dependencies |
 |---|---|---|---|
-| `eyelid-common` | Shared event schemas, protocol constants, time, and hex encoding helpers | `ProcessEvent`, `ProcessExitEvent`, `SocketEvent`, `DnsEvent`, `TelemetryRecord`, `EventType`, `DnsAction`, `proto::*`, `util::*` | `serde` (`serde_json` for dev/tests) |
-| `eyelid-dns` | Embedded RFC 1035 UDP DNS proxy, blocklist engine, packet parsing/assembly, and query PID resolver hooks | `DnsProxy`, `DnsProxyConfig`, `Blocklist`, `PidResolver`, `wire::*`, `DEFAULT_UPSTREAM_TIMEOUT_MS` | None (only `eyelid-common`) |
+| `eyelid-common` | Shared event schemas, protocol constants, time, and hex encoding helpers | `ProcessEvent`, `ProcessExitEvent`, `SocketEvent`, `DnsEvent`, `EncryptedDnsEvent`, `TelemetryRecord`, `EventType`, `DnsAction`, `proto::*`, `util::*` | `serde` (`serde_json` for dev/tests) |
+| `eyelid-dns` | Passive DNS observer: `AF_PACKET` capture with a locked kernel filter, IP/UDP and RFC 1035 decoding, query/response pairing, blocklist tagging, and query PID resolver hooks | `PacketSocket`, `Observer`, `observer::run`, `Blocklist`, `PidResolver`, `packet::*`, `wire::*`, `DEFAULT_RESPONSE_TIMEOUT_MS` | `libc` |
 | `eyelid-bpf` | Custom ELF64/BTF loader, tracepoint attachers via perf event ioctls, kernel ringbuf consumer, and event decoder | `Taps`, `TapsConfig`, `RingBuf`, `decode_event`, `RawBpfEvent` | `libc` |
 | `eyelid-telemetry` | Process binary BLAKE3 hashing with inode cache, concurrent socket tracking table, domain cache, whitelist filtering, and event processor | `Blake3Hasher`, `DEFAULT_HASH_CACHE_CAPACITY`, `SocketTable`, `DomainCache`, `DEFAULT_DOMAIN_CACHE_CAPACITY`, `Whitelist`, `TapProcessor` | `libc`, `blake3` |
-| `eyelid-daemon` | Central coordinator daemon runtime, OpenRC lifecycle management, CLI and TOML configuration, Linux privilege dropping, signal handling, and output formatting (`eyelidd`) | `Coordinator`, `DaemonConfig`, `OutputFormat`, `ConfigError`, `privileges::drop_privileges`, `privileges::is_privileged_port` | `libc`, `serde_json` |
+| `eyelid-daemon` | Central coordinator daemon runtime, OpenRC lifecycle management, CLI and TOML configuration, Linux privilege dropping, signal handling, and output formatting (`eyelidd`) | `Coordinator`, `DaemonConfig`, `OutputFormat`, `ConfigError`, `privileges::drop_privileges`, `privileges::drop_capabilities` | `libc`, `serde_json` |
 | `eyelid-tui` | Terminal user interface dashboard (`eyelid-top`) for real-time telemetry monitoring | `LogSource`, `Model`, `Term`, `View`, `Tab` | `libc`, `serde_json` |
+| `eyelid-log` | NDJSON log parser library and `eyelid-log` CLI: filter, summary, process timeline, point-in-time report | `reader::parse_line`, `filter::Filter`, `summary::SummaryBuilder`, `timeline::TimelineBuilder`, `report::ReportBuilder` | `eyelid-common`, `libc`, `serde`, `serde_json` |
 
 Across the entire workspace, external dependencies are strictly confined to four trusted crates: `libc`, `serde`, `serde_json`, and `blake3`.
 
@@ -40,14 +41,14 @@ The `eyelidd` daemon is managed under OpenRC using `supervise-daemon`. Its execu
 
 1. **Root Initialization Phase (EUID 0):**
    - The daemon starts with root privileges to acquire privileged resources.
-   - Binds the UDP listener socket on port 53 (or configured address).
+   - Opens the `AF_PACKET` DNS capture socket (needs `CAP_NET_RAW`), attaches its kernel filter and locks it with `SO_LOCK_FILTER`.
    - Instantiates `Taps::load`, which reads kernel BTF from `/sys/kernel/btf/vmlinux` to determine dynamic field offsets within kernel structures (`task_struct`, `sock`).
    - Creates the five eBPF maps: `ringbuf` (8 MiB ring buffer), `task_offsets`, `sk_pids` (socket-to-PID map), `listen_pids` (listening socket tracker), and `seed_pids` (pre-existing sockets).
    - Loads and attaches eBPF tracepoint programs via perf event file descriptors (`PERF_EVENT_IOC_SET_BPF`):
      - `sched:sched_process_exec` (process start)
      - `sched:sched_process_exit` (process termination)
      - `sock:inet_sock_set_state` (TCP socket state transitions)
-     - `fib:fib_table_lookup` and `fib6:fib6_table_lookup` (optional FIB routing lookups for UDP DNS client attribution)
+     - `fib:fib_table_lookup` and `fib6:fib6_table_lookup` (optional FIB routing lookups for UDP DNS (53) and DNS-over-QUIC (853) client attribution)
    - Seeds active sockets by scanning `/proc/net/tcp` and `/proc/net/tcp6`, mapping current socket inodes to existing system processes into `seed_pids`.
 
 2. **Privilege Dropping Phase:**
@@ -58,7 +59,7 @@ The `eyelidd` daemon is managed under OpenRC using `supervise-daemon`. Its execu
    - A separate process, the **exe helper**, is forked from `Coordinator::new` *before* this drop (while root and still single-threaded) and is the only thing that keeps privileges (see phase 3).
 
 3. **Exe Helper Process (`exe_helper::spawn`, `eyelid_telemetry::helper`):**
-   - Forked as a separate process, never a privileged thread: the DNS proxy parses untrusted packets in the daemon's address space.
+   - Forked as a separate process, never a privileged thread: the DNS observer parses untrusted packets in the daemon's address space.
    - Closes every inherited descriptor except its socketpair end (so the pidfile `flock`, DNS socket and BPF fds cannot outlive the daemon), points stdin/stdout at `/dev/null`, sets `PR_SET_PDEATHSIG(SIGKILL)` and exits on socket EOF.
    - Drops to the daemon's `--user`/`--group` but keeps exactly `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE` (`PR_SET_KEEPCAPS` + `capset`; bounding and ambient sets cleared; `NO_NEW_PRIVS`; non-dumpable so the same-uid daemon cannot ptrace it). It verifies `CapEff`/`CapPrm` from `/proc/self/status` before serving.
    - Protocol: fixed-layout request (`pid`, `comm`) and response (`status`, BLAKE3, path) over a `SOCK_SEQPACKET` socketpair. The helper opens `/proc/<pid>/exe`, checks the PID's comm still matches the exec event (guards PID reuse and a second exec), reads the path from the open descriptor and hashes that descriptor, so the digest belongs to the file that actually ran. This resolves relative execs, `/proc/self/exe` re-execs, memfd/fexecve, mode-0111 binaries and other mount namespaces.
@@ -66,7 +67,7 @@ The `eyelidd` daemon is managed under OpenRC using `supervise-daemon`. Its execu
 
 4. **Thread Architecture:**
    - **Main Coordinator Tick:** Periodically checks shutdown signals (`SIGINT`, `SIGTERM`), processes hot-reloads on `SIGHUP` (atomically reloading blocklists and whitelists), and evicts expired socket entries from `SocketTable` every 5 seconds.
-   - **DNS Proxy (`dns-proxy` receive thread + `workers` forwarding threads):** `DnsProxy::run_with_shutdown` receives UDP DNS queries on port 53, evaluates blocklist rules, queries the socket table for client PID correlation and answers blocked queries itself, so they never wait on the upstream. Permitted queries go through a bounded queue (16 per worker) to the forwarding workers, each of which forwards over its own socket and random source port and emits the `DnsEvent`. A full queue answers SERVFAIL immediately and emits an `overloaded` event.
+   - **DNS Observer (`dns-observer` thread):** `eyelid_dns::observer::run` reads the `AF_PACKET` capture socket (kernel-filtered to UDP port 53, filter locked), decodes each datagram (`packet::decode_udp`, `wire::*`), pairs responses with queries by `(client, server, transaction id)` and emits one `DnsEvent` per exchange. Unanswered queries are reported after `response_timeout_ms` (and at shutdown); the pending table is bounded (4096) and evicts oldest first. The blocklist only tags names, the `SocketTable` attributes the client port, and kernel packet drops are polled every 5 s and reported as a `notice`. The observer never sends a packet.
    - **BPF Tap Poller Thread (`taps-poller`):** Continuously drains events from the 8 MiB kernel ring buffer using `libc::poll` and `RingBuf::drain`, passes raw events through `decode_event`, and feeds them into `TapProcessor` for binary hashing, whitelist suppression, and socket table maintenance.
 
 ## 4. Data Flow
@@ -87,7 +88,7 @@ flowchart LR
         WL[Whitelist]
         ST[SocketTable]
         DC[DomainCache]
-        Proxy[DnsProxy]
+        Obs[Observer<br/>AF_PACKET capture + pairing]
         BL[Blocklist]
     end
 
@@ -97,9 +98,8 @@ flowchart LR
         TUI[eyelid-top Dashboard]
     end
 
-    subgraph Network [DNS Resolution]
-        Client[DNS Client UDP]
-        Upstream[Upstream DNS Resolver]
+    subgraph Network [DNS on the wire]
+        Wire[Plaintext DNS datagrams<br/>queries and responses]
     end
 
     TP --> RB
@@ -112,13 +112,11 @@ flowchart LR
     Proc --> DC
     Proc --> STDOUT
 
-    Client -->|UDP Query| Proxy
-    Proxy --> BL
-    Proxy -->|Lookup PID| ST
-    Proxy -->|Forward| Upstream
-    Upstream -->|Response| Proxy
-    Proxy -->|Update| DC
-    Proxy --> STDOUT
+    Wire -->|copy of UDP port 53| Obs
+    Obs --> BL
+    Obs -->|Lookup PID| ST
+    Obs -->|Answers| DC
+    Obs --> STDOUT
 
     STDOUT --> LOGFILE
     LOGFILE -->|Tail / Read| TUI
@@ -138,10 +136,13 @@ Attributing ephemeral socket operations and DNS queries back to process identiti
    At daemon startup, pre-existing connections cannot be observed retroactively by tracepoints. The daemon reads `/proc/net/tcp` and `/proc/net/tcp6` alongside `/proc/<pid>/fd/*` socket inodes, seeding known socket owners into `seed_pids`.
 
 4. **UDP DNS Client Attribution (FIB Tracepoints):**
-   Unlike TCP, UDP is connectionless. When an application initiates a UDP DNS query, `fib:fib_table_lookup` and `fib6:fib6_table_lookup` tracepoints intercept kernel routing table lookups for destination port 53. If the packet source port is observed, the query's ephemeral port is recorded alongside the calling PID.
+   Unlike TCP, UDP is connectionless. When an application sends a UDP datagram to port 53 (DNS) or port 853 (DNS over QUIC), `fib:fib_table_lookup` and `fib6:fib6_table_lookup` tracepoints intercept the kernel routing lookup. The event carries the calling PID and the socket's source port. `TapProcessor` records the source port in the `SocketTable`, suppresses the raw event (it is bookkeeping, not a connection) and, for port 853, derives an `encrypted_dns` record.
 
 5. **Userspace `SocketTable`:**
-   Userspace maintains an in-memory `SocketTable` indexed by `(protocol, port)` and `pid`. When `DnsProxy` receives a packet on port 53, it inspects the client's source port and queries `SocketTable` to attribute the query to a PID and process command name (`comm`). If no active entry exists, a fallback lookup to `/proc/<pid>/comm` is attempted.
+   Userspace maintains an in-memory `SocketTable` indexed by `(protocol, port)` and `pid`. When the observer finishes a query/response exchange, it looks up the client's source port to attribute the exchange to a PID and process command name (`comm`). The lookup happens when the response arrives (or the query times out), which gives the tap thread time to publish the routing event. If no active entry exists, the event carries no PID.
+
+6. **Encrypted DNS Detection (`TapProcessor`):**
+   ESTABLISHED TCP events and UDP/853 routing events are classified by `eyelid_telemetry::encrypted_dns::classify`: port 853 is DoT (TCP) or DoQ (UDP); port 443 to a built-in list of public DoH resolvers, matched by address or by the hostname the address was resolved from (`DomainCache`), is DoH. Detections are queued in the processor (`take_derived`) and emitted right after the event that caused them; the same `(pid, protocol, address, port)` is reported at most once per 30 s.
 
 ## 6. Event Schema
 
@@ -172,6 +173,7 @@ The supported `event_type` variants are:
     }
   }
   ```
+  `"snapshot": true` appears only on records synthesized at daemon start for processes that were already running (see "Boot and Shutdown Records"); there `timestamp_ns` is the process start time. Live execs never carry the key.
 - `process_exit`: Emitted on process termination (`sched:sched_process_exit`).
   ```json
   {
@@ -202,7 +204,7 @@ The supported `event_type` variants are:
     }
   }
   ```
-- `dns_query`: Emitted on processed DNS queries.
+- `dns_query`: One observed plaintext DNS exchange (query paired with its response).
   ```json
   {
     "event_type": "dns_query",
@@ -211,15 +213,37 @@ The supported `event_type` variants are:
       "client_pid": 1234,
       "client_comm": "curl",
       "client_addr": "127.0.0.1:54321",
+      "server_addr": "192.168.1.1:53",
       "domain": "example.com",
       "qtype": 1,
-      "action": "allowed",
-      (action is one of "allowed", "blocked_nx_domain", "blocked_sinkhole", "malformed", "overloaded")
+      "action": "observed",
+      (action is one of "observed", "listed" (name is on the blocklist; not blocked), "malformed")
+      "rcode": 0,
+      (rcode is the DNS response code; absent when no response arrived within response_timeout_ms)
       "latency_us": 12000,
       "answers": ["93.184.216.34"]
     }
   }
   ```
+  `timestamp_ns` is when the query was seen. `client_pid`/`client_comm` come from the eBPF taps and are absent without them (`--no-bpf`) or when the socket was not seen.
+- `encrypted_dns`: A connection that looks like encrypted DNS (see README "Encrypted DNS"). The payload is not readable, so only the endpoint and the reason are recorded.
+  ```json
+  {
+    "event_type": "encrypted_dns",
+    "data": {
+      "timestamp_ns": 1700000000060000000,
+      "pid": 1234,
+      "comm": "stubby",
+      "kind": "dot",
+      "protocol": 6,
+      "daddr": "9.9.9.9",
+      "dport": 853,
+      "basis": "port",
+      "remote_domain": "dns.quad9.net (optional: name the address was resolved from)"
+    }
+  }
+  ```
+  `kind` is `dot`, `doq` or `doh`; `basis` is `port`, `known_address` or `known_hostname`.
 
 ### Out-of-Band Reload Record
 
@@ -249,6 +273,22 @@ Operator-visible warnings from the daemon (currently: the exe helper was lost) a
 
 In ANSI mode this prints as `[WARN]     <message>`, and the daemon also writes `Warning: <message>` to stderr.
 
+### Out-of-Band Boot and Shutdown Records
+
+`eyelidd` brackets each run in the NDJSON stream. Both lines are unnested like `notice` and `reload`, and `eyelid-top` ignores them (they are not counted as skipped).
+
+```json
+{"event_type":"boot","timestamp_ns":1795107000123456789,"boot_id":"0f1e2d3c-aaaa-bbbb-cccc-1234567890ab","boot_time_ns":1794000000000000000,"daemon_pid":4242,"version":"0.1.0","bpf":true,"observe":true}
+{"event_type":"shutdown","timestamp_ns":1795107999000000000,"boot_id":"0f1e2d3c-aaaa-bbbb-cccc-1234567890ab"}
+```
+
+- `boot` is the first stream line, written at the start of `Coordinator::run` after the privilege drop and before any tap or observer thread emits. `boot_time_ns` is the epoch time of system boot (`CLOCK_REALTIME - CLOCK_BOOTTIME`, `eyelid_bpf::realtime_boot_offset_ns`); `boot_id` is `/proc/sys/kernel/random/boot_id`, trimmed. Each of the two fields is omitted, not an error, when it cannot be read. `bpf` / `observe` say which collectors this run has.
+- `shutdown` is the last line of a clean stop (`SIGINT`/`SIGTERM`), written after the observer and tap threads have drained. It is absent after a crash, a `SIGKILL` or a tap-thread failure, so a `boot` with no `shutdown` before the next `boot` marks an unclean end.
+- `boot` is written once per daemon start, not after log rotation. `init/logrotate/eyelidd` uses `copytruncate`, so a rotated or truncated file after the first has no `boot` line. `eyelid-log` falls back to its pid-drop boot heuristic on such a file; read the rotated files in order (`zcat … | eyelid-log … -`) to keep the markers.
+- In ANSI mode they print as `[BOOT]` / `[SHUTDOWN]` one-liners.
+
+**Boot-time snapshot.** Only with BPF taps enabled, right after the `boot` line and before live events, the daemon scans `/proc` once and emits one `process_exec` per already-running user-space process, in ascending pid order, with `"snapshot":true`. Fields come from `/proc/<pid>/stat` (`comm`, `ppid`, start time) and `status` (`uid`, `gid`); `filename` is the `/proc/<pid>/exe` link target, or, when that is unreadable after the privilege drop, a bracketed placeholder `[comm]` with `/` replaced by `_` (`comm` is process-controlled, so the fallback must never look like a path the processor would hash or whitelist). `timestamp_ns` is the process start time (`starttime` ticks / `CLK_TCK` + `boot_time_ns`), or the `boot` line's timestamp when that cannot be computed or lies in the future. Kernel threads and zombies are skipped; a process that vanishes mid-scan is skipped silently. The scan runs in the tap thread before it starts polling, and the DNS observer waits for it to finish, so no live event precedes the snapshot. Snapshot records pass through the `TapProcessor` exactly like live execs, so the exe helper adds `exe_hash` / `exe_path` and whitelist suppression applies. The count is not in the `boot` line (count the records). A process that execs between tap attachment and the scan can appear both as a snapshot and as a live exec. `eyelid-top` adds snapshot execs to its process table but not to its exec counter, event rate or feed.
+
 ## 7. Configuration
 
 Configurations are loaded from `/etc/eyelid/eyelid.toml` and can be overridden by command-line arguments.
@@ -260,12 +300,9 @@ Configurations are loaded from `/etc/eyelid/eyelid.toml` and can be overridden b
 | `[daemon]` | `user` | string | `None` (`"eyelid"` in service) | `--user <NAME\|UID>` | Unprivileged user for privilege dropping (a name wins; a number is used as a UID only if no such name exists) |
 | `[daemon]` | `group` | string | `None` (`"eyelid"` in service) | `--group <NAME\|GID>` | Unprivileged group for privilege dropping (same rule as `user`) |
 | `[daemon]` | `foreground` | bool | `true` | `-f, --foreground` | Keep daemon running in foreground |
-| `[dns]` | `listen` | socket address | `"127.0.0.1:53"` | `-l, --listen <ADDR>` | DNS proxy listen address and port |
-| `[dns]` | `upstream` | socket address | `"1.1.1.1:53"` | `-u, --upstream <ADDR>` | Upstream DNS server address and port |
-| `[dns]` | `blocklist` | string | `None` | `-b, --blocklist <PATH>` | Domain blocklist or hosts file path |
-| `[dns]` | `action` | string | `"nxdomain"` | `-a, --action <ACTION>` | Enforcement action (`nxdomain` or `sinkhole`) |
-| `[dns]` | `timeout_ms` | integer (u64) | `2000` | N/A | Upstream query timeout in milliseconds (> 0) |
-| `[dns]` | `workers` | integer (usize) | `4` | `--workers <N>` | DNS forwarding worker threads, 1-64. Blocked-domain answers never wait on them |
+| `[dns]` | `observe` | bool | `true` | `--no-observe` (sets to `false`) | Passively observe plaintext DNS (needs `CAP_NET_RAW` or root) |
+| `[dns]` | `blocklist` | string | `None` | `-b, --blocklist <PATH>` | Domain list or hosts file; matching queries are tagged `listed` (never blocked) |
+| `[dns]` | `response_timeout_ms` | integer (u64) | `5000` | N/A | How long a query waits for its response before it is logged unanswered (> 0) |
 | `[telemetry]` | `hash_cache_capacity` | integer (usize) | `4096` | N/A | Max entries in BLAKE3 `(dev, inode, mtime)` cache |
 | `[telemetry]` | `stale_socket_timeout_secs` | integer (u64) | `120` | N/A | Stale socket tracking eviction threshold |
 | `[telemetry]` | `whitelist` | string | `None` | `-w, --whitelist <PATH>` | Trusted executable hash whitelist path |
@@ -286,6 +323,7 @@ The system installer (`scripts/install.sh`) installs and configures the followin
 |---|---|---|---|
 | `/usr/local/bin/eyelidd` | `0755` | `root:root` | Main daemon binary |
 | `/usr/local/bin/eyelid-top` | `0755` | `root:root` | Terminal dashboard binary |
+| `/usr/local/bin/eyelid-log` | `0755` | `root:root` | Log parser CLI |
 | `/etc/init.d/eyelidd` | `0755` | `root:root` | OpenRC service runscript (`supervise-daemon`) |
 | `/etc/conf.d/eyelidd` | `0644` | `root:root` | OpenRC daemon environment configuration |
 | `/etc/eyelid/eyelid.toml` | `0644` | `root:root` | Production daemon configuration file |

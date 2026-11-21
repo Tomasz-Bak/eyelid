@@ -8,6 +8,7 @@
 
 pub mod hasher;
 pub mod domain_cache;
+pub mod encrypted_dns;
 pub mod processor;
 pub mod helper;
 pub mod socket_table;

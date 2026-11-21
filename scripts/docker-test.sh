@@ -49,12 +49,12 @@ if [ "$mutants" -eq 1 ]; then
         --memory="${EYELID_MUTANTS_MEM:-6g}" --memory-swap="${EYELID_MUTANTS_MEM:-6g}" \
         --cpus="${EYELID_MUTANTS_CPUS:-4}" \
         -e CARGO_BUILD_JOBS="${EYELID_MUTANTS_CPUS:-4}" \
-        -v eyelid-test-mutants:/mutants -e EYELID_MUTANTS_ARGS="${EYELID_MUTANTS_ARGS:-}" --sysctl net.ipv4.ip_unprivileged_port_start=1024 --user tester "$IMAGE" bash /src/docker/stages.sh mutants
+        -v eyelid-test-mutants:/mutants -e EYELID_MUTANTS_ARGS="${EYELID_MUTANTS_ARGS:-}" --user tester "$IMAGE" bash /src/docker/stages.sh mutants
     echo "docker-test.sh: MUTANTS REPORT COMPLETE"
     exit 0
 fi
 
-docker run "${common[@]}" --sysctl net.ipv4.ip_unprivileged_port_start=1024 --user tester "$IMAGE" bash /src/docker/stages.sh unit
+docker run "${common[@]}" --user tester "$IMAGE" bash /src/docker/stages.sh unit
 docker run "${common[@]}" "${priv[@]}" "$IMAGE" bash /src/docker/stages.sh taps
 docker run "${common[@]}" "${priv[@]}" "$IMAGE" bash /src/docker/stages.sh e2e
 

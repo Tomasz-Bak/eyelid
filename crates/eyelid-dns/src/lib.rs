@@ -1,20 +1,23 @@
-//! Embedded zero-dependency DNS proxy and policy enforcement crate for Eyelid.
+//! Passive DNS observation for Eyelid.
 //!
-//! Provides RFC 1035 wire datagram parsing and response synthesis, fast in-memory
-//! exact and wildcard subdomain blocklist evaluation, and client source port attribution
-//! to local process IDs via [`PidResolver`].
+//! Captures plaintext DNS datagrams from the wire ([`capture`]), decodes them ([`packet`],
+//! [`wire`]), pairs queries with responses ([`observer`]) and tags names on the operator's
+//! [`Blocklist`]. Nothing is forwarded, answered or blocked. Client source ports are attributed
+//! to local processes through [`PidResolver`].
 
 pub mod blocklist;
-pub mod proxy;
+pub mod capture;
+pub mod observer;
+pub mod packet;
+pub mod pid;
 pub mod wire;
 
 pub use blocklist::Blocklist;
-pub use proxy::{
-    DnsProxy, DnsProxyConfig, NoopPidResolver, PidResolver, DEFAULT_UPSTREAM_TIMEOUT_MS,
-};
+pub use capture::PacketSocket;
+pub use observer::{Observer, ATTRIBUTION_GRACE_MS, DEFAULT_RESPONSE_TIMEOUT_MS};
+pub use pid::{NoopPidResolver, PidResolver};
 pub use wire::{
-    build_formerr_response, build_nxdomain_response, build_query, build_servfail_response,
-    build_sinkhole_response, build_sinkhole_response_with_ip, parse_answer_addrs, parse_header,
-    parse_query, parse_question, DnsHeader, DnsQuestion, DnsWireError, QCLASS_IN,
-    RCODE_FORMERR, RCODE_NOERROR, RCODE_NOTIMP, RCODE_NXDOMAIN, RCODE_REFUSED, RCODE_SERVFAIL,
+    build_query, parse_answer_addrs, parse_header, parse_query, parse_question, DnsHeader,
+    DnsQuestion, DnsWireError, QCLASS_IN, RCODE_FORMERR, RCODE_NOERROR, RCODE_NOTIMP,
+    RCODE_NXDOMAIN, RCODE_REFUSED, RCODE_SERVFAIL,
 };

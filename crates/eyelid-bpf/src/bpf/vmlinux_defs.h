@@ -51,6 +51,8 @@ typedef __u64 size_t;
 #define IPPROTO_TCP              6
 #define IPPROTO_UDP              17
 #define DNS_PORT                 53
+#define DOQ_PORT                 853
+#define LOOPBACK_IFINDEX         1
 
 #define TCP_ESTABLISHED 1
 #define TCP_SYN_SENT 2

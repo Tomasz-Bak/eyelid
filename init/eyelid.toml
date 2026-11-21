@@ -12,20 +12,18 @@ user = "eyelid"
 group = "eyelid"
 
 [dns]
-# UDP address and port for DNS proxy listener (requires CAP_NET_BIND_SERVICE or root for port 53)
-listen = "127.0.0.1:53"
+# Passively observe plaintext DNS (UDP port 53) on every interface: each query is paired with its
+# response and logged with the resolver it went to, the answer code, the latency and the process
+# that sent it. Nothing is forwarded, answered or blocked, so no resolver setting is changed.
+# Needs CAP_NET_RAW (the service starts as root and drops privileges after opening the capture).
+observe = true
 
-# Upstream DNS server to forward non-blocked queries
-upstream = "1.1.1.1:53"
+# How long a query waits for its response before it is logged as unanswered, in milliseconds
+response_timeout_ms = 5000
 
-# Path to domain blocklist file (hosts syntax or plain domain list)
+# Path to a domain list (hosts syntax or plain domain list). Matching queries are logged with
+# action "listed"; they are never blocked. Reload without restart: rc-service eyelidd reload
 blocklist = "/etc/eyelid/blocklist.txt"
-
-# Policy action for blocked domains: "nxdomain" or "sinkhole"
-action = "nxdomain"
-
-# Upstream DNS timeout in milliseconds
-timeout_ms = 2000
 
 [telemetry]
 # Capacity of BLAKE3 inode cache for process binary hashing

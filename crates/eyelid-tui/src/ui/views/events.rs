@@ -1,7 +1,7 @@
 use eyelid_common::TelemetryRecord;
 
 use crate::model::Model;
-use crate::ui::format::{dns_action_color, FG_CYAN, FG_GRAY, FG_MAGENTA};
+use crate::ui::format::{dns_action_color, FG_CYAN, FG_GRAY, FG_MAGENTA, FG_YELLOW};
 use crate::ui::table::{Align, Column, Table, TableCell, TableRow};
 use crate::ui::{Frame, Tab, View};
 
@@ -21,6 +21,7 @@ pub fn render(
             TelemetryRecord::ProcessExit(_) => FG_GRAY,
             TelemetryRecord::SocketState(_) => FG_MAGENTA,
             TelemetryRecord::DnsQuery(d) => dns_action_color(d.action),
+            TelemetryRecord::EncryptedDns(_) => FG_YELLOW,
         };
         table.add_row(TableRow::new(vec![TableCell::styled(plain, color)]));
     }

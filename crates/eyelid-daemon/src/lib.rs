@@ -1,4 +1,4 @@
-//! Modular system monitor and DNS filter daemon foundation library.
+//! Modular system monitor and passive DNS observer daemon foundation library.
 //!
 //! Provides CLI parsing, configuration file management, Linux capability inspection,
 //! privilege dropping, POSIX signal handling, and PID file locking.
@@ -9,6 +9,7 @@ pub mod exe_helper;
 pub mod pidfile;
 pub mod privileges;
 pub mod signals;
+pub mod snapshot;
 #[cfg(test)]
 pub(crate) mod test_support;
 
@@ -16,8 +17,8 @@ pub use config::{ConfigError, DaemonConfig, OutputFormat, DEFAULT_STALE_SOCKET_T
 pub use coordinator::Coordinator;
 pub use pidfile::PidFile;
 pub use privileges::{
-    check_capabilities, drop_privileges, is_privileged_port, is_root, CapabilityReport,
-    CAP_NET_BIND_SERVICE, PRIVILEGED_PORT_LIMIT,
+    check_capabilities, drop_capabilities, drop_privileges, is_root, CapabilityReport,
+    CAP_NET_RAW,
 };
 pub use signals::{
     check_and_clear_reload_requested, install_handlers, is_shutdown_requested,

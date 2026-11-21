@@ -1,9 +1,10 @@
 //! Thread-safe active socket table tracking open sockets and mapping client ports to PIDs.
 //!
 //! Provides the underlying lookup mechanism for [`eyelid_dns::PidResolver`], allowing the
-//! DNS proxy to attribute DNS queries to local processes based on client ephemeral ports.
+//! DNS observer to attribute DNS queries to local processes based on client ephemeral ports.
 
 use eyelid_common::events::SocketEvent;
+use eyelid_common::proto::IPPROTO_UDP;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::RwLock;
@@ -174,28 +175,15 @@ impl SocketTable {
 }
 
 impl eyelid_dns::PidResolver for SocketTable {
-    /// Resolves the PID responsible for a socket endpoint by querying `(protocol, client_port)`.
-    fn resolve_pid(&self, protocol: u8, client_port: u16) -> Option<u32> {
-        let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
-        inner
-            .by_endpoint
-            .get(&(protocol, client_port))
-            .map(|entry| entry.pid)
-    }
-
-    /// Resolves the process executable name (comm) associated with a PID from the tracked sockets.
+    /// The UDP socket bound to `client_port`, if its last routed datagram went to `server`.
     ///
-    /// In-memory only, because this runs on the single DNS thread: the comm was recorded by the
-    /// tap thread when the socket was inserted (from the exec event, or a `/proc` read made
-    /// there). A `/proc` fallback here would block the DNS path and, once the process has
-    /// exited, could return the comm of an unrelated process that reused the PID.
-    fn resolve_comm(&self, pid: u32) -> Option<String> {
-        let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
-        inner.by_pid.get(&pid).and_then(|endpoints| {
-            endpoints.iter().find_map(|key| {
-                inner.by_endpoint.get(key).and_then(|entry| entry.comm.clone())
-            })
-        })
+    /// In-memory only, because this runs on the single DNS thread: the pid and comm were
+    /// recorded by the tap thread when the socket was inserted (from the exec event, or a
+    /// `/proc` read made there). A `/proc` fallback here would block the DNS path and, once the
+    /// process has exited, could return the comm of an unrelated process that reused the PID.
+    fn resolve_udp_client(&self, client_port: u16, server: IpAddr) -> Option<(u32, Option<String>)> {
+        let entry = self.get(IPPROTO_UDP, client_port)?;
+        (entry.remote_addr == server).then_some((entry.pid, entry.comm))
     }
 }
 
@@ -206,6 +194,9 @@ mod tests {
     use eyelid_common::proto;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
+
+    /// Destination of every socket made by `make_test_socket_event`.
+    const SERVER: IpAddr = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
 
     fn make_test_socket_event(
         pid: u32,
@@ -261,13 +252,24 @@ mod tests {
         table.insert(&ev1, Some("dns-client".into()));
         table.insert(&ev2, Some("curl".into()));
 
-        // Resolve via eyelid_dns::PidResolver trait
-        assert_eq!(table.resolve_pid(17, 40001), Some(1001));
-        assert_eq!(table.resolve_pid(proto::IPPROTO_TCP, 40002), Some(1002));
+        // Resolve via eyelid_dns::PidResolver trait: UDP socket by client port and server.
+        assert_eq!(table.resolve_udp_client(40001, SERVER), Some((1001, Some("dns-client".to_string()))));
+        assert_eq!(table.get(proto::IPPROTO_TCP, 40002).map(|e| e.pid), Some(1002));
 
-        // Wrong protocol or unmapped port
-        assert_eq!(table.resolve_pid(proto::IPPROTO_TCP, 40001), None);
-        assert_eq!(table.resolve_pid(17, 9999), None);
+        // A TCP socket is invisible to the UDP lookup; unmapped ports resolve to nothing.
+        assert_eq!(table.resolve_udp_client(40002, SERVER), None);
+        assert_eq!(table.get(proto::IPPROTO_TCP, 40001), None);
+        assert_eq!(table.resolve_udp_client(9999, SERVER), None);
+    }
+
+    #[test]
+    fn test_resolve_udp_client_requires_the_last_routed_server_to_match() {
+        let table = SocketTable::new();
+        table.insert(&make_test_socket_event(1001, 17, 40001, 53, 500), Some("dig".into()));
+
+        let other_server = IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9));
+        assert_eq!(table.resolve_udp_client(40001, other_server), None, "socket last talked to 1.1.1.1");
+        assert_eq!(table.resolve_udp_client(40001, SERVER), Some((1001, Some("dig".to_string()))));
     }
 
     #[test]
@@ -279,23 +281,23 @@ mod tests {
         // Process 1 binds port 50000
         let ev1 = make_test_socket_event(UNUSED_PID, 17, 50000, 53, 100);
         table.insert(&ev1, Some("proc1".into()));
-        assert_eq!(table.resolve_pid(17, 50000), Some(UNUSED_PID));
+        assert_eq!(table.get(17, 50000).map(|e| e.pid), Some(UNUSED_PID));
 
         // Process 2 later re-binds the same port 50000
         let ev2 = make_test_socket_event(200, 17, 50000, 53, 200);
         table.insert(&ev2, Some("proc2".into()));
-        assert_eq!(table.resolve_pid(17, 50000), Some(200));
-        assert!(table.resolve_comm(UNUSED_PID).is_none());
+        assert_eq!(table.get(17, 50000).map(|e| e.pid), Some(200));
+        assert_eq!(table.resolve_udp_client(50000, SERVER), Some((200, Some("proc2".to_string()))));
 
         // Removing process 1 must NOT remove port 50000 owned by proc2
         let removed = table.remove_pid(UNUSED_PID);
         assert_eq!(removed, 0);
-        assert_eq!(table.resolve_pid(17, 50000), Some(200));
+        assert_eq!(table.get(17, 50000).map(|e| e.pid), Some(200));
 
         // Removing process 2 does remove it
         let removed2 = table.remove_pid(200);
         assert_eq!(removed2, 1);
-        assert_eq!(table.resolve_pid(17, 50000), None);
+        assert_eq!(table.get(17, 50000), None);
     }
 
     #[test]
@@ -319,10 +321,10 @@ mod tests {
         assert_eq!(removed, 3);
         assert_eq!(table.len(), 1);
 
-        assert_eq!(table.resolve_pid(17, 1001), None);
-        assert_eq!(table.resolve_pid(17, 1002), None);
-        assert_eq!(table.resolve_pid(proto::IPPROTO_TCP, 1003), None);
-        assert_eq!(table.resolve_pid(17, 1004), Some(99));
+        assert_eq!(table.get(17, 1001), None);
+        assert_eq!(table.get(17, 1002), None);
+        assert_eq!(table.get(proto::IPPROTO_TCP, 1003), None);
+        assert_eq!(table.get(17, 1004).map(|e| e.pid), Some(99));
     }
 
     #[test]
@@ -363,9 +365,9 @@ mod tests {
         let event = make_test_socket_event(4210, 17, 53535, 53, 100);
         table.insert(&event, Some("curl".to_string()));
 
-        assert_eq!(table.resolve_pid(17, 53535), Some(4210));
-        assert_eq!(table.resolve_comm(4210), Some("curl".to_string()));
-        assert_eq!(table.resolve_comm(u32::MAX), None);
+        assert_eq!(table.get(17, 53535).map(|e| e.pid), Some(4210));
+        assert_eq!(table.resolve_udp_client(53535, SERVER), Some((4210, Some("curl".to_string()))));
+        assert_eq!(table.resolve_udp_client(53534, SERVER), None);
     }
 
     #[test]
@@ -376,11 +378,10 @@ mod tests {
 
         let table = SocketTable::new();
         table.insert(&make_test_socket_event(me, 17, 53536, 53, 100), None);
-        assert_eq!(table.resolve_pid(17, 53536), Some(me));
-        assert_eq!(table.resolve_comm(me), None);
+        assert_eq!(table.resolve_udp_client(53536, SERVER), Some((me, None)));
 
-        // A PID with no entries at all (e.g. exited meanwhile) is also None.
-        assert_eq!(table.resolve_comm(me.wrapping_add(1)), None);
+        // A port with no entry at all (e.g. the socket closed meanwhile) is None.
+        assert_eq!(table.resolve_udp_client(53537, SERVER), None);
     }
 
     #[test]

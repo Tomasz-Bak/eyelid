@@ -1,21 +1,22 @@
 # Eyelid
 
-A lightweight, high-performance Linux system telemetry and DNS filtering daemon.
+A lightweight, high-performance Linux system telemetry and DNS observation daemon.
 
 ## Architecture
 
-Eyelid couples kernel-level process and socket tracing via eBPF with an embedded zero-dependency UDP DNS proxy and policy engine. Telemetry records are correlated with process identities and streamed as ANSI badges or NDJSON lines to log collectors and the `eyelid-top` dashboard. See [ARCHITECTURE.md](ARCHITECTURE.md).
+Eyelid couples kernel-level process and socket tracing via eBPF with a passive DNS observer: plaintext DNS is read off the wire and paired into query/response records, and encrypted DNS (DoT, DoQ, known DoH) is detected from connections. Telemetry records are correlated with process identities and streamed as ANSI badges or NDJSON lines to log collectors and the `eyelid-top` dashboard. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Workspace Layout
 
 ```
 crates/
-├── eyelid-common     # Shared event types (ProcessEvent, SocketEvent, DnsEvent) & NDJSON formats
-├── eyelid-dns        # Embedded RFC 1035 UDP DNS proxy library with blocklist & PID correlation hook
+├── eyelid-common     # Shared event types (ProcessEvent, SocketEvent, DnsEvent, EncryptedDnsEvent) & NDJSON formats
+├── eyelid-dns        # Passive DNS observer: AF_PACKET capture, wire parser, query/response pairing, blocklist tagging
 ├── eyelid-bpf        # C eBPF kernel probes with build.rs compilation via Clang
 ├── eyelid-telemetry  # BLAKE3 hasher with inode cache & concurrent SocketTable
 ├── eyelid-daemon     # Master coordinator engine, standalone eyelidd binary, signals & privilege dropping
-└── eyelid-tui        # Terminal dashboard (eyelid-top)
+├── eyelid-tui        # Terminal dashboard (eyelid-top)
+└── eyelid-log        # NDJSON log parser: filter, summary, per-process timeline and point-in-time report (eyelid-log)
 init/
 ├── eyelid.toml       # Production configuration template
 ├── blocklist.txt     # Domain blocklist rules template
@@ -45,8 +46,8 @@ cargo check --workspace
 # Run all unit tests
 cargo test --workspace
 
-# Build daemon and TUI binaries in release mode
-cargo build --release -p eyelid-daemon -p eyelid-tui
+# Build daemon, TUI and log tool binaries in release mode
+cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log
 ```
 
 ### Docker test stages
@@ -82,19 +83,15 @@ Options:
   -c, --config <PATH>           Path to TOML configuration file [default: /etc/eyelid/eyelid.toml]
       --format <ansi|ndjson>    Telemetry output format [default: auto (ansi on TTY, ndjson on pipe)]
   -f, --foreground              Run daemon in foreground [default: true in standalone]
-  -l, --listen <SOCKET_ADDR>    DNS proxy listen socket address [default: 127.0.0.1:53]
-  -u, --upstream <SOCKET_ADDR>  Upstream DNS resolver socket address [default: 1.1.1.1:53]
   -b, --blocklist <PATH>        Path to domain blocklist or /etc/hosts file
   -w, --whitelist <PATH>        Path to trusted binary checksum whitelist
-  -a, --action <nxdomain|sinkhole>
-                                Enforcement policy action for blocked domains [default: nxdomain]
       --user <NAME|UID>         Target unprivileged user (name, or numeric UID if no such name) for privilege dropping if started as root
       --group <NAME|GID>        Target unprivileged group (name, or numeric GID if no such name) for privilege dropping if started as root
   -p, --pidfile <PATH>          Path to process lock and PID file
-      --workers <N>             DNS forwarding worker threads, 1-64 [default: 4]
       --check-caps              Inspect and display process capabilities, then exit
       --hash <PATH>             Print '<blake3>  <PATH>' whitelist line(s) and exit (repeatable)
-      --no-bpf                  Disable eBPF process/socket taps (DNS proxy only; no root needed)
+      --no-bpf                  Disable eBPF process/socket taps (DNS observer only; needs CAP_NET_RAW instead of root)
+      --no-observe              Disable the passive DNS observer (taps only)
   -h, --help                    Print help information and exit
   -V, --version                 Print version information and exit
 ```
@@ -102,17 +99,17 @@ Options:
 ### Usage Examples
 
 ```bash
-# Interactive terminal execution with colored ANSI badges:
-eyelidd --listen 127.0.0.1:53 --blocklist /etc/eyelid/blocklist.txt --format ansi
-
-# Unprivileged local testing on high port without eBPF taps:
-eyelidd --no-bpf --listen 127.0.0.1:5353 --format ansi
+# Interactive terminal execution with colored ANSI badges (needs root or CAP_NET_RAW):
+sudo eyelidd --no-bpf --blocklist /etc/eyelid/blocklist.txt --format ansi
 
 # Piped line-delimited NDJSON streaming to log collectors or files:
-eyelidd --format ndjson | jq .
+sudo eyelidd --no-bpf --format ndjson | jq .
 
 # Root startup with automated privilege dropping to unprivileged credentials:
 sudo eyelidd --user eyelid --group eyelid --blocklist /etc/eyelid/blocklist.txt
+
+# Taps only, no DNS observation:
+sudo eyelidd --no-observe --user eyelid --group eyelid
 ```
 
 ## Linux Capabilities & Privilege Management
@@ -120,21 +117,48 @@ sudo eyelidd --user eyelid --group eyelid --blocklist /etc/eyelid/blocklist.txt
 Eyelid supports two execution models:
 
 1. **Root Startup with Automated Privilege Dropping (Default & Production):**
-   Loading eBPF kernel probes requires root (EUID 0) at startup. When started as root with `--user` and `--group`, `eyelidd` binds port 53, loads all BPF maps and probes, seeds pre-existing socket tables, and then permanently drops privileges via `setgroups`, `setgid`, `setuid`, and `PR_SET_NO_NEW_PRIVS` to the specified unprivileged account. Non-root startup without `--no-bpf` is rejected by `Coordinator::new`.
+   Loading eBPF kernel probes requires root (EUID 0) at startup. When started as root with `--user` and `--group`, `eyelidd` opens the DNS capture socket, loads all BPF maps and probes, seeds pre-existing socket tables, and then permanently drops privileges via `setgroups`, `setgid`, `setuid`, and `PR_SET_NO_NEW_PRIVS` to the specified unprivileged account. Non-root startup without `--no-bpf` is rejected by `Coordinator::new`.
    Before the drop, `eyelidd` forks a small **exe helper** process (a separate process, never a thread) that keeps only `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` under the same `--user`. It opens `/proc/<pid>/exe` for exec events and returns the BLAKE3 digest and absolute path of the binary that actually ran, so relative paths, `/proc/self/exe` re-execs and unreadable binaries are attributed correctly (`exe_path` in NDJSON, shown in `eyelid-top`). It needs those two capabilities in the host namespace (a default container lacks them: use `--cap-add SYS_PTRACE --cap-add DAC_READ_SEARCH` or `--privileged`); if it cannot acquire them, `eyelidd` refuses to start. If it dies later, the daemon warns once (`eyelid-top` header turns red) and falls back to hashing by absolute path.
 
 2. **Unprivileged Execution with File Capabilities (`--no-bpf` only):**
-   When running with `--no-bpf`, kernel probes are disabled and `eyelidd` functions purely as a DNS filtering proxy. To bind privileged port 53 without running as root, grant `CAP_NET_BIND_SERVICE`:
+   With `--no-bpf`, kernel probes are disabled and `eyelidd` only observes DNS (no process attribution, no encrypted-DNS detection). That needs just `CAP_NET_RAW`, to open the capture socket:
    ```bash
-   sudo setcap cap_net_bind_service=+ep /usr/local/bin/eyelidd
+   sudo setcap cap_net_raw=+ep /usr/local/bin/eyelidd
    ```
-   Process capabilities can be inspected with `eyelidd --check-caps`.
+   `eyelidd` drops every capability as soon as the socket is open. Process capabilities can be inspected with `eyelidd --check-caps`.
+
+## DNS Observation
+
+`eyelidd` is not in the DNS path. It reads a copy of the plaintext DNS traffic from the wire (an `AF_PACKET` socket on every interface, with a kernel filter for UDP port 53 that is locked with `SO_LOCK_FILTER`), pairs each query with its response and logs one `dns_query` record per exchange: the client, the resolver it went to (`server_addr`), the name, the type, the response code (`rcode`), the latency, the answers and the process that sent it. Because it only watches, stopping or crashing `eyelidd` can never interrupt name resolution, and no resolver setting (`/etc/resolv.conf` or otherwise) is changed.
+
+- Queries to *any* server are seen, including ones that bypass the configured resolver. A query with no response within `response_timeout_ms` is logged without `rcode`.
+- The blocklist only tags: a match is logged with `"action":"listed"` and is still answered by whatever resolver was asked. Nothing is blocked.
+- Not seen: DNS over TCP, fragmented datagrams, and IPv6 packets with extension headers.
+- The kernel's packet-drop counter is polled; if the observer cannot keep up, a `notice` record says how many packets were lost.
+- The socket is opened while still privileged and the daemon keeps only that descriptor, so a compromised daemon can read DNS datagrams and nothing else on the wire.
+
+### Encrypted DNS
+
+Encrypted DNS cannot be read, but connections that look like it are logged as `encrypted_dns` records (process, endpoint, and why it was classified). This uses the eBPF taps, so it is off with `--no-bpf`.
+
+| Kind | Detected when | `basis` |
+|---|---|---|
+| `dot` (DNS over TLS) | TCP connection to port 853 | `port` |
+| `doq` (DNS over QUIC) | UDP datagram to port 853 | `port` |
+| `doh` (DNS over HTTPS) | TCP connection to port 443 of a well-known public resolver, by address or by the hostname the address was resolved from | `known_address`, `known_hostname` |
+
+`doh` is a heuristic: those hosts also serve ordinary HTTPS. DoH to a resolver that is not on the built-in list, and DoH over HTTP/3 (UDP 443), are not detected. The same process reaching the same endpoint again within 30 seconds is reported once.
+
+### Upgrading from the DNS proxy
+
+Earlier versions forwarded DNS (`listen`, `upstream`, `action`, `timeout_ms`, `workers`) and could rewrite `/etc/resolv.conf` (`--set-resolver`, `--guard-resolver`). All of that is gone. Old keys in `eyelid.toml` are ignored; the removed command-line flags are rejected. `scripts/install.sh` removes the old `nameserver 127.0.0.1` entry from `/etc/resolv.conf` and `/etc/resolv.conf.head` before it starts the new daemon, because nothing listens there any more.
+
 ## POSIX Signals & Dynamic Reload
 
 - **Graceful Shutdown (`SIGINT` / `SIGTERM`):**
-  Signals a clean shutdown, allows in-flight DNS queries to finish, flushes telemetry, and empties the PID file (it is left in place on purpose: the `flock` lives on its inode, and unlinking it would let two daemons lock different inodes).
+  Signals a clean shutdown, reports queries still waiting for a response, flushes telemetry, and empties the PID file (it is left in place on purpose: the `flock` lives on its inode, and unlinking it would let two daemons lock different inodes).
 - **Dynamic Blocklist Reload (`SIGHUP`):**
-  Triggers a non-disruptive hot-reload of the domain blocklist from disk. Inbound DNS proxy traffic continues uninterrupted while new rules are parsed and atomically swapped into memory.
+  Triggers a non-disruptive hot-reload of the domain blocklist from disk. Observation continues uninterrupted while new rules are parsed and atomically swapped into memory.
 
 ## OpenRC Service Integration
 
@@ -144,7 +168,7 @@ Run the automated installation script as root after building:
 
 ```bash
 # Install binaries, init scripts, default configs, and create system user/group
-sudo ./scripts/install.sh [--set-resolver] [--viewer USER]
+sudo ./scripts/install.sh [--viewer USER]
 
 # Complete uninstallation and cleanup
 sudo ./scripts/uninstall.sh [--purge]

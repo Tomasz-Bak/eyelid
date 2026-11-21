@@ -4,8 +4,10 @@ use crate::domain_cache::DomainCache;
 use crate::hasher::Blake3Hasher;
 use crate::socket_table::SocketTable;
 use crate::whitelist::Whitelist;
-use eyelid_common::{proto, util, TelemetryRecord};
+use eyelid_common::{proto, util, EncryptedDnsEvent, SocketEvent, TelemetryRecord};
+use crate::encrypted_dns::{classify, ENCRYPTED_DNS_PORT};
 use crate::helper::{HelperClient, Resolution};
+use std::net::IpAddr;
 
 /// Operator notice emitted once when the exe helper connection is lost.
 const HELPER_LOST_NOTICE: &str =
@@ -16,6 +18,12 @@ const MAX_LIVE_PROCESSES: usize = 65_536;
 
 /// Overflow evicts `1 / EVICT_FRACTION_DIV` of the table.
 const EVICT_FRACTION_DIV: usize = 4;
+
+/// The same process reaching the same encrypted-DNS endpoint is reported at most this often.
+const ENCRYPTED_DNS_DEDUP_NS: u64 = 30 * util::NANOS_PER_SEC;
+
+/// Bound on the dedup table; it is simply reset when full (worst case: a few repeat reports).
+const MAX_RECENT_ENCRYPTED: usize = 4096;
 
 /// Per-PID state: exec start time (if the exec was observed), command name, and
 /// whether the executable matched the whitelist (its exec/exit events are suppressed).
@@ -33,6 +41,9 @@ pub struct TapProcessor {
     live: HashMap<u32, LiveProc>,
     helper: Option<HelperClient>,
     pending_notice: Option<String>,
+    derived: Vec<TelemetryRecord>,
+    /// Last report time per (pid, protocol, destination, port), to collapse reconnect storms.
+    recent_encrypted: HashMap<(u32, u8, IpAddr, u16), u64>,
 }
 
 impl TapProcessor {
@@ -50,6 +61,8 @@ impl TapProcessor {
             live: HashMap::new(),
             helper: None,
             pending_notice: None,
+            derived: Vec::new(),
+            recent_encrypted: HashMap::new(),
         }
     }
 
@@ -63,6 +76,60 @@ impl TapProcessor {
     /// Returns and clears a pending operator-visible notice (e.g. the helper was lost).
     pub fn take_notice(&mut self) -> Option<String> {
         self.pending_notice.take()
+    }
+
+    /// Returns and clears records derived from processed events (currently encrypted-DNS
+    /// detections); the caller emits them like any other record.
+    pub fn take_derived(&mut self) -> Vec<TelemetryRecord> {
+        std::mem::take(&mut self.derived)
+    }
+
+    /// Command name for `pid`: the tracked one, else read from `/proc` (and tracked if room).
+    fn comm_for(&mut self, pid: u32) -> Option<String> {
+        if let Some(p) = self.live.get(&pid) {
+            return Some(p.comm.clone());
+        }
+        let resolved = crate::read_proc_comm(pid);
+        if let Some(c) = &resolved {
+            if self.live.len() < MAX_LIVE_PROCESSES {
+                self.live.insert(pid, LiveProc { start_ns: None, comm: c.clone(), trusted: false });
+            }
+        }
+        resolved
+    }
+
+    /// Queues an `EncryptedDns` record when the connection looks like DoT, DoQ or DoH. The same
+    /// process reaching the same endpoint again within the dedup window is not repeated.
+    fn note_encrypted_dns(&mut self, s: &SocketEvent) {
+        if s.protocol == proto::IPPROTO_TCP && s.new_state != proto::TCP_ESTABLISHED {
+            return;
+        }
+        let remote_domain = s.remote_domain.clone().or_else(|| self.domain_cache.lookup(s.daddr));
+        let Some((kind, basis)) = classify(s.protocol, s.daddr, s.dport, remote_domain.as_deref()) else {
+            return;
+        };
+        let key = (s.pid, s.protocol, s.daddr, s.dport);
+        if let Some(&last) = self.recent_encrypted.get(&key) {
+            if s.timestamp_ns.saturating_sub(last) < ENCRYPTED_DNS_DEDUP_NS {
+                return;
+            }
+        }
+        if self.recent_encrypted.len() >= MAX_RECENT_ENCRYPTED {
+            self.recent_encrypted.clear();
+        }
+        self.recent_encrypted.insert(key, s.timestamp_ns);
+        let comm = if s.pid != 0 { self.comm_for(s.pid) } else { None };
+        self.derived.push(TelemetryRecord::EncryptedDns(EncryptedDnsEvent {
+            pid: s.pid,
+            comm,
+            kind,
+            protocol: s.protocol,
+            daddr: s.daddr,
+            dport: s.dport,
+            basis: basis.to_string(),
+            remote_domain,
+            timestamp_ns: s.timestamp_ns,
+        }));
     }
 
     /// Processes a telemetry record, updating internal state (inode hash cache, PID table,
@@ -145,28 +212,18 @@ impl TapProcessor {
                     s.remote_domain = self.domain_cache.lookup(s.daddr);
                 }
                 if s.new_state == proto::TCP_ESTABLISHED && s.pid != 0 {
-                    let comm = match self.live.get(&s.pid) {
-                        Some(p) => Some(p.comm.clone()),
-                        None => {
-                            let resolved = crate::read_proc_comm(s.pid);
-                            if let Some(c) = &resolved {
-                                if self.live.len() < MAX_LIVE_PROCESSES {
-                                    self.live.insert(
-                                        s.pid,
-                                        LiveProc { start_ns: None, comm: c.clone(), trusted: false },
-                                    );
-                                }
-                            }
-                            resolved
-                        }
-                    };
+                    let comm = self.comm_for(s.pid);
                     self.socket_table.insert(s, comm);
                 } else if s.new_state == proto::TCP_CLOSE {
                     self.socket_table.remove(s.protocol, s.sport);
                 }
-                !(s.protocol == proto::IPPROTO_UDP && s.dport == proto::DNS_PORT)
+                self.note_encrypted_dns(s);
+                // UDP routing records exist only to attribute DNS queries (and spot DoQ); they
+                // are not connections worth showing.
+                !(s.protocol == proto::IPPROTO_UDP
+                    && (s.dport == proto::DNS_PORT || s.dport == ENCRYPTED_DNS_PORT))
             }
-            TelemetryRecord::DnsQuery(_) => true,
+            TelemetryRecord::DnsQuery(_) | TelemetryRecord::EncryptedDns(_) => true,
         }
     }
 }
@@ -195,7 +252,8 @@ fn is_hashable_path(path: &str) -> bool {
 mod tests {
     use super::*;
     use eyelid_common::{
-        DnsAction, DnsEvent, ProcessEvent, ProcessExitEvent, SocketEvent as SocketStateEvent,
+        DnsAction, DnsEvent, EncryptedDnsKind, ProcessEvent, ProcessExitEvent,
+        SocketEvent as SocketStateEvent,
     };
     use crate::test_support::TempTestFile;
 
@@ -211,6 +269,7 @@ mod tests {
             filename: "/bin/test".into(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         });
         proc.process(&mut exec);
@@ -244,6 +303,7 @@ mod tests {
             filename: "/usr/bin/curl".into(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         });
         proc.process(&mut exec);
@@ -381,6 +441,7 @@ mod tests {
             filename: temp.path.to_str().unwrap().into(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         });
         proc.process(&mut exec);
@@ -395,25 +456,17 @@ mod tests {
 
     #[test]
     fn test_established_enriched_with_cached_domain() {
-        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-        use eyelid_common::{DnsAction, DnsEvent};
+        use std::net::{IpAddr, Ipv4Addr};
 
         let table = Arc::new(SocketTable::new());
         let domain_cache = Arc::new(DomainCache::new(16));
         let mut proc = TapProcessor::new(Arc::clone(&table), Arc::clone(&domain_cache), Arc::new(Whitelist::new()), 16);
 
-        let dns_event = DnsEvent {
-            client_addr: SocketAddr::from(([127, 0, 0, 1], 53000)),
-            client_pid: Some(10),
-            client_comm: Some("curl".into()),
-            domain: "example.com".into(),
-            qtype: 1,
-            action: DnsAction::Allowed,
-            latency_us: 100,
-            timestamp_ns: 1_000_000_000,
-            answers: vec![IpAddr::V4(Ipv4Addr::new(93, 184, 215, 14))],
-        };
-        domain_cache.record_event(&dns_event);
+        domain_cache.record(
+            "example.com",
+            &[IpAddr::V4(Ipv4Addr::new(93, 184, 215, 14))],
+            1_000_000_000,
+        );
 
         let mut est = TelemetryRecord::SocketState(SocketStateEvent {
             pid: 10,
@@ -482,6 +535,7 @@ mod tests {
             filename: path_str,
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         });
         let emit_exec_trusted = proc.process(&mut exec_trusted);
@@ -507,6 +561,7 @@ mod tests {
             filename: "/usr/bin/curl".into(),
             exe_hash: Some("1111111111111111111111111111111111111111111111111111111111111111".to_string()),
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         });
         let emit_exec_untrusted = proc.process(&mut exec_untrusted);
@@ -645,6 +700,7 @@ mod tests {
             filename: path1_str,
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         });
         assert!(!proc.process(&mut exec_trusted));
@@ -659,6 +715,7 @@ mod tests {
             filename: path2_str,
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 2_000_000_000,
         });
         assert!(proc.process(&mut exec_untrusted));
@@ -691,6 +748,7 @@ mod tests {
             filename: "/bin/skew".into(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 2_000,
         });
         proc.process(&mut exec);
@@ -727,6 +785,7 @@ mod tests {
             filename: "/nonexistent/eyelid-bin".into(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         });
         let emitted = proc.process(&mut exec);
@@ -748,20 +807,121 @@ mod tests {
         );
         let event = DnsEvent {
             client_addr: "127.0.0.1:53000".parse().unwrap(),
+            server_addr: Some("192.168.1.1:53".parse().unwrap()),
             client_pid: Some(1234),
             client_comm: Some("curl".into()),
             domain: "example.com".into(),
             qtype: 1,
-            action: DnsAction::Allowed,
+            action: DnsAction::Observed,
+            rcode: Some(0),
             latency_us: 42,
             timestamp_ns: 1_000_000_000,
             answers: vec!["93.184.215.14".parse().unwrap()],
+            truncated: false,
+            unsolicited: false,
         };
         let mut record = TelemetryRecord::DnsQuery(event);
         let original = record.clone();
         let emitted = proc.process(&mut record);
         assert!(emitted);
         assert_eq!(record, original);
+    }
+
+    fn sock(pid: u32, protocol: u8, new_state: u8, dport: u16, daddr: &str, timestamp_ns: u64) -> TelemetryRecord {
+        TelemetryRecord::SocketState(SocketStateEvent {
+            pid,
+            protocol,
+            family: 2,
+            old_state: 2,
+            new_state,
+            sport: 41000,
+            dport,
+            saddr: "10.0.0.2".parse().unwrap(),
+            daddr: daddr.parse().unwrap(),
+            timestamp_ns,
+            remote_domain: None,
+        })
+    }
+
+    fn processor() -> TapProcessor {
+        TapProcessor::new(
+            Arc::new(SocketTable::new()),
+            Arc::new(DomainCache::new(16)),
+            Arc::new(Whitelist::new()),
+            16,
+        )
+    }
+
+    #[test]
+    fn test_tcp_853_established_derives_one_dot_record_and_still_emits_the_socket_event() {
+        let mut p = processor();
+        let mut rec = sock(u32::MAX, 6, proto::TCP_ESTABLISHED, 853, "9.9.9.9", 5);
+        assert!(p.process(&mut rec), "the TCP socket event itself is kept");
+        let derived = p.take_derived();
+        assert_eq!(derived.len(), 1);
+        let TelemetryRecord::EncryptedDns(e) = &derived[0] else { panic!("expected EncryptedDns, got {:?}", derived[0]) };
+        assert_eq!((e.kind, e.basis.as_str(), e.dport, e.pid, e.timestamp_ns), (EncryptedDnsKind::Dot, "port", 853, u32::MAX, 5));
+        assert_eq!(e.daddr, "9.9.9.9".parse::<IpAddr>().unwrap());
+        assert!(p.take_derived().is_empty(), "drained once");
+    }
+
+    #[test]
+    fn test_udp_853_is_suppressed_as_a_socket_event_but_derives_doq() {
+        let mut p = processor();
+        let mut rec = sock(u32::MAX, 17, 1, 853, "203.0.113.5", 7);
+        assert!(!p.process(&mut rec));
+        let derived = p.take_derived();
+        assert_eq!(derived.len(), 1);
+        let TelemetryRecord::EncryptedDns(e) = &derived[0] else { panic!("expected EncryptedDns") };
+        assert_eq!((e.kind, e.protocol), (EncryptedDnsKind::Doq, 17));
+    }
+
+    #[test]
+    fn test_only_established_tcp_is_classified() {
+        let mut p = processor();
+        for state in [proto::TCP_SYN_SENT, proto::TCP_CLOSE, proto::TCP_FIN_WAIT1] {
+            p.process(&mut sock(u32::MAX, 6, state, 853, "9.9.9.9", 5));
+        }
+        assert!(p.take_derived().is_empty());
+    }
+
+    #[test]
+    fn test_repeat_connections_are_deduplicated_per_pid_endpoint_within_the_window() {
+        let mut p = processor();
+        let t = 10 * util::NANOS_PER_SEC;
+        let est = |pid, daddr, ts| sock(pid, 6, proto::TCP_ESTABLISHED, 853, daddr, ts);
+        p.process(&mut est(u32::MAX, "9.9.9.9", t));
+        p.process(&mut est(u32::MAX, "9.9.9.9", t + 29 * util::NANOS_PER_SEC));
+        assert_eq!(p.take_derived().len(), 1, "inside the window");
+        p.process(&mut est(u32::MAX, "9.9.9.9", t + 31 * util::NANOS_PER_SEC));
+        assert_eq!(p.take_derived().len(), 1, "window elapsed");
+        p.process(&mut est(u32::MAX - 1, "9.9.9.9", t + 32 * util::NANOS_PER_SEC));
+        p.process(&mut est(u32::MAX, "8.8.8.8", t + 32 * util::NANOS_PER_SEC));
+        assert_eq!(p.take_derived().len(), 2, "other pid or other endpoint is a new report");
+    }
+
+    #[test]
+    fn test_https_to_known_resolver_by_address_or_cached_hostname_derives_doh() {
+        let mut p = processor();
+        p.process(&mut sock(u32::MAX, 6, proto::TCP_ESTABLISHED, 443, "1.1.1.1", 1));
+        p.process(&mut sock(u32::MAX, 6, proto::TCP_ESTABLISHED, 443, "203.0.113.77", 2)); // ordinary HTTPS
+        let derived = p.take_derived();
+        assert_eq!(derived.len(), 1);
+        let TelemetryRecord::EncryptedDns(e) = &derived[0] else { panic!("expected EncryptedDns") };
+        assert_eq!((e.kind, e.basis.as_str()), (EncryptedDnsKind::Doh, "known_address"));
+
+        // Same unlisted address, but the cache knows it was resolved from a DoH hostname.
+        let cache = Arc::new(DomainCache::new(16));
+        cache.record(
+            "mozilla.cloudflare-dns.com",
+            &["203.0.113.77".parse().unwrap()],
+            1,
+        );
+        let mut p = TapProcessor::new(Arc::new(SocketTable::new()), cache, Arc::new(Whitelist::new()), 16);
+        p.process(&mut sock(u32::MAX, 6, proto::TCP_ESTABLISHED, 443, "203.0.113.77", 3));
+        let derived = p.take_derived();
+        let TelemetryRecord::EncryptedDns(e) = &derived[0] else { panic!("expected EncryptedDns") };
+        assert_eq!((e.basis.as_str(), e.remote_domain.as_deref()), ("known_hostname", Some("mozilla.cloudflare-dns.com")));
     }
 
     fn live_entry(start_ns: Option<u64>) -> LiveProc {
@@ -808,6 +968,7 @@ mod tests {
                 filename: "rel".into(), // not absolute: skips hashing
                 exe_hash: None,
                 exe_path: None,
+                snapshot: false,
                 timestamp_ns: pid as u64 * 1_000_000,
             })
         };
@@ -851,6 +1012,7 @@ mod tests {
                 filename: filename.into(),
                 exe_hash: None,
                 exe_path: None,
+                snapshot: false,
                 timestamp_ns: 1,
             });
             assert!(proc.process(&mut exec));
@@ -877,6 +1039,7 @@ mod tests {
             filename: filename.into(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000,
         })
     }
@@ -948,6 +1111,7 @@ mod tests {
             filename: temp.path.to_str().unwrap().into(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000,
         });
         proc.process(&mut exec);
@@ -981,6 +1145,7 @@ mod tests {
                 filename: temp.path.to_str().unwrap().into(),
                 exe_hash: None,
                 exe_path: None,
+                snapshot: false,
                 timestamp_ns: 1_000,
             })
         };

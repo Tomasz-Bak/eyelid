@@ -5,7 +5,8 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Embedded zero-dependency DNS proxy and policy enforcement library for Eyelid"
+description = "Passive DNS observer (AF_PACKET capture, query/response pairing) for Eyelid"
 
 [dependencies]
 eyelid-common = { path = "../eyelid-common" }
+libc = "0.2"

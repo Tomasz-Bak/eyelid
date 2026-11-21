@@ -2,16 +2,8 @@
 
 use std::ffi::CString;
 
-/// Linux capability bit required to bind the DNS listener on ports < 1024.
-pub const CAP_NET_BIND_SERVICE: u8 = 10;
-
-/// Maximum port number considered privileged by Linux (< 1024).
-pub const PRIVILEGED_PORT_LIMIT: u16 = 1024;
-
-/// Returns true if the port is a Linux privileged port (< 1024).
-pub fn is_privileged_port(port: u16) -> bool {
-    port < PRIVILEGED_PORT_LIMIT
-}
+/// Linux capability bit required to open the `AF_PACKET` DNS capture socket.
+pub const CAP_NET_RAW: u8 = 13;
 
 /// Returns true if the process currently has effective root privileges (EUID 0).
 pub fn is_root() -> bool {
@@ -27,8 +19,8 @@ pub struct CapabilityReport {
     pub prm: u64,
     /// Inheritable capability bitmask (`CapInh`).
     pub inh: u64,
-    /// Whether `CAP_NET_BIND_SERVICE` is present in effective or permitted sets.
-    pub has_net_bind_service: bool,
+    /// Whether `CAP_NET_RAW` is present in effective or permitted sets.
+    pub has_net_raw: bool,
 }
 
 impl CapabilityReport {
@@ -43,16 +35,16 @@ impl CapabilityReport {
             eff,
             prm,
             inh,
-            has_net_bind_service: has_cap(CAP_NET_BIND_SERVICE),
+            has_net_raw: has_cap(CAP_NET_RAW),
         }
     }
 
-    /// Returns true if CAP_NET_BIND_SERVICE is in the effective or permitted set, or if running as root.
+    /// Returns true if CAP_NET_RAW is in the effective or permitted set, or if running as root.
     pub fn has_required(&self) -> bool {
         if is_root() {
             return true;
         }
-        self.has_net_bind_service
+        self.has_net_raw
     }
 
     /// Formats a human-readable diagnostic report for capability status.
@@ -63,11 +55,11 @@ impl CapabilityReport {
              CapEff: 0x{:016x}\n  \
              CapPrm: 0x{:016x}\n  \
              CapInh: 0x{:016x}\n  \
-             CAP_NET_BIND_SERVICE (bit 10): {}",
+             CAP_NET_RAW (bit 13): {}",
             self.eff,
             self.prm,
             self.inh,
-            status(self.has_net_bind_service),
+            status(self.has_net_raw),
         )
     }
 
@@ -75,17 +67,17 @@ impl CapabilityReport {
     pub fn format_remediation(&self) -> String {
         format!(
             "Error: Missing required Linux capability.\n\
-             Required: CAP_NET_BIND_SERVICE (bind DNS listener on port < 1024)\n\
+             Required: CAP_NET_RAW (open the passive DNS capture socket)\n\
              Detected: CapEff=0x{:016x}, CapPrm=0x{:016x}\n\n\
              Remediation:\n  \
-               1. Run as the OpenRC service (grants it as an ambient capability):\n     \
+               1. Run as the OpenRC service (starts as root, drops privileges after setup):\n     \
                   rc-service eyelidd start\n  \
                2. Grant a file capability for direct unprivileged execution:\n     \
-                  sudo setcap cap_net_bind_service=+ep /usr/local/bin/eyelidd\n  \
+                  sudo setcap cap_net_raw=+ep /usr/local/bin/eyelidd\n  \
                3. Start as root with automated privilege dropping:\n     \
                   sudo /usr/local/bin/eyelidd --user eyelid --group eyelid\n  \
-               4. Use an unprivileged port for testing:\n     \
-                  /usr/local/bin/eyelidd --listen 127.0.0.1:5353",
+               4. Run without DNS observation (eBPF taps still need root):\n     \
+                  /usr/local/bin/eyelidd --no-observe",
             self.eff, self.prm
         )
     }
@@ -123,6 +115,25 @@ pub fn check_capabilities() -> CapabilityReport {
         };
         CapabilityReport::new(eff, prm, inh)
     }
+}
+
+/// Clears the ambient set and drops every effective and permitted capability.
+///
+/// For a process started with file or ambient capabilities: call it once nothing needs them
+/// any more (e.g. after opening the capture socket). Needs no privilege.
+pub fn drop_capabilities() -> std::io::Result<()> {
+    // Ambient capabilities would otherwise survive an exec. EINVAL means the kernel has no
+    // ambient set, so there is nothing to clear.
+    let rc = unsafe {
+        libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong, 0, 0, 0)
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINVAL) {
+            return Err(err);
+        }
+    }
+    crate::exe_helper::set_effective_permitted(0)
 }
 
 fn c_name(name: &str) -> std::io::Result<CString> {
@@ -228,14 +239,15 @@ mod tests {
 
     #[test]
     fn test_capability_report_evaluation() {
-        let with_bind = CapabilityReport::new(0, 1u64 << CAP_NET_BIND_SERVICE, 0);
-        assert!(with_bind.has_net_bind_service);
-        assert!(with_bind.has_required());
+        let with_raw = CapabilityReport::new(0, 1u64 << CAP_NET_RAW, 0);
+        assert!(with_raw.has_net_raw);
+        assert!(with_raw.has_required());
 
-        let without_bind = CapabilityReport::new(1u64 << 39, 0, 0);
-        assert!(!without_bind.has_net_bind_service);
+        // CAP_NET_BIND_SERVICE (bit 10) is not what the observer needs.
+        let without_raw = CapabilityReport::new(1u64 << 10 | 1u64 << 39, 0, 0);
+        assert!(!without_raw.has_net_raw);
         if !is_root() {
-            assert!(!without_bind.has_required());
+            assert!(!without_raw.has_required());
         }
     }
 
@@ -245,14 +257,14 @@ mod tests {
 Name:\teyelidd
 State:\tR (running)
 CapInh:\t0000000000000000
-CapPrm:\t000000c000001400
-CapEff:\t000000c000001400
+CapPrm:\t000000c000002000
+CapEff:\t000000c000002000
 CapBnd:\t000001ffffffffff
 ";
         let report = parse_capabilities_from_status(status);
-        assert_eq!(report.eff, 0x000000c000001400);
-        assert_eq!(report.prm, 0x000000c000001400);
-        assert!(report.has_net_bind_service);
+        assert_eq!(report.eff, 0x000000c000002000);
+        assert_eq!(report.prm, 0x000000c000002000);
+        assert!(report.has_net_raw);
     }
     #[test]
     fn test_drop_privileges_non_root_noop() {
@@ -263,12 +275,16 @@ CapBnd:\t000001ffffffffff
     }
 
     #[test]
-    fn test_privileged_port_boundary() {
-        assert!(is_privileged_port(0));
-        assert!(is_privileged_port(53));
-        assert!(is_privileged_port(1023));
-        assert!(!is_privileged_port(1024));
-        assert!(!is_privileged_port(5353));
+    fn test_drop_capabilities_leaves_no_effective_or_permitted_capabilities() {
+        if is_root() {
+            return; // would strip this test process's own privileges for later tests
+        }
+        drop_capabilities().expect("dropping capabilities never needs privilege");
+        let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+        let report = parse_capabilities_from_status(&status);
+        assert_eq!((report.eff, report.prm), (0, 0));
+        let amb = status.lines().find_map(|l| l.strip_prefix("CapAmb:")).expect("CapAmb line");
+        assert_eq!(u64::from_str_radix(amb.trim(), 16).unwrap(), 0);
     }
 
     #[test]
@@ -295,7 +311,7 @@ CapBnd:\t000001ffffffffff
             assert_eq!(report.eff, 0, "case: {case:?}");
             assert_eq!(report.prm, 0, "case: {case:?}");
             assert_eq!(report.inh, 0, "case: {case:?}");
-            assert!(!report.has_net_bind_service, "case: {case:?}");
+            assert!(!report.has_net_raw, "case: {case:?}");
         }
     }
 

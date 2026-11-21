@@ -12,6 +12,7 @@ pub enum EventType {
     ProcessExit,
     SocketState,
     DnsQuery,
+    EncryptedDns,
 }
 
 impl EventType {
@@ -22,6 +23,7 @@ impl EventType {
             Self::ProcessExit => "process_exit",
             Self::SocketState => "socket_state",
             Self::DnsQuery => "dns_query",
+            Self::EncryptedDns => "encrypted_dns",
         }
     }
 }
@@ -32,36 +34,31 @@ impl fmt::Display for EventType {
     }
 }
 
-/// Action applied to an intercepted DNS query.
+/// What the observer concluded about a DNS query it saw. Nothing is ever blocked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DnsAction {
-    Allowed,
-    BlockedNxDomain,
-    BlockedSinkhole,
-    /// Query datagram could not be parsed; answered with FORMERR.
+    /// Seen and recorded.
+    Observed,
+    /// The queried name is on the operator's blocklist (detection only; the query was not blocked).
+    Listed,
+    /// The datagram could not be parsed as a DNS query.
     Malformed,
-    /// Allowed by policy but not forwarded: the forwarding queue was full, so the proxy
-    /// answered SERVFAIL immediately instead of making the client wait.
-    Overloaded,
 }
 
 impl DnsAction {
     /// Returns the string identifier for the DNS action.
     pub const fn as_str(&self) -> &'static str {
         match self {
-            Self::Allowed => "allowed",
-            Self::BlockedNxDomain => "blocked_nx_domain",
-            Self::BlockedSinkhole => "blocked_sinkhole",
+            Self::Observed => "observed",
+            Self::Listed => "listed",
             Self::Malformed => "malformed",
-            Self::Overloaded => "overloaded",
         }
     }
 
-    /// Returns true when the proxy answered with a policy block (NXDOMAIN or sinkhole).
-    /// Malformed queries are answered with FORMERR and are not policy blocks.
-    pub const fn is_blocked(&self) -> bool {
-        matches!(self, Self::BlockedNxDomain | Self::BlockedSinkhole)
+    /// Returns true when the queried name is on the blocklist.
+    pub const fn is_listed(&self) -> bool {
+        matches!(self, Self::Listed)
     }
 }
 
@@ -87,6 +84,11 @@ pub struct ProcessEvent {
     /// argument, which may be relative or a `/proc/self/*` pseudo-path).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub exe_path: Option<String>,
+    /// True for records synthesized from a `/proc` scan at daemon start (processes that were
+    /// already running), not observed live. `timestamp_ns` is then the process start time.
+    /// Absent from the JSON when false, so live execs serialize exactly as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snapshot: bool,
     pub timestamp_ns: u64,
 }
 
@@ -178,10 +180,14 @@ impl SocketEvent {
     }
 }
 
-/// DNS telemetry record correlating query with client PID and policy action.
+/// A DNS query seen on the wire, paired with its response when one was observed. Nothing is
+/// enforced; `action` only records what the observer concluded about the query.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DnsEvent {
     pub client_addr: SocketAddr,
+    /// Resolver the query was sent to (absent in records written by older versions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_addr: Option<SocketAddr>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -189,11 +195,21 @@ pub struct DnsEvent {
     pub domain: String,
     pub qtype: u16,
     pub action: DnsAction,
+    /// DNS response code, or `None` if no response was seen before the timeout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rcode: Option<u8>,
+    /// Microseconds between query and response; 0 when no response was seen.
     pub latency_us: u64,
     pub timestamp_ns: u64,
-    /// A/AAAA addresses returned by the upstream resolver (allowed queries only).
+    /// A/AAAA addresses returned in the response.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<IpAddr>,
+    /// The response's TC flag was set: the answer is incomplete and the client likely retried over TCP (not observed).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// A response whose query was never seen (capture started late, query lost, or a forged answer). Latency is unknown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsolicited: bool,
 }
 
 impl DnsEvent {
@@ -212,6 +228,63 @@ impl DnsEvent {
             _ => "UNKNOWN",
         }
     }
+
+    /// Returns the response code name, or `NO-RESPONSE` if none was seen.
+    pub fn rcode_name(&self) -> &'static str {
+        match self.rcode {
+            None => "NO-RESPONSE",
+            Some(0) => "NOERROR",
+            Some(1) => "FORMERR",
+            Some(2) => "SERVFAIL",
+            Some(3) => "NXDOMAIN",
+            Some(4) => "NOTIMP",
+            Some(5) => "REFUSED",
+            Some(_) => "OTHER",
+        }
+    }
+}
+
+/// Kind of encrypted DNS transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncryptedDnsKind {
+    /// DNS over TLS (TCP port 853).
+    Dot,
+    /// DNS over QUIC (UDP port 853).
+    Doq,
+    /// DNS over HTTPS: a connection to a known DoH endpoint on port 443.
+    Doh,
+}
+
+impl EncryptedDnsKind {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Dot => "dot",
+            Self::Doq => "doq",
+            Self::Doh => "doh",
+        }
+    }
+}
+
+/// A connection that looks like encrypted DNS. The payload cannot be read, so only the
+/// endpoint, the process and the evidence for the classification are known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptedDnsEvent {
+    /// Process that opened the connection (0 if unknown).
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comm: Option<String>,
+    pub kind: EncryptedDnsKind,
+    pub protocol: u8,
+    pub daddr: IpAddr,
+    pub dport: u16,
+    /// Why the connection was classified: `port` (853), `known_address` or `known_hostname`
+    /// (a DoH resolver on 443; a heuristic, since 443 also carries ordinary HTTPS).
+    pub basis: String,
+    /// Domain the address was resolved from, when the DNS answer cache knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_domain: Option<String>,
+    pub timestamp_ns: u64,
 }
 
 /// Root telemetry container for unified stream output.
@@ -222,6 +295,7 @@ pub enum TelemetryRecord {
     ProcessExit(ProcessExitEvent),
     SocketState(SocketEvent),
     DnsQuery(DnsEvent),
+    EncryptedDns(EncryptedDnsEvent),
 }
 
 impl TelemetryRecord {
@@ -232,6 +306,7 @@ impl TelemetryRecord {
             Self::ProcessExit(_) => EventType::ProcessExit,
             Self::SocketState(_) => EventType::SocketState,
             Self::DnsQuery(_) => EventType::DnsQuery,
+            Self::EncryptedDns(_) => EventType::EncryptedDns,
         }
     }
 
@@ -242,6 +317,7 @@ impl TelemetryRecord {
             Self::ProcessExit(e) => e.timestamp_ns,
             Self::SocketState(e) => e.timestamp_ns,
             Self::DnsQuery(e) => e.timestamp_ns,
+            Self::EncryptedDns(e) => e.timestamp_ns,
         }
     }
 
@@ -271,9 +347,10 @@ impl TelemetryRecord {
                     Some(h) => format!(" [blake3:{}]", h),
                     None => String::new(),
                 };
+                let snapshot_str = if p.snapshot { " [snapshot]" } else { "" };
                 format!(
-                    "[{}] {} PID: {:<6} PPID: {:<5} COMM: {:<12} PATH: {}{}",
-                    ts, badge, p.pid, p.ppid, p.comm, p.filename, hash_str
+                    "[{}] {} PID: {:<6} PPID: {:<5} COMM: {:<12} PATH: {}{}{}",
+                    ts, badge, p.pid, p.ppid, p.comm, p.filename, hash_str, snapshot_str
                 )
             }
             Self::ProcessExit(e) => {
@@ -314,46 +391,27 @@ impl TelemetryRecord {
                 )
             }
             Self::DnsQuery(d) => {
-                let (badge, action_str) = match d.action {
-                    DnsAction::Allowed => {
-                        let b = if ansi {
-                            "\x1b[1;32m[DNS-ALLOW]\x1b[0m"
+                let badge = match d.action {
+                    DnsAction::Observed => {
+                        if ansi {
+                            "\x1b[1;32m[DNS-SEEN]\x1b[0m"
                         } else {
-                            "[DNS-ALLOW]"
-                        };
-                        (b, "ALLOWED")
+                            "[DNS-SEEN]"
+                        }
                     }
-                    DnsAction::BlockedNxDomain => {
-                        let b = if ansi {
-                            "\x1b[1;31m[DNS-BLOCK]\x1b[0m"
+                    DnsAction::Listed => {
+                        if ansi {
+                            "\x1b[1;31m[DNS-LIST]\x1b[0m"
                         } else {
-                            "[DNS-BLOCK]"
-                        };
-                        (b, "NXDOMAIN")
-                    }
-                    DnsAction::BlockedSinkhole => {
-                        let b = if ansi {
-                            "\x1b[1;33m[DNS-SINK]\x1b[0m "
-                        } else {
-                            "[DNS-SINK] "
-                        };
-                        (b, "SINKHOLE")
+                            "[DNS-LIST]"
+                        }
                     }
                     DnsAction::Malformed => {
-                        let b = if ansi {
-                            "\x1b[1;35m[DNS-MALF]\x1b[0m "
+                        if ansi {
+                            "\x1b[1;35m[DNS-MALF]\x1b[0m"
                         } else {
-                            "[DNS-MALF] "
-                        };
-                        (b, "FORMERR")
-                    }
-                    DnsAction::Overloaded => {
-                        let b = if ansi {
-                            "\x1b[1;31m[DNS-SHED]\x1b[0m "
-                        } else {
-                            "[DNS-SHED] "
-                        };
-                        (b, "SERVFAIL")
+                            "[DNS-MALF]"
+                        }
                     }
                 };
                 let pid_str = match d.client_pid {
@@ -364,9 +422,41 @@ impl TelemetryRecord {
                     Some(c) => c.as_str(),
                     None => "-",
                 };
+                let server_str = match d.server_addr {
+                    Some(a) => a.to_string(),
+                    None => "-".to_string(),
+                };
+                let outcome = if d.truncated {
+                    format!("{}+TC", d.rcode_name())
+                } else {
+                    d.rcode_name().to_string()
+                };
+                let unsolicited = if d.unsolicited { " [unsolicited]" } else { "" };
                 format!(
-                    "[{}] {:<11} PID: {:<6} COMM: {:<5} Q: {} ({}) -> {} ({}µs)",
-                    ts, badge, pid_str, comm_str, d.domain, d.qtype_name(), action_str, d.latency_us
+                    "[{}] {:<11} PID: {:<6} COMM: {:<5} SRV: {} Q: {} ({}) -> {} ({}µs){}",
+                    ts, badge, pid_str, comm_str, server_str, d.domain, d.qtype_name(), outcome, d.latency_us, unsolicited
+                )
+            }
+            Self::EncryptedDns(e) => {
+                let badge = if ansi {
+                    "\x1b[1;33m[DNS-ENC]\x1b[0m"
+                } else {
+                    "[DNS-ENC]"
+                };
+                let pid_str = if e.pid == 0 { "-".to_string() } else { e.pid.to_string() };
+                let comm_str = e.comm.as_deref().unwrap_or("-");
+                let domain_str = e.remote_domain.as_deref().unwrap_or("-");
+                format!(
+                    "[{}] {:<11} PID: {:<6} COMM: {:<5} {} {} -> {} ({}) [{}]",
+                    ts,
+                    badge,
+                    pid_str,
+                    comm_str,
+                    e.kind.as_str().to_ascii_uppercase(),
+                    proto::protocol_name(e.protocol),
+                    SocketAddr::new(e.daddr, e.dport),
+                    domain_str,
+                    e.basis
                 )
             }
         }
@@ -400,6 +490,12 @@ impl From<SocketEvent> for TelemetryRecord {
 impl From<DnsEvent> for TelemetryRecord {
     fn from(e: DnsEvent) -> Self {
         Self::DnsQuery(e)
+    }
+}
+
+impl From<EncryptedDnsEvent> for TelemetryRecord {
+    fn from(e: EncryptedDnsEvent) -> Self {
+        Self::EncryptedDns(e)
     }
 }
 
@@ -537,7 +633,9 @@ mod tests {
                 "client_comm": "curl",
                 "domain": "tracker.adservice.net",
                 "qtype": 1,
-                "action": "blocked_nx_domain",
+                "action": "listed",
+                "server_addr": "192.168.1.1:53",
+                "rcode": 3,
                 "latency_us": 42,
                 "timestamp_ns": 1718049281050192837
             }
@@ -553,7 +651,10 @@ mod tests {
             assert_eq!(d.domain, "tracker.adservice.net");
             assert_eq!(d.qtype, 1);
             assert_eq!(d.qtype_name(), "A");
-            assert_eq!(d.action, DnsAction::BlockedNxDomain);
+            assert_eq!(d.action, DnsAction::Listed);
+            assert_eq!(d.server_addr, Some("192.168.1.1:53".parse().unwrap()));
+            assert_eq!(d.rcode, Some(3));
+            assert_eq!(d.rcode_name(), "NXDOMAIN");
             assert_eq!(d.latency_us, 42);
         } else {
             panic!("expected DnsQuery variant");
@@ -575,6 +676,7 @@ mod tests {
             filename: "/sbin/init".to_string(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1000,
         };
 
@@ -600,6 +702,7 @@ mod tests {
             filename: "/sbin/init".to_string(),
             exe_hash: Some("zz".repeat(32)),
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1000,
         };
         assert_eq!(event.exe_hash_bytes(), None);
@@ -619,6 +722,7 @@ mod tests {
             filename: "/usr/bin/curl".to_string(),
             exe_hash: Some("4f9b8c5a2789d6e812f6c91a3b5c7d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c".to_string()),
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1718049281002938472,
         });
 
@@ -644,6 +748,7 @@ mod tests {
             filename: "/usr/bin/curl".to_string(),
             exe_hash: Some("abcd".to_string()),
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1718049281002938472,
         });
         assert_eq!(
@@ -661,6 +766,7 @@ mod tests {
             filename: "/usr/bin/curl".to_string(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1718049281002938472,
         });
         assert_eq!(
@@ -671,26 +777,51 @@ mod tests {
 
         let dns = TelemetryRecord::DnsQuery(DnsEvent {
             client_addr: "127.0.0.1:48920".parse().unwrap(),
+            server_addr: Some("192.168.1.1:53".parse().unwrap()),
             client_pid: Some(28419),
             client_comm: Some("curl".to_string()),
             domain: "tracker.adservice.net".to_string(),
             qtype: 1,
-            action: DnsAction::BlockedNxDomain,
+            action: DnsAction::Listed,
+            rcode: Some(3),
             latency_us: 42,
             timestamp_ns: 1718049281050192837,
             answers: Vec::new(),
+            truncated: false,
+            unsolicited: false,
         });
         let dns_plain = dns.format_plain();
         assert_eq!(
             dns_plain,
-            "[19:54:41.050] [DNS-BLOCK] PID: 28419  COMM: curl  Q: tracker.adservice.net (A) -> NXDOMAIN (42µs)"
+            "[19:54:41.050] [DNS-LIST]  PID: 28419  COMM: curl  SRV: 192.168.1.1:53 Q: tracker.adservice.net (A) -> NXDOMAIN (42µs)"
         );
         assert_eq!(format!("{}", dns), dns_plain);
 
         let dns_ansi = dns.format_ansi();
         assert_eq!(
             dns_ansi,
-            "[19:54:41.050] \x1b[1;31m[DNS-BLOCK]\x1b[0m PID: 28419  COMM: curl  Q: tracker.adservice.net (A) -> NXDOMAIN (42µs)"
+            "[19:54:41.050] \x1b[1;31m[DNS-LIST]\x1b[0m PID: 28419  COMM: curl  SRV: 192.168.1.1:53 Q: tracker.adservice.net (A) -> NXDOMAIN (42µs)"
+        );
+
+        // No response seen and unknown resolver: both fields degrade to placeholders.
+        let silent = TelemetryRecord::DnsQuery(DnsEvent {
+            client_addr: "127.0.0.1:48920".parse().unwrap(),
+            server_addr: None,
+            client_pid: None,
+            client_comm: None,
+            domain: "a.test".to_string(),
+            qtype: 28,
+            action: DnsAction::Malformed,
+            rcode: None,
+            latency_us: 0,
+            timestamp_ns: 1718049281050192837,
+            answers: Vec::new(),
+            truncated: false,
+            unsolicited: false,
+        });
+        assert_eq!(
+            silent.format_plain(),
+            "[19:54:41.050] [DNS-MALF]  PID: -      COMM: -     SRV: - Q: a.test (AAAA) -> NO-RESPONSE (0µs)"
         );
     }
 
@@ -699,14 +830,18 @@ mod tests {
     fn test_optional_enrichment_fields_omitted_and_defaulted() {
         let dns = TelemetryRecord::DnsQuery(DnsEvent {
             client_addr: "127.0.0.1:48920".parse().unwrap(),
+            server_addr: None,
             client_pid: Some(28419),
             client_comm: Some("curl".to_string()),
             domain: "example.com".to_string(),
             qtype: 1,
-            action: DnsAction::Allowed,
+            action: DnsAction::Observed,
+            rcode: None,
             latency_us: 100,
             timestamp_ns: 1718049281050192837,
             answers: Vec::new(),
+            truncated: false,
+            unsolicited: false,
         });
         let dns_json = serde_json::to_string(&dns).expect("serialize dns_query");
         assert!(!dns_json.contains("\"answers\""));
@@ -735,7 +870,7 @@ mod tests {
                 "client_comm": "curl",
                 "domain": "one.one.one.one",
                 "qtype": 1,
-                "action": "allowed",
+                "action": "observed",
                 "latency_us": 850,
                 "timestamp_ns": 1794119344008500000,
                 "answers": ["1.1.1.1", "2606:4700::1111"]
@@ -838,13 +973,17 @@ mod tests {
         for &qt in &qtypes {
             let ev = DnsEvent {
                 client_addr: "127.0.0.1:53".parse().unwrap(),
+                server_addr: None,
                 domain: "test".to_string(),
                 qtype: qt,
-                action: DnsAction::Allowed,
+                action: DnsAction::Observed,
                 client_pid: None,
                 client_comm: None,
+                rcode: None,
                 latency_us: 0,
                 answers: vec![],
+                truncated: false,
+                unsolicited: false,
                 timestamp_ns: 0,
             };
             let name = ev.qtype_name();
@@ -855,13 +994,17 @@ mod tests {
 
         let unknown_ev = DnsEvent {
             client_addr: "127.0.0.1:53".parse().unwrap(),
+            server_addr: None,
             domain: "test".to_string(),
             qtype: 999,
-            action: DnsAction::Allowed,
+            action: DnsAction::Observed,
             client_pid: None,
             client_comm: None,
+            rcode: None,
             latency_us: 0,
             answers: vec![],
+            truncated: false,
+            unsolicited: false,
             timestamp_ns: 0,
         };
         assert_eq!(unknown_ev.qtype_name(), "UNKNOWN");
@@ -937,15 +1080,14 @@ mod tests {
         assert_eq!(EventType::ProcessExit.as_str(), "process_exit");
         assert_eq!(EventType::SocketState.as_str(), "socket_state");
         assert_eq!(EventType::DnsQuery.as_str(), "dns_query");
+        assert_eq!(EventType::EncryptedDns.as_str(), "encrypted_dns");
     }
 
     #[test]
     fn test_dns_action_as_str() {
-        assert_eq!(DnsAction::Allowed.as_str(), "allowed");
-        assert_eq!(DnsAction::BlockedNxDomain.as_str(), "blocked_nx_domain");
-        assert_eq!(DnsAction::BlockedSinkhole.as_str(), "blocked_sinkhole");
+        assert_eq!(DnsAction::Observed.as_str(), "observed");
+        assert_eq!(DnsAction::Listed.as_str(), "listed");
         assert_eq!(DnsAction::Malformed.as_str(), "malformed");
-        assert_eq!(DnsAction::Overloaded.as_str(), "overloaded");
     }
 
     #[test]
@@ -954,24 +1096,148 @@ mod tests {
         assert_eq!(format!("{}", EventType::ProcessExit), "process_exit");
         assert_eq!(format!("{}", EventType::SocketState), "socket_state");
         assert_eq!(format!("{}", EventType::DnsQuery), "dns_query");
+        assert_eq!(format!("{}", EventType::EncryptedDns), "encrypted_dns");
     }
 
     #[test]
     fn test_dns_action_display() {
-        assert_eq!(format!("{}", DnsAction::Allowed), "allowed");
-        assert_eq!(format!("{}", DnsAction::BlockedNxDomain), "blocked_nx_domain");
-        assert_eq!(format!("{}", DnsAction::BlockedSinkhole), "blocked_sinkhole");
+        assert_eq!(format!("{}", DnsAction::Observed), "observed");
+        assert_eq!(format!("{}", DnsAction::Listed), "listed");
         assert_eq!(format!("{}", DnsAction::Malformed), "malformed");
-        assert_eq!(format!("{}", DnsAction::Overloaded), "overloaded");
     }
 
     #[test]
-    fn test_dns_action_is_blocked() {
-        assert!(!DnsAction::Allowed.is_blocked());
-        assert!(DnsAction::BlockedNxDomain.is_blocked());
-        assert!(DnsAction::BlockedSinkhole.is_blocked());
-        assert!(!DnsAction::Malformed.is_blocked());
-        assert!(!DnsAction::Overloaded.is_blocked());
+    fn test_dns_action_is_listed() {
+        assert!(!DnsAction::Observed.is_listed());
+        assert!(DnsAction::Listed.is_listed());
+        assert!(!DnsAction::Malformed.is_listed());
+    }
+
+    #[test]
+    fn test_encrypted_dns_record_roundtrip_format_and_dispatch() {
+        let json = r#"{
+            "event_type": "encrypted_dns",
+            "data": {
+                "pid": 777,
+                "comm": "stubby",
+                "kind": "dot",
+                "protocol": 6,
+                "daddr": "9.9.9.9",
+                "dport": 853,
+                "basis": "port",
+                "timestamp_ns": 1000000000
+            }
+        }"#;
+        let rec: TelemetryRecord = serde_json::from_str(json).expect("deserialize encrypted_dns");
+        assert_eq!(rec.event_type(), EventType::EncryptedDns);
+        assert_eq!(rec.timestamp_ns(), 1_000_000_000);
+        assert_eq!(
+            rec.format_plain(),
+            "[00:00:01.000] [DNS-ENC]   PID: 777    COMM: stubby DOT TCP -> 9.9.9.9:853 (-) [port]"
+        );
+        let back: TelemetryRecord = serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+        assert_eq!(rec, back);
+        assert!(!serde_json::to_string(&rec).unwrap().contains("remote_domain"));
+
+        let TelemetryRecord::EncryptedDns(mut e) = rec else { panic!("expected EncryptedDns") };
+        e.pid = 0;
+        e.comm = None;
+        e.kind = EncryptedDnsKind::Doh;
+        e.dport = 443;
+        e.remote_domain = Some("dns.google".to_string());
+        e.basis = "known_hostname".to_string();
+        let line = TelemetryRecord::from(e).format_plain();
+        assert_eq!(
+            line,
+            "[00:00:01.000] [DNS-ENC]   PID: -      COMM: -     DOH TCP -> 9.9.9.9:443 (dns.google) [known_hostname]"
+        );
+    }
+
+    #[test]
+    fn test_encrypted_dns_kind_as_str() {
+        assert_eq!(EncryptedDnsKind::Dot.as_str(), "dot");
+        assert_eq!(EncryptedDnsKind::Doq.as_str(), "doq");
+        assert_eq!(EncryptedDnsKind::Doh.as_str(), "doh");
+    }
+
+    #[test]
+    fn test_dns_rcode_name() {
+        let mut ev = DnsEvent {
+            client_addr: "127.0.0.1:1".parse().unwrap(),
+            server_addr: None,
+            client_pid: None,
+            client_comm: None,
+            domain: "x".to_string(),
+            qtype: 1,
+            action: DnsAction::Observed,
+            rcode: None,
+            latency_us: 0,
+            timestamp_ns: 0,
+            answers: vec![],
+            truncated: false,
+            unsolicited: false,
+        };
+        assert_eq!(ev.rcode_name(), "NO-RESPONSE");
+        for (code, name) in [(0, "NOERROR"), (1, "FORMERR"), (2, "SERVFAIL"), (3, "NXDOMAIN"), (4, "NOTIMP"), (5, "REFUSED"), (9, "OTHER")] {
+            ev.rcode = Some(code);
+            assert_eq!(ev.rcode_name(), name);
+        }
+    }
+
+    #[test]
+    fn test_format_dns_truncated_and_unsolicited_flags() {
+        let record = TelemetryRecord::DnsQuery(DnsEvent {
+            client_addr: "127.0.0.1:48920".parse().unwrap(),
+            server_addr: Some("192.168.1.1:53".parse().unwrap()),
+            client_pid: None,
+            client_comm: None,
+            domain: "big.test".to_string(),
+            qtype: 1,
+            action: DnsAction::Observed,
+            rcode: Some(0),
+            latency_us: 0,
+            timestamp_ns: 1718049281050192837,
+            answers: vec![],
+            truncated: true,
+            unsolicited: true,
+        });
+        assert_eq!(
+            record.format_plain(),
+            "[19:54:41.050] [DNS-SEEN]  PID: -      COMM: -     SRV: 192.168.1.1:53 Q: big.test (A) -> NOERROR+TC (0µs) [unsolicited]"
+        );
+    }
+
+    #[test]
+    fn test_dns_event_flags_omitted_when_false_and_default_when_absent() {
+        let mut ev = DnsEvent {
+            client_addr: "127.0.0.1:1".parse().unwrap(),
+            server_addr: None,
+            client_pid: None,
+            client_comm: None,
+            domain: "x".to_string(),
+            qtype: 1,
+            action: DnsAction::Observed,
+            rcode: Some(0),
+            latency_us: 1,
+            timestamp_ns: 1,
+            answers: vec![],
+            truncated: false,
+            unsolicited: false,
+        };
+        let json = serde_json::to_string(&ev).expect("serialize");
+        assert!(!json.contains("\"truncated\""));
+        assert!(!json.contains("\"unsolicited\""));
+        let back: DnsEvent = serde_json::from_str(&json).expect("deserialize without flags");
+        assert!(!back.truncated);
+        assert!(!back.unsolicited);
+
+        ev.truncated = true;
+        ev.unsolicited = true;
+        let json = serde_json::to_string(&ev).expect("serialize");
+        assert!(json.contains("\"truncated\":true"));
+        assert!(json.contains("\"unsolicited\":true"));
+        let back: DnsEvent = serde_json::from_str(&json).expect("deserialize with flags");
+        assert_eq!(back, ev);
     }
 
     #[test]
@@ -985,6 +1251,7 @@ mod tests {
             filename: "/bin/short".to_string(),
             exe_hash: Some("abcd".to_string()),
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         });
         let plain = exec.format_plain();
@@ -1006,6 +1273,7 @@ mod tests {
             filename: "/bin/test".to_string(),
             exe_hash: Some(hash.clone()),
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000,
         });
         let plain = exec.format_plain();
@@ -1024,5 +1292,50 @@ mod tests {
         let display_str = format!("{}", exit_record);
         assert!(!display_str.is_empty());
         assert_eq!(display_str, exit_record.format_plain());
+    }
+
+    fn snapshot_exec(snapshot: bool) -> TelemetryRecord {
+        TelemetryRecord::ProcessExec(ProcessEvent {
+            pid: 7,
+            ppid: 1,
+            uid: 0,
+            gid: 0,
+            comm: "sshd".to_string(),
+            filename: "/usr/bin/sshd".to_string(),
+            exe_hash: None,
+            exe_path: None,
+            snapshot,
+            timestamp_ns: 1_000_000_000,
+        })
+    }
+
+    #[test]
+    fn test_snapshot_flag_absent_from_json_when_false() {
+        let json = serde_json::to_string(&snapshot_exec(false)).unwrap();
+        assert!(!json.contains("snapshot"), "{json}");
+        assert_eq!(
+            json,
+            r#"{"event_type":"process_exec","data":{"pid":7,"ppid":1,"uid":0,"gid":0,"comm":"sshd","filename":"/usr/bin/sshd","timestamp_ns":1000000000}}"#
+        );
+        // Records written before the field existed still decode, as live execs.
+        match serde_json::from_str::<TelemetryRecord>(&json).unwrap() {
+            TelemetryRecord::ProcessExec(e) => assert!(!e.snapshot),
+            other => panic!("unexpected record {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_snapshot_flag_roundtrip_when_true() {
+        let rec = snapshot_exec(true);
+        let json = serde_json::to_string(&rec).unwrap();
+        assert!(json.contains(r#""snapshot":true"#), "{json}");
+        assert_eq!(serde_json::from_str::<TelemetryRecord>(&json).unwrap(), rec);
+    }
+
+    #[test]
+    fn test_snapshot_marker_in_formatted_output_only_when_true() {
+        assert!(snapshot_exec(true).format_plain().ends_with(" [snapshot]"));
+        assert!(snapshot_exec(true).format_ansi().ends_with(" [snapshot]"));
+        assert!(!snapshot_exec(false).format_plain().contains("snapshot"));
     }
 }

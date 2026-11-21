@@ -1,0 +1,319 @@
+//! Line-oriented reader for eyelidd NDJSON logs.
+
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
+
+use eyelid_common::{EventType, TelemetryRecord};
+
+pub const DEFAULT_LOG_PATH: &str = "/var/log/eyelid/eyelidd.ndjson";
+
+/// One classified line of the log.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Line {
+    /// A telemetry record in the current schema.
+    Record(TelemetryRecord),
+    /// A daemon `notice` line.
+    Notice { level: Option<String>, message: String },
+    /// A daemon `reload` marker.
+    Reload,
+    /// Daemon start marker; precedes the process snapshot records of that start.
+    Boot(BootMarker),
+    /// Clean daemon shutdown marker.
+    Shutdown(ShutdownMarker),
+    /// Valid JSON with a known record `event_type` whose payload fails the current schema.
+    Malformed { event_type: EventType, error: String },
+    /// Not JSON, or an unknown/missing `event_type`.
+    Unparsed { error: String },
+}
+
+/// `{"event_type":"boot",...}`: written once per daemon start. Only `timestamp_ns` is
+/// required; older or reduced daemons may omit the rest.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BootMarker {
+    pub timestamp_ns: u64,
+    /// Kernel boot id (identifies one system boot across daemon restarts).
+    #[serde(default)]
+    pub boot_id: Option<String>,
+    /// Epoch time the system booted, when the daemon could determine it.
+    #[serde(default)]
+    pub boot_time_ns: Option<u64>,
+    #[serde(default)]
+    pub daemon_pid: u32,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub bpf: bool,
+    #[serde(default)]
+    pub observe: bool,
+}
+
+/// `{"event_type":"shutdown",...}`: written when the daemon stops cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ShutdownMarker {
+    pub timestamp_ns: u64,
+    #[serde(default)]
+    pub boot_id: Option<String>,
+}
+
+/// Decodes a marker line; a missing or non-numeric `timestamp_ns` is unparseable.
+fn marker<T: serde::de::DeserializeOwned>(value: serde_json::Value, what: &str) -> Result<T, String> {
+    if value["timestamp_ns"].as_u64().is_none() {
+        return Err(format!("{what} line without numeric timestamp_ns"));
+    }
+    serde_json::from_value(value).map_err(|e| format!("invalid {what} line: {e}"))
+}
+
+/// Classifies one line. Returns `None` for blank or whitespace-only lines.
+pub fn parse_line(line: &str) -> Option<Line> {
+    let line = line.trim_end();
+    if line.trim_start().is_empty() {
+        return None;
+    }
+    let record_err = match serde_json::from_str::<TelemetryRecord>(line) {
+        Ok(rec) => return Some(Line::Record(rec)),
+        Err(e) => e,
+    };
+    let value: serde_json::Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => return Some(Line::Unparsed { error: e.to_string() }),
+    };
+    let tag = &value["event_type"];
+    match tag.as_str() {
+        Some("notice") => {
+            return Some(match value["message"].as_str() {
+                Some(message) => Line::Notice {
+                    level: value["level"].as_str().map(Into::into),
+                    message: message.to_string(),
+                },
+                None => Line::Unparsed { error: "notice without string message".into() },
+            });
+        }
+        Some("reload") => return Some(Line::Reload),
+        Some("boot") => {
+            return Some(match marker(value, "boot") {
+                Ok(b) => Line::Boot(b),
+                Err(error) => Line::Unparsed { error },
+            });
+        }
+        Some("shutdown") => {
+            return Some(match marker(value, "shutdown") {
+                Ok(s) => Line::Shutdown(s),
+                Err(error) => Line::Unparsed { error },
+            });
+        }
+        _ => {}
+    }
+    match serde_json::from_value::<EventType>(tag.clone()) {
+        Ok(event_type) => Some(Line::Malformed { event_type, error: record_err.to_string() }),
+        Err(_) => Some(Line::Unparsed { error: record_err.to_string() }),
+    }
+}
+
+/// Opens `path` for buffered reading; `-` means stdin.
+pub fn open_input(path: &str) -> io::Result<Box<dyn BufRead>> {
+    if path == "-" {
+        Ok(Box::new(io::stdin().lock()))
+    } else {
+        Ok(Box::new(BufReader::with_capacity(1 << 20, File::open(path)?)))
+    }
+}
+
+/// Iterates over the classified lines of a log with 1-based line numbers.
+/// Blank lines are skipped but counted. An I/O error is yielded once and ends iteration.
+pub struct LogReader<R: BufRead> {
+    inner: R,
+    buf: Vec<u8>,
+    line_no: u64,
+    done: bool,
+}
+
+impl<R: BufRead> LogReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self { inner, buf: Vec::with_capacity(1024), line_no: 0, done: false }
+    }
+}
+
+impl<R: BufRead> Iterator for LogReader<R> {
+    type Item = io::Result<(u64, Line)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        loop {
+            self.buf.clear();
+            match self.inner.read_until(b'\n', &mut self.buf) {
+                Ok(0) => {
+                    self.done = true;
+                    return None;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+            }
+            self.line_no += 1;
+            let parsed = match std::str::from_utf8(&self.buf) {
+                Ok(s) => parse_line(s),
+                Err(_) => {
+                    if self.buf.iter().all(u8::is_ascii_whitespace) {
+                        None
+                    } else {
+                        Some(Line::Unparsed { error: "invalid UTF-8".into() })
+                    }
+                }
+            };
+            if let Some(line) = parsed {
+                return Some(Ok((self.line_no, line)));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const CURRENT_DNS: &str = r#"{"event_type":"dns_query","data":{"client_addr":"127.0.0.1:6096","domain":"accounts.google.com","qtype":65,"action":"observed","rcode":0,"latency_us":88240,"timestamp_ns":1794073078516076221}}"#;
+    const LEGACY_DNS: &str = r#"{"event_type":"dns_query","data":{"client_addr":"127.0.0.1:6096","domain":"accounts.google.com","qtype":65,"action":"allowed","latency_us":88240,"timestamp_ns":1794073078516076221}}"#;
+
+    #[test]
+    fn current_dns_is_record() {
+        match parse_line(CURRENT_DNS) {
+            Some(Line::Record(TelemetryRecord::DnsQuery(d))) => {
+                assert_eq!(d.domain, "accounts.google.com");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_dns_is_malformed() {
+        match parse_line(LEGACY_DNS) {
+            Some(Line::Malformed { event_type, error }) => {
+                assert_eq!(event_type, EventType::DnsQuery);
+                assert!(error.contains("allowed"), "error was: {error}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_fields_is_malformed() {
+        match parse_line(r#"{"event_type":"process_exit","data":{"pid":1}}"#) {
+            Some(Line::Malformed { event_type, .. }) => assert_eq!(event_type, EventType::ProcessExit),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_and_non_json_are_unparsed() {
+        assert!(matches!(parse_line(r#"{"event_type":"bogus","data":{}}"#), Some(Line::Unparsed { .. })));
+        assert!(matches!(parse_line(r#"{"data":{}}"#), Some(Line::Unparsed { .. })));
+        assert!(matches!(parse_line("not json"), Some(Line::Unparsed { .. })));
+    }
+
+    #[test]
+    fn notice_and_reload() {
+        match parse_line(r#"{"event_type":"notice","level":"warning","message":"hello"}"#) {
+            Some(Line::Notice { level, message }) => {
+                assert_eq!(level.as_deref(), Some("warning"));
+                assert_eq!(message, "hello");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            parse_line(r#"{"event_type":"notice","message":"x"}"#),
+            Some(Line::Notice { level: None, .. })
+        ));
+        assert!(matches!(parse_line(r#"{"event_type":"notice","message":7}"#), Some(Line::Unparsed { .. })));
+        assert_eq!(parse_line(r#"{"event_type":"reload","timestamp_ns":1}"#), Some(Line::Reload));
+    }
+
+    #[test]
+    fn boot_and_shutdown_markers() {
+        let full = r#"{"event_type":"boot","timestamp_ns":1000,"boot_id":"abc-123","boot_time_ns":900,"daemon_pid":42,"version":"0.4.0","bpf":true,"observe":false}"#;
+        match parse_line(full) {
+            Some(Line::Boot(b)) => {
+                assert_eq!(b.timestamp_ns, 1000);
+                assert_eq!(b.boot_id.as_deref(), Some("abc-123"));
+                assert_eq!(b.boot_time_ns, Some(900));
+                assert_eq!((b.daemon_pid, b.version.as_str(), b.bpf, b.observe), (42, "0.4.0", true, false));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_line(r#"{"event_type":"shutdown","timestamp_ns":2000,"boot_id":"abc-123"}"#) {
+            Some(Line::Shutdown(s)) => {
+                assert_eq!(s.timestamp_ns, 2000);
+                assert_eq!(s.boot_id.as_deref(), Some("abc-123"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn boot_without_optional_fields_is_still_a_boot() {
+        let line = r#"{"event_type":"boot","timestamp_ns":5,"daemon_pid":1,"version":"x","bpf":false,"observe":true}"#;
+        match parse_line(line) {
+            Some(Line::Boot(b)) => assert_eq!((b.boot_id, b.boot_time_ns), (None, None)),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            parse_line(r#"{"event_type":"shutdown","timestamp_ns":9}"#),
+            Some(Line::Shutdown(ShutdownMarker { boot_id: None, .. }))
+        ));
+    }
+
+    #[test]
+    fn markers_without_timestamp_are_unparsed_with_a_clear_error() {
+        for line in [
+            r#"{"event_type":"boot","boot_id":"x"}"#,
+            r#"{"event_type":"shutdown"}"#,
+            r#"{"event_type":"boot","timestamp_ns":"soon"}"#,
+        ] {
+            match parse_line(line) {
+                Some(Line::Unparsed { error }) => {
+                    assert!(error.contains("timestamp_ns"), "{error}");
+                }
+                other => panic!("unexpected {other:?} for {line}"),
+            }
+        }
+    }
+
+    #[test]
+    fn blank_is_none() {
+        assert_eq!(parse_line("   "), None);
+        assert_eq!(parse_line(""), None);
+        assert_eq!(parse_line("\r\n"), None);
+    }
+
+    #[test]
+    fn crlf_is_trimmed() {
+        let l = format!("{CURRENT_DNS}\r\n");
+        assert!(matches!(parse_line(&l), Some(Line::Record(_))));
+    }
+
+    #[test]
+    fn reader_numbers_lines_and_skips_blanks() {
+        let text = format!("{CURRENT_DNS}\n\n  \nnot json\n{LEGACY_DNS}");
+        let items: Vec<_> = LogReader::new(Cursor::new(text.into_bytes())).map(Result::unwrap).collect();
+        let nums: Vec<u64> = items.iter().map(|(n, _)| *n).collect();
+        assert_eq!(nums, vec![1, 4, 5]);
+        assert!(matches!(items[0].1, Line::Record(_)));
+        assert!(matches!(items[1].1, Line::Unparsed { .. }));
+        assert!(matches!(items[2].1, Line::Malformed { .. }));
+    }
+
+    #[test]
+    fn reader_flags_invalid_utf8() {
+        let mut bytes = b"\xff\xfe\n".to_vec();
+        bytes.extend_from_slice(CURRENT_DNS.as_bytes());
+        bytes.push(b'\n');
+        let items: Vec<_> = LogReader::new(Cursor::new(bytes)).map(Result::unwrap).collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], (1, Line::Unparsed { error: "invalid UTF-8".into() }));
+        assert!(matches!(items[1].1, Line::Record(_)));
+    }
+}

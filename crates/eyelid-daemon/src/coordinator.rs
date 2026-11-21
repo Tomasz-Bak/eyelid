@@ -1,7 +1,7 @@
-//! Coordinator engine orchestrating DNS proxying, telemetry tracking, and POSIX signal handling.
+//! Coordinator engine orchestrating passive DNS observation, telemetry tracking, and POSIX
+//! signal handling.
 
 use std::io::Write as _;
-use std::net::UdpSocket;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -16,7 +16,7 @@ const SOCKET_CLEANUP_INTERVAL: Duration = Duration::from_secs(5);
 const TAP_POLL_TIMEOUT_MS: i32 = 100;
 
 use eyelid_common::events::{DnsEvent, TelemetryRecord};
-use eyelid_dns::{Blocklist, DnsProxy, DnsProxyConfig};
+use eyelid_dns::{Blocklist, Observer, PacketSocket, ATTRIBUTION_GRACE_MS};
 use eyelid_telemetry::{DomainCache, SocketTable, TapProcessor, Whitelist, DEFAULT_DOMAIN_CACHE_CAPACITY};
 use eyelid_telemetry::helper::HelperClient;
 
@@ -24,14 +24,15 @@ use crate::config::{DaemonConfig, OutputFormat};
 use crate::exe_helper::{self, HelperProcess};
 use crate::privileges;
 use crate::signals;
+use crate::snapshot;
 
 /// Master runtime coordinator managing subsystems and lifecycle.
 pub struct Coordinator {
     /// Runtime daemon configuration.
     pub config: DaemonConfig,
-    /// Pre-bound UDP listening socket for the DNS proxy.
-    pub socket: Option<UdpSocket>,
-    /// Thread-safe in-memory domain blocklist.
+    /// DNS capture socket, opened while still privileged and moved into the observer thread.
+    pub capture: Option<PacketSocket>,
+    /// Thread-safe in-memory domain blocklist (detection only: matches are tagged, never blocked).
     pub blocklist: Arc<RwLock<Blocklist>>,
     /// Thread-safe active socket table tracking open sockets and mapping client ports to PIDs.
     pub socket_table: Arc<SocketTable>,
@@ -50,28 +51,24 @@ pub struct Coordinator {
 impl Coordinator {
     /// Creates and initializes the `Coordinator`.
     ///
-    /// Pre-binds the UDP socket on `config.listen_addr` before privilege dropping.
-    /// If binding to a privileged port (< 1024) fails with permission denied,
-    /// a diagnostic remediation hint is printed.
+    /// Opens the DNS capture socket before privilege dropping (it needs `CAP_NET_RAW`); if that
+    /// is denied, a diagnostic remediation hint is printed.
     pub fn new(config: DaemonConfig) -> std::io::Result<Self> {
-        let socket = match UdpSocket::bind(config.listen_addr) {
-            Ok(sock) => Some(sock),
-            Err(err) => {
-                if privileges::is_privileged_port(config.listen_addr.port())
-                    && err.kind() == std::io::ErrorKind::PermissionDenied
-                {
-                    eprintln!(
-                        "Error: Permission denied binding to privileged port {}.\n\
-                         Privileged ports (< 1024) require root or CAP_NET_BIND_SERVICE.\n\
-                         Remediation:\n  \
-                           1. Grant capability: sudo setcap cap_net_bind_service=+ep <binary>\n  \
-                           2. Or run as root: sudo eyelidd --user eyelid --group eyelid\n  \
-                           3. Or specify an unprivileged port: --listen 127.0.0.1:5353",
-                        config.listen_addr.port()
-                    );
+        let capture = if config.observe {
+            match PacketSocket::open() {
+                Ok(socket) => Some(socket),
+                Err(err) => {
+                    if err.kind() == std::io::ErrorKind::PermissionDenied {
+                        eprintln!("{}", privileges::check_capabilities().format_remediation());
+                    }
+                    return Err(std::io::Error::new(
+                        err.kind(),
+                        format!("cannot open the DNS capture socket: {err}"),
+                    ));
                 }
-                return Err(err);
             }
+        } else {
+            None
         };
 
         let mut blocklist = Blocklist::new();
@@ -121,7 +118,7 @@ impl Coordinator {
             if !privileges::is_root() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    "eBPF taps require starting eyelidd as root (privileges are dropped to --user/--group after loading); pass --no-bpf to run the DNS proxy only",
+                    "eBPF taps require starting eyelidd as root (privileges are dropped to --user/--group after loading); pass --no-bpf to run the DNS observer only",
                 ));
             }
             if config.user.is_none() {
@@ -147,7 +144,7 @@ impl Coordinator {
 
         Ok(Self {
             config,
-            socket,
+            capture,
             blocklist,
             socket_table,
             domain_cache,
@@ -160,8 +157,9 @@ impl Coordinator {
 
     /// Runs the coordinator runtime loop.
     ///
-    /// 1. Drops elevated root privileges if running as root and user/group are configured.
-    /// 2. Spawns DNS proxy worker thread handling datagrams via [`DnsProxy`].
+    /// 1. Drops elevated privileges (root via `--user`/`--group`; file/ambient capabilities
+    ///    outright), keeping only the already-open capture socket and tap descriptors.
+    /// 2. Spawns the DNS observer thread, which emits one `dns_query` record per exchange.
     /// 3. Formats and streams telemetry records to STDOUT according to `config.format`.
     /// 4. Handles dynamic blocklist reload on `SIGHUP`.
     /// 5. Performs graceful shutdown on `SIGINT` / `SIGTERM`.
@@ -179,61 +177,97 @@ impl Coordinator {
                     ),
                 ));
             }
+        } else {
+            // Started unprivileged with file or ambient capabilities: the capture socket is
+            // open, so nothing needs them any more.
+            privileges::drop_capabilities()?;
         }
-
-        let socket = match self.socket.take() {
-            Some(sock) => sock,
-            None => UdpSocket::bind(self.config.listen_addr)?,
-        };
-
-        let proxy_config = DnsProxyConfig {
-            listen_addr: self.config.listen_addr,
-            upstream_addr: self.config.upstream_addr,
-            action_for_blocked: self.config.action,
-            timeout_ms: self.config.timeout_ms,
-            workers: self.config.workers,
-        };
 
         let format = self.config.format;
         let record_domains = self.taps.is_some();
-        let domain_cache = Arc::clone(&self.domain_cache);
-        let proxy = DnsProxy::with_shared_blocklist(
-            proxy_config,
-            Arc::clone(&self.blocklist),
-            Arc::clone(&self.socket_table),
-        )
-        .with_event_handler(move |event: DnsEvent| {
-            if record_domains {
-                domain_cache.record_event(&event);
-            }
-            emit_record(format, &TelemetryRecord::DnsQuery(event));
-        });
+        let fib_attached = self.taps.as_ref().is_some_and(|t| t.fib_attached());
+        let shutdown = Arc::new(AtomicBool::new(false));
 
-        let proxy_shutdown = Arc::new(AtomicBool::new(false));
-        let proxy_shutdown_clone = Arc::clone(&proxy_shutdown);
-        let proxy_handle = thread::spawn(move || {
-            if let Err(e) = proxy.run_with_shutdown(&socket, &proxy_shutdown_clone) {
-                eprintln!("Error: DNS proxy failed: {e}");
-                signals::set_shutdown_requested(true);
-            }
-        });
-        let tap_shutdown = Arc::clone(&proxy_shutdown);
+        // The boot line is the first thing on the stream: nothing below emits before it.
+        let boot = BootInfo::capture(self.config.bpf, self.config.observe);
+        emit_line(&boot_line(format, &boot));
+
         let (helper_client, mut helper_proc) = match self.exe_helper.take() {
             Some((client, proc)) => (Some(client), Some(proc)),
             None => (None, None),
         };
-        let tap_handle: Option<thread::JoinHandle<std::io::Result<()>>> =
-            if let Some(mut taps) = self.taps.take() {
-                let mut processor = TapProcessor::new(
-                    Arc::clone(&self.socket_table),
-                    Arc::clone(&self.domain_cache),
-                    Arc::clone(&self.whitelist),
-                    self.config.hash_cache_capacity,
-                );
-                if let Some(client) = helper_client {
-                    processor = processor.with_exe_helper(client);
+        let processor = self.taps.is_some().then(|| {
+            let processor = TapProcessor::new(
+                Arc::clone(&self.socket_table),
+                Arc::clone(&self.domain_cache),
+                Arc::clone(&self.whitelist),
+                self.config.hash_cache_capacity,
+            );
+            match helper_client {
+                Some(client) => processor.with_exe_helper(client),
+                None => processor,
+            }
+        });
+
+        // The boot-time snapshot (BPF taps only) is emitted by the tap thread before it polls.
+        // The DNS observer waits on this channel until the snapshot is out (the tap thread drops
+        // the sender), so no live event precedes it; without taps there is nothing to wait for.
+        let (snapshot_done_tx, snapshot_done_rx) = std::sync::mpsc::channel::<()>();
+        let snapshot_gate = self.taps.is_some().then_some(snapshot_done_rx);
+        let snapshot_clock = (boot.boot_time_ns, boot.timestamp_ns);
+
+        let observer_handle = self.capture.take().map(|socket| {
+            // Attribution needs the tap thread's socket table, filled by the optional fib
+            // probes; without them nothing could ever resolve, so events are never held back
+            // waiting for it.
+            let attribution_grace = if fib_attached {
+                Duration::from_millis(ATTRIBUTION_GRACE_MS)
+            } else {
+                Duration::ZERO
+            };
+            let mut observer = Observer::new(
+                Arc::clone(&self.blocklist),
+                Arc::clone(&self.socket_table),
+                Duration::from_millis(self.config.response_timeout_ms),
+                attribution_grace,
+            );
+            let domain_cache = Arc::clone(&self.domain_cache);
+            let shutdown = Arc::clone(&shutdown);
+            thread::spawn(move || {
+                if let Some(gate) = snapshot_gate {
+                    // Returns on the tap thread's drop of the sender (also if it died early).
+                    let _ = gate.recv();
                 }
+                let result = eyelid_dns::observer::run(
+                    &socket,
+                    &mut observer,
+                    &shutdown,
+                    |event: DnsEvent| emit_record(format, &TelemetryRecord::DnsQuery(event)),
+                    // Only answers of exchanges whose query was seen reach the cache.
+                    |domain, answers, timestamp_ns| {
+                        if record_domains {
+                            domain_cache.record(domain, answers, timestamp_ns);
+                        }
+                    },
+                    |message| emit_notice(format, &message),
+                );
+                if let Err(e) = result {
+                    eprintln!("Error: DNS capture failed: {e}");
+                    signals::set_shutdown_requested(true);
+                }
+            })
+        });
+
+        let tap_shutdown = Arc::clone(&shutdown);
+        let tap_handle: Option<thread::JoinHandle<std::io::Result<()>>> =
+            if let (Some(mut taps), Some(mut processor)) = (self.taps.take(), processor) {
                 Some(thread::spawn(move || {
+                    // Processes already running when the taps attached: same path as live execs.
+                    let clock = snapshot::ScanClock::system(snapshot_clock.0, snapshot_clock.1);
+                    for rec in snapshot::scan(Path::new("/proc"), &clock) {
+                        handle_tap_record(&mut processor, format, rec);
+                    }
+                    drop(snapshot_done_tx);
                     while !tap_shutdown.load(Ordering::Relaxed) {
                         if let Err(e) = taps.poll(TAP_POLL_TIMEOUT_MS, |rec| handle_tap_record(&mut processor, format, rec)) {
                             eprintln!("Error: eBPF tap poller failed: {e}");
@@ -336,8 +370,10 @@ impl Coordinator {
         }
 
         // Graceful shutdown requested
-        proxy_shutdown.store(true, Ordering::Relaxed);
-        let _ = proxy_handle.join();
+        shutdown.store(true, Ordering::Relaxed);
+        if let Some(handle) = observer_handle {
+            let _ = handle.join();
+        }
         if let Some(handle) = tap_handle {
             let tap_result = handle.join();
             // The tap thread owned the helper client, so the helper has seen EOF by now.
@@ -356,6 +392,12 @@ impl Coordinator {
             }
         }
 
+        // Last line of a clean shutdown; a tap failure returned above without it.
+        emit_line(&shutdown_line(
+            format,
+            eyelid_common::util::now_epoch_ns(),
+            boot.boot_id.as_deref(),
+        ));
         Ok(())
     }
 }
@@ -375,16 +417,133 @@ fn emit_record(format: OutputFormat, record: &TelemetryRecord) {
     }
 }
 
-/// Runs one tap record through the processor, emits it unless suppressed, and surfaces any
-/// operator notice the processor raised (e.g. the exe helper was lost).
-fn handle_tap_record(processor: &mut TapProcessor, format: OutputFormat, mut rec: TelemetryRecord) {
-    if processor.process(&mut rec) {
-        emit_record(format, &rec);
+/// Writes one pre-formatted stream line to stdout and flushes it.
+fn emit_line(line: &str) {
+    println!("{line}");
+    let _ = std::io::stdout().flush();
+}
+
+/// Path of the kernel's per-boot random id.
+const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
+
+/// Reads the kernel boot id; `None` when unreadable or empty (the field is then omitted from
+/// the stream rather than failing startup).
+fn read_boot_id() -> Option<String> {
+    let id = std::fs::read_to_string(BOOT_ID_PATH).ok()?;
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// What the `boot` stream line reports about this daemon run.
+struct BootInfo {
+    /// Epoch nanoseconds at emit time.
+    timestamp_ns: u64,
+    boot_id: Option<String>,
+    /// Epoch nanoseconds of system boot (`CLOCK_REALTIME - CLOCK_BOOTTIME`); `None` if the
+    /// clocks could not be read, in which case the field is omitted.
+    boot_time_ns: Option<u64>,
+    daemon_pid: u32,
+    version: &'static str,
+    bpf: bool,
+    observe: bool,
+}
+
+impl BootInfo {
+    fn capture(bpf: bool, observe: bool) -> Self {
+        Self {
+            timestamp_ns: eyelid_common::util::now_epoch_ns(),
+            boot_id: read_boot_id(),
+            boot_time_ns: eyelid_bpf::realtime_boot_offset_ns().ok(),
+            daemon_pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION"),
+            bpf,
+            observe,
+        }
     }
-    if let Some(message) = processor.take_notice() {
-        eprintln!("Warning: {message}");
-        println!("{}", notice_line(format, &message));
-        let _ = std::io::stdout().flush();
+}
+
+/// JSON string literal (quoted and escaped) for `s`.
+fn json_string(s: &str) -> String {
+    serde_json::Value::String(s.to_owned()).to_string()
+}
+
+/// Formats the `boot` line, the first line the daemon writes. In NDJSON:
+/// `{"event_type":"boot","timestamp_ns":..,"boot_id":"..","boot_time_ns":..,"daemon_pid":..,"version":"..","bpf":..,"observe":..}`
+/// with `boot_id` / `boot_time_ns` omitted when they could not be determined.
+fn boot_line(format: OutputFormat, boot: &BootInfo) -> String {
+    match format {
+        OutputFormat::Ansi => format!(
+            "\x1b[1;34m[BOOT]\x1b[0m     eyelidd {} pid {} boot_id {} bpf={} observe={}",
+            boot.version,
+            boot.daemon_pid,
+            boot.boot_id.as_deref().unwrap_or("-"),
+            boot.bpf,
+            boot.observe
+        ),
+        OutputFormat::Ndjson => {
+            let mut line = format!(
+                r#"{{"event_type":"boot","timestamp_ns":{}"#,
+                boot.timestamp_ns
+            );
+            if let Some(id) = &boot.boot_id {
+                line.push_str(&format!(r#","boot_id":{}"#, json_string(id)));
+            }
+            if let Some(ns) = boot.boot_time_ns {
+                line.push_str(&format!(r#","boot_time_ns":{ns}"#));
+            }
+            line.push_str(&format!(
+                r#","daemon_pid":{},"version":{},"bpf":{},"observe":{}}}"#,
+                boot.daemon_pid,
+                json_string(boot.version),
+                boot.bpf,
+                boot.observe
+            ));
+            line
+        }
+    }
+}
+
+/// Formats the `shutdown` line written last on a clean shutdown. In NDJSON:
+/// `{"event_type":"shutdown","timestamp_ns":..,"boot_id":".."}` (`boot_id` omitted when unknown).
+fn shutdown_line(format: OutputFormat, timestamp_ns: u64, boot_id: Option<&str>) -> String {
+    match format {
+        OutputFormat::Ansi => format!(
+            "\x1b[1;34m[SHUTDOWN]\x1b[0m eyelidd stopped, boot_id {}",
+            boot_id.unwrap_or("-")
+        ),
+        OutputFormat::Ndjson => {
+            let mut line = format!(r#"{{"event_type":"shutdown","timestamp_ns":{timestamp_ns}"#);
+            if let Some(id) = boot_id {
+                line.push_str(&format!(r#","boot_id":{}"#, json_string(id)));
+            }
+            line.push('}');
+            line
+        }
+    }
+}
+
+/// Runs one tap record through the processor. Returns the records to emit (the record itself
+/// unless suppressed, then anything derived from it such as an encrypted-DNS detection) and an
+/// operator notice if the processor raised one (e.g. the exe helper was lost).
+fn process_tap_record(
+    processor: &mut TapProcessor,
+    mut rec: TelemetryRecord,
+) -> (Vec<TelemetryRecord>, Option<String>) {
+    let mut out = Vec::new();
+    if processor.process(&mut rec) {
+        out.push(rec);
+    }
+    out.extend(processor.take_derived());
+    (out, processor.take_notice())
+}
+
+fn handle_tap_record(processor: &mut TapProcessor, format: OutputFormat, rec: TelemetryRecord) {
+    let (records, notice) = process_tap_record(processor, rec);
+    for record in &records {
+        emit_record(format, record);
+    }
+    if let Some(message) = notice {
+        emit_notice(format, &message);
     }
 }
 
@@ -400,6 +559,13 @@ fn notice_line(format: OutputFormat, message: &str) -> String {
         })
         .to_string(),
     }
+}
+
+/// Prints an operator-visible warning to stderr and the telemetry stream.
+fn emit_notice(format: OutputFormat, message: &str) {
+    eprintln!("Warning: {message}");
+    println!("{}", notice_line(format, message));
+    let _ = std::io::stdout().flush();
 }
 
 fn reload_line(
@@ -435,7 +601,6 @@ fn reload_line(
 mod tests {
     use super::*;
     use crate::test_support::{unique_temp_path, TempTestFile};
-    use std::net::SocketAddr;
     use eyelid_common::events::SocketEvent;
 
     struct SignalReset;
@@ -455,6 +620,15 @@ mod tests {
         }
     }
 
+    /// Config for tests: no taps (need root) and no capture socket (needs `CAP_NET_RAW`).
+    fn test_config() -> DaemonConfig {
+        DaemonConfig {
+            bpf: false,
+            observe: false,
+            format: OutputFormat::Ndjson,
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn test_coordinator_new_and_run_shutdown() {
@@ -462,47 +636,17 @@ mod tests {
         let _reset = SignalReset::new();
 
         let temp = TempTestFile::new("blocklist", b"0.0.0.0 probe.example\n");
-        let listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let upstream_addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let config = DaemonConfig {
-            listen_addr,
-            upstream_addr,
             blocklist_path: Some(temp.path.clone()),
-            bpf: false,
-            format: OutputFormat::Ndjson,
-            ..Default::default()
+            ..test_config()
         };
 
         let coordinator = Coordinator::new(config).expect("Coordinator::new succeeds");
-        assert!(coordinator.socket.is_some());
-        let addr = coordinator
-            .socket
-            .as_ref()
-            .unwrap()
-            .local_addr()
-            .expect("local_addr");
+        assert!(coordinator.capture.is_none(), "observe = false opens no capture socket");
         assert_eq!(coordinator.blocklist.read().unwrap().len(), 1);
 
         let handle = thread::spawn(move || coordinator.run());
-
-        let client = UdpSocket::bind("127.0.0.1:0").expect("bind client socket");
-        client
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("set read timeout");
-
-        let query = eyelid_dns::wire::build_query(
-            0x4242,
-            "probe.example",
-            eyelid_common::proto::QTYPE_A,
-            true,
-        );
-        client.send_to(&query, addr).expect("send probe query");
-
-        let mut buf = [0u8; 512];
-        let (amt, _) = client.recv_from(&mut buf).expect("receive probe response");
-        let header = eyelid_dns::wire::parse_header(&buf[..amt]).expect("parse response header");
-        assert_eq!(header.id, 0x4242);
-        assert_eq!(header.rcode, eyelid_dns::wire::RCODE_NXDOMAIN);
+        thread::sleep(Duration::from_millis(250));
 
         let shutdown_start = std::time::Instant::now();
         signals::set_shutdown_requested(true);
@@ -521,13 +665,9 @@ mod tests {
         let _reset = SignalReset::new();
 
         let temp = TempTestFile::new("blocklist", b"0.0.0.0 badsite1.com\n");
-        let listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let config = DaemonConfig {
-            listen_addr,
             blocklist_path: Some(temp.path.clone()),
-            bpf: false,
-            format: OutputFormat::Ndjson,
-            ..Default::default()
+            ..test_config()
         };
 
         let coordinator = Coordinator::new(config).expect("Coordinator::new succeeds");
@@ -565,17 +705,25 @@ mod tests {
         if privileges::is_root() {
             return;
         }
-        let listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let cfg = DaemonConfig {
-            listen_addr,
             bpf: true,
             user: Some("eyelid".into()),
-            format: OutputFormat::Ndjson,
-            ..Default::default()
+            ..test_config()
         };
         let err = Coordinator::new(cfg).err().expect("must fail without root");
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("--no-bpf"));
+    }
+
+    #[test]
+    fn test_coordinator_observe_without_net_raw_fails_with_remediation_error() {
+        if privileges::check_capabilities().has_required() {
+            return; // root or CAP_NET_RAW: the socket would open
+        }
+        let cfg = DaemonConfig { observe: true, ..test_config() };
+        let err = Coordinator::new(cfg).err().expect("raw socket needs CAP_NET_RAW");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("DNS capture socket"), "{err}");
     }
 
     #[test]
@@ -593,6 +741,166 @@ mod tests {
         assert!(line.contains("[WARN]") && line.contains("exe helper lost"));
     }
 
+    fn boot_info() -> BootInfo {
+        BootInfo {
+            timestamp_ns: 1_795_000_000_123_456_789,
+            boot_id: Some("0f1e2d3c-aaaa-bbbb-cccc-1234567890ab".into()),
+            boot_time_ns: Some(1_794_000_000_000_000_000),
+            daemon_pid: 4242,
+            version: "0.1.0",
+            bpf: true,
+            observe: false,
+        }
+    }
+
+    #[test]
+    fn test_boot_line_ndjson_fields_and_order() {
+        let line = boot_line(OutputFormat::Ndjson, &boot_info());
+        assert_eq!(
+            line,
+            r#"{"event_type":"boot","timestamp_ns":1795000000123456789,"boot_id":"0f1e2d3c-aaaa-bbbb-cccc-1234567890ab","boot_time_ns":1794000000000000000,"daemon_pid":4242,"version":"0.1.0","bpf":true,"observe":false}"#
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        assert_eq!(parsed["event_type"], "boot");
+        assert_eq!(parsed["daemon_pid"], 4242);
+        assert_eq!(parsed["bpf"], true);
+        assert_eq!(parsed["observe"], false);
+    }
+
+    #[test]
+    fn test_boot_line_escapes_strings_and_omits_unknown_fields() {
+        let mut info = boot_info();
+        info.boot_id = Some("a\"b\\c\n".into());
+        let parsed: serde_json::Value =
+            serde_json::from_str(&boot_line(OutputFormat::Ndjson, &info)).expect("valid JSON");
+        assert_eq!(parsed["boot_id"], "a\"b\\c\n");
+
+        info.boot_id = None;
+        info.boot_time_ns = None;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&boot_line(OutputFormat::Ndjson, &info)).expect("valid JSON");
+        assert!(parsed.get("boot_id").is_none());
+        assert!(parsed.get("boot_time_ns").is_none());
+        assert_eq!(parsed["event_type"], "boot");
+        assert_eq!(parsed["version"], "0.1.0");
+    }
+
+    #[test]
+    fn test_boot_line_ansi_is_one_human_line() {
+        let line = boot_line(OutputFormat::Ansi, &boot_info());
+        assert!(line.contains("[BOOT]") && line.contains("pid 4242") && line.contains("0f1e2d3c"));
+        assert!(!line.contains('\n'));
+    }
+
+    #[test]
+    fn test_shutdown_line_ndjson_and_ansi() {
+        let line = shutdown_line(OutputFormat::Ndjson, 99, Some("id\"x"));
+        assert_eq!(line, r#"{"event_type":"shutdown","timestamp_ns":99,"boot_id":"id\"x"}"#);
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        assert_eq!(parsed["boot_id"], "id\"x");
+
+        let line = shutdown_line(OutputFormat::Ndjson, 99, None);
+        assert_eq!(line, r#"{"event_type":"shutdown","timestamp_ns":99}"#);
+
+        let line = shutdown_line(OutputFormat::Ansi, 99, Some("abc"));
+        assert!(line.contains("[SHUTDOWN]") && line.contains("abc"));
+    }
+
+    #[test]
+    fn test_boot_info_capture_reports_this_process() {
+        let info = BootInfo::capture(false, true);
+        assert_eq!(info.daemon_pid, std::process::id());
+        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+        assert!(info.timestamp_ns > 0);
+        assert!(!info.bpf && info.observe);
+        if let Some(boot) = info.boot_time_ns {
+            assert!(boot < info.timestamp_ns, "boot precedes now");
+        }
+    }
+
+    #[test]
+    fn test_snapshot_exec_goes_through_the_tap_processor_and_stays_flagged() {
+        let mut p = tap_processor();
+        let exec = TelemetryRecord::ProcessExec(eyelid_common::events::ProcessEvent {
+            pid: 77,
+            ppid: 1,
+            uid: 0,
+            gid: 0,
+            comm: "daemonx".into(),
+            filename: "[daemonx]".into(), // exe unreadable: non-path placeholder, nothing to hash
+            exe_hash: None,
+            exe_path: None,
+            snapshot: true,
+            timestamp_ns: 5,
+        });
+        let (out, notice) = process_tap_record(&mut p, exec);
+        assert_eq!(notice, None);
+        assert_eq!(out.len(), 1);
+        match &out[0] {
+            TelemetryRecord::ProcessExec(e) => {
+                assert!(e.snapshot && e.exe_hash.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // The exit that follows gets a duration measured from the process start time.
+        let exit = TelemetryRecord::ProcessExit(eyelid_common::events::ProcessExitEvent::new(77, 0, 5_000_005));
+        let (out, _) = process_tap_record(&mut p, exit);
+        match &out[0] {
+            TelemetryRecord::ProcessExit(e) => assert_eq!(e.duration_ms, Some(5)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn tap_processor() -> TapProcessor {
+        TapProcessor::new(
+            Arc::new(SocketTable::new()),
+            Arc::new(DomainCache::new(16)),
+            Arc::new(Whitelist::new()),
+            16,
+        )
+    }
+
+    fn tap_socket(protocol: u8, dport: u16) -> TelemetryRecord {
+        TelemetryRecord::SocketState(SocketEvent {
+            pid: u32::MAX,
+            protocol,
+            family: 2,
+            saddr: "10.0.0.2".parse().unwrap(),
+            daddr: "9.9.9.9".parse().unwrap(),
+            sport: 41000,
+            dport,
+            old_state: 0,
+            new_state: eyelid_common::proto::TCP_ESTABLISHED,
+            timestamp_ns: 1,
+            remote_domain: None,
+        })
+    }
+
+    #[test]
+    fn test_tap_records_emit_socket_event_then_derived_encrypted_dns() {
+        let mut p = tap_processor();
+
+        let (out, notice) = process_tap_record(&mut p, tap_socket(6, 853));
+        assert_eq!(notice, None);
+        assert_eq!(out.len(), 2);
+        assert!(matches!(out[0], TelemetryRecord::SocketState(_)), "socket event first");
+        assert!(matches!(out[1], TelemetryRecord::EncryptedDns(_)), "detection second");
+
+        // UDP 853 routing records are suppressed but still yield the detection.
+        let (out, _) = process_tap_record(&mut p, tap_socket(17, 853));
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0], TelemetryRecord::EncryptedDns(_)));
+
+        // Plaintext DNS routing records exist only for attribution and are dropped silently.
+        let (out, _) = process_tap_record(&mut p, tap_socket(17, 53));
+        assert!(out.is_empty());
+
+        // Ordinary traffic passes through untouched.
+        let (out, _) = process_tap_record(&mut p, tap_socket(6, 22));
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0], TelemetryRecord::SocketState(_)));
+    }
+
     #[test]
     fn test_reload_line_escapes_path() {
         let path = Path::new("/tmp/a\"b\\c.txt");
@@ -607,40 +915,14 @@ mod tests {
     }
 
     #[test]
-    fn test_coordinator_privileged_port_bind_failure() {
-        let content = std::fs::read_to_string("/proc/sys/net/ipv4/ip_unprivileged_port_start")
-            .expect("read /proc/sys/net/ipv4/ip_unprivileged_port_start");
-        let port_start: u32 = content
-            .trim()
-            .parse()
-            .expect("parse ip_unprivileged_port_start");
-        assert!(
-            port_start > 1,
-            "requires net.ipv4.ip_unprivileged_port_start > 1 (docker-test.sh sets 1024)"
-        );
-        assert!(!privileges::is_root(), "must run as non-root");
-
-        let config = DaemonConfig {
-            listen_addr: "127.0.0.1:1".parse().unwrap(),
-            bpf: false,
-            ..Default::default()
-        };
-        let err = Coordinator::new(config).err().expect("bind to port 1 must fail");
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-    }
-
-    #[test]
     fn test_coordinator_unreadable_lists_fall_back_to_empty() {
         let blocklist_path = unique_temp_path("nonexistent_bl", ".txt");
         let whitelist_path = unique_temp_path("nonexistent_wl", ".txt");
 
         let config = DaemonConfig {
-            listen_addr: "127.0.0.1:0".parse().unwrap(),
             blocklist_path: Some(blocklist_path),
             whitelist_path: Some(whitelist_path),
-            bpf: false,
-            format: OutputFormat::Ndjson,
-            ..Default::default()
+            ..test_config()
         };
 
         let coordinator = Coordinator::new(config).expect("Coordinator::new succeeds");
@@ -655,13 +937,9 @@ mod tests {
 
         let line1 = format!("{}  /opt/eyelid-test/a\n", "ab".repeat(32));
         let temp = TempTestFile::new("whitelist", line1.as_bytes());
-        let listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let config = DaemonConfig {
-            listen_addr,
             whitelist_path: Some(temp.path.clone()),
-            bpf: false,
-            format: OutputFormat::Ndjson,
-            ..Default::default()
+            ..test_config()
         };
 
         let coordinator = Coordinator::new(config).expect("Coordinator::new succeeds");
@@ -698,14 +976,10 @@ mod tests {
         let wl_line1 = format!("{}  /opt/eyelid-test/a\n", "ab".repeat(32));
         let wl_temp = TempTestFile::new("whitelist", wl_line1.as_bytes());
 
-        let listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let config = DaemonConfig {
-            listen_addr,
             blocklist_path: Some(bl_temp.path.clone()),
             whitelist_path: Some(wl_temp.path.clone()),
-            bpf: false,
-            format: OutputFormat::Ndjson,
-            ..Default::default()
+            ..test_config()
         };
 
         let coordinator = Coordinator::new(config).expect("Coordinator::new succeeds");
@@ -750,13 +1024,9 @@ mod tests {
         let _lock = signals::TEST_SIGNAL_LOCK.lock().unwrap();
         let _reset = SignalReset::new();
 
-        let listen_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let config = DaemonConfig {
-            listen_addr,
-            bpf: false,
-            format: OutputFormat::Ndjson,
             stale_socket_timeout_secs: 1,
-            ..Default::default()
+            ..test_config()
         };
 
         let mut coordinator = Coordinator::new(config).expect("Coordinator::new succeeds");

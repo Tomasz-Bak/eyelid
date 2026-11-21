@@ -42,7 +42,7 @@ pub struct Conn {
 pub struct DomainStat {
     pub domain: String,
     pub queries: u64,
-    pub blocked: u64,
+    pub listed: u64,
     pub last_ns: u64,
 }
 
@@ -52,7 +52,8 @@ pub struct Counters {
     pub exit: u64,
     pub socket: u64,
     pub dns: u64,
-    pub dns_blocked: u64,
+    pub dns_listed: u64,
+    pub encrypted_dns: u64,
     pub reloads: u64,
     pub skipped: u64,
 }
@@ -94,6 +95,22 @@ fn parse_notice(line: &str) -> Option<String> {
     }
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
     value.get("message")?.as_str().map(str::to_owned)
+}
+
+/// True for the daemon's `{"event_type":"boot"}` / `{"event_type":"shutdown"}` lifecycle
+/// markers. They carry nothing the dashboard shows, so they are ignored (not counted as skipped).
+fn is_lifecycle_line(line: &str) -> bool {
+    let tagged = |kind: &str| {
+        line.contains(&format!("\"event_type\":\"{kind}\""))
+            || line.contains(&format!("\"event_type\": \"{kind}\""))
+    };
+    if !(tagged("boot") || tagged("shutdown")) {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .and_then(|v| v.get("event_type").and_then(|t| t.as_str()).map(|t| matches!(t, "boot" | "shutdown")))
+        .unwrap_or(false)
 }
 
 impl Model {
@@ -140,8 +157,30 @@ impl Model {
         }
     }
 
+    /// Records (or refreshes) the process table entry for an exec, evicting the oldest at capacity.
+    fn insert_proc(&mut self, e: &eyelid_common::ProcessEvent) {
+        evict_oldest(&mut self.procs, &e.pid, MAX_PROCS, |p| p.started_ns);
+        self.procs.insert(
+            e.pid,
+            Proc {
+                pid: e.pid,
+                ppid: e.ppid,
+                uid: e.uid,
+                comm: e.comm.clone(),
+                filename: e.filename.clone(),
+                exe_hash: e.exe_hash.clone(),
+                exe_path: e.exe_path.clone(),
+                started_ns: e.timestamp_ns,
+            },
+        );
+    }
+
     pub fn total_events(&self) -> u64 {
-        self.counters.exec + self.counters.exit + self.counters.socket + self.counters.dns
+        self.counters.exec
+            + self.counters.exit
+            + self.counters.socket
+            + self.counters.dns
+            + self.counters.encrypted_dns
     }
 
     pub fn ingest_line(&mut self, line: &str) {
@@ -156,6 +195,8 @@ impl Model {
                     || trimmed_end.contains(r#""event_type": "reload""#)
                 {
                     self.counters.reloads += 1;
+                } else if is_lifecycle_line(trimmed_end) {
+                    // Daemon boot/shutdown markers: nothing to show, and not a parse error.
                 } else if let Some(message) = parse_notice(trimmed_end) {
                     self.notice = Some(message);
                 } else {
@@ -167,22 +208,16 @@ impl Model {
 
     pub fn apply(&mut self, rec: TelemetryRecord) {
         match &rec {
+            TelemetryRecord::ProcessExec(e) if e.snapshot => {
+                // A boot-time `/proc` snapshot entry: the process table needs it, but it is
+                // not a live exec, so it stays out of the exec counter (and thereby the event
+                // rate) and out of the event feed (a few hundred rows would flood it).
+                self.insert_proc(e);
+                return;
+            }
             TelemetryRecord::ProcessExec(e) => {
                 self.counters.exec += 1;
-                evict_oldest(&mut self.procs, &e.pid, MAX_PROCS, |p| p.started_ns);
-                self.procs.insert(
-                    e.pid,
-                    Proc {
-                        pid: e.pid,
-                        ppid: e.ppid,
-                        uid: e.uid,
-                        comm: e.comm.clone(),
-                        filename: e.filename.clone(),
-                        exe_hash: e.exe_hash.clone(),
-                        exe_path: e.exe_path.clone(),
-                        started_ns: e.timestamp_ns,
-                    },
-                );
+                self.insert_proc(e);
             }
             TelemetryRecord::ProcessExit(e) => {
                 self.counters.exit += 1;
@@ -211,9 +246,9 @@ impl Model {
             }
             TelemetryRecord::DnsQuery(d) => {
                 self.counters.dns += 1;
-                let is_blocked = d.action.is_blocked();
-                if is_blocked {
-                    self.counters.dns_blocked += 1;
+                let is_listed = d.action.is_listed();
+                if is_listed {
+                    self.counters.dns_listed += 1;
                 }
                 self.dns_recent.push_back(d.clone());
                 if self.dns_recent.len() > MAX_DNS_RECENT {
@@ -226,14 +261,17 @@ impl Model {
                     .or_insert_with(|| DomainStat {
                         domain: d.domain.clone(),
                         queries: 0,
-                        blocked: 0,
+                        listed: 0,
                         last_ns: d.timestamp_ns,
                     });
                 entry.queries += 1;
-                if is_blocked {
-                    entry.blocked += 1;
+                if is_listed {
+                    entry.listed += 1;
                 }
                 entry.last_ns = d.timestamp_ns;
+            }
+            TelemetryRecord::EncryptedDns(_) => {
+                self.counters.encrypted_dns += 1;
             }
         }
         self.events.push_back(rec);
@@ -263,6 +301,7 @@ mod tests {
             filename: "/usr/bin/curl".to_string(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000,
         });
         model.apply(exec_rec);
@@ -429,36 +468,48 @@ mod tests {
 
         let d1 = TelemetryRecord::DnsQuery(DnsEvent {
             client_addr: "127.0.0.1:40000".parse().unwrap(),
+            server_addr: None,
             client_pid: Some(10),
             client_comm: Some("app".to_string()),
             domain: "example.com".to_string(),
             qtype: 1,
-            action: DnsAction::Allowed,
+            action: DnsAction::Observed,
+            rcode: Some(0),
             latency_us: 50,
             timestamp_ns: 1_000,
             answers: Vec::new(),
+            truncated: false,
+            unsolicited: false,
         });
         let d2 = TelemetryRecord::DnsQuery(DnsEvent {
             client_addr: "127.0.0.1:40001".parse().unwrap(),
+            server_addr: None,
             client_pid: Some(10),
             client_comm: Some("app".to_string()),
             domain: "example.com".to_string(),
             qtype: 1,
-            action: DnsAction::Allowed,
+            action: DnsAction::Observed,
+            rcode: Some(0),
             latency_us: 40,
             timestamp_ns: 1_050,
             answers: Vec::new(),
+            truncated: false,
+            unsolicited: false,
         });
         let d3 = TelemetryRecord::DnsQuery(DnsEvent {
             client_addr: "127.0.0.1:40002".parse().unwrap(),
+            server_addr: None,
             client_pid: Some(10),
             client_comm: Some("app".to_string()),
             domain: "example.com".to_string(),
             qtype: 1,
-            action: DnsAction::BlockedNxDomain,
+            action: DnsAction::Listed,
+            rcode: Some(0),
             latency_us: 10,
             timestamp_ns: 1_100,
             answers: Vec::new(),
+            truncated: false,
+            unsolicited: false,
         });
 
         model.apply(d1);
@@ -467,24 +518,28 @@ mod tests {
 
         let stat = model.domains.get("example.com").expect("domain stat exists");
         assert_eq!(stat.queries, 3);
-        assert_eq!(stat.blocked, 1);
+        assert_eq!(stat.listed, 1);
         assert_eq!(stat.last_ns, 1_100);
         assert_eq!(model.counters.dns, 3);
-        assert_eq!(model.counters.dns_blocked, 1);
+        assert_eq!(model.counters.dns_listed, 1);
         assert_eq!(model.dns_recent.len(), 3);
 
         // Push MAX_DNS_RECENT + 5 more
         for i in 0..(MAX_DNS_RECENT + 5) {
             let d = TelemetryRecord::DnsQuery(DnsEvent {
                 client_addr: "127.0.0.1:40000".parse().unwrap(),
+                server_addr: None,
                 client_pid: Some(10),
                 client_comm: Some("app".to_string()),
                 domain: format!("sub{}.example.org", i),
                 qtype: 1,
-                action: DnsAction::Allowed,
+                action: DnsAction::Observed,
+                rcode: Some(0),
                 latency_us: 10,
                 timestamp_ns: 2_000 + i as u64,
                 answers: Vec::new(),
+                truncated: false,
+                unsolicited: false,
             });
             model.apply(d);
         }
@@ -506,6 +561,7 @@ mod tests {
             filename: "/sbin/init".to_string(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 100,
         });
         let exec_json = serde_json::to_string(&exec_rec).expect("serialize exec");
@@ -543,6 +599,7 @@ mod tests {
                 filename: "/bin/p".to_string(),
                 exe_hash: None,
                 exe_path: None,
+                snapshot: false,
                 timestamp_ns: (i + 1) as u64,
             });
             model.apply(e);
@@ -560,6 +617,7 @@ mod tests {
             filename: "/bin/new".to_string(),
             exe_hash: None,
             exe_path: None,
+            snapshot: false,
             timestamp_ns: 1_000_000_000_000,
         });
         model.apply(e_new);
@@ -636,14 +694,18 @@ mod tests {
             let domain = format!("domain{}.example", j);
             let d = TelemetryRecord::DnsQuery(DnsEvent {
                 client_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 53000)),
+                server_addr: None,
                 client_pid: None,
                 client_comm: None,
                 domain,
                 qtype: 1,
-                action: DnsAction::Allowed,
+                action: DnsAction::Observed,
+                rcode: Some(0),
                 latency_us: 10,
                 timestamp_ns: (MAX_CONNS + 1 + j + 1) as u64,
                 answers: Vec::new(),
+                truncated: false,
+                unsolicited: false,
             });
             model.apply(d);
         }
@@ -661,6 +723,7 @@ mod tests {
             TelemetryRecord::ProcessExit(e) => e.timestamp_ns,
             TelemetryRecord::SocketState(s) => s.timestamp_ns,
             TelemetryRecord::DnsQuery(d) => d.timestamp_ns,
+            TelemetryRecord::EncryptedDns(e) => e.timestamp_ns,
         };
         assert!(
             front_ts > 1,
@@ -675,35 +738,40 @@ mod tests {
         model.counters.exit = 5;
         model.counters.socket = 3;
         model.counters.dns = 7;
-        assert_eq!(model.total_events(), 25);
+        model.counters.encrypted_dns = 2;
+        assert_eq!(model.total_events(), 27);
     }
 
     #[test]
-    fn test_dns_blocked_counter_distinguishes_allowed() {
+    fn test_dns_listed_counter_distinguishes_observed_and_malformed() {
         let mut model = Model::new();
         let make_dns = |domain: &str, action: DnsAction| {
             TelemetryRecord::DnsQuery(DnsEvent {
                 client_addr: "127.0.0.1:53000".parse().unwrap(),
+                server_addr: None,
                 client_pid: None,
                 client_comm: None,
                 domain: domain.to_string(),
                 qtype: 1,
                 action,
+                rcode: Some(0),
                 latency_us: 10,
                 timestamp_ns: 1_000,
                 answers: Vec::new(),
+                truncated: false,
+                unsolicited: false,
             })
         };
-        model.apply(make_dns("allowed.com", DnsAction::Allowed));
-        model.apply(make_dns("allowed.com", DnsAction::Allowed));
-        model.apply(make_dns("blocked.com", DnsAction::BlockedNxDomain));
+        model.apply(make_dns("seen.com", DnsAction::Observed));
+        model.apply(make_dns("seen.com", DnsAction::Observed));
+        model.apply(make_dns("tracker.com", DnsAction::Listed));
         model.apply(make_dns("<malformed>", DnsAction::Malformed));
 
         assert_eq!(model.counters.dns, 4);
-        assert_eq!(model.counters.dns_blocked, 1);
-        assert_eq!(model.domains.get("allowed.com").unwrap().blocked, 0);
-        assert_eq!(model.domains.get("blocked.com").unwrap().blocked, 1);
-        assert_eq!(model.domains.get("<malformed>").unwrap().blocked, 0);
+        assert_eq!(model.counters.dns_listed, 1);
+        assert_eq!(model.domains.get("seen.com").unwrap().listed, 0);
+        assert_eq!(model.domains.get("tracker.com").unwrap().listed, 1);
+        assert_eq!(model.domains.get("<malformed>").unwrap().listed, 0);
     }
 
     #[test]
@@ -819,5 +887,83 @@ mod tests {
         model.ingest_line(r#"{"event_type":"notice","message":7}"#);
         assert_eq!(model.notice.as_deref(), Some("second"));
         assert_eq!(model.counters.skipped, 1);
+    }
+
+    #[test]
+    fn test_encrypted_dns_records_are_counted_and_listed_in_events() {
+        let mut model = Model::new();
+        let rec = TelemetryRecord::EncryptedDns(eyelid_common::EncryptedDnsEvent {
+            pid: 7,
+            comm: Some("stubby".into()),
+            kind: eyelid_common::EncryptedDnsKind::Dot,
+            protocol: 6,
+            daddr: "9.9.9.9".parse().unwrap(),
+            dport: 853,
+            basis: "port".into(),
+            remote_domain: None,
+            timestamp_ns: 1,
+        });
+        model.ingest_line(&serde_json::to_string(&rec).unwrap());
+        assert_eq!(model.counters.encrypted_dns, 1);
+        assert_eq!(model.counters.dns, 0, "encrypted DNS is not a parsed query");
+        assert_eq!(model.counters.skipped, 0);
+        assert_eq!(model.total_events(), 1);
+        assert_eq!(model.events.len(), 1);
+        assert!(model.dns_recent.is_empty());
+    }
+
+    #[test]
+    fn test_legacy_resolver_change_lines_are_skipped() {
+        let mut model = Model::new();
+        model.ingest_line(r#"{"event_type":"resolver_change","timestamp_ns":1,"action":"reverted","found":[],"wrote":[]}"#);
+        assert_eq!(model.counters.skipped, 1);
+        assert_eq!(model.notice, None);
+    }
+
+    #[test]
+    fn test_boot_and_shutdown_lines_are_ignored_not_skipped() {
+        let mut model = Model::new();
+        model.ingest_line(r#"{"event_type":"boot","timestamp_ns":5,"boot_id":"b","boot_time_ns":1,"daemon_pid":9,"version":"0.1.0","bpf":true,"observe":true}"#);
+        model.ingest_line(r#"{"event_type": "shutdown", "timestamp_ns": 6, "boot_id": "b"}"#);
+        assert_eq!(model.counters, Counters::default());
+        assert_eq!(model.notice, None);
+        assert!(model.events.is_empty());
+        // A notice whose message merely mentions the word is still a notice.
+        model.ingest_line(r#"{"event_type":"notice","message":"\"event_type\":\"boot\""}"#);
+        assert_eq!(model.counters.skipped, 0);
+        assert!(model.notice.is_some());
+        // An unknown type that is not boot/shutdown is still skipped.
+        model.ingest_line(r#"{"event_type":"bootleg"}"#);
+        assert_eq!(model.counters.skipped, 1);
+    }
+
+    #[test]
+    fn test_snapshot_exec_fills_process_table_without_inflating_counters() {
+        let mut model = Model::new();
+        let exec = |pid: u32, snapshot: bool| {
+            TelemetryRecord::ProcessExec(ProcessEvent {
+                pid,
+                ppid: 1,
+                uid: 0,
+                gid: 0,
+                comm: "sshd".to_string(),
+                filename: "/usr/bin/sshd".to_string(),
+                exe_hash: None,
+                exe_path: None,
+                snapshot,
+                timestamp_ns: 10,
+            })
+        };
+        model.ingest_line(&serde_json::to_string(&exec(5, true)).unwrap());
+        assert!(model.procs.contains_key(&5));
+        assert_eq!(model.counters.exec, 0);
+        assert_eq!(model.total_events(), 0);
+        assert!(model.events.is_empty());
+        assert_eq!(model.counters.skipped, 0);
+
+        model.ingest_line(&serde_json::to_string(&exec(6, false)).unwrap());
+        assert_eq!(model.counters.exec, 1);
+        assert_eq!(model.events.len(), 1);
+        assert_eq!(model.procs.len(), 2);
     }
 }

@@ -11,7 +11,7 @@
 //!    marks itself non-dumpable so the same-uid daemon cannot ptrace it or read its memory;
 //! 4. verifies the result from `/proc/self/status` and enters the serve loop.
 //!
-//! It stays a separate process, never a privileged thread: the DNS proxy parses untrusted
+//! It stays a separate process, never a privileged thread: the DNS observer parses untrusted
 //! packets in the daemon's address space.
 
 use std::io;
@@ -115,7 +115,7 @@ fn child_main(sock: OwnedFd, parent: libc::pid_t, uid: libc::uid_t, gid: libc::g
 }
 
 /// Moves `fd` out of the stdio range so redirecting 0/1 cannot clobber it.
-fn at_least_fd3(fd: OwnedFd) -> io::Result<OwnedFd> {
+pub(crate) fn at_least_fd3(fd: OwnedFd) -> io::Result<OwnedFd> {
     if fd.as_raw_fd() >= 3 {
         return Ok(fd);
     }
@@ -126,7 +126,7 @@ fn at_least_fd3(fd: OwnedFd) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(dup) })
 }
 
-fn redirect_stdio_to_null() -> io::Result<()> {
+pub(crate) fn redirect_stdio_to_null() -> io::Result<()> {
     unsafe {
         let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
         if null < 0 {
@@ -145,7 +145,7 @@ fn redirect_stdio_to_null() -> io::Result<()> {
 }
 
 /// Closes every descriptor above stderr except `keep`.
-fn close_fds_except(keep: libc::c_int) {
+pub(crate) fn close_fds_except(keep: libc::c_int) {
     let keep = keep as u32;
     unsafe {
         let below = if keep > 3 { libc::syscall(libc::SYS_close_range, 3u32, keep - 1, 0u32) } else { 0 };
@@ -178,11 +178,29 @@ struct CapData {
 
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 
-fn last_cap() -> u32 {
+pub(crate) fn last_cap() -> u32 {
     std::fs::read_to_string("/proc/sys/kernel/cap_last_cap")
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(40)
+}
+
+/// Sets the effective and permitted capability sets to exactly `mask` (inheritable empty).
+/// Raising bits that are not currently permitted fails with `EPERM`.
+pub(crate) fn set_effective_permitted(mask: u64) -> io::Result<()> {
+    let header = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+    let lo = mask as u32;
+    let hi = (mask >> 32) as u32;
+    let data = [
+        CapData { effective: lo, permitted: lo, inheritable: 0 },
+        CapData { effective: hi, permitted: hi, inheritable: 0 },
+    ];
+    let rc = unsafe { libc::syscall(libc::SYS_capset, &header as *const CapHeader, data.as_ptr()) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Drops to `uid`/`gid` keeping only [`HELPER_CAPS`], then verifies the outcome.
@@ -201,14 +219,7 @@ fn confine(uid: libc::uid_t, gid: libc::gid_t) -> io::Result<()> {
         check(libc::setuid(uid) as libc::c_long)?;
 
         // setuid cleared the effective set; KEEPCAPS preserved permitted. Re-raise exactly ours.
-        let header = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
-        let lo = HELPER_CAPS as u32;
-        let hi = (HELPER_CAPS >> 32) as u32;
-        let data = [
-            CapData { effective: lo, permitted: lo, inheritable: 0 },
-            CapData { effective: hi, permitted: hi, inheritable: 0 },
-        ];
-        check(libc::syscall(libc::SYS_capset, &header as *const CapHeader, data.as_ptr()))?;
+        set_effective_permitted(HELPER_CAPS)?;
 
         check(libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong, 0, 0, 0) as libc::c_long)?;
         check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) as libc::c_long)?;

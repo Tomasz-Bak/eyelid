@@ -126,11 +126,20 @@ int trace_inet_sock_set_state(struct trace_event_raw_inet_sock_set_state *ctx) {
 /*
  * Tracepoint: fib:fib_table_lookup
  * Fires during routing lookup for outbound IPv4 datagrams.
- * Attributes outgoing UDP DNS queries (dport == 53) to the originating process PID.
+ * Attributes outgoing UDP DNS (dport 53) and DNS-over-QUIC (dport 853) to the originating PID.
  */
 SEC("tracepoint/fib/fib_table_lookup")
 int trace_fib_table_lookup(struct trace_event_raw_fib_table_lookup *ctx) {
-    if (ctx->proto != IPPROTO_UDP || ctx->dport != DNS_PORT) {
+    if (ctx->proto != IPPROTO_UDP || (ctx->dport != DNS_PORT && ctx->dport != DOQ_PORT)) {
+        return 0;
+    }
+
+    /*
+     * Locally originated output lookups set flowi4_iif = LOOPBACK_IFINDEX; input/forward
+     * lookups carry the receiving device and run in softirq context, where
+     * bpf_get_current_pid_tgid() is an unrelated task.
+     */
+    if (ctx->iif != LOOPBACK_IFINDEX) {
         return 0;
     }
 
@@ -167,11 +176,20 @@ int trace_fib_table_lookup(struct trace_event_raw_fib_table_lookup *ctx) {
 /*
  * Tracepoint: fib6:fib6_table_lookup
  * Fires during routing lookup for outbound IPv6 datagrams.
- * Attributes outgoing UDP DNS queries (dport == 53) to the originating process PID.
+ * Attributes outgoing UDP DNS (dport 53) and DNS-over-QUIC (dport 853) to the originating PID.
  */
 SEC("tracepoint/fib6/fib6_table_lookup")
 int trace_fib6_table_lookup(struct trace_event_raw_fib6_table_lookup *ctx) {
-    if (ctx->proto != IPPROTO_UDP || ctx->dport != DNS_PORT) {
+    if (ctx->proto != IPPROTO_UDP || (ctx->dport != DNS_PORT && ctx->dport != DOQ_PORT)) {
+        return 0;
+    }
+
+    /*
+     * Locally originated output lookups set flowi6_iif = LOOPBACK_IFINDEX; input/forward
+     * lookups carry the receiving device and run in softirq context, where
+     * bpf_get_current_pid_tgid() is an unrelated task.
+     */
+    if (ctx->iif != LOOPBACK_IFINDEX) {
         return 0;
     }
 

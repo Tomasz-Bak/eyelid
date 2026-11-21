@@ -85,6 +85,17 @@ name = "eyelid-dns"
 version = "0.1.0"
 dependencies = [
  "eyelid-common",
+ "libc",
+]
+
+[[package]]
+name = "eyelid-log"
+version = "0.1.0"
+dependencies = [
+ "eyelid-common",
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
