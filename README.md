@@ -192,3 +192,7 @@ rc-service eyelidd stop
 # Enable service at system startup
 rc-update add eyelidd default
 ```
+
+### Log Integrity
+
+The init script makes the NDJSON log append-only (`chattr +a`; set `EYELID_APPEND_ONLY="no"` in `/etc/conf.d/eyelidd` to disable) and the installed logrotate policy rotates it by restarting the daemon, so every log file starts with `boot` and the process snapshot lines and ends with `shutdown`. With `[daemon] log_path` set, `eyelidd` also watches the log inode with `fanotify` and writes a `log_tamper` line (pid, `comm` and operations: `close_write`, `attrib`, `move_self`, `delete_self`, or `overflow` when events were lost) whenever another process closes, `chattr`s, renames or deletes it; `eyelid-top` turns its header red. Rotation by `logrotate` triggers it too. The tap is best-effort (it is skipped with one `eyelidd: log tap disabled: <reason>` line when the kernel refuses) and cannot see failed attempts under `+a` or root clearing the flag and killing the daemon. See ARCHITECTURE.md section 10.

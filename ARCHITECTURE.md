@@ -51,6 +51,7 @@ The `eyelidd` daemon is managed under OpenRC using `supervise-daemon`. Its execu
      - `sock:inet_sock_set_state` (TCP socket state transitions)
      - `fib:fib_table_lookup` and `fib6:fib6_table_lookup` (optional FIB routing lookups for UDP DNS (53) and DNS-over-QUIC (853) client attribution)
    - Seeds active sockets by scanning `/proc/net/tcp` and `/proc/net/tcp6`, mapping current socket inodes to existing system processes into `seed_pids`.
+   - Opens the log tap: a `fanotify` group with an inode mark on `[daemon] log_path` (best-effort; skipped with one `eyelidd: log tap disabled: <reason>` line when unavailable). Done here because `fanotify_init` needs `CAP_SYS_ADMIN`; the descriptor is used after the privilege drop.
 
 2. **Privilege Dropping Phase:**
    - Once sockets are bound and BPF programs are attached, `privileges::drop_privileges` is invoked.
@@ -71,6 +72,7 @@ The `eyelidd` daemon is managed under OpenRC using `supervise-daemon`. Its execu
    - **DNS Observer (`dns-observer` thread):** `eyelid_dns::observer::run` reads the `AF_PACKET` capture socket (kernel-filtered to UDP port 53, filter locked), decodes each datagram (`packet::decode_udp`, `wire::*`), pairs responses with queries by `(client, server, transaction id)` and emits one `DnsEvent` per exchange. Unanswered queries are reported after `response_timeout_ms` (and at shutdown); the pending table is bounded (4096) and evicts oldest first. The blocklist only tags names, the `SocketTable` attributes the client port, and kernel packet drops are polled every 5 s and reported as a `notice`. The observer never sends a packet.
    - **BPF Tap Poller Thread (`taps-poller`):** Continuously drains events from the 8 MiB kernel ring buffer using `libc::poll` and `RingBuf::drain`, passes raw events through `decode_event`, and feeds them into `TapProcessor` for binary hashing, whitelist suppression, and socket table maintenance.
    - **Boot Snapshot (`taps-poller`, before its poll loop):** with BPF taps enabled, the tap thread first scans `/proc` and emits one `snapshot` `process_exec` per already-running user-space process through `TapProcessor`, then starts draining the ring buffer. The DNS observer thread blocks on a channel until the snapshot is out, so no live event precedes it. The `boot` line is written earlier, from the main thread, right after the privilege drop. A clean stop ends with a `shutdown` line after both threads have joined. See "Out-of-Band Boot and Shutdown Records".
+   - **Log Tamper Tap (`log-tap` thread):** with `[daemon] log_path` set, the thread reads the `fanotify` descriptor opened during root initialization, polls it with a 200 ms timeout so shutdown stays prompt, and writes a `log_tamper` line for each event that is not the daemon's own (coalesced and rate-limited). It is joined before the `shutdown` line. See section 10.4, control 6, and "Out-of-Band Log Tamper Record".
 
 ## 4. Data Flow
 
@@ -93,6 +95,7 @@ flowchart LR
         Obs[Observer<br/>AF_PACKET capture + pairing]
         BL[Blocklist]
         Snap["/proc snapshot<br/>boot + snapshot execs"]
+        Tap["log-tap thread<br/>fanotify on the log inode"]
     end
 
     subgraph Storage [Telemetry Distribution]
@@ -124,6 +127,8 @@ flowchart LR
     Obs --> STDOUT
 
     STDOUT --> LOGFILE
+    Tap -->|log_tamper| STDOUT
+    LOGFILE -.->|close_write, attrib,<br/>move_self, delete_self| Tap
     LOGFILE -->|Tail / Read| TUI
     LOGFILE -->|Read / report| LOGCLI
 ```
@@ -290,7 +295,7 @@ In ANSI mode this prints as `[WARN]     <message>`, and the daemon also writes `
 
 - `boot` is the first stream line, written at the start of `Coordinator::run` after the privilege drop and before any tap or observer thread emits. `boot_time_ns` is the epoch time of system boot (`CLOCK_REALTIME - CLOCK_BOOTTIME`, `eyelid_bpf::realtime_boot_offset_ns`); `boot_id` is `/proc/sys/kernel/random/boot_id`, trimmed. Each of the two fields is omitted, not an error, when it cannot be read. `bpf` / `observe` say which collectors this run has.
 - `shutdown` is the last line of a clean stop (`SIGINT`/`SIGTERM`), written after the observer and tap threads have drained. It is absent after a crash, a `SIGKILL` or a tap-thread failure, so a `boot` with no `shutdown` before the next `boot` marks an unclean end.
-- `boot` is written once per daemon start, not after log rotation. `init/logrotate/eyelidd` uses `copytruncate`, so a rotated or truncated file after the first has no `boot` line. `eyelid-log` falls back to its pid-drop boot heuristic on such a file; read the rotated files in order (`zcat … | eyelid-log … -`) to keep the markers.
+- `boot` is written once per daemon start. Rotation restarts the daemon (`init/logrotate/eyelidd`, section 10.4 control 3), so each rotated file normally ends with `shutdown` and the next starts with `boot` and the snapshot. A file that was truncated or edited, or one rotated with an older `copytruncate` configuration, may lack a `boot` line; `eyelid-log` then falls back to its pid-drop boot heuristic, and reading the rotated files in order (`zcat … | eyelid-log … -`) keeps the markers.
 - In ANSI mode they print as `[BOOT]` / `[SHUTDOWN]` one-liners.
 
 ### Out-of-Band Heartbeat Record
@@ -306,6 +311,20 @@ In NDJSON mode `eyelidd` writes a liveness line every `[daemon] heartbeat_secs` 
 
 **Boot-time snapshot.** Only with BPF taps enabled, right after the `boot` line and before live events, the daemon scans `/proc` once and emits one `process_exec` per already-running user-space process, in ascending pid order, with `"snapshot":true`. Fields come from `/proc/<pid>/stat` (`comm`, `ppid`, start time) and `status` (`uid`, `gid`); `filename` is the `/proc/<pid>/exe` link target, or, when that is unreadable after the privilege drop, a bracketed placeholder `[comm]` with `/` replaced by `_` (`comm` is process-controlled, so the fallback must never look like a path the processor would hash or whitelist). `timestamp_ns` is the process start time (`starttime` ticks / `CLK_TCK` + `boot_time_ns`), or the `boot` line's timestamp when that cannot be computed or lies in the future. Kernel threads and zombies are skipped; a process that vanishes mid-scan is skipped silently. The scan runs in the tap thread before it starts polling, and the DNS observer waits for it to finish, so no live event precedes the snapshot. Snapshot records pass through the `TapProcessor` exactly like live execs, so the exe helper adds `exe_hash` / `exe_path` and whitelist suppression applies. The count is not in the `boot` line (count the records). A process that execs between tap attachment and the scan can appear both as a snapshot and as a live exec. `eyelid-top` adds snapshot execs to its process table but not to its exec counter, event rate or feed.
 
+### Out-of-Band Log Tamper Record
+
+In NDJSON mode the `log-tap` thread writes one line per reported tamper event (section 10.4, control 6). It is unnested like `boot` and `heartbeat`. `eyelid-top` turns its header red with `log tamper: <ops joined by ,> by pid <pid> (<comm or ?>)`; ANSI mode prints `[TAMPER] pid <n> <comm>: <ops>` (control characters in `comm` replaced by `?`) and the daemon also writes `Warning: log tamper: ...` to stderr.
+
+```json
+{"event_type":"log_tamper","timestamp_ns":1795107300123456789,"pid":812,"comm":"chattr","ops":["attrib"],"path":"/var/log/eyelid/eyelidd.ndjson"}
+{"event_type":"log_tamper","timestamp_ns":1795107300223456789,"pid":0,"ops":["overflow"],"path":"/var/log/eyelid/eyelidd.ndjson"}
+```
+
+- `ops` is a non-empty array of the operations that applied to one `fanotify` event (one event may carry several mask bits): `close_write` (a process other than the daemon closed the log after writing to it), `attrib` (attributes changed, e.g. `chattr`), `move_self` (renamed) and `delete_self` (unlinked), always in that order. `overflow` stands alone: the kernel event queue overflowed, `pid` is 0, `comm` is omitted and events were lost.
+- `comm` comes from `/proc/<pid>/comm`; it is omitted when unreadable or the process already exited. It is process-controlled: it is capped at 64 bytes, decoded lossily and written as an escaped JSON string, so a hostile name cannot break the line.
+- `path` is the configured `[daemon] log_path`.
+- Legitimate rotation produces these too (`logrotate` renames the file and runs `chattr`, `comm` `logrotate` / `chattr`); the reader shows `comm` and pid so a human can tell.
+
 ## 7. Configuration
 
 Configurations are loaded from `/etc/eyelid/eyelid.toml` and can be overridden by command-line arguments.
@@ -318,7 +337,7 @@ Configurations are loaded from `/etc/eyelid/eyelid.toml` and can be overridden b
 | `[daemon]` | `group` | string | `None` (`"eyelid"` in service) | `--group <NAME\|GID>` | Unprivileged group for privilege dropping (same rule as `user`) |
 | `[daemon]` | `foreground` | bool | `true` | `-f, --foreground` | Keep daemon running in foreground |
 | `[daemon]` | `heartbeat_secs` | integer (u64) | `60` | N/A | Seconds between `heartbeat` stream lines; `0` disables them (NDJSON only); at most `86400` (larger values are rejected) |
-| `[daemon]` | `log_path` | string | `None` (`"/var/log/eyelid/eyelidd.ndjson"` in the template) | N/A | Where stdout is expected to be logged. Used only to detect that fd 1 no longer refers to the file at this path (orphaned-output check, section 10.4); the daemon never opens it |
+| `[daemon]` | `log_path` | string | `None` (`"/var/log/eyelid/eyelidd.ndjson"` in the template) | N/A | Where stdout is expected to be logged. Used to detect that fd 1 no longer refers to the file at this path (orphaned-output check, section 10.4) and as the inode the log tamper tap marks with `fanotify` (control 6, resolved by `fanotify_mark` at startup); the daemon never opens it for reading or writing. Without it the tap is disabled |
 | `[dns]` | `observe` | bool | `true` | `--no-observe` (sets to `false`) | Passively observe plaintext DNS (needs `CAP_NET_RAW` or root) |
 | `[dns]` | `blocklist` | string | `None` | `-b, --blocklist <PATH>` | Domain list or hosts file; matching queries are tagged `listed` (never blocked) |
 | `[dns]` | `response_timeout_ms` | integer (u64) | `5000` | N/A | How long a query waits for its response before it is logged unanswered (> 0) |
@@ -348,9 +367,9 @@ The system installer (`scripts/install.sh`) installs and configures the followin
 | `/etc/eyelid/eyelid.toml` | `0644` | `root:root` | Production daemon configuration file |
 | `/etc/eyelid/blocklist.txt` | `0644` | `root:root` | Initial domain blocklist rules |
 | `/etc/eyelid/whitelist.txt` | `0644` | `root:root` | Initial trusted binary checksum whitelist |
-| `/etc/logrotate.d/eyelidd` | `0644` | `root:root` | Log rotation policy for NDJSON logs |
+| `/etc/logrotate.d/eyelidd` | `0644` | `root:root` | Log rotation: NDJSON log rotated by daemon restart with `chattr -a`/`+a` around it; `eyelidd.err` by `copytruncate` |
 | `/var/log/eyelid/` | `0750` | `eyelid:eyelid` | Telemetry log directory |
-| `/var/log/eyelid/eyelidd.ndjson` | `0640` | `eyelid:eyelid` | Streaming NDJSON telemetry output |
+| `/var/log/eyelid/eyelidd.ndjson` | `0640` | `eyelid:eyelid` | Streaming NDJSON telemetry output; append-only (`chattr +a`, set by the init script unless `EYELID_APPEND_ONLY=no`) |
 | `/var/log/eyelid/eyelidd.err` | `0640` | `eyelid:eyelid` | Daemon standard error and diagnostic log |
 | `/run/eyelidd/` | `0755` | `eyelid:eyelid` | Runtime PID file directory |
 
@@ -383,14 +402,14 @@ System user and group:
 
 ## 10. Log Integrity and Threat Model
 
-Status: controls 1, 2 and 4 are implemented; 3 (append-only flag) and 5 (rendering safety) remain proposals.
+Status: controls 1, 2, 3, 4 and 6 are implemented; 5 (rendering safety) remains a proposal. Nothing here has been verified against a real root run of the installed service (append-only flag, logrotate restart, fanotify tap); the unit tests and the non-root fanotify test cover only the pure pieces and one kernel.
 
 ### 10.1 Assets and trust boundaries
 
 - **Asset:** the NDJSON log is the only durable record of what ran and who connected where. `eyelid-top` and `eyelid-log` treat it as ground truth.
 - **Writer path (as built):** `eyelidd` writes records to stdout. `supervise-daemon` opens `/var/log/eyelid/eyelidd.ndjson` (`output_log` in `init/openrc/eyelidd.initd`) as root and hands the descriptor to the daemon. The daemon, running as `eyelid` after the privilege drop, never opens the path; it learns it only from the optional `[daemon] log_path`, which it uses to compare identities (control 1).
 - **Readers:** members of group `eyelid` (mode `0640`, directory `0750`). Readers are trusted not to write: they cannot, but nothing detects it if root does.
-- **Rotation:** `logrotate` with `copytruncate` as `eyelid:eyelid`, so the daemon's open descriptor stays valid across rotation.
+- **Rotation:** by daemon restart, not `copytruncate`. `logrotate` runs as root with `create`, clears `chattr -a` before, restarts `eyelidd` and sets `chattr +a` on the rotated file after (control 3), so each file is a sequence of complete daemon runs. `eyelidd.err` still uses `copytruncate`.
 
 ### 10.2 Observed incident
 
@@ -403,6 +422,7 @@ On 2026-11-19 the live log ends at 19:10:04Z with a `vim` exec by uid 0, and the
 | Replace or rename the log file | root, or an operator editing it | Daemon keeps writing to an unlinked inode; records lost silently | Yes: orphaned-output notice (control 1); heartbeat `seq` reset or gap in the reader (controls 2, 4) |
 | Truncate or edit records in place | root | History rewritten | Partly: truncation shows as a `seq` reset or coverage gap (controls 2, 4); in-place edits that keep the line count and `seq` are not detected |
 | Delete the file | root | Same as replace | Yes: orphaned-output notice (control 1) |
+| Close after writing, `chattr`, rename or unlink the log | root, or an operator | Edit or replace the file; under `+a` only after clearing the flag | Yes, when the event reaches the inode: `log_tamper` names pid and `comm` (control 6). Failed attempts under `+a` are not seen |
 | Stop or kill the daemon | root | Coverage gap | Partly: a `boot` without a preceding `shutdown` marks an unclean end; missing heartbeats show the gap (control 2, 4) |
 | Compromised daemon | the `eyelid` user (daemon running as `eyelid`, owns the log file) | Can rewrite its own log, or stop heartbeating and resume | No. Out of scope for local controls: the process that writes the log is the one being trusted |
 | Poison fields (`comm`, future exec args) | any local process | Terminal escape injection, misleading joins, log bloat | Partly: `comm` is length-bounded by the kernel; rendering is not escaped |
@@ -413,12 +433,13 @@ Out of scope: an attacker who controls root and wants to hide completely. They c
 
 1. **Orphaned-output check (implemented, `eyelid-daemon/src/log_guard.rs`):** the main tick runs it once after the `boot` line and then every 5 seconds, and only when fd 1 is a regular file (it is skipped for a tty or pipe). It reports a problem when `fstat(1)` shows `st_nlink == 0` or `/proc/self/fd/1` reads with a ` (deleted)` suffix, or, when `[daemon] log_path` is configured, when `stat(log_path)` fails with `ENOENT` or its `(dev, ino)` differs from `fstat(1)`. Other `stat` errors (for example permission denied) give no verdict. The unprivileged daemon needs no new capabilities, and it never opens `log_path`; it only compares. On the healthy-to-broken transition it emits one `notice` (stderr `Warning: ...` plus a stream line, so `eyelid-top` turns red) naming the failed check and saying that records go to a file that is no longer the log. When `log_path` matches fd 1 again it emits one notice that the output recovered. No notice repeats while the state is unchanged. After the file was unlinked or replaced the notice itself lands in the orphaned file, so the stderr line is what a supervisor log shows.
 2. **Heartbeat records (implemented):** `eyelidd` writes a `heartbeat` out-of-band line every `[daemon] heartbeat_secs` seconds (default 60, `0` disables, NDJSON only) with a `seq` that starts at 1 for each daemon run and grows by exactly 1, and the `boot_id`. Scheduling uses the monotonic clock, and the first heartbeat comes one interval after the `boot` line. A reader treats missing heartbeats while a `boot` is open as a coverage gap, and a `seq` jump or reset inside one daemon run as deletion or truncation (control 4). Cost: one small line per interval (about 1,440 a day at the default).
-3. **Append-only flag:** set `chattr +a` on the log from `start_pre`, and have the logrotate config run `chattr -a` before and `chattr +a` after rotation. Root can still clear it, so this turns a silent accident into a deliberate step. It conflicts with `copytruncate`, which truncates and therefore fails on an append-only file, so rotation would need a `prerotate`/`postrotate` pair or a different scheme.
+3. **Append-only flag (implemented, `init/openrc/eyelidd.initd`, `init/logrotate/eyelidd`):** `start_pre` runs `chattr +a` on `/var/log/eyelid/eyelidd.ndjson` (knob `EYELID_APPEND_ONLY` in `/etc/conf.d/eyelidd`, default `yes`; `no` clears the flag again). `supervise-daemon` opens the log with `O_APPEND`, which an append-only file requires. Rotation is by daemon restart: `logrotate` runs as root with `create`, `prerotate` runs `chattr -a` on the live file and the previous rotation, `postrotate` runs `rc-service eyelidd restart` and then `chattr +a` on the rotated file. Every log file therefore ends with the old run's `shutdown` and starts with `boot` and the snapshot lines of the new run. `copytruncate` is kept only for `eyelidd.err`, which is not append-only. Root can still clear the flag, so this turns a silent accident into a deliberate step and the tap (control 6) names who did it. At startup the daemon also checks fd 1: if the file has the append-only flag (`FS_IOC_GETFLAGS`) but the descriptor lacks `O_APPEND` (`fcntl(F_GETFL)`), it prints `eyelidd: error: log is append-only but stdout was not opened with O_APPEND; writes will fail` to stderr. It cannot fix that and does not exit. Status: [INFERENCE] the scripts and the flag handling have not been exercised against a real root-run install with logrotate.
 4. **Reader-side gap report (implemented):** `eyelid-log summary` has a *Coverage gaps* section and `report` notes a log coverage gap at T. Within one daemon run (a `boot` line to the next `boot`/`shutdown`), heartbeats are expected about one interval apart. The interval is the median delta of the run's heartbeats when there are at least 3, else 60 s. A delta (or boot-to-first-heartbeat delta) greater than 2.5x the interval is a coverage gap. A `seq` that is not previous+1 is a *seq jump* (`seq > prev+1`: heartbeats, and so possibly records, are missing) or a *seq reset* (`seq <= prev`: the file was truncated or replaced, or the daemon restarted without a `boot` line). Heartbeats before any `boot` line form an implicit run. `report` already notes `daemon not running at T`; this extends it to gaps where the daemon was up but the log was not.
 5. **Rendering safety:** escape control characters in `format_plain`/`format_ansi` so process-controlled strings cannot inject escape sequences into a terminal. Prerequisite for logging exec arguments.
+6. **Log tamper tap (implemented, `eyelid-daemon/src/log_tap.rs`):** `Coordinator::new` opens a `fanotify` group (class `NOTIF`, `FAN_REPORT_FID`, close-on-exec, non-blocking) and marks the inode of `[daemon] log_path` for `FAN_CLOSE_WRITE | FAN_ATTRIB | FAN_MOVE_SELF | FAN_DELETE_SELF`. This happens while still root (`fanotify_init` is documented to need `CAP_SYS_ADMIN`) and the descriptor survives the privilege drop like the BPF and packet descriptors; a `log-tap` thread reads it after the drop and stops on the shared shutdown flag. `FAN_MODIFY` is deliberately not subscribed: the daemon's own writes would fire on every record. For each event the daemon's own pid is skipped; the rest become a `log_tamper` stream line (section 6) with the acting pid, its `comm` from `/proc/<pid>/comm` (best effort, capped at 64 bytes, kept as an escaped JSON string) and the operation names, plus a stderr `Warning: log tamper: ...`. A queue overflow becomes `ops:["overflow"]` with pid 0: events were lost. The same `(pid, ops)` within 1 s is reported once, and at most 20 lines are written per second; the excess is dropped and counted in a stderr line at shutdown. The tap is best-effort: with `log_path` unset, an unprivileged start where the kernel refuses, a log that does not exist yet, or a kernel or filesystem without support, the daemon starts anyway and prints one `eyelidd: log tap disabled: <reason>` line. Legitimate rotation also fires it (`logrotate` renames the file and runs `chattr`), so the reader shows `comm` and pid and a human decides. What it cannot see: attempts that fail under `chattr +a` (a refused write, rename or unlink never reaches the inode), writes made through a descriptor that stays open (`close_write` comes only when it closes), and anything root does after clearing the flag and killing the daemon (the tap dies with it). Status: unit-tested for the parser, mask mapping, coalescing and line format; an integration test against a real `fanotify` group passed as a non-root user on one kernel (6.18) but nothing has been verified end to end under a real root start with `chattr +a` and `logrotate`. [INFERENCE] The behavior of a long-running tap across a real rotation (the rotated file's inode keeps its mark, the new file after the restart gets a new one) follows from how inode marks work and is not observed.
 
 ### 10.5 Open questions
 
-- Should the daemon open the log itself (so it knows the path and can reopen after rotation) instead of relying on `supervise-daemon` redirection? That removes the `copytruncate` dependency but needs the file opened before the privilege drop and a reopen signal.
+- Should the daemon open the log itself (so it knows the path and can reopen after rotation) instead of relying on `supervise-daemon` redirection? That would remove the restart-per-rotation scheme and the dependence on how the supervisor opens the file (the append-mode check at startup exists because the daemon cannot verify that), but it needs the file opened before the privilege drop and a reopen signal. Still open.
 - Heartbeat interval versus log growth: at 30 s that is about 2,900 small lines a day.
 - Is tamper-evidence enough, or is off-host shipping (syslog, a network sink) in scope for the project?

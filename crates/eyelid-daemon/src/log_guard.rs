@@ -189,6 +189,45 @@ pub fn check(log_path: Option<&Path>) -> Option<Option<Problem>> {
     Some(assess(&out, log_path, probe))
 }
 
+/// `FS_APPEND_FL` (`chattr +a`) from `<linux/fs.h>`.
+pub const FS_APPEND_FL: u32 = 0x20;
+
+/// `FS_IOC_GETFLAGS` = `_IOR('f', 1, long)` from `<linux/fs.h>` (read direction `2` in the top
+/// bits on the architectures the daemon targets: x86, arm, aarch64, riscv).
+const FS_IOC_GETFLAGS: u32 = (2 << 30) | ((std::mem::size_of::<libc::c_long>() as u32) << 16) | ((b'f' as u32) << 8) | 1;
+
+/// The stderr line printed by the daemon when the log is append-only but fd 1 lacks `O_APPEND`.
+pub const APPEND_MODE_ERROR: &str =
+    "eyelidd: error: log is append-only but stdout was not opened with O_APPEND; writes will fail";
+
+/// Pure decision: the file carries the append-only inode flag (`fs_flags`, from
+/// `FS_IOC_GETFLAGS`) while the open file description (`fd_flags`, from `fcntl(F_GETFL)`) was
+/// opened without `O_APPEND`. The kernel then refuses every write with `EPERM`.
+pub fn append_mode_mismatch(fs_flags: u32, fd_flags: i32) -> bool {
+    fs_flags & FS_APPEND_FL != 0 && fd_flags & libc::O_APPEND == 0
+}
+
+/// Probes fd 1: `true` when it is a regular file with the append-only inode flag set but was not
+/// opened with `O_APPEND`. `false` for anything else, including when a flag query fails (tty,
+/// pipe, a filesystem without the ioctl): only a confirmed mismatch is reported.
+pub fn stdout_append_mismatch() -> bool {
+    if probe_stdout().is_none() {
+        return false;
+    }
+    let mut fs_flags: libc::c_long = 0;
+    // SAFETY: GETFLAGS stores one int-sized value through the pointer to a zeroed `c_long`
+    // (at least 4 bytes); fd 1 is only borrowed for the call.
+    let rc = unsafe {
+        libc::ioctl(libc::STDOUT_FILENO, FS_IOC_GETFLAGS as libc::Ioctl, &mut fs_flags as *mut libc::c_long)
+    };
+    if rc != 0 {
+        return false;
+    }
+    // SAFETY: F_GETFL takes no argument and has no memory effects.
+    let fd_flags = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL) };
+    fd_flags >= 0 && append_mode_mismatch(fs_flags as u32, fd_flags)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +372,30 @@ mod tests {
     fn non_regular_files_are_not_checked() {
         let dir = std::fs::metadata(std::env::temp_dir()).unwrap();
         assert_eq!(stdout_state(&dir, false), None);
+    }
+}
+
+#[cfg(test)]
+mod append_tests {
+    use super::*;
+
+    #[test]
+    fn append_mismatch_decision() {
+        let rdwr = libc::O_WRONLY;
+        let append = libc::O_WRONLY | libc::O_APPEND;
+        // Append-only inode, descriptor without O_APPEND: the loud case.
+        assert!(append_mode_mismatch(FS_APPEND_FL, rdwr));
+        assert!(append_mode_mismatch(FS_APPEND_FL | 0x10, 0));
+        // Append-only inode with O_APPEND, or a normal inode either way: fine.
+        assert!(!append_mode_mismatch(FS_APPEND_FL, append));
+        assert!(!append_mode_mismatch(0, rdwr));
+        assert!(!append_mode_mismatch(0x10, append));
+    }
+
+    #[test]
+    fn ioctl_number_matches_linux_header() {
+        if cfg!(all(target_pointer_width = "64", any(target_arch = "x86_64", target_arch = "aarch64"))) {
+            assert_eq!(FS_IOC_GETFLAGS, 0x8008_6601);
+        }
     }
 }

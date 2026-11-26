@@ -26,6 +26,7 @@ use eyelid_telemetry::helper::HelperClient;
 use crate::config::{DaemonConfig, OutputFormat};
 use crate::exe_helper::{self, HelperProcess};
 use crate::log_guard;
+use crate::log_tap::LogTap;
 use crate::privileges;
 use crate::signals;
 use crate::snapshot;
@@ -48,6 +49,8 @@ pub struct Coordinator {
     pub taps: Option<eyelid_bpf::Taps>,
     /// Exe helper connection and process (forked while root; moved into the tap processor by `run`).
     pub exe_helper: Option<(HelperClient, HelperProcess)>,
+    /// Tamper tap on the log inode (opened while root; moved into its thread by `run`).
+    pub log_tap: Option<LogTap>,
     /// Interval between periodic stale socket cleanups (default `SOCKET_CLEANUP_INTERVAL`).
     pub cleanup_interval: Duration,
 }
@@ -145,6 +148,15 @@ impl Coordinator {
         } else {
             None
         };
+        // Best-effort: fanotify_init needs CAP_SYS_ADMIN, so this runs while still root. It
+        // never prevents startup; open() prints why the tap is disabled.
+        let log_tap = match LogTap::open(config.log_path.as_deref()) {
+            Ok(tap) => tap,
+            Err(err) => {
+                eprintln!("eyelidd: log tap disabled: {err}");
+                None
+            }
+        };
 
         Ok(Self {
             config,
@@ -155,6 +167,7 @@ impl Coordinator {
             whitelist,
             taps,
             exe_helper,
+            log_tap,
             cleanup_interval: SOCKET_CLEANUP_INTERVAL,
         })
     }
@@ -192,6 +205,11 @@ impl Coordinator {
         let fib_attached = self.taps.as_ref().is_some_and(|t| t.fib_attached());
         let shutdown = Arc::new(AtomicBool::new(false));
 
+        // Diagnose a misconfigured append-only log before the first write: with the flag set and
+        // stdout opened without O_APPEND the boot line itself would fail and abort the daemon.
+        if log_guard::stdout_append_mismatch() {
+            eprintln!("{}", log_guard::APPEND_MODE_ERROR);
+        }
         // The boot line is the first thing on the stream: nothing below emits before it.
         let boot = BootInfo::capture(self.config.bpf, self.config.observe);
         emit_line(&boot_line(format, &boot));
@@ -291,6 +309,20 @@ impl Coordinator {
             } else {
                 None
             };
+
+        // Started after the privilege drop with the descriptor opened while still root; stopped
+        // by the same shutdown flag. Failing to spawn only loses the tap.
+        let log_tap_handle = self.log_tap.take().and_then(|tap| {
+            let tap_shutdown = Arc::clone(&shutdown);
+            let own_pid = std::process::id();
+            thread::Builder::new()
+                .name("log-tap".into())
+                .spawn(move || {
+                    tap.run(&tap_shutdown, own_pid, format, emit_line);
+                })
+                .map_err(|err| eprintln!("eyelidd: log tap disabled: cannot start thread: {err}"))
+                .ok()
+        });
 
         let mut last_cleanup = std::time::Instant::now();
         let cleanup_interval = self.cleanup_interval;
@@ -400,6 +432,10 @@ impl Coordinator {
         // Graceful shutdown requested
         shutdown.store(true, Ordering::Relaxed);
         if let Some(handle) = observer_handle {
+            let _ = handle.join();
+        }
+        // Joined before the tap result is inspected, so every exit path stops it first.
+        if let Some(handle) = log_tap_handle {
             let _ = handle.join();
         }
         if let Some(handle) = tap_handle {

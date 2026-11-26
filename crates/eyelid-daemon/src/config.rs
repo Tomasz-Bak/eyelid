@@ -122,9 +122,10 @@ pub struct DaemonConfig {
     pub foreground: bool,
     /// Seconds between `heartbeat` lines on the NDJSON stream; 0 disables them (default: 60).
     pub heartbeat_secs: u64,
-    /// Path the operator expects stdout to be logging to (`[daemon] log_path`). Used only to
-    /// detect that stdout was redirected to a file that is no longer at this path (rotated away,
-    /// deleted, replaced); the daemon never opens it.
+    /// Path the operator expects stdout to be logging to (`[daemon] log_path`). Used to detect
+    /// that stdout was redirected to a file that is no longer at this path (rotated away,
+    /// deleted, replaced) and as the inode the log tamper tap marks with `fanotify`; the daemon
+    /// never opens it for reading or writing.
     pub log_path: Option<PathBuf>,
     /// Flag indicating `--check-caps` was requested.
     pub check_caps: bool,

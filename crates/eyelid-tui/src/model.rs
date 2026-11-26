@@ -97,6 +97,30 @@ fn parse_notice(line: &str) -> Option<String> {
     value.get("message")?.as_str().map(str::to_owned)
 }
 
+/// Header message for a daemon `{"event_type":"log_tamper"}` line, if `line` is one with the
+/// expected shape: `log tamper: <ops joined by ,> by pid <pid> (<comm or ?>)`. A line missing
+/// `pid`, with an empty or non-string-array `ops`, or with a non-string `comm` is malformed.
+fn parse_log_tamper(line: &str) -> Option<String> {
+    if !line.contains("log_tamper") {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    if value.get("event_type")?.as_str()? != "log_tamper" {
+        return None;
+    }
+    let pid = value.get("pid")?.as_u64()?;
+    let ops = value.get("ops")?.as_array()?;
+    if ops.is_empty() {
+        return None;
+    }
+    let ops = ops.iter().map(|op| op.as_str()).collect::<Option<Vec<_>>>()?;
+    let comm = match value.get("comm") {
+        None => "?",
+        Some(c) => c.as_str()?,
+    };
+    Some(format!("log tamper: {} by pid {pid} ({comm})", ops.join(",")))
+}
+
 /// True for the daemon's `{"event_type":"boot"}` / `"shutdown"` / `"heartbeat"` lifecycle
 /// markers. They carry nothing the dashboard shows, so they are ignored (not counted as skipped).
 fn is_lifecycle_line(line: &str) -> bool {
@@ -198,7 +222,7 @@ impl Model {
                     self.counters.reloads += 1;
                 } else if is_lifecycle_line(trimmed_end) {
                     // Daemon boot/shutdown/heartbeat markers: nothing to show, and not a parse error.
-                } else if let Some(message) = parse_notice(trimmed_end) {
+                } else if let Some(message) = parse_notice(trimmed_end).or_else(|| parse_log_tamper(trimmed_end)) {
                     self.notice = Some(message);
                 } else {
                     self.counters.skipped += 1;
@@ -952,6 +976,41 @@ mod tests {
         assert!(model.notice.is_some());
         model.ingest_line(r#"{"event_type":"heartbeats"}"#);
         assert_eq!(model.counters.skipped, 1);
+    }
+
+    #[test]
+    fn test_log_tamper_line_sets_notice_and_malformed_shapes_are_skipped() {
+        let mut model = Model::new();
+        model.ingest_line(
+            r#"{"event_type":"log_tamper","timestamp_ns":1,"pid":812,"comm":"chattr","ops":["attrib","move_self"],"path":"/var/log/eyelid/eyelidd.ndjson"}"#,
+        );
+        assert_eq!(model.notice.as_deref(), Some("log tamper: attrib,move_self by pid 812 (chattr)"));
+        assert_eq!(model.counters, Counters::default());
+        // comm omitted: question mark; the overflow form has pid 0.
+        model.ingest_line(r#"{"event_type": "log_tamper", "pid": 0, "ops": ["overflow"]}"#);
+        assert_eq!(model.notice.as_deref(), Some("log tamper: overflow by pid 0 (?)"));
+        // Hostile comm stays inert text in the message.
+        model.ingest_line(r#"{"event_type":"log_tamper","pid":5,"comm":"a\"b\n\u001b[2J","ops":["close_write"]}"#);
+        assert_eq!(model.notice.as_deref(), Some("log tamper: close_write by pid 5 (a\"b\n\u{1b}[2J)"));
+        let before = model.notice.clone();
+        assert_eq!(model.counters.skipped, 0);
+        // Malformed shapes: no pid, bad pid, no/empty/mistyped ops, mistyped comm, wrong type.
+        for bad in [
+            r#"{"event_type":"log_tamper","ops":["attrib"]}"#,
+            r#"{"event_type":"log_tamper","pid":"7","ops":["attrib"]}"#,
+            r#"{"event_type":"log_tamper","pid":7}"#,
+            r#"{"event_type":"log_tamper","pid":7,"ops":[]}"#,
+            r#"{"event_type":"log_tamper","pid":7,"ops":"attrib"}"#,
+            r#"{"event_type":"log_tamper","pid":7,"ops":[1]}"#,
+            r#"{"event_type":"log_tamper","pid":7,"ops":["attrib"],"comm":9}"#,
+            r#"{"event_type":"log_tamper","pid":-1,"ops":["attrib"]}"#,
+            r#"{"event_type":"log_tamper""#,
+            r#"{"event_type":"log_tampered","pid":7,"ops":["attrib"]}"#,
+        ] {
+            model.ingest_line(bad);
+        }
+        assert_eq!(model.notice, before);
+        assert_eq!(model.counters.skipped, 10);
     }
 
     #[test]
