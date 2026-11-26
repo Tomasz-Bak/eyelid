@@ -408,7 +408,8 @@ where
                 | Line::Reload
                 | Line::Boot(_)
                 | Line::Shutdown(_)
-                | Line::Heartbeat(_) => {}
+                | Line::Heartbeat(_)
+                | Line::LogTamper(_) => {}
             }
             if let Flow::Stop = on_line(path, line_no, &line, &procs)? {
                 return Ok(());
@@ -473,12 +474,13 @@ fn run(run: Run) -> Result<(), Fail> {
                     Line::Malformed { event_type, error } => {
                         builder.add_malformed_location(path, line_no, *event_type, error);
                     }
-                    // Boot/shutdown/heartbeat markers are counted by `add_line` above.
+                    // Boot/shutdown/heartbeat/log_tamper markers are counted by `add_line` above.
                     Line::Notice { .. }
                     | Line::Reload
                     | Line::Boot(_)
                     | Line::Shutdown(_)
-                    | Line::Heartbeat(_) => {}
+                    | Line::Heartbeat(_)
+                    | Line::LogTamper(_) => {}
                 }
                 Ok(Flow::Continue)
             })?;

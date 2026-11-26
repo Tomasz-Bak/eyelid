@@ -22,6 +22,8 @@ pub enum Line {
     Shutdown(ShutdownMarker),
     /// Daemon liveness heartbeat; lets a reader prove the log was written continuously.
     Heartbeat(HeartbeatMarker),
+    /// The daemon's fanotify tap saw another process touch the log file itself.
+    LogTamper(LogTamperMarker),
     /// Valid JSON with a known record `event_type` whose payload fails the current schema.
     Malformed { event_type: EventType, error: String },
     /// Not JSON, or an unknown/missing `event_type`.
@@ -65,6 +67,39 @@ pub struct HeartbeatMarker {
     #[serde(default)]
     pub boot_id: Option<String>,
     pub seq: u64,
+}
+
+/// `{"event_type":"log_tamper",...}`: the daemon observed a process other than itself closing
+/// the log after writing, changing its attributes, renaming it or deleting it (or the kernel
+/// event queue overflowed, in which case events were lost). Legitimate rotation produces these
+/// too; `comm` and `pid` let a human tell. Not a telemetry record: it never takes part in
+/// filtering, timelines or reports.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LogTamperMarker {
+    pub timestamp_ns: u64,
+    pub pid: u32,
+    /// Absent when the process had exited or its name was unreadable.
+    #[serde(default)]
+    pub comm: Option<String>,
+    /// Non-empty: `close_write`, `attrib`, `move_self`, `delete_self` and/or `overflow`.
+    pub ops: Vec<String>,
+    /// The configured log path the daemon was watching.
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// Decodes a `log_tamper` line: numeric `timestamp_ns` and `pid` (fitting `u32`) and a
+/// non-empty array of strings `ops` are required.
+fn log_tamper(value: serde_json::Value) -> Result<LogTamperMarker, String> {
+    match value["pid"].as_u64() {
+        Some(pid) if u32::try_from(pid).is_ok() => {}
+        _ => return Err("log_tamper line without numeric pid".into()),
+    }
+    match value["ops"].as_array() {
+        Some(ops) if !ops.is_empty() && ops.iter().all(serde_json::Value::is_string) => {}
+        _ => return Err("log_tamper line without non-empty ops array of strings".into()),
+    }
+    marker(value, "log_tamper", &["timestamp_ns", "pid"])
 }
 
 /// Decodes a marker line; a missing or non-numeric required field is unparseable.
@@ -122,6 +157,12 @@ pub fn parse_line(line: &str) -> Option<Line> {
         Some("heartbeat") => {
             return Some(match marker(value, "heartbeat", &["timestamp_ns", "seq"]) {
                 Ok(h) => Line::Heartbeat(h),
+                Err(error) => Line::Unparsed { error },
+            });
+        }
+        Some("log_tamper") => {
+            return Some(match log_tamper(value) {
+                Ok(t) => Line::LogTamper(t),
                 Err(error) => Line::Unparsed { error },
             });
         }
@@ -328,6 +369,60 @@ mod tests {
             (r#"{"event_type":"heartbeat","timestamp_ns":"soon","seq":1}"#, "timestamp_ns"),
             (r#"{"event_type":"heartbeat","timestamp_ns":5}"#, "seq"),
             (r#"{"event_type":"heartbeat","timestamp_ns":5,"seq":"one"}"#, "seq"),
+        ] {
+            match parse_line(line) {
+                Some(Line::Unparsed { error }) => assert!(error.contains(field), "{error} for {line}"),
+                other => panic!("unexpected {other:?} for {line}"),
+            }
+        }
+    }
+
+    #[test]
+    fn log_tamper_marker() {
+        let full = r#"{"event_type":"log_tamper","timestamp_ns":9000,"pid":4242,"comm":"logrotate","ops":["move_self","attrib"],"path":"/var/log/eyelid/eyelidd.ndjson"}"#;
+        match parse_line(full) {
+            Some(Line::LogTamper(t)) => assert_eq!(
+                t,
+                LogTamperMarker {
+                    timestamp_ns: 9000,
+                    pid: 4242,
+                    comm: Some("logrotate".into()),
+                    ops: vec!["move_self".into(), "attrib".into()],
+                    path: Some("/var/log/eyelid/eyelidd.ndjson".into()),
+                }
+            ),
+            other => panic!("unexpected {other:?}"),
+        }
+        // comm and path are optional (overflow: pid 0, no comm).
+        match parse_line(r#"{"event_type":"log_tamper","timestamp_ns":1,"pid":0,"ops":["overflow"]}"#) {
+            Some(Line::LogTamper(t)) => {
+                assert_eq!((t.pid, t.comm, t.path, t.ops), (0, None, None, vec!["overflow".to_string()]));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn log_tamper_hostile_comm_is_kept_verbatim() {
+        let line = r#"{"event_type":"log_tamper","timestamp_ns":1,"pid":7,"comm":"a\u001b[31m\nb\"c","ops":["close_write"]}"#;
+        match parse_line(line) {
+            Some(Line::LogTamper(t)) => assert_eq!(t.comm.as_deref(), Some("a\u{1b}[31m\nb\"c")),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn log_tamper_with_bad_fields_is_unparsed_naming_the_field() {
+        for (line, field) in [
+            (r#"{"event_type":"log_tamper","pid":1,"ops":["attrib"]}"#, "timestamp_ns"),
+            (r#"{"event_type":"log_tamper","timestamp_ns":"soon","pid":1,"ops":["attrib"]}"#, "timestamp_ns"),
+            (r#"{"event_type":"log_tamper","timestamp_ns":5,"ops":["attrib"]}"#, "pid"),
+            (r#"{"event_type":"log_tamper","timestamp_ns":5,"pid":"x","ops":["attrib"]}"#, "pid"),
+            (r#"{"event_type":"log_tamper","timestamp_ns":5,"pid":4294967296,"ops":["attrib"]}"#, "pid"),
+            (r#"{"event_type":"log_tamper","timestamp_ns":5,"pid":1}"#, "ops"),
+            (r#"{"event_type":"log_tamper","timestamp_ns":5,"pid":1,"ops":[]}"#, "ops"),
+            (r#"{"event_type":"log_tamper","timestamp_ns":5,"pid":1,"ops":"attrib"}"#, "ops"),
+            (r#"{"event_type":"log_tamper","timestamp_ns":5,"pid":1,"ops":["attrib",3]}"#, "ops"),
         ] {
             match parse_line(line) {
                 Some(Line::Unparsed { error }) => assert!(error.contains(field), "{error} for {line}"),

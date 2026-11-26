@@ -1,14 +1,14 @@
 //! Aggregate statistics over a stream of log lines, with a text and a JSON rendering.
 
 use std::collections::HashMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use eyelid_common::{DnsAction, EventType, TelemetryRecord, proto};
 use serde::Serialize;
 
 use crate::coverage::{CoverageGap, CoverageTracker};
 use crate::filter::{ProcIndex, record_pid};
-use crate::reader::{BootMarker, HeartbeatMarker, Line, ShutdownMarker};
+use crate::reader::{BootMarker, HeartbeatMarker, Line, LogTamperMarker, ShutdownMarker};
 use crate::time::format_utc;
 
 /// Event types in the fixed order used by `by_type` and `malformed_by_type`.
@@ -25,6 +25,9 @@ const MAX_EXAMPLES: usize = 5;
 
 /// Coverage gap rows printed in the text rendering; the JSON carries every kept gap.
 const MAX_GAP_ROWS: usize = 20;
+
+/// Log tamper events kept (and printed) by the summary; the total is always exact.
+const MAX_TAMPER_KEPT: usize = 50;
 
 fn type_index(t: EventType) -> usize {
     match t {
@@ -85,6 +88,17 @@ pub struct DaemonStart {
     pub previous: StartKind,
 }
 
+/// One `log_tamper` marker: another process touched the log file itself. `comm` is the raw
+/// string from the log (the text rendering escapes control characters; the JSON does not).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TamperEvent {
+    pub timestamp_ns: u64,
+    pub pid: u32,
+    pub comm: Option<String>,
+    pub ops: Vec<String>,
+    pub path: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Summary {
     pub first_ns: Option<u64>,
@@ -110,6 +124,10 @@ pub struct Summary {
     pub coverage_gaps: Vec<CoverageGap>,
     /// All coverage gaps found, including those beyond the kept list.
     pub coverage_gaps_total: u64,
+    /// Log tamper events: the first [`MAX_TAMPER_KEPT`] chronologically.
+    pub log_tamper: Vec<TamperEvent>,
+    /// All `log_tamper` markers seen, including those beyond the kept list.
+    pub log_tamper_total: u64,
     /// `process_exec` records synthesized from the `/proc` scan at daemon start. Counted in
     /// `by_type` but excluded from `top_exec_paths` / `top_exec_comms`.
     pub snapshot_execs: u64,
@@ -175,6 +193,8 @@ pub struct SummaryBuilder {
     daemon_starts: Vec<DaemonStart>,
     shutdowns: u64,
     coverage: CoverageTracker,
+    log_tamper: Vec<TamperEvent>,
+    log_tamper_total: u64,
     snapshot_execs: u64,
     /// Whether the most recent marker was a boot (`true`) or a shutdown (`false`).
     last_marker_boot: Option<bool>,
@@ -213,6 +233,8 @@ impl SummaryBuilder {
             daemon_starts: Vec::new(),
             shutdowns: 0,
             coverage: CoverageTracker::new(),
+            log_tamper: Vec::new(),
+            log_tamper_total: 0,
             snapshot_execs: 0,
             last_marker_boot: None,
             reloads: 0,
@@ -247,6 +269,7 @@ impl SummaryBuilder {
             Line::Boot(b) => self.add_boot(b),
             Line::Shutdown(s) => self.add_shutdown(s),
             Line::Heartbeat(h) => self.add_heartbeat(h),
+            Line::LogTamper(t) => self.add_log_tamper(t),
             Line::Malformed { event_type, .. } => {
                 self.malformed_by_type[type_index(*event_type)] += 1;
             }
@@ -279,6 +302,28 @@ impl SummaryBuilder {
     /// Feeds the coverage analysis; also reached through [`SummaryBuilder::add_line`].
     pub fn add_heartbeat(&mut self, h: &HeartbeatMarker) {
         self.coverage.heartbeat(h);
+    }
+
+    /// Counts a `log_tamper` marker; also reached through [`SummaryBuilder::add_line`]. The
+    /// kept list stays sorted by timestamp (stable for ties), so multi-file input cannot push
+    /// a later event ahead of an earlier one.
+    pub fn add_log_tamper(&mut self, t: &LogTamperMarker) {
+        self.log_tamper_total += 1;
+        let at = self.log_tamper.partition_point(|e| e.timestamp_ns <= t.timestamp_ns);
+        if at >= MAX_TAMPER_KEPT {
+            return;
+        }
+        self.log_tamper.insert(
+            at,
+            TamperEvent {
+                timestamp_ns: t.timestamp_ns,
+                pid: t.pid,
+                comm: t.comm.clone(),
+                ops: t.ops.clone(),
+                path: t.path.clone(),
+            },
+        );
+        self.log_tamper.truncate(MAX_TAMPER_KEPT);
     }
 
     /// Remembers where an unparsed line was seen; only the first few are kept.
@@ -425,6 +470,8 @@ impl SummaryBuilder {
             heartbeats: coverage.heartbeats,
             coverage_gaps: coverage.gaps,
             coverage_gaps_total: coverage.gaps_total,
+            log_tamper: self.log_tamper,
+            log_tamper_total: self.log_tamper_total,
             snapshot_execs: self.snapshot_execs,
             top_exec_paths: self.exec_paths.into_sorted(top),
             top_exec_comms: self.exec_comms.into_sorted(top),
@@ -474,6 +521,22 @@ fn section(f: &mut fmt::Formatter<'_>, title: &str, rows: &[Count]) -> fmt::Resu
 
 fn count_row(f: &mut fmt::Formatter<'_>, count: u64, label: &str) -> fmt::Result {
     writeln!(f, "  {count:>10}  {label}")
+}
+
+/// Writes `s` with control characters escaped (`\x1b`, `\x0a`, `\u{85}`...), so a hostile
+/// process name from the log cannot inject terminal escapes into the text report.
+fn write_escaped(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
+    for c in s.chars() {
+        if c.is_control() {
+            match u8::try_from(u32::from(c)) {
+                Ok(b) => write!(f, "\\x{b:02x}")?,
+                Err(_) => write!(f, "\\u{{{:x}}}", u32::from(c))?,
+            }
+        } else {
+            f.write_char(c)?;
+        }
+    }
+    Ok(())
 }
 
 impl fmt::Display for Summary {
@@ -563,6 +626,31 @@ impl fmt::Display for Summary {
                 )?;
             }
             let more = self.coverage_gaps_total.saturating_sub(MAX_GAP_ROWS as u64);
+            if more > 0 {
+                writeln!(f, "  ... and {more} more")?;
+            }
+        }
+
+        writeln!(f, "\nLog tamper events")?;
+        if self.log_tamper_total == 0 {
+            writeln!(f, "  (none)")?;
+        } else {
+            for t in &self.log_tamper {
+                write!(f, "  {}  pid {} ", format_utc(t.timestamp_ns), t.pid)?;
+                match &t.comm {
+                    Some(comm) => write_escaped(f, comm)?,
+                    None => f.write_str("?")?,
+                }
+                f.write_str("  ")?;
+                for (i, op) in t.ops.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(",")?;
+                    }
+                    write_escaped(f, op)?;
+                }
+                writeln!(f)?;
+            }
+            let more = self.log_tamper_total.saturating_sub(self.log_tamper.len() as u64);
             if more > 0 {
                 writeln!(f, "  ... and {more} more")?;
             }
@@ -1066,5 +1154,101 @@ mod tests {
         let section = coverage_section(&text);
         assert_eq!(section.lines().count(), 21, "{section}");
         assert!(section.ends_with("  ... and 4 more"), "{section}");
+    }
+
+    fn tamper(t_s: u64, pid: u32, comm: Option<&str>, ops: &[&str]) -> Line {
+        Line::LogTamper(LogTamperMarker {
+            timestamp_ns: t_s * S,
+            pid,
+            comm: comm.map(Into::into),
+            ops: ops.iter().map(|o| (*o).to_string()).collect(),
+            path: Some("/var/log/eyelid/eyelidd.ndjson".into()),
+        })
+    }
+
+    fn tamper_section(text: &str) -> &str {
+        let (_, rest) = text.split_once("\nLog tamper events\n").expect("tamper section");
+        rest.split_once("\n\n").map_or(rest, |(section, _)| section)
+    }
+
+    #[test]
+    fn no_tamper_events_prints_none() {
+        let text = SummaryBuilder::new(5).finish().to_string();
+        assert_eq!(tamper_section(&text), "  (none)");
+        let s = SummaryBuilder::new(5).finish();
+        assert_eq!(s.log_tamper_total, 0);
+        assert_eq!(serde_json::to_value(&s).unwrap()["log_tamper"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn tamper_events_are_listed_after_coverage_gaps() {
+        let mut b = SummaryBuilder::new(5);
+        b.add_line(&tamper(100, 4242, Some("logrotate"), &["move_self", "attrib"]));
+        b.add_line(&tamper(200, 0, None, &["overflow"]));
+        let s = b.finish();
+        assert_eq!(s.log_tamper_total, 2);
+        assert_eq!(s.log_tamper[0].pid, 4242);
+        let text = s.to_string();
+        assert_eq!(
+            tamper_section(&text),
+            "  1970-01-01T00:01:40.000Z  pid 4242 logrotate  move_self,attrib\n  1970-01-01T00:03:20.000Z  pid 0 ?  overflow"
+        );
+        let at = |h: &str| text.find(h).unwrap();
+        assert!(at("\nCoverage gaps\n") < at("\nLog tamper events\n") && at("\nLog tamper events\n") < at("\nSnapshot execs\n"));
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["log_tamper_total"], 2);
+        assert_eq!(json["log_tamper"][0]["comm"], "logrotate");
+        assert_eq!(json["log_tamper"][0]["ops"], serde_json::json!(["move_self", "attrib"]));
+        assert_eq!(json["log_tamper"][1]["comm"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn tamper_events_are_capped_at_fifty_keeping_the_earliest_with_an_exact_total() {
+        let mut b = SummaryBuilder::new(5);
+        // Fed newest first (e.g. files given in reverse order): the earliest 50 must survive.
+        for t in (1..=60u64).rev() {
+            b.add_line(&tamper(t, 10, Some("chattr"), &["attrib"]));
+        }
+        let s = b.finish();
+        assert_eq!(s.log_tamper_total, 60);
+        assert_eq!(s.log_tamper.len(), 50);
+        let times: Vec<u64> = s.log_tamper.iter().map(|e| e.timestamp_ns / S).collect();
+        assert_eq!(times, (1..=50).collect::<Vec<_>>());
+        let text = s.to_string();
+        let section = tamper_section(&text);
+        assert_eq!(section.lines().count(), 51, "{section}");
+        assert!(section.ends_with("  ... and 10 more"), "{section}");
+        assert_eq!(serde_json::to_value(&s).unwrap()["log_tamper_total"], 60);
+    }
+
+    #[test]
+    fn hostile_comm_is_escaped_in_text_and_raw_in_json() {
+        let mut b = SummaryBuilder::new(5);
+        b.add_line(&tamper(1, 66, Some("evil\u{1b}[2J\nfake\u{85}\u{7f}"), &["close_write"]));
+        let s = b.finish();
+        let text = s.to_string();
+        let section = tamper_section(&text);
+        assert!(section.contains(r"evil\x1b[2J\x0afake\x85\x7f"), "{section}");
+        assert!(!text.contains('\u{1b}') && !text.contains('\u{85}') && !text.contains('\u{7f}'));
+        assert_eq!(section.lines().count(), 1, "{section}");
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["log_tamper"][0]["comm"], "evil\u{1b}[2J\nfake\u{85}\u{7f}");
+    }
+
+    #[test]
+    fn boot_heartbeat_and_tamper_mix_does_not_disturb_coverage() {
+        let mut b = SummaryBuilder::new(5);
+        b.add_line(&boot(0, "aaaaaaaa-1111"));
+        beats(&mut b, 1, 5);
+        b.add_line(&tamper(310, 4242, Some("logrotate"), &["move_self"]));
+        beats(&mut b, 6, 10);
+        b.add_line(&Line::Record(exec(1, "init", "/sbin/init", 600 * S)));
+        b.add_line(&tamper(620, 4243, Some("chattr"), &["attrib"]));
+        let s = b.finish();
+        assert_eq!((s.heartbeats, s.coverage_gaps_total), (10, 0), "{:?}", s.coverage_gaps);
+        assert_eq!((s.unparsed, s.malformed), (0, 0));
+        assert_eq!(s.daemon_starts.len(), 1);
+        assert_eq!(s.log_tamper_total, 2);
+        assert_eq!(s.log_tamper[1].comm.as_deref(), Some("chattr"));
     }
 }
