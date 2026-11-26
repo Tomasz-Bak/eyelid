@@ -404,7 +404,11 @@ where
                         skips.first_unparsed = Some((path.clone(), line_no, error.clone()));
                     }
                 }
-                Line::Notice { .. } | Line::Reload | Line::Boot(_) | Line::Shutdown(_) => {}
+                Line::Notice { .. }
+                | Line::Reload
+                | Line::Boot(_)
+                | Line::Shutdown(_)
+                | Line::Heartbeat(_) => {}
             }
             if let Flow::Stop = on_line(path, line_no, &line, &procs)? {
                 return Ok(());
@@ -469,8 +473,12 @@ fn run(run: Run) -> Result<(), Fail> {
                     Line::Malformed { event_type, error } => {
                         builder.add_malformed_location(path, line_no, *event_type, error);
                     }
-                    // Boot/shutdown markers are counted by `add_line` above.
-                    Line::Notice { .. } | Line::Reload | Line::Boot(_) | Line::Shutdown(_) => {}
+                    // Boot/shutdown/heartbeat markers are counted by `add_line` above.
+                    Line::Notice { .. }
+                    | Line::Reload
+                    | Line::Boot(_)
+                    | Line::Shutdown(_)
+                    | Line::Heartbeat(_) => {}
                 }
                 Ok(Flow::Continue)
             })?;
@@ -495,6 +503,7 @@ fn run(run: Run) -> Result<(), Fail> {
                     Line::Record(rec) => builder.add(rec),
                     Line::Boot(b) => builder.add_boot(b),
                     Line::Shutdown(s) => builder.add_shutdown(s),
+                    Line::Heartbeat(h) => builder.add_heartbeat(h),
                     _ => {}
                 }
                 Ok(Flow::Continue)

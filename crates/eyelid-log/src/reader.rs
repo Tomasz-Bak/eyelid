@@ -20,6 +20,8 @@ pub enum Line {
     Boot(BootMarker),
     /// Clean daemon shutdown marker.
     Shutdown(ShutdownMarker),
+    /// Daemon liveness heartbeat; lets a reader prove the log was written continuously.
+    Heartbeat(HeartbeatMarker),
     /// Valid JSON with a known record `event_type` whose payload fails the current schema.
     Malformed { event_type: EventType, error: String },
     /// Not JSON, or an unknown/missing `event_type`.
@@ -55,10 +57,26 @@ pub struct ShutdownMarker {
     pub boot_id: Option<String>,
 }
 
-/// Decodes a marker line; a missing or non-numeric `timestamp_ns` is unparseable.
-fn marker<T: serde::de::DeserializeOwned>(value: serde_json::Value, what: &str) -> Result<T, String> {
-    if value["timestamp_ns"].as_u64().is_none() {
-        return Err(format!("{what} line without numeric timestamp_ns"));
+/// `{"event_type":"heartbeat",...}`: written every `heartbeat_secs` while the daemon runs.
+/// `seq` starts at 1 for each daemon run and grows by exactly 1 per heartbeat.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeartbeatMarker {
+    pub timestamp_ns: u64,
+    #[serde(default)]
+    pub boot_id: Option<String>,
+    pub seq: u64,
+}
+
+/// Decodes a marker line; a missing or non-numeric required field is unparseable.
+fn marker<T: serde::de::DeserializeOwned>(
+    value: serde_json::Value,
+    what: &str,
+    required: &[&str],
+) -> Result<T, String> {
+    for field in required {
+        if value[*field].as_u64().is_none() {
+            return Err(format!("{what} line without numeric {field}"));
+        }
     }
     serde_json::from_value(value).map_err(|e| format!("invalid {what} line: {e}"))
 }
@@ -90,14 +108,20 @@ pub fn parse_line(line: &str) -> Option<Line> {
         }
         Some("reload") => return Some(Line::Reload),
         Some("boot") => {
-            return Some(match marker(value, "boot") {
+            return Some(match marker(value, "boot", &["timestamp_ns"]) {
                 Ok(b) => Line::Boot(b),
                 Err(error) => Line::Unparsed { error },
             });
         }
         Some("shutdown") => {
-            return Some(match marker(value, "shutdown") {
+            return Some(match marker(value, "shutdown", &["timestamp_ns"]) {
                 Ok(s) => Line::Shutdown(s),
+                Err(error) => Line::Unparsed { error },
+            });
+        }
+        Some("heartbeat") => {
+            return Some(match marker(value, "heartbeat", &["timestamp_ns", "seq"]) {
+                Ok(h) => Line::Heartbeat(h),
                 Err(error) => Line::Unparsed { error },
             });
         }
@@ -277,6 +301,36 @@ mod tests {
                 Some(Line::Unparsed { error }) => {
                     assert!(error.contains("timestamp_ns"), "{error}");
                 }
+                other => panic!("unexpected {other:?} for {line}"),
+            }
+        }
+    }
+
+    #[test]
+    fn heartbeat_marker() {
+        match parse_line(r#"{"event_type":"heartbeat","timestamp_ns":7000,"boot_id":"abc-123","seq":3}"#) {
+            Some(Line::Heartbeat(h)) => {
+                assert_eq!(h, HeartbeatMarker { timestamp_ns: 7000, boot_id: Some("abc-123".into()), seq: 3 });
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // boot_id is omitted when the daemon could not read it.
+        match parse_line(r#"{"event_type":"heartbeat","timestamp_ns":7,"seq":1}"#) {
+            Some(Line::Heartbeat(h)) => assert_eq!((h.boot_id, h.seq), (None, 1)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn heartbeat_without_numeric_timestamp_or_seq_is_unparsed_naming_the_field() {
+        for (line, field) in [
+            (r#"{"event_type":"heartbeat","seq":1}"#, "timestamp_ns"),
+            (r#"{"event_type":"heartbeat","timestamp_ns":"soon","seq":1}"#, "timestamp_ns"),
+            (r#"{"event_type":"heartbeat","timestamp_ns":5}"#, "seq"),
+            (r#"{"event_type":"heartbeat","timestamp_ns":5,"seq":"one"}"#, "seq"),
+        ] {
+            match parse_line(line) {
+                Some(Line::Unparsed { error }) => assert!(error.contains(field), "{error} for {line}"),
                 other => panic!("unexpected {other:?} for {line}"),
             }
         }

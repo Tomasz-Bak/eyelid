@@ -6,8 +6,9 @@ use std::fmt;
 use eyelid_common::{DnsAction, EventType, TelemetryRecord, proto};
 use serde::Serialize;
 
+use crate::coverage::{CoverageGap, CoverageTracker};
 use crate::filter::{ProcIndex, record_pid};
-use crate::reader::{BootMarker, Line, ShutdownMarker};
+use crate::reader::{BootMarker, HeartbeatMarker, Line, ShutdownMarker};
 use crate::time::format_utc;
 
 /// Event types in the fixed order used by `by_type` and `malformed_by_type`.
@@ -21,6 +22,9 @@ const ALL_TYPES: [EventType; 5] = [
 
 /// How many example locations are kept for unparsed and malformed lines.
 const MAX_EXAMPLES: usize = 5;
+
+/// Coverage gap rows printed in the text rendering; the JSON carries every kept gap.
+const MAX_GAP_ROWS: usize = 20;
 
 fn type_index(t: EventType) -> usize {
     match t {
@@ -99,6 +103,13 @@ pub struct Summary {
     /// Starts whose previous run left no shutdown marker.
     pub unclean_starts: u64,
     pub shutdowns: u64,
+    /// Heartbeat lines seen; 0 means coverage cannot be checked (daemon without heartbeats).
+    pub heartbeats: u64,
+    /// Periods the log cannot be proven complete (see [`crate::coverage`]): the first
+    /// [`crate::coverage::MAX_GAPS_KEPT`] in log order.
+    pub coverage_gaps: Vec<CoverageGap>,
+    /// All coverage gaps found, including those beyond the kept list.
+    pub coverage_gaps_total: u64,
     /// `process_exec` records synthesized from the `/proc` scan at daemon start. Counted in
     /// `by_type` but excluded from `top_exec_paths` / `top_exec_comms`.
     pub snapshot_execs: u64,
@@ -163,6 +174,7 @@ pub struct SummaryBuilder {
     notices: Vec<String>,
     daemon_starts: Vec<DaemonStart>,
     shutdowns: u64,
+    coverage: CoverageTracker,
     snapshot_execs: u64,
     /// Whether the most recent marker was a boot (`true`) or a shutdown (`false`).
     last_marker_boot: Option<bool>,
@@ -200,6 +212,7 @@ impl SummaryBuilder {
             notices: Vec::new(),
             daemon_starts: Vec::new(),
             shutdowns: 0,
+            coverage: CoverageTracker::new(),
             snapshot_execs: 0,
             last_marker_boot: None,
             reloads: 0,
@@ -222,16 +235,18 @@ impl SummaryBuilder {
         }
     }
 
-    /// Counts notices, reloads, malformed and unparsed lines. `Line::Record` is ignored here:
-    /// records need the process index and the caller's filter, so they go through
-    /// [`SummaryBuilder::add_record`].
+    /// Counts notices, reloads, malformed and unparsed lines and feeds the boot, shutdown and
+    /// heartbeat markers to the coverage analysis. A `Line::Record` only advances the coverage
+    /// clock (every record counts, whatever the filter): records need the process index and
+    /// the caller's filter, so they are tallied through [`SummaryBuilder::add_record`].
     pub fn add_line(&mut self, line: &Line) {
         match line {
-            Line::Record(_) => {}
+            Line::Record(r) => self.coverage.observe(r.timestamp_ns()),
             Line::Notice { message, .. } => self.notices.push(message.clone()),
             Line::Reload => self.reloads += 1,
             Line::Boot(b) => self.add_boot(b),
             Line::Shutdown(s) => self.add_shutdown(s),
+            Line::Heartbeat(h) => self.add_heartbeat(h),
             Line::Malformed { event_type, .. } => {
                 self.malformed_by_type[type_index(*event_type)] += 1;
             }
@@ -246,6 +261,7 @@ impl SummaryBuilder {
             Some(true) => StartKind::Unclean,
         };
         self.last_marker_boot = Some(true);
+        self.coverage.boot(b.timestamp_ns);
         self.daemon_starts.push(DaemonStart {
             timestamp_ns: b.timestamp_ns,
             boot_id: b.boot_id.clone(),
@@ -254,9 +270,15 @@ impl SummaryBuilder {
         });
     }
 
-    fn add_shutdown(&mut self, _s: &ShutdownMarker) {
+    fn add_shutdown(&mut self, s: &ShutdownMarker) {
         self.last_marker_boot = Some(false);
         self.shutdowns += 1;
+        self.coverage.shutdown(s.timestamp_ns);
+    }
+
+    /// Feeds the coverage analysis; also reached through [`SummaryBuilder::add_line`].
+    pub fn add_heartbeat(&mut self, h: &HeartbeatMarker) {
+        self.coverage.heartbeat(h);
     }
 
     /// Remembers where an unparsed line was seen; only the first few are kept.
@@ -380,6 +402,7 @@ impl SummaryBuilder {
         };
         self.latencies.sort_unstable();
         let dns_latency_us = latency(&self.latencies);
+        let coverage = self.coverage.finish();
         Summary {
             first_ns: self.first_ns,
             last_ns: self.last_ns,
@@ -399,6 +422,9 @@ impl SummaryBuilder {
                 .count() as u64,
             daemon_starts: self.daemon_starts,
             shutdowns: self.shutdowns,
+            heartbeats: coverage.heartbeats,
+            coverage_gaps: coverage.gaps,
+            coverage_gaps_total: coverage.gaps_total,
             snapshot_execs: self.snapshot_execs,
             top_exec_paths: self.exec_paths.into_sorted(top),
             top_exec_comms: self.exec_comms.into_sorted(top),
@@ -517,6 +543,28 @@ impl fmt::Display for Summary {
                     d.version,
                     previous
                 )?;
+            }
+        }
+
+        writeln!(f, "\nCoverage gaps")?;
+        if self.heartbeats == 0 {
+            writeln!(f, "  (no heartbeat records; coverage not checkable)")?;
+        } else if self.coverage_gaps_total == 0 {
+            writeln!(f, "  (none)")?;
+        } else {
+            for g in self.coverage_gaps.iter().take(MAX_GAP_ROWS) {
+                writeln!(
+                    f,
+                    "  {} .. {}  {}  {}",
+                    format_utc(g.start_ns),
+                    format_utc(g.end_ns),
+                    g.kind,
+                    g.detail
+                )?;
+            }
+            let more = self.coverage_gaps_total.saturating_sub(MAX_GAP_ROWS as u64);
+            if more > 0 {
+                writeln!(f, "  ... and {more} more")?;
             }
         }
 
@@ -887,5 +935,136 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         assert!(json.contains(r#""malformed":1"#));
         assert!(json.contains(r#""dns_latency_us":null"#));
+    }
+
+    const S: u64 = 1_000_000_000;
+
+    fn heartbeat(t_s: u64, seq: u64) -> Line {
+        Line::Heartbeat(HeartbeatMarker { timestamp_ns: t_s * S, boot_id: None, seq })
+    }
+
+    /// Heartbeats `from..=to` (seq numbers) every 60 s, seq `n` at `n * 60` s.
+    fn beats(b: &mut SummaryBuilder, from: u64, to: u64) {
+        for n in from..=to {
+            b.add_line(&heartbeat(n * 60, n));
+        }
+    }
+
+    fn coverage_section(text: &str) -> &str {
+        let (_, rest) = text.split_once("\nCoverage gaps\n").expect("coverage section");
+        rest.split_once("\n\n").map_or(rest, |(section, _)| section)
+    }
+
+    #[test]
+    fn steady_heartbeats_report_no_coverage_gaps() {
+        let mut b = SummaryBuilder::new(5);
+        b.add_line(&boot(0, "aaaaaaaa-1111"));
+        beats(&mut b, 1, 30);
+        let s = b.finish();
+        assert_eq!((s.heartbeats, s.coverage_gaps_total), (30, 0));
+        assert!(s.coverage_gaps.is_empty());
+        let text = s.to_string();
+        assert_eq!(coverage_section(&text), "  (none)");
+        // Section order: after Daemon starts, before Snapshot execs.
+        let at = |h: &str| text.find(h).unwrap();
+        assert!(at("\nDaemon starts\n") < at("\nCoverage gaps\n") && at("\nCoverage gaps\n") < at("\nSnapshot execs\n"));
+    }
+
+    #[test]
+    fn ten_minute_silence_is_one_heartbeat_gap() {
+        let mut b = SummaryBuilder::new(5);
+        b.add_line(&boot(0, "aaaaaaaa-1111"));
+        beats(&mut b, 1, 10);
+        for seq in 11..=20u64 {
+            b.add_line(&heartbeat(1200 + (seq - 11) * 60, seq));
+        }
+        let s = b.finish();
+        assert_eq!(s.coverage_gaps_total, 1);
+        let g = &s.coverage_gaps[0];
+        assert_eq!((g.kind.as_str(), g.start_ns, g.end_ns), ("heartbeat_gap", 600 * S, 1200 * S));
+        let text = s.to_string();
+        assert_eq!(
+            coverage_section(&text),
+            "  1970-01-01T00:10:00.000Z .. 1970-01-01T00:20:00.000Z  heartbeat_gap  no heartbeat for 10m00s (expected every 1m00s)"
+        );
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["heartbeats"], 20);
+        assert_eq!(json["coverage_gaps"][0]["kind"], "heartbeat_gap");
+        assert_eq!(json["coverage_gaps"][0]["end_ns"], 1200 * S);
+    }
+
+    #[test]
+    fn seq_jump_and_reset_are_listed() {
+        let mut b = SummaryBuilder::new(5);
+        b.add_line(&boot(0, "aaaaaaaa-1111"));
+        beats(&mut b, 1, 5);
+        for seq in 9..=12u64 {
+            b.add_line(&heartbeat(300 + 240 + (seq - 9) * 60, seq));
+        }
+        // Replaced file: the counter starts over.
+        b.add_line(&heartbeat(1000, 1));
+        let s = b.finish();
+        let kinds: Vec<&str> = s.coverage_gaps.iter().map(|g| g.kind.as_str()).collect();
+        assert_eq!(kinds, ["seq_jump", "seq_reset"]);
+        assert!(s.coverage_gaps[0].detail.starts_with("3 heartbeats missing"), "{:?}", s.coverage_gaps[0]);
+        assert!(s.coverage_gaps[1].detail.contains("seq went from 12 to 1"), "{:?}", s.coverage_gaps[1]);
+        let text = s.to_string();
+        assert!(coverage_section(&text).contains("  seq_jump  3 heartbeats missing"), "{text}");
+    }
+
+    #[test]
+    fn heartbeats_in_two_runs_do_not_leak_across_the_boundary() {
+        let mut b = SummaryBuilder::new(5);
+        b.add_line(&boot(0, "aaaaaaaa-1111"));
+        beats(&mut b, 1, 20);
+        b.add_line(&Line::Shutdown(ShutdownMarker { timestamp_ns: 1230 * S, boot_id: None }));
+        b.add_line(&boot(5000 * S, "aaaaaaaa-1111"));
+        for seq in 1..=20u64 {
+            b.add_line(&heartbeat(5000 + seq * 60, seq));
+        }
+        let s = b.finish();
+        assert_eq!((s.heartbeats, s.coverage_gaps_total), (40, 0), "{:?}", s.coverage_gaps);
+    }
+
+    #[test]
+    fn no_heartbeats_means_coverage_is_not_checkable() {
+        let mut b = SummaryBuilder::new(5);
+        b.add_line(&boot(0, "aaaaaaaa-1111"));
+        b.add_line(&Line::Record(exec(1, "init", "/sbin/init", 100_000 * S)));
+        let s = b.finish();
+        assert_eq!((s.heartbeats, s.coverage_gaps_total), (0, 0));
+        let text = s.to_string();
+        assert_eq!(coverage_section(&text), "  (no heartbeat records; coverage not checkable)");
+        assert_eq!(serde_json::to_value(&s).unwrap()["heartbeats"], 0);
+        // An empty log says the same.
+        let text = SummaryBuilder::new(5).finish().to_string();
+        assert_eq!(coverage_section(&text), "  (no heartbeat records; coverage not checkable)");
+    }
+
+    #[test]
+    fn open_run_ending_in_silence_reports_a_gap_to_the_last_record() {
+        let mut b = SummaryBuilder::new(5);
+        b.add_line(&boot(0, "aaaaaaaa-1111"));
+        beats(&mut b, 1, 5); // last heartbeat at 300 s
+        b.add_line(&Line::Record(exec(1, "init", "/sbin/init", 1000 * S)));
+        let s = b.finish();
+        assert_eq!(s.coverage_gaps_total, 1);
+        let g = &s.coverage_gaps[0];
+        assert_eq!((g.kind.as_str(), g.start_ns, g.end_ns), ("heartbeat_gap", 300 * S, 1000 * S));
+    }
+
+    #[test]
+    fn coverage_rows_are_capped_at_twenty() {
+        let mut b = SummaryBuilder::new(5);
+        b.add_line(&boot(0, "aaaaaaaa-1111"));
+        for i in 0..25u64 {
+            b.add_line(&heartbeat(60 + i * 60, 1 + (i % 2) * 5)); // 24 sequence anomalies
+        }
+        let s = b.finish();
+        assert_eq!(s.coverage_gaps_total, 24);
+        let text = s.to_string();
+        let section = coverage_section(&text);
+        assert_eq!(section.lines().count(), 21, "{section}");
+        assert!(section.ends_with("  ... and 4 more"), "{section}");
     }
 }

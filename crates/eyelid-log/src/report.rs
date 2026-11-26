@@ -14,8 +14,9 @@ use std::net::{IpAddr, SocketAddr};
 use eyelid_common::{ProcessEvent, ProcessExitEvent, SocketEvent, TelemetryRecord, proto};
 use serde::Serialize;
 
+use crate::coverage::{CoverageGap, CoverageTracker};
 use crate::filter::record_pid;
-use crate::reader::{BootMarker, ShutdownMarker};
+use crate::reader::{BootMarker, HeartbeatMarker, ShutdownMarker};
 use crate::time::format_utc;
 
 /// Children and siblings listed individually; the totals are always exact.
@@ -129,6 +130,9 @@ pub struct ReportBuilder {
     first_ts: Option<u64>,
     /// Latest record timestamp seen; the estimated end of a daemon run without a shutdown marker.
     last_ts: u64,
+    /// Heartbeat-based coverage analysis (see [`crate::coverage`]); finished into the gaps that
+    /// contain T or overlap the target's lifetime.
+    coverage: CoverageTracker,
     depth: usize,
 }
 
@@ -147,6 +151,7 @@ impl ReportBuilder {
             events: Vec::new(),
             first_ts: None,
             last_ts: 0,
+            coverage: CoverageTracker::new(),
             depth: DEFAULT_DEPTH,
         }
     }
@@ -160,6 +165,7 @@ impl ReportBuilder {
     /// A daemon start. A previous run that has no shutdown marker is closed here, at the latest
     /// record seen so far.
     pub fn add_boot(&mut self, b: &BootMarker) {
+        self.coverage.boot(b.timestamp_ns);
         if let Some(prev) = self.sessions.last_mut() {
             if prev.end_ns.is_none() {
                 prev.end_ns = Some(self.last_ts.min(b.timestamp_ns).max(prev.start_ns));
@@ -177,6 +183,7 @@ impl ReportBuilder {
 
     /// A clean daemon stop, closing the current run.
     pub fn add_shutdown(&mut self, s: &ShutdownMarker) {
+        self.coverage.shutdown(s.timestamp_ns);
         if let Some(cur) = self.sessions.last_mut() {
             if cur.end_ns.is_none() {
                 cur.end_ns = Some(s.timestamp_ns.max(cur.start_ns));
@@ -185,8 +192,14 @@ impl ReportBuilder {
         }
     }
 
+    /// A daemon heartbeat; see [`crate::coverage`].
+    pub fn add_heartbeat(&mut self, h: &HeartbeatMarker) {
+        self.coverage.heartbeat(h);
+    }
+
     pub fn add(&mut self, rec: &TelemetryRecord) {
         let ts = rec.timestamp_ns();
+        self.coverage.observe(ts);
         self.first_ts = Some(self.first_ts.map_or(ts, |f| f.min(ts)));
         self.last_ts = self.last_ts.max(ts);
         match rec {
@@ -383,6 +396,9 @@ impl ReportBuilder {
                 nearest: false,
                 target: None,
                 boot: None,
+                coverage_gaps_at_t: Vec::new(),
+                coverage_gaps_total: 0,
+                coverage_gaps: Vec::new(),
                 ancestry: Vec::new(),
                 ancestry_depth: self.depth,
                 ancestry_truncated: false,
@@ -401,6 +417,15 @@ impl ReportBuilder {
         };
 
         let target = self.lives[idx].clone();
+        let coverage = std::mem::take(&mut self.coverage).finish();
+        let (cov_lo, cov_hi) = (target.start_ns.unwrap_or(at_ns), target.end());
+        let coverage_gaps_at_t: Vec<CoverageGap> =
+            coverage.gaps.iter().filter(|g| g.contains(at_ns)).cloned().collect();
+        let coverage_hits: Vec<&CoverageGap> = coverage
+            .gaps
+            .iter()
+            .filter(|g| g.contains(at_ns) || g.overlaps(cov_lo, cov_hi))
+            .collect();
         let alive = exact;
         let target_info = TargetInfo {
             pid,
@@ -571,6 +596,9 @@ impl ReportBuilder {
             nearest: !exact,
             target: Some(target_info),
             boot,
+            coverage_gaps_at_t,
+            coverage_gaps_total: coverage_hits.len(),
+            coverage_gaps: coverage_hits.into_iter().take(MAX_GAPS).cloned().collect(),
             ancestry,
             ancestry_depth: self.depth,
             ancestry_truncated,
@@ -938,6 +966,10 @@ pub struct ExecHop {
     pub execs_dropped: u64,
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 fn is_zero(v: &u64) -> bool {
     *v == 0
 }
@@ -1032,6 +1064,16 @@ pub struct Report {
     pub target: Option<TargetInfo>,
     /// System boot and daemon coverage (boot markers); `None` for logs without markers.
     pub boot: Option<BootInfo>,
+    /// Heartbeat coverage gaps containing T (the log cannot vouch for activity around T).
+    /// Omitted from the JSON when empty, like the other coverage fields.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub coverage_gaps_at_t: Vec<CoverageGap>,
+    /// Coverage gaps that contain T or overlap the target's lifetime.
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub coverage_gaps_total: usize,
+    /// The first `MAX_GAPS` of those.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub coverage_gaps: Vec<CoverageGap>,
     /// Parent first, then upward, at most `ancestry_depth` entries.
     pub ancestry: Vec<AncestorInfo>,
     pub ancestry_depth: usize,
@@ -1171,6 +1213,28 @@ impl Report {
             if b.gaps_total > b.gaps.len() {
                 writeln!(out, "  ... and {} more daemon-down periods", b.gaps_total - b.gaps.len())?;
             }
+        }
+        for g in &self.coverage_gaps_at_t {
+            writeln!(
+                out,
+                "  note: log coverage gap at T ({}, no heartbeat {} .. {})",
+                g.kind,
+                format_utc(g.start_ns),
+                format_utc(g.end_ns)
+            )?;
+        }
+        for g in &self.coverage_gaps {
+            writeln!(
+                out,
+                "  coverage gap {} .. {}  {}  {}",
+                format_utc(g.start_ns),
+                format_utc(g.end_ns),
+                g.kind,
+                g.detail
+            )?;
+        }
+        if self.coverage_gaps_total > self.coverage_gaps.len() {
+            writeln!(out, "  ... and {} more coverage gaps", self.coverage_gaps_total - self.coverage_gaps.len())?;
         }
 
         writeln!(out, "\nAncestry")?;
@@ -1979,6 +2043,105 @@ mod tests {
         assert!(!bi.daemon_down_at_t);
         assert_eq!(bi.gaps_total, 0);
         assert!(!text(&r).contains("daemon down"));
+    }
+
+    const S: u64 = 1_000_000_000;
+
+    fn hbm(t_s: u64, seq: u64) -> HeartbeatMarker {
+        HeartbeatMarker { timestamp_ns: t_s * S, boot_id: None, seq }
+    }
+
+    /// A run with heartbeats every minute except a 10-minute silence from 600 s to 1200 s;
+    /// pid 10 starts at 100 s and never exits.
+    fn with_silence(at_s: u64) -> Report {
+        let mut b = builder(10, at_s * S);
+        b.add_boot(&bm(Some("a"), Some(1), 0));
+        b.add(&exec(10, 1, "svc", 100 * S));
+        for i in 1..=10 {
+            b.add_heartbeat(&hbm(i * 60, i));
+        }
+        for i in 11..=20 {
+            b.add_heartbeat(&hbm(1200 + (i - 11) * 60, i));
+        }
+        b.finish()
+    }
+
+    #[test]
+    fn t_inside_a_coverage_gap_is_noted() {
+        let r = with_silence(900);
+        assert_eq!(r.coverage_gaps_at_t.len(), 1);
+        let g = &r.coverage_gaps_at_t[0];
+        assert_eq!((g.kind.as_str(), g.start_ns, g.end_ns), ("heartbeat_gap", 600 * S, 1200 * S));
+        assert_eq!((r.coverage_gaps_total, r.coverage_gaps.len()), (1, 1));
+        let out = text(&r);
+        assert!(
+            out.contains(
+                "note: log coverage gap at T (heartbeat_gap, no heartbeat 1970-01-01T00:10:00.000Z .. 1970-01-01T00:20:00.000Z)"
+            ),
+            "{out}"
+        );
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["coverage_gaps_at_t"][0]["kind"], "heartbeat_gap");
+        assert_eq!(json["coverage_gaps"][0]["start_ns"], 600 * S);
+    }
+
+    #[test]
+    fn t_outside_a_coverage_gap_lists_it_without_the_note() {
+        // The target lives through the gap, so it is listed; T is before it.
+        let r = with_silence(300);
+        assert!(r.coverage_gaps_at_t.is_empty());
+        assert_eq!(r.coverage_gaps_total, 1);
+        let out = text(&r);
+        assert!(!out.contains("note: log coverage gap at T"), "{out}");
+        assert!(out.contains("coverage gap 1970-01-01T00:10:00.000Z .. 1970-01-01T00:20:00.000Z  heartbeat_gap"), "{out}");
+
+        // A process that started and ended before the gap never overlaps it.
+        let mut b = builder(11, 150 * S);
+        b.add_boot(&bm(Some("a"), Some(1), 0));
+        b.add(&exec(11, 1, "short", 100 * S));
+        b.add(&exit(11, 0, 200 * S));
+        for i in 1..=10 {
+            b.add_heartbeat(&hbm(i * 60, i));
+        }
+        for i in 11..=20 {
+            b.add_heartbeat(&hbm(1200 + (i - 11) * 60, i));
+        }
+        let r = b.finish();
+        assert_eq!(r.coverage_gaps_total, 0);
+        assert!(!text(&r).contains("coverage gap"));
+    }
+
+    #[test]
+    fn logs_without_heartbeats_are_unchanged() {
+        let mut b = builder(10, 150 * S);
+        b.add_boot(&bm(Some("a"), Some(1), 0));
+        b.add(&exec(10, 1, "svc", 100 * S));
+        b.add(&exec(12, 1, "late", 100_000 * S));
+        let r = b.finish();
+        assert!(r.coverage_gaps_at_t.is_empty() && r.coverage_gaps.is_empty());
+        assert!(!text(&r).contains("coverage gap"));
+        let json = serde_json::to_value(&r).unwrap();
+        for key in ["coverage_gaps_at_t", "coverage_gaps", "coverage_gaps_total"] {
+            assert!(json.get(key).is_none(), "{key} in {json}");
+        }
+    }
+
+    #[test]
+    fn seq_reset_gap_is_noted_at_t() {
+        let mut b = builder(10, 3_000 * S);
+        b.add_boot(&bm(Some("a"), Some(1), 0));
+        b.add(&exec(10, 1, "svc", 100 * S));
+        for i in 1..=40 {
+            b.add_heartbeat(&hbm(i * 60, i));
+        }
+        for i in 1..=5 {
+            b.add_heartbeat(&hbm(2400 + i * 60, i));
+        }
+        let r = b.finish();
+        // T (3000 s) is after the reset; no gap there.
+        assert!(r.coverage_gaps_at_t.is_empty());
+        assert_eq!(r.coverage_gaps[0].kind, "seq_reset");
+        assert!(text(&r).contains("seq_reset  seq went from 40 to 1"));
     }
 
     #[test]
