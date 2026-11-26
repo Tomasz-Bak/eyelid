@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-Eyelid is a lightweight, high-performance Linux system telemetry and DNS observation suite composed of two primary binaries: `eyelidd` and `eyelid-top`. The daemon `eyelidd` combines kernel-level process and socket tracing via eBPF with a passive DNS observer that reads plaintext DNS off the wire and detects encrypted DNS from connection metadata. It never sits in the DNS path: nothing is forwarded, answered, blocked or reconfigured. Socket lifecycle events and DNS exchanges are correlated in real time to attribute network traffic to specific process identities and cryptographic binary hashes. The companion tool `eyelid-top` provides an interactive terminal dashboard that ingests the streaming telemetry for live process, connection, and DNS inspection.
+Eyelid is a lightweight, high-performance Linux system telemetry and DNS observation suite composed of two primary binaries, `eyelidd` and `eyelid-top`, plus the offline analysis tool `eyelid-log`. The daemon `eyelidd` combines kernel-level process and socket tracing via eBPF with a passive DNS observer that reads plaintext DNS off the wire and detects encrypted DNS from connection metadata. It never sits in the DNS path: nothing is forwarded, answered, blocked or reconfigured. Socket lifecycle events and DNS exchanges are correlated in real time to attribute network traffic to specific process identities and cryptographic binary hashes. The companion tool `eyelid-top` provides an interactive terminal dashboard that ingests the streaming telemetry for live process, connection, and DNS inspection. `eyelid-log` reads the NDJSON log after the fact to filter records, summarize them and reconstruct per-process history.
 
 ## 2. Crate Map
 
@@ -19,6 +19,7 @@ graph TD
     bpf --> common
     dns --> common
     tui[eyelid-tui] --> common
+    log[eyelid-log] --> common
 ```
 
 ### Workspace Crates
@@ -31,7 +32,7 @@ graph TD
 | `eyelid-telemetry` | Process binary BLAKE3 hashing with inode cache, concurrent socket tracking table, domain cache, whitelist filtering, and event processor | `Blake3Hasher`, `DEFAULT_HASH_CACHE_CAPACITY`, `SocketTable`, `DomainCache`, `DEFAULT_DOMAIN_CACHE_CAPACITY`, `Whitelist`, `TapProcessor` | `libc`, `blake3` |
 | `eyelid-daemon` | Central coordinator daemon runtime, OpenRC lifecycle management, CLI and TOML configuration, Linux privilege dropping, signal handling, and output formatting (`eyelidd`) | `Coordinator`, `DaemonConfig`, `OutputFormat`, `ConfigError`, `privileges::drop_privileges`, `privileges::drop_capabilities` | `libc`, `serde_json` |
 | `eyelid-tui` | Terminal user interface dashboard (`eyelid-top`) for real-time telemetry monitoring | `LogSource`, `Model`, `Term`, `View`, `Tab` | `libc`, `serde_json` |
-| `eyelid-log` | NDJSON log parser library and `eyelid-log` CLI: filter, summary, process timeline, point-in-time report | `reader::parse_line`, `filter::Filter`, `summary::SummaryBuilder`, `timeline::TimelineBuilder`, `report::ReportBuilder` | `eyelid-common`, `libc`, `serde`, `serde_json` |
+| `eyelid-log` | NDJSON log parser library and `eyelid-log` CLI: filter, summary, process timeline, point-in-time report | `reader::parse_line`, `filter::Filter`, `summary::SummaryBuilder`, `timeline::TimelineBuilder`, `report::ReportBuilder` | `libc`, `serde`, `serde_json` (plus workspace crate `eyelid-common`) |
 
 Across the entire workspace, external dependencies are strictly confined to four trusted crates: `libc`, `serde`, `serde_json`, and `blake3`.
 
@@ -69,6 +70,7 @@ The `eyelidd` daemon is managed under OpenRC using `supervise-daemon`. Its execu
    - **Main Coordinator Tick:** Periodically checks shutdown signals (`SIGINT`, `SIGTERM`), processes hot-reloads on `SIGHUP` (atomically reloading blocklists and whitelists), and evicts expired socket entries from `SocketTable` every 5 seconds.
    - **DNS Observer (`dns-observer` thread):** `eyelid_dns::observer::run` reads the `AF_PACKET` capture socket (kernel-filtered to UDP port 53, filter locked), decodes each datagram (`packet::decode_udp`, `wire::*`), pairs responses with queries by `(client, server, transaction id)` and emits one `DnsEvent` per exchange. Unanswered queries are reported after `response_timeout_ms` (and at shutdown); the pending table is bounded (4096) and evicts oldest first. The blocklist only tags names, the `SocketTable` attributes the client port, and kernel packet drops are polled every 5 s and reported as a `notice`. The observer never sends a packet.
    - **BPF Tap Poller Thread (`taps-poller`):** Continuously drains events from the 8 MiB kernel ring buffer using `libc::poll` and `RingBuf::drain`, passes raw events through `decode_event`, and feeds them into `TapProcessor` for binary hashing, whitelist suppression, and socket table maintenance.
+   - **Boot Snapshot (`taps-poller`, before its poll loop):** with BPF taps enabled, the tap thread first scans `/proc` and emits one `snapshot` `process_exec` per already-running user-space process through `TapProcessor`, then starts draining the ring buffer. The DNS observer thread blocks on a channel until the snapshot is out, so no live event precedes it. The `boot` line is written earlier, from the main thread, right after the privilege drop. A clean stop ends with a `shutdown` line after both threads have joined. See "Out-of-Band Boot and Shutdown Records".
 
 ## 4. Data Flow
 
@@ -90,12 +92,14 @@ flowchart LR
         DC[DomainCache]
         Obs[Observer<br/>AF_PACKET capture + pairing]
         BL[Blocklist]
+        Snap["/proc snapshot<br/>boot + snapshot execs"]
     end
 
     subgraph Storage [Telemetry Distribution]
         STDOUT[stdout: NDJSON / ANSI]
         LOGFILE[/var/log/eyelid/eyelidd.ndjson]
         TUI[eyelid-top Dashboard]
+        LOGCLI[eyelid-log CLI<br/>filter / summary / timeline / report]
     end
 
     subgraph Network [DNS on the wire]
@@ -106,6 +110,7 @@ flowchart LR
     FIB --> MAPS
     RB --> Taps
     Taps --> Proc
+    Snap -->|snapshot execs| Proc
     Proc --> Hash
     Proc --> WL
     Proc --> ST
@@ -120,6 +125,7 @@ flowchart LR
 
     STDOUT --> LOGFILE
     LOGFILE -->|Tail / Read| TUI
+    LOGFILE -->|Read / report| LOGCLI
 ```
 
 ## 5. Socket PID Attribution
@@ -359,3 +365,46 @@ System user and group:
    - Live process tracker: bounded at 65,536 entries.
    - Whitelist trusted PIDs: bounded at 16,384 entries.
    - TUI line buffer: capped at 1 MiB (`MAX_LINE_BYTES`), with table rows bounded per view.
+5. **Offline Tools Are Not Bounded:**
+   The bounds above describe the daemon. `eyelid-log` is an offline, single-pass reader: it streams the log line by line, but `report` keeps a compact index entry per process lifetime (about 590k entries, tens of MB, for a 415 MB log), and `summary` keeps counters whose size follows the number of distinct keys. Memory grows with the log, not with a configured cap.
+
+## 10. Log Integrity and Threat Model (Proposed)
+
+Status: proposal. Nothing in this section is implemented unless stated.
+
+### 10.1 Assets and trust boundaries
+
+- **Asset:** the NDJSON log is the only durable record of what ran and who connected where. `eyelid-top` and `eyelid-log` treat it as ground truth.
+- **Writer path (as built):** `eyelidd` writes records to stdout. `supervise-daemon` opens `/var/log/eyelid/eyelidd.ndjson` (`output_log` in `init/openrc/eyelidd.initd`) as root and hands the descriptor to the daemon. The daemon, running as `eyelid` after the privilege drop, never opens the path and does not know it.
+- **Readers:** members of group `eyelid` (mode `0640`, directory `0750`). Readers are trusted not to write: they cannot, but nothing detects it if root does.
+- **Rotation:** `logrotate` with `copytruncate` as `eyelid:eyelid`, so the daemon's open descriptor stays valid across rotation.
+
+### 10.2 Observed incident
+
+On 2026-11-19 the live log ends at 19:10:04Z with a `vim` exec by uid 0, and the next daemon start is logged at 2026-11-20T04:01:40Z, a gap of about 9 hours with the daemon apparently running. The file was edited by hand as root. The mechanism is unproven. [INFERENCE] An editor that saves by rename-and-rewrite would leave the supervisor's descriptor pointing at an unlinked inode, so later records are written to a file that no longer has a name and disappear when the service restarts. Root bypasses file permissions, so no mode or ownership setting would have prevented this.
+
+### 10.3 Threats
+
+| Threat | Actor | Effect | Currently detected |
+|---|---|---|---|
+| Replace or rename the log file | root, or an operator editing it | Daemon keeps writing to an unlinked inode; records lost silently | No |
+| Truncate or edit records in place | root | History rewritten | No |
+| Delete the file | root | Same as replace | No |
+| Stop or kill the daemon | root | Coverage gap | Partly: a `boot` without a preceding `shutdown` marks an unclean end |
+| Poison fields (`comm`, future exec args) | any local process | Terminal escape injection, misleading joins, log bloat | Partly: `comm` is length-bounded by the kernel; rendering is not escaped |
+
+Out of scope: an attacker who controls root and wants to hide completely. They can stop the daemon, and local controls cannot prove otherwise. The goal here is tamper-evidence and loud failure for accidents and casual tampering, not prevention. Prevention needs shipping the stream off-host.
+
+### 10.4 Proposed controls
+
+1. **Orphaned-output check (daemon):** a periodic check from the main tick that `/proc/self/fd/1` still resolves to a linked file (`st_nlink > 0`, no ` (deleted)` suffix on the `readlink`) and, when a log path is configured, that its `dev`/`ino` match the file now at that path. On mismatch, emit a `notice` to stderr and, when possible, to the stream, so `eyelid-top` turns red. The unprivileged daemon can run both checks without new capabilities. Needs a new optional `[daemon] log_path` used only for comparison.
+2. **Heartbeat records:** a `heartbeat` out-of-band line every N seconds with a monotonically increasing `seq` and the `boot_id`. A reader treats missing heartbeats while a `boot` is open as a coverage gap, and a `seq` jump or reset inside one daemon run as deletion or truncation. Cost: one small line per interval.
+3. **Append-only flag:** set `chattr +a` on the log from `start_pre`, and have the logrotate config run `chattr -a` before and `chattr +a` after rotation. Root can still clear it, so this turns a silent accident into a deliberate step. It conflicts with `copytruncate`, which truncates and therefore fails on an append-only file, so rotation would need a `prerotate`/`postrotate` pair or a different scheme.
+4. **Reader-side gap report:** `eyelid-log summary` lists coverage gaps from heartbeats and `boot`/`shutdown` pairs, and `report` already notes `daemon not running at T`. This extends it to gaps where the daemon was up but the log was not.
+5. **Rendering safety:** escape control characters in `format_plain`/`format_ansi` so process-controlled strings cannot inject escape sequences into a terminal. Prerequisite for logging exec arguments.
+
+### 10.5 Open questions
+
+- Should the daemon open the log itself (so it knows the path and can reopen after rotation) instead of relying on `supervise-daemon` redirection? That removes the `copytruncate` dependency but needs the file opened before the privilege drop and a reopen signal.
+- Heartbeat interval versus log growth: at 30 s that is about 2,900 small lines a day.
+- Is tamper-evidence enough, or is off-host shipping (syslog, a network sink) in scope for the project?
