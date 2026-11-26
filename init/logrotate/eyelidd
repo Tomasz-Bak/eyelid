@@ -1,4 +1,38 @@
-/var/log/eyelid/eyelidd.ndjson /var/log/eyelid/eyelidd.err {
+# The NDJSON log is append-only (chattr +a, set by the init script), so it cannot be
+# truncated or renamed in place. Rotation therefore runs as root (no `su`; the directory is
+# 0750 and not group-writable, which logrotate accepts), clears the flag, renames the file
+# and creates a fresh one, then restarts the daemon: the old file ends with the daemon's
+# `shutdown` line, the new one starts with `boot` and the process snapshot, and the init
+# script sets the flag on the new file. The rotated file is made append-only again once the
+# daemon has stopped writing to it. The next rotation clears it before compressing.
+/var/log/eyelid/eyelidd.ndjson {
+    weekly
+    rotate 4
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 eyelid eyelid
+    sharedscripts
+    prerotate
+        chattr -a /var/log/eyelid/eyelidd.ndjson /var/log/eyelid/eyelidd.ndjson.1 2>/dev/null || true
+    endscript
+    postrotate
+        # cron runs with a minimal PATH; rc-service and chattr live in /sbin and /usr/bin.
+        PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+        export PATH
+        if rc-service -q eyelidd status >/dev/null 2>&1; then
+            rc-service -q eyelidd restart
+        fi
+        [ -r /etc/conf.d/eyelidd ] && . /etc/conf.d/eyelidd
+        if [ "${EYELID_APPEND_ONLY:-yes}" = "yes" ]; then
+            chattr +a /var/log/eyelid/eyelidd.ndjson.1 2>/dev/null || true
+        fi
+    endscript
+}
+
+# The stderr log is not append-only and keeps the copytruncate scheme.
+/var/log/eyelid/eyelidd.err {
     weekly
     rotate 4
     compress

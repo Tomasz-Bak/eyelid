@@ -29,6 +29,17 @@ start_pre() {
     checkpath --directory --owner "${EYELID_USER:-eyelid}:${EYELID_GROUP:-eyelid}" --mode 0755 /run/eyelidd
     checkpath --directory --owner "${EYELID_USER:-eyelid}:${EYELID_GROUP:-eyelid}" --mode 0750 /var/log/eyelid
     checkpath --file --owner "${EYELID_USER:-eyelid}:${EYELID_GROUP:-eyelid}" --mode 0640 /var/log/eyelid/eyelidd.ndjson /var/log/eyelid/eyelidd.err
+    # Append-only log: the kernel then refuses truncate, rename, delete and in-place writes
+    # (even for root) until `chattr -a`. supervise-daemon opens output_log with O_APPEND, which
+    # appends still need. Rotation (init/logrotate/eyelidd) clears the flag around the rename
+    # and the daemon restart sets it again here. EYELID_APPEND_ONLY=no clears it (rollback).
+    if [ "${EYELID_APPEND_ONLY:-yes}" = "yes" ]; then
+        if ! chattr +a /var/log/eyelid/eyelidd.ndjson 2>/dev/null; then
+            ewarn "could not set the append-only flag on /var/log/eyelid/eyelidd.ndjson (unsupported filesystem?)"
+        fi
+    else
+        chattr -a /var/log/eyelid/eyelidd.ndjson 2>/dev/null
+    fi
     if [ -n "${EYELID_CONFIG}" ] && [ ! -f "${EYELID_CONFIG}" ]; then
         eerror "Configuration file ${EYELID_CONFIG} does not exist!"
         return 1

@@ -13,3 +13,7 @@ EYELID_FORMAT="ndjson"
 
 # Command line options passed directly to eyelidd
 EYELID_OPTS="--config ${EYELID_CONFIG} --format ${EYELID_FORMAT}"
+
+# Make the NDJSON log append-only (chattr +a) while the daemon runs: "yes" (default) or "no".
+# "no" also clears the flag at the next start, for rollback.
+EYELID_APPEND_ONLY="yes"
