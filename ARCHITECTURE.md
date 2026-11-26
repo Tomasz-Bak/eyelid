@@ -67,7 +67,7 @@ The `eyelidd` daemon is managed under OpenRC using `supervise-daemon`. Its execu
    - `TapProcessor` resolution order: helper result, else hash by absolute non-pseudo path (the pre-helper behavior), else unresolved (never trusted). If the helper dies, times out (5 s) or breaks the protocol, the daemon logs once, emits a `notice` record and degrades to the path-hash fallback.
 
 4. **Thread Architecture:**
-   - **Main Coordinator Tick:** Periodically checks shutdown signals (`SIGINT`, `SIGTERM`), processes hot-reloads on `SIGHUP` (atomically reloading blocklists and whitelists), and evicts expired socket entries from `SocketTable` every 5 seconds.
+   - **Main Coordinator Tick:** Periodically checks shutdown signals (`SIGINT`, `SIGTERM`), processes hot-reloads on `SIGHUP` (atomically reloading blocklists and whitelists), evicts expired socket entries from `SocketTable` every 5 seconds, checks every 5 seconds that stdout still reaches its log file (`log_guard`, section 10.4), and writes a `heartbeat` line every `heartbeat_secs` seconds.
    - **DNS Observer (`dns-observer` thread):** `eyelid_dns::observer::run` reads the `AF_PACKET` capture socket (kernel-filtered to UDP port 53, filter locked), decodes each datagram (`packet::decode_udp`, `wire::*`), pairs responses with queries by `(client, server, transaction id)` and emits one `DnsEvent` per exchange. Unanswered queries are reported after `response_timeout_ms` (and at shutdown); the pending table is bounded (4096) and evicts oldest first. The blocklist only tags names, the `SocketTable` attributes the client port, and kernel packet drops are polled every 5 s and reported as a `notice`. The observer never sends a packet.
    - **BPF Tap Poller Thread (`taps-poller`):** Continuously drains events from the 8 MiB kernel ring buffer using `libc::poll` and `RingBuf::drain`, passes raw events through `decode_event`, and feeds them into `TapProcessor` for binary hashing, whitelist suppression, and socket table maintenance.
    - **Boot Snapshot (`taps-poller`, before its poll loop):** with BPF taps enabled, the tap thread first scans `/proc` and emits one `snapshot` `process_exec` per already-running user-space process through `TapProcessor`, then starts draining the ring buffer. The DNS observer thread blocks on a channel until the snapshot is out, so no live event precedes it. The `boot` line is written earlier, from the main thread, right after the privilege drop. A clean stop ends with a `shutdown` line after both threads have joined. See "Out-of-Band Boot and Shutdown Records".
@@ -293,6 +293,17 @@ In ANSI mode this prints as `[WARN]     <message>`, and the daemon also writes `
 - `boot` is written once per daemon start, not after log rotation. `init/logrotate/eyelidd` uses `copytruncate`, so a rotated or truncated file after the first has no `boot` line. `eyelid-log` falls back to its pid-drop boot heuristic on such a file; read the rotated files in order (`zcat … | eyelid-log … -`) to keep the markers.
 - In ANSI mode they print as `[BOOT]` / `[SHUTDOWN]` one-liners.
 
+### Out-of-Band Heartbeat Record
+
+In NDJSON mode `eyelidd` writes a liveness line every `[daemon] heartbeat_secs` seconds (default 60; `0` disables). It is unnested like `boot` and `shutdown`; `eyelid-top` ignores it and ANSI mode prints nothing for it.
+
+```json
+{"event_type":"heartbeat","timestamp_ns":1795107060123456789,"boot_id":"0f1e2d3c-aaaa-bbbb-cccc-1234567890ab","seq":1}
+```
+
+- `seq` starts at 1 for each daemon run (each `boot` line) and increases by exactly 1 per heartbeat. The first heartbeat is written one interval after the `boot` line, not at start. `boot_id` is omitted when it cannot be read.
+- `eyelid-log` uses the line to find where the log has holes: heartbeats more than 2.5 intervals apart inside one run are a coverage gap, a `seq` that is not previous+1 is a jump (missing heartbeats) or a reset (file truncated or replaced, or a restart without a `boot` line). See section 10.4.
+
 **Boot-time snapshot.** Only with BPF taps enabled, right after the `boot` line and before live events, the daemon scans `/proc` once and emits one `process_exec` per already-running user-space process, in ascending pid order, with `"snapshot":true`. Fields come from `/proc/<pid>/stat` (`comm`, `ppid`, start time) and `status` (`uid`, `gid`); `filename` is the `/proc/<pid>/exe` link target, or, when that is unreadable after the privilege drop, a bracketed placeholder `[comm]` with `/` replaced by `_` (`comm` is process-controlled, so the fallback must never look like a path the processor would hash or whitelist). `timestamp_ns` is the process start time (`starttime` ticks / `CLK_TCK` + `boot_time_ns`), or the `boot` line's timestamp when that cannot be computed or lies in the future. Kernel threads and zombies are skipped; a process that vanishes mid-scan is skipped silently. The scan runs in the tap thread before it starts polling, and the DNS observer waits for it to finish, so no live event precedes the snapshot. Snapshot records pass through the `TapProcessor` exactly like live execs, so the exe helper adds `exe_hash` / `exe_path` and whitelist suppression applies. The count is not in the `boot` line (count the records). A process that execs between tap attachment and the scan can appear both as a snapshot and as a live exec. `eyelid-top` adds snapshot execs to its process table but not to its exec counter, event rate or feed.
 
 ## 7. Configuration
@@ -306,6 +317,8 @@ Configurations are loaded from `/etc/eyelid/eyelid.toml` and can be overridden b
 | `[daemon]` | `user` | string | `None` (`"eyelid"` in service) | `--user <NAME\|UID>` | Unprivileged user for privilege dropping (a name wins; a number is used as a UID only if no such name exists) |
 | `[daemon]` | `group` | string | `None` (`"eyelid"` in service) | `--group <NAME\|GID>` | Unprivileged group for privilege dropping (same rule as `user`) |
 | `[daemon]` | `foreground` | bool | `true` | `-f, --foreground` | Keep daemon running in foreground |
+| `[daemon]` | `heartbeat_secs` | integer (u64) | `60` | N/A | Seconds between `heartbeat` stream lines; `0` disables them (NDJSON only); at most `86400` (larger values are rejected) |
+| `[daemon]` | `log_path` | string | `None` (`"/var/log/eyelid/eyelidd.ndjson"` in the template) | N/A | Where stdout is expected to be logged. Used only to detect that fd 1 no longer refers to the file at this path (orphaned-output check, section 10.4); the daemon never opens it |
 | `[dns]` | `observe` | bool | `true` | `--no-observe` (sets to `false`) | Passively observe plaintext DNS (needs `CAP_NET_RAW` or root) |
 | `[dns]` | `blocklist` | string | `None` | `-b, --blocklist <PATH>` | Domain list or hosts file; matching queries are tagged `listed` (never blocked) |
 | `[dns]` | `response_timeout_ms` | integer (u64) | `5000` | N/A | How long a query waits for its response before it is logged unanswered (> 0) |
@@ -368,14 +381,14 @@ System user and group:
 5. **Offline Tools Are Not Bounded:**
    The bounds above describe the daemon. `eyelid-log` is an offline, single-pass reader: it streams the log line by line, but `report` keeps a compact index entry per process lifetime (about 590k entries, tens of MB, for a 415 MB log), and `summary` keeps counters whose size follows the number of distinct keys. Memory grows with the log, not with a configured cap.
 
-## 10. Log Integrity and Threat Model (Proposed)
+## 10. Log Integrity and Threat Model
 
-Status: proposal. Nothing in this section is implemented unless stated.
+Status: controls 1, 2 and 4 are implemented; 3 (append-only flag) and 5 (rendering safety) remain proposals.
 
 ### 10.1 Assets and trust boundaries
 
 - **Asset:** the NDJSON log is the only durable record of what ran and who connected where. `eyelid-top` and `eyelid-log` treat it as ground truth.
-- **Writer path (as built):** `eyelidd` writes records to stdout. `supervise-daemon` opens `/var/log/eyelid/eyelidd.ndjson` (`output_log` in `init/openrc/eyelidd.initd`) as root and hands the descriptor to the daemon. The daemon, running as `eyelid` after the privilege drop, never opens the path and does not know it.
+- **Writer path (as built):** `eyelidd` writes records to stdout. `supervise-daemon` opens `/var/log/eyelid/eyelidd.ndjson` (`output_log` in `init/openrc/eyelidd.initd`) as root and hands the descriptor to the daemon. The daemon, running as `eyelid` after the privilege drop, never opens the path; it learns it only from the optional `[daemon] log_path`, which it uses to compare identities (control 1).
 - **Readers:** members of group `eyelid` (mode `0640`, directory `0750`). Readers are trusted not to write: they cannot, but nothing detects it if root does.
 - **Rotation:** `logrotate` with `copytruncate` as `eyelid:eyelid`, so the daemon's open descriptor stays valid across rotation.
 
@@ -387,20 +400,21 @@ On 2026-11-19 the live log ends at 19:10:04Z with a `vim` exec by uid 0, and the
 
 | Threat | Actor | Effect | Currently detected |
 |---|---|---|---|
-| Replace or rename the log file | root, or an operator editing it | Daemon keeps writing to an unlinked inode; records lost silently | No |
-| Truncate or edit records in place | root | History rewritten | No |
-| Delete the file | root | Same as replace | No |
-| Stop or kill the daemon | root | Coverage gap | Partly: a `boot` without a preceding `shutdown` marks an unclean end |
+| Replace or rename the log file | root, or an operator editing it | Daemon keeps writing to an unlinked inode; records lost silently | Yes: orphaned-output notice (control 1); heartbeat `seq` reset or gap in the reader (controls 2, 4) |
+| Truncate or edit records in place | root | History rewritten | Partly: truncation shows as a `seq` reset or coverage gap (controls 2, 4); in-place edits that keep the line count and `seq` are not detected |
+| Delete the file | root | Same as replace | Yes: orphaned-output notice (control 1) |
+| Stop or kill the daemon | root | Coverage gap | Partly: a `boot` without a preceding `shutdown` marks an unclean end; missing heartbeats show the gap (control 2, 4) |
+| Compromised daemon | the `eyelid` user (daemon running as `eyelid`, owns the log file) | Can rewrite its own log, or stop heartbeating and resume | No. Out of scope for local controls: the process that writes the log is the one being trusted |
 | Poison fields (`comm`, future exec args) | any local process | Terminal escape injection, misleading joins, log bloat | Partly: `comm` is length-bounded by the kernel; rendering is not escaped |
 
 Out of scope: an attacker who controls root and wants to hide completely. They can stop the daemon, and local controls cannot prove otherwise. The goal here is tamper-evidence and loud failure for accidents and casual tampering, not prevention. Prevention needs shipping the stream off-host.
 
-### 10.4 Proposed controls
+### 10.4 Controls
 
-1. **Orphaned-output check (daemon):** a periodic check from the main tick that `/proc/self/fd/1` still resolves to a linked file (`st_nlink > 0`, no ` (deleted)` suffix on the `readlink`) and, when a log path is configured, that its `dev`/`ino` match the file now at that path. On mismatch, emit a `notice` to stderr and, when possible, to the stream, so `eyelid-top` turns red. The unprivileged daemon can run both checks without new capabilities. Needs a new optional `[daemon] log_path` used only for comparison.
-2. **Heartbeat records:** a `heartbeat` out-of-band line every N seconds with a monotonically increasing `seq` and the `boot_id`. A reader treats missing heartbeats while a `boot` is open as a coverage gap, and a `seq` jump or reset inside one daemon run as deletion or truncation. Cost: one small line per interval.
+1. **Orphaned-output check (implemented, `eyelid-daemon/src/log_guard.rs`):** the main tick runs it once after the `boot` line and then every 5 seconds, and only when fd 1 is a regular file (it is skipped for a tty or pipe). It reports a problem when `fstat(1)` shows `st_nlink == 0` or `/proc/self/fd/1` reads with a ` (deleted)` suffix, or, when `[daemon] log_path` is configured, when `stat(log_path)` fails with `ENOENT` or its `(dev, ino)` differs from `fstat(1)`. Other `stat` errors (for example permission denied) give no verdict. The unprivileged daemon needs no new capabilities, and it never opens `log_path`; it only compares. On the healthy-to-broken transition it emits one `notice` (stderr `Warning: ...` plus a stream line, so `eyelid-top` turns red) naming the failed check and saying that records go to a file that is no longer the log. When `log_path` matches fd 1 again it emits one notice that the output recovered. No notice repeats while the state is unchanged. After the file was unlinked or replaced the notice itself lands in the orphaned file, so the stderr line is what a supervisor log shows.
+2. **Heartbeat records (implemented):** `eyelidd` writes a `heartbeat` out-of-band line every `[daemon] heartbeat_secs` seconds (default 60, `0` disables, NDJSON only) with a `seq` that starts at 1 for each daemon run and grows by exactly 1, and the `boot_id`. Scheduling uses the monotonic clock, and the first heartbeat comes one interval after the `boot` line. A reader treats missing heartbeats while a `boot` is open as a coverage gap, and a `seq` jump or reset inside one daemon run as deletion or truncation (control 4). Cost: one small line per interval (about 1,440 a day at the default).
 3. **Append-only flag:** set `chattr +a` on the log from `start_pre`, and have the logrotate config run `chattr -a` before and `chattr +a` after rotation. Root can still clear it, so this turns a silent accident into a deliberate step. It conflicts with `copytruncate`, which truncates and therefore fails on an append-only file, so rotation would need a `prerotate`/`postrotate` pair or a different scheme.
-4. **Reader-side gap report:** `eyelid-log summary` lists coverage gaps from heartbeats and `boot`/`shutdown` pairs, and `report` already notes `daemon not running at T`. This extends it to gaps where the daemon was up but the log was not.
+4. **Reader-side gap report (implemented):** `eyelid-log summary` has a *Coverage gaps* section and `report` notes a log coverage gap at T. Within one daemon run (a `boot` line to the next `boot`/`shutdown`), heartbeats are expected about one interval apart. The interval is the median delta of the run's heartbeats when there are at least 3, else 60 s. A delta (or boot-to-first-heartbeat delta) greater than 2.5x the interval is a coverage gap. A `seq` that is not previous+1 is a *seq jump* (`seq > prev+1`: heartbeats, and so possibly records, are missing) or a *seq reset* (`seq <= prev`: the file was truncated or replaced, or the daemon restarted without a `boot` line). Heartbeats before any `boot` line form an implicit run. `report` already notes `daemon not running at T`; this extends it to gaps where the daemon was up but the log was not.
 5. **Rendering safety:** escape control characters in `format_plain`/`format_ansi` so process-controlled strings cannot inject escape sequences into a terminal. Prerequisite for logging exec arguments.
 
 ### 10.5 Open questions

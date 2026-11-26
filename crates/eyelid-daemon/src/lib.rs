@@ -6,6 +6,7 @@
 pub mod config;
 pub mod coordinator;
 pub mod exe_helper;
+pub mod log_guard;
 pub mod pidfile;
 pub mod privileges;
 pub mod signals;

@@ -97,19 +97,20 @@ fn parse_notice(line: &str) -> Option<String> {
     value.get("message")?.as_str().map(str::to_owned)
 }
 
-/// True for the daemon's `{"event_type":"boot"}` / `{"event_type":"shutdown"}` lifecycle
+/// True for the daemon's `{"event_type":"boot"}` / `"shutdown"` / `"heartbeat"` lifecycle
 /// markers. They carry nothing the dashboard shows, so they are ignored (not counted as skipped).
 fn is_lifecycle_line(line: &str) -> bool {
+    const KINDS: [&str; 3] = ["boot", "shutdown", "heartbeat"];
     let tagged = |kind: &str| {
         line.contains(&format!("\"event_type\":\"{kind}\""))
             || line.contains(&format!("\"event_type\": \"{kind}\""))
     };
-    if !(tagged("boot") || tagged("shutdown")) {
+    if !KINDS.iter().any(|k| tagged(k)) {
         return false;
     }
     serde_json::from_str::<serde_json::Value>(line)
         .ok()
-        .and_then(|v| v.get("event_type").and_then(|t| t.as_str()).map(|t| matches!(t, "boot" | "shutdown")))
+        .and_then(|v| v.get("event_type").and_then(|t| t.as_str()).map(|t| KINDS.contains(&t)))
         .unwrap_or(false)
 }
 
@@ -196,7 +197,7 @@ impl Model {
                 {
                     self.counters.reloads += 1;
                 } else if is_lifecycle_line(trimmed_end) {
-                    // Daemon boot/shutdown markers: nothing to show, and not a parse error.
+                    // Daemon boot/shutdown/heartbeat markers: nothing to show, and not a parse error.
                 } else if let Some(message) = parse_notice(trimmed_end) {
                     self.notice = Some(message);
                 } else {
@@ -934,6 +935,22 @@ mod tests {
         assert!(model.notice.is_some());
         // An unknown type that is not boot/shutdown is still skipped.
         model.ingest_line(r#"{"event_type":"bootleg"}"#);
+        assert_eq!(model.counters.skipped, 1);
+    }
+
+    #[test]
+    fn test_heartbeat_lines_are_ignored_not_skipped() {
+        let mut model = Model::new();
+        model.ingest_line(r#"{"event_type":"heartbeat","timestamp_ns":7,"boot_id":"b","seq":1}"#);
+        model.ingest_line(r#"{"event_type": "heartbeat", "timestamp_ns": 8, "seq": 2}"#);
+        assert_eq!(model.counters, Counters::default());
+        assert_eq!(model.notice, None);
+        assert!(model.events.is_empty());
+        // A notice mentioning heartbeat is still a notice, and a lookalike type is skipped.
+        model.ingest_line(r#"{"event_type":"notice","message":"\"event_type\":\"heartbeat\""}"#);
+        assert_eq!(model.counters.skipped, 0);
+        assert!(model.notice.is_some());
+        model.ingest_line(r#"{"event_type":"heartbeats"}"#);
         assert_eq!(model.counters.skipped, 1);
     }
 

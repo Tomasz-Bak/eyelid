@@ -120,6 +120,12 @@ pub struct DaemonConfig {
     pub bpf: bool,
     /// Explicit foreground execution flag (default: true).
     pub foreground: bool,
+    /// Seconds between `heartbeat` lines on the NDJSON stream; 0 disables them (default: 60).
+    pub heartbeat_secs: u64,
+    /// Path the operator expects stdout to be logging to (`[daemon] log_path`). Used only to
+    /// detect that stdout was redirected to a file that is no longer at this path (rotated away,
+    /// deleted, replaced); the daemon never opens it.
+    pub log_path: Option<PathBuf>,
     /// Flag indicating `--check-caps` was requested.
     pub check_caps: bool,
     /// Flag indicating `--help` was requested.
@@ -132,6 +138,13 @@ pub struct DaemonConfig {
 
 /// Default timeout in seconds before unrefreshed sockets are purged from tracking.
 pub const DEFAULT_STALE_SOCKET_TIMEOUT_SECS: u64 = 120;
+
+/// Default interval in seconds between `heartbeat` stream lines (0 disables them).
+pub const DEFAULT_HEARTBEAT_SECS: u64 = 60;
+
+/// Largest accepted `[daemon] heartbeat_secs` (one day); keeps interval arithmetic far from
+/// overflow and a heartbeat that rare would be useless as a liveness signal anyway.
+pub const MAX_HEARTBEAT_SECS: u64 = 86_400;
 
 impl Default for DaemonConfig {
     fn default() -> Self {
@@ -150,6 +163,8 @@ impl Default for DaemonConfig {
             foreground: true,
             check_caps: false,
             show_help: false,
+            heartbeat_secs: DEFAULT_HEARTBEAT_SECS,
+            log_path: None,
             show_version: false,
             hash_paths: Vec::new(),
         }
@@ -351,6 +366,25 @@ impl DaemonConfig {
                     }
                     ("daemon", "foreground") => {
                         self.foreground = parse_bool("daemon.foreground", val)?;
+                    }
+                    ("daemon", "heartbeat_secs") => {
+                        let secs: u64 = parse_num("daemon.heartbeat_secs", val)?;
+                        if secs > MAX_HEARTBEAT_SECS {
+                            return Err(ConfigError::InvalidValue {
+                                key: "daemon.heartbeat_secs".to_string(),
+                                message: format!("must be at most {MAX_HEARTBEAT_SECS} (0 disables)"),
+                            });
+                        }
+                        self.heartbeat_secs = secs;
+                    }
+                    ("daemon", "log_path") => {
+                        if val.is_empty() {
+                            return Err(ConfigError::InvalidValue {
+                                key: "daemon.log_path".to_string(),
+                                message: "must not be empty".to_string(),
+                            });
+                        }
+                        self.log_path = Some(PathBuf::from(val));
                     }
                     ("dns", "observe") => {
                         self.observe = parse_bool("dns.observe", val)?;
@@ -902,5 +936,67 @@ blocklist = "/tmp/a#b.txt"
         assert_eq!(unquote("unbalanced'"), "unbalanced'");
         assert_eq!(unquote("\"mixed'"), "\"mixed'");
         assert_eq!(unquote("'mixed\""), "'mixed\"");
+    }
+
+    #[test]
+    fn test_heartbeat_and_log_path_defaults_toml_and_validation() {
+        let cfg = DaemonConfig::default();
+        assert_eq!(cfg.heartbeat_secs, DEFAULT_HEARTBEAT_SECS);
+        assert_eq!(cfg.heartbeat_secs, 60);
+        assert_eq!(cfg.log_path, None);
+
+        let mut cfg = DaemonConfig::default();
+        cfg.apply_toml_str(
+            "[daemon]\nheartbeat_secs = 15\nlog_path = \"/var/log/eyelid/eyelidd.ndjson\"  # comment\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.heartbeat_secs, 15);
+        assert_eq!(cfg.log_path, Some(PathBuf::from("/var/log/eyelid/eyelidd.ndjson")));
+
+        // 0 disables the heartbeat.
+        let mut cfg = DaemonConfig::default();
+        cfg.apply_toml_str("[daemon]\nheartbeat_secs = 0\n").unwrap();
+        assert_eq!(cfg.heartbeat_secs, 0);
+
+        for bad in ["-1", "often", "1.5"] {
+            let mut cfg = DaemonConfig::default();
+            let err = cfg.apply_toml_str(&format!("[daemon]\nheartbeat_secs = {bad}\n")).unwrap_err();
+            match err {
+                ConfigError::InvalidValue { key, .. } => assert_eq!(key, "daemon.heartbeat_secs"),
+                other => panic!("expected InvalidValue, got {other:?}"),
+            }
+        }
+
+        let mut cfg = DaemonConfig::default();
+        let err = cfg.apply_toml_str("[daemon]\nlog_path = \"\"\n").unwrap_err();
+        match err {
+            ConfigError::InvalidValue { key, .. } => assert_eq!(key, "daemon.log_path"),
+            other => panic!("expected InvalidValue, got {other:?}"),
+        }
+
+        // Above the bound is rejected (the bound itself is fine), including values that would
+        // overflow `Instant` arithmetic.
+        let mut cfg = DaemonConfig::default();
+        cfg.apply_toml_str(&format!("[daemon]\nheartbeat_secs = {MAX_HEARTBEAT_SECS}\n")).unwrap();
+        assert_eq!(cfg.heartbeat_secs, MAX_HEARTBEAT_SECS);
+        assert_eq!(MAX_HEARTBEAT_SECS, 86_400);
+        for too_big in [MAX_HEARTBEAT_SECS + 1, 86_401, u64::MAX] {
+            let mut cfg = DaemonConfig::default();
+            let err = cfg.apply_toml_str(&format!("[daemon]\nheartbeat_secs = {too_big}\n")).unwrap_err();
+            match err {
+                ConfigError::InvalidValue { key, message } => {
+                    assert_eq!(key, "daemon.heartbeat_secs");
+                    assert!(message.contains("86400"), "{message}");
+                }
+                other => panic!("expected InvalidValue, got {other:?}"),
+            }
+            assert_eq!(cfg.heartbeat_secs, DEFAULT_HEARTBEAT_SECS, "a rejected value is not applied");
+        }
+
+        // The keys only apply in [daemon].
+        let mut cfg = DaemonConfig::default();
+        cfg.apply_toml_str("[dns]\nheartbeat_secs = 5\nlog_path = \"/x\"\n").unwrap();
+        assert_eq!(cfg.heartbeat_secs, 60);
+        assert_eq!(cfg.log_path, None);
     }
 }

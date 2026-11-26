@@ -161,6 +161,17 @@ if ! grep -qE '^[[:space:]]*whitelist[[:space:]]*=' /etc/eyelid/eyelid.toml; the
     echo "install.sh: added whitelist = \"/etc/eyelid/whitelist.txt\" to /etc/eyelid/eyelid.toml"
 fi
 
+# 6b2. Ensure the orphaned-output check knows the log path in existing configs (idempotent;
+# an existing log_path, even a different one, is never overwritten)
+if ! grep -qE '^[[:space:]]*log_path[[:space:]]*=' /etc/eyelid/eyelid.toml; then
+    if grep -qE '^\[daemon\][[:space:]]*$' /etc/eyelid/eyelid.toml; then
+        sed -i -E '/^\[daemon\][[:space:]]*$/a log_path = "/var/log/eyelid/eyelidd.ndjson"' /etc/eyelid/eyelid.toml
+    else
+        printf '\n[daemon]\nlog_path = "/var/log/eyelid/eyelidd.ndjson"\n' >> /etc/eyelid/eyelid.toml
+    fi
+    echo "install.sh: added log_path = \"/var/log/eyelid/eyelidd.ndjson\" to /etc/eyelid/eyelid.toml"
+fi
+
 # 7. Config validation
 if ! /usr/local/bin/eyelidd --config /etc/eyelid/eyelid.toml --check-caps >/dev/null; then
     echo "install.sh: /etc/eyelid/eyelid.toml failed validation" >&2

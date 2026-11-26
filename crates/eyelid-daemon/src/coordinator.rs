@@ -6,7 +6,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Interval between periodic orphaned-output checks.
+const LOG_GUARD_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Interval between main coordinator tick iterations.
 const MAIN_TICK: Duration = Duration::from_millis(100);
@@ -22,6 +25,7 @@ use eyelid_telemetry::helper::HelperClient;
 
 use crate::config::{DaemonConfig, OutputFormat};
 use crate::exe_helper::{self, HelperProcess};
+use crate::log_guard;
 use crate::privileges;
 use crate::signals;
 use crate::snapshot;
@@ -191,6 +195,12 @@ impl Coordinator {
         // The boot line is the first thing on the stream: nothing below emits before it.
         let boot = BootInfo::capture(self.config.bpf, self.config.observe);
         emit_line(&boot_line(format, &boot));
+        let mut heartbeat = (format == OutputFormat::Ndjson)
+            .then(|| Heartbeat::new(Duration::from_secs(self.config.heartbeat_secs), Instant::now()))
+            .flatten();
+        let mut log_guard = log_guard::LogGuard::new();
+        let mut last_guard_check = Instant::now();
+        check_log_output(&mut log_guard, self.config.log_path.as_deref(), format);
 
         let (helper_client, mut helper_proc) = match self.exe_helper.take() {
             Some((client, proc)) => (Some(client), Some(proc)),
@@ -365,6 +375,24 @@ impl Coordinator {
                     .saturating_mul(eyelid_common::util::NANOS_PER_SEC);
                 if now_ns > timeout_ns {
                     self.socket_table.cleanup_stale(now_ns - timeout_ns);
+                }
+            }
+
+            // Periodic orphaned-output check (stdout is a file that was unlinked/rotated away)
+            if last_guard_check.elapsed() >= LOG_GUARD_INTERVAL {
+                last_guard_check = Instant::now();
+                check_log_output(&mut log_guard, self.config.log_path.as_deref(), format);
+            }
+
+            // Heartbeat: proves the daemon was alive; a gap or seq jump in the log shows loss.
+            if let Some(seq) = heartbeat.as_mut().and_then(|hb| hb.poll(Instant::now())) {
+                if let Some(line) = heartbeat_line(
+                    format,
+                    boot.boot_id.as_deref(),
+                    seq,
+                    eyelid_common::util::now_epoch_ns(),
+                ) {
+                    emit_line(&line);
                 }
             }
         }
@@ -547,6 +575,62 @@ fn handle_tap_record(processor: &mut TapProcessor, format: OutputFormat, rec: Te
     }
 }
 
+/// Schedules `heartbeat` lines on the monotonic clock: the first one an interval after the
+/// boot line, then one per interval, `seq` counting from 1 for this daemon run.
+struct Heartbeat {
+    interval: Duration,
+    next: Instant,
+    seq: u64,
+}
+
+impl Heartbeat {
+    /// `None` when the interval is zero (heartbeats disabled) or so large that the first due
+    /// time is not representable as an `Instant`.
+    fn new(interval: Duration, start: Instant) -> Option<Self> {
+        if interval.is_zero() {
+            return None;
+        }
+        let next = start.checked_add(interval)?;
+        Some(Self { interval, next, seq: 0 })
+    }
+
+    /// Returns the `seq` of the heartbeat due at `now`, if any. After a stall longer than one
+    /// interval the schedule restarts from `now` instead of emitting a catch-up burst.
+    fn poll(&mut self, now: Instant) -> Option<u64> {
+        if now < self.next {
+            return None;
+        }
+        self.seq += 1;
+        self.next += self.interval;
+        if self.next <= now {
+            self.next = now + self.interval;
+        }
+        Some(self.seq)
+    }
+}
+
+/// Formats a `heartbeat` line proving the daemon was alive at `timestamp_ns`. In NDJSON:
+/// `{"event_type":"heartbeat","timestamp_ns":..,"boot_id":"..","seq":..}` (`boot_id` omitted when
+/// unknown). ANSI mode prints nothing for it (`None`).
+fn heartbeat_line(
+    format: OutputFormat,
+    boot_id: Option<&str>,
+    seq: u64,
+    timestamp_ns: u64,
+) -> Option<String> {
+    match format {
+        OutputFormat::Ansi => None,
+        OutputFormat::Ndjson => {
+            let mut line = format!(r#"{{"event_type":"heartbeat","timestamp_ns":{timestamp_ns}"#);
+            if let Some(id) = boot_id {
+                line.push_str(&format!(r#","boot_id":{}"#, json_string(id)));
+            }
+            line.push_str(&format!(r#","seq":{seq}}}"#));
+            Some(line)
+        }
+    }
+}
+
 /// Formats an operator-visible warning for the telemetry stream. In NDJSON it is a
 /// `{"event_type":"notice"}` line that `eyelid-top` surfaces in its header.
 fn notice_line(format: OutputFormat, message: &str) -> String {
@@ -566,6 +650,16 @@ fn emit_notice(format: OutputFormat, message: &str) {
     eprintln!("Warning: {message}");
     println!("{}", notice_line(format, message));
     let _ = std::io::stdout().flush();
+}
+
+/// Runs one orphaned-output check and emits a notice on a healthy/broken transition. Skipped
+/// when fd 1 is not a regular file.
+fn check_log_output(guard: &mut log_guard::LogGuard, log_path: Option<&Path>, format: OutputFormat) {
+    if let Some(verdict) = log_guard::check(log_path) {
+        if let Some(message) = guard.observe(verdict, log_path) {
+            emit_notice(format, &message);
+        }
+    }
 }
 
 fn reload_line(
@@ -804,6 +898,72 @@ mod tests {
 
         let line = shutdown_line(OutputFormat::Ansi, 99, Some("abc"));
         assert!(line.contains("[SHUTDOWN]") && line.contains("abc"));
+    }
+
+    #[test]
+    fn test_heartbeat_line_ndjson_and_ansi() {
+        let line = heartbeat_line(OutputFormat::Ndjson, Some("id\"x"), 3, 99).expect("ndjson emits");
+        assert_eq!(line, r#"{"event_type":"heartbeat","timestamp_ns":99,"boot_id":"id\"x","seq":3}"#);
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        assert_eq!(parsed["seq"], 3);
+        assert_eq!(parsed["boot_id"], "id\"x");
+
+        let line = heartbeat_line(OutputFormat::Ndjson, None, 1, 5).expect("ndjson emits");
+        assert_eq!(line, r#"{"event_type":"heartbeat","timestamp_ns":5,"seq":1}"#);
+
+        // ANSI mode prints nothing for it.
+        assert_eq!(heartbeat_line(OutputFormat::Ansi, Some("abc"), 1, 5), None);
+    }
+
+    #[test]
+    fn test_heartbeat_schedule_seq_and_cadence() {
+        let t0 = Instant::now();
+        let mut hb = Heartbeat::new(Duration::from_secs(60), t0).expect("enabled");
+        // First one an interval after the start, not at the start.
+        assert_eq!(hb.poll(t0), None);
+        assert_eq!(hb.poll(t0 + Duration::from_secs(59)), None);
+        assert_eq!(hb.poll(t0 + Duration::from_secs(60)), Some(1));
+        // Not again until the next interval; seq counts exactly +1.
+        assert_eq!(hb.poll(t0 + Duration::from_secs(61)), None);
+        assert_eq!(hb.poll(t0 + Duration::from_secs(120)), Some(2));
+        // Late polling keeps the grid when still within the next interval ...
+        assert_eq!(hb.poll(t0 + Duration::from_secs(150)), None);
+        assert_eq!(hb.poll(t0 + Duration::from_secs(185)), Some(3));
+        assert_eq!(hb.poll(t0 + Duration::from_secs(239)), None);
+        assert_eq!(hb.poll(t0 + Duration::from_secs(240)), Some(4));
+        // ... and a long stall yields one heartbeat, not a catch-up burst.
+        assert_eq!(hb.poll(t0 + Duration::from_secs(1000)), Some(5));
+        assert_eq!(hb.poll(t0 + Duration::from_secs(1001)), None);
+        assert_eq!(hb.poll(t0 + Duration::from_secs(1060)), Some(6));
+    }
+
+    #[test]
+    fn test_heartbeat_disabled_for_zero_secs() {
+        assert!(Heartbeat::new(Duration::ZERO, Instant::now()).is_none());
+    }
+
+    #[test]
+    fn test_heartbeat_huge_interval_does_not_panic() {
+        // `start + interval` would panic on overflow; such an interval just disables it.
+        assert!(Heartbeat::new(Duration::from_secs(u64::MAX), Instant::now()).is_none());
+        assert!(Heartbeat::new(Duration::MAX, Instant::now()).is_none());
+        // The configured maximum still schedules.
+        let max = Duration::from_secs(crate::config::MAX_HEARTBEAT_SECS);
+        assert!(Heartbeat::new(max, Instant::now()).is_some());
+    }
+
+    #[test]
+    fn test_log_guard_notice_goes_through_notice_line_once() {
+        // The guard's transition message is what the stream's notice carries.
+        let path = Path::new("/var/log/eyelid/eyelidd.ndjson");
+        let mut guard = log_guard::LogGuard::new();
+        let problem = log_guard::Problem::PathMissing { path: path.to_path_buf() };
+        let message = guard.observe(Some(problem.clone()), Some(path)).expect("notice on break");
+        let line = notice_line(OutputFormat::Ndjson, &message);
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("valid JSON");
+        assert_eq!(parsed["event_type"], "notice");
+        assert!(parsed["message"].as_str().unwrap().contains("no longer exists"));
+        assert_eq!(guard.observe(Some(problem), Some(path)), None);
     }
 
     #[test]

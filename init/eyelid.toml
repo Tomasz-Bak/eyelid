@@ -11,6 +11,15 @@ format = "ndjson"
 user = "eyelid"
 group = "eyelid"
 
+# Where stdout is expected to be logged (the supervisor redirects it to this file). The daemon never
+# opens it; every few seconds it only compares this path with the file it is actually writing to and
+# emits a notice when the log was deleted, renamed or replaced (records would go to an orphaned file).
+log_path = "/var/log/eyelid/eyelidd.ndjson"
+
+# Seconds between "heartbeat" lines in the NDJSON stream (0 disables). `eyelid-log summary` uses them
+# to report coverage gaps and truncated or replaced logs.
+heartbeat_secs = 60
+
 [dns]
 # Passively observe plaintext DNS (UDP port 53) on every interface: each query is paired with its
 # response and logged with the resolver it went to, the answer code, the latency and the process
