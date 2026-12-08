@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="952" height="256" viewBox="0 0 952 256">
+<rect width="952" height="256" rx="8" fill="#0d1117"/>
+<rect width="952" height="30" rx="8" fill="#161b22"/>
+<rect y="22" width="952" height="8" fill="#161b22"/>
+<circle cx="18" cy="15" r="6" fill="#ff5f57"/><circle cx="38" cy="15" r="6" fill="#febc2e"/><circle cx="58" cy="15" r="6" fill="#28c840"/>
+<text x="476.0" y="20" fill="#8b949e" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="13">eyelid-log filter --color --pid 4196 eyelidd.ndjson</text>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="14" xml:space="preserve">
+<text x="14.0" y="57.5" fill="#c9d1d9" textLength="126.0" lengthAdjust="spacingAndGlyphs">[20:17:15.967] </text>
+<text x="140.0" y="57.5" fill="#39c5cf" font-weight="bold" textLength="50.4" lengthAdjust="spacingAndGlyphs">[EXEC]</text>
+<text x="190.4" y="57.5" fill="#c9d1d9" textLength="747.6" lengthAdjust="spacingAndGlyphs">      PID: 4196   PPID: 4188  COMM: upd          PATH: ./upd [blake3:5b10cc2f...]        </text>
+<text x="14.0" y="75.5" fill="#c9d1d9" textLength="126.0" lengthAdjust="spacingAndGlyphs">[20:17:15.992] </text>
+<text x="140.0" y="75.5" fill="#ff7b72" font-weight="bold" textLength="84.0" lengthAdjust="spacingAndGlyphs">[DNS-LIST]</text>
+<text x="224.0" y="75.5" fill="#c9d1d9" textLength="714.0" lengthAdjust="spacingAndGlyphs"> PID: 4196   COMM: upd   SRV: 8.8.8.8:53 Q: beacon.evil.test (A) -&gt; NOERROR (12850µs)</text>
+<text x="14.0" y="93.5" fill="#c9d1d9" textLength="126.0" lengthAdjust="spacingAndGlyphs">[20:17:16.022] </text>
+<text x="140.0" y="93.5" fill="#bc8cff" textLength="50.4" lengthAdjust="spacingAndGlyphs">[SOCK]</text>
+<text x="190.4" y="93.5" fill="#c9d1d9" textLength="747.6" lengthAdjust="spacingAndGlyphs">      PID: 4196   TCP 192.168.1.50:45908 -&gt; 198.51.100.66:4444 [CLOSE -&gt; SYN_SENT]       </text>
+<text x="14.0" y="111.5" fill="#c9d1d9" textLength="126.0" lengthAdjust="spacingAndGlyphs">[20:17:16.048] </text>
+<text x="140.0" y="111.5" fill="#bc8cff" textLength="50.4" lengthAdjust="spacingAndGlyphs">[SOCK]</text>
+<text x="190.4" y="111.5" fill="#c9d1d9" textLength="747.6" lengthAdjust="spacingAndGlyphs">      PID: 4196   TCP 192.168.1.50:45908 -&gt; 198.51.100.66:4444 [SYN_SENT -&gt; ESTABLISHED] </text>
+<text x="14.0" y="129.5" fill="#c9d1d9" textLength="126.0" lengthAdjust="spacingAndGlyphs">[20:17:16.548] </text>
+<text x="140.0" y="129.5" fill="#3fb950" font-weight="bold" textLength="84.0" lengthAdjust="spacingAndGlyphs">[DNS-SEEN]</text>
+<text x="224.0" y="129.5" fill="#c9d1d9" textLength="714.0" lengthAdjust="spacingAndGlyphs"> PID: 4196   COMM: upd   SRV: 8.8.8.8:53 Q: update.evil.test (A) -&gt; NO-RESPONSE (0µs)</text>
+<text x="14.0" y="147.5" fill="#c9d1d9" textLength="126.0" lengthAdjust="spacingAndGlyphs">[20:25:11.917] </text>
+<text x="140.0" y="147.5" fill="#ff7b72" font-weight="bold" textLength="84.0" lengthAdjust="spacingAndGlyphs">[DNS-LIST]</text>
+<text x="224.0" y="147.5" fill="#c9d1d9" textLength="714.0" lengthAdjust="spacingAndGlyphs"> PID: 4196   COMM: upd   SRV: 8.8.8.8:53 Q: beacon.evil.test (A) -&gt; NOERROR (34465µs)</text>
+<text x="14.0" y="165.5" fill="#c9d1d9" textLength="126.0" lengthAdjust="spacingAndGlyphs">[20:25:23.451] </text>
+<text x="140.0" y="165.5" fill="#ff7b72" font-weight="bold" textLength="84.0" lengthAdjust="spacingAndGlyphs">[DNS-LIST]</text>
+<text x="224.0" y="165.5" fill="#c9d1d9" textLength="714.0" lengthAdjust="spacingAndGlyphs"> PID: 4196   COMM: upd   SRV: 8.8.8.8:53 Q: beacon.evil.test (A) -&gt; NOERROR (34202µs)</text>
+<text x="14.0" y="183.5" fill="#c9d1d9" textLength="126.0" lengthAdjust="spacingAndGlyphs">[20:29:25.687] </text>
+<text x="140.0" y="183.5" fill="#ff7b72" font-weight="bold" textLength="84.0" lengthAdjust="spacingAndGlyphs">[DNS-LIST]</text>
+<text x="224.0" y="183.5" fill="#c9d1d9" textLength="714.0" lengthAdjust="spacingAndGlyphs"> PID: 4196   COMM: upd   SRV: 8.8.8.8:53 Q: beacon.evil.test (A) -&gt; NOERROR (5266µs) </text>
+<text x="14.0" y="201.5" fill="#c9d1d9" textLength="126.0" lengthAdjust="spacingAndGlyphs">[20:29:55.956] </text>
+<text x="140.0" y="201.5" fill="#ff7b72" font-weight="bold" textLength="84.0" lengthAdjust="spacingAndGlyphs">[DNS-LIST]</text>
+<text x="224.0" y="201.5" fill="#c9d1d9" textLength="714.0" lengthAdjust="spacingAndGlyphs"> PID: 4196   COMM: upd   SRV: 8.8.8.8:53 Q: beacon.evil.test (A) -&gt; NOERROR (19376µs)</text>
+<text x="14.0" y="219.5" fill="#c9d1d9" textLength="126.0" lengthAdjust="spacingAndGlyphs">[20:29:58.681] </text>
+<text x="140.0" y="219.5" fill="#ff7b72" font-weight="bold" textLength="84.0" lengthAdjust="spacingAndGlyphs">[DNS-LIST]</text>
+<text x="224.0" y="219.5" fill="#c9d1d9" textLength="714.0" lengthAdjust="spacingAndGlyphs"> PID: 4196   COMM: upd   SRV: 8.8.8.8:53 Q: beacon.evil.test (A) -&gt; NOERROR (26427µs)</text>
+<text x="14.0" y="237.5" fill="#c9d1d9" textLength="126.0" lengthAdjust="spacingAndGlyphs">[20:29:59.313] </text>
+<text x="140.0" y="237.5" fill="#ff7b72" font-weight="bold" textLength="84.0" lengthAdjust="spacingAndGlyphs">[DNS-LIST]</text>
+<text x="224.0" y="237.5" fill="#c9d1d9" textLength="714.0" lengthAdjust="spacingAndGlyphs"> PID: 4196   COMM: upd   SRV: 8.8.8.8:53 Q: beacon.evil.test (A) -&gt; NOERROR (34518µs)</text>
+</g></svg>

@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="977" height="868" viewBox="0 0 977 868">
+<rect width="977" height="868" rx="8" fill="#0d1117"/>
+<rect width="977" height="30" rx="8" fill="#161b22"/>
+<rect y="22" width="977" height="8" fill="#161b22"/>
+<circle cx="18" cy="15" r="6" fill="#ff5f57"/><circle cx="38" cy="15" r="6" fill="#febc2e"/><circle cx="58" cy="15" r="6" fill="#28c840"/>
+<text x="488.5" y="20" fill="#8b949e" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="13">eyelid-log timeline --pid 4196 --at 2026-12-08T20:17:17 --window 2m eyelidd.ndjson</text>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="14" xml:space="preserve">
+<text x="14.0" y="57.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">Process                                                                                                          </text>
+<text x="14.0" y="75.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  pid 4196  ppid 4188  upd  /tmp/.cache/x/upd                                                                    </text>
+<text x="14.0" y="93.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  hash 5b10cc2f46a6dc1bcbe5b958d76838cbea796ecea5a1ccfdf3ba288e096d6837                                          </text>
+<text x="14.0" y="111.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  2026-12-08T20:17:15.967Z .. running  exit ?  ?ms                                                               </text>
+<text x="14.0" y="129.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  alive at 2026-12-08T20:17:17.000Z  age 1032ms                                                                  </text>
+<text x="14.0" y="147.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  boot 2026-12-06T15:11:53.463Z  id 3f2a9c1e  1 daemon start(s) in this boot                                     </text>
+<text x="14.0" y="165.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  started after daemon start                                                                                     </text>
+<text x="14.0" y="201.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">Ancestry                                                                                                         </text>
+<text x="14.0" y="219.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  pid 4188  sh  /bin/sh  2026-12-08T20:17:14.543Z .. 2026-12-08T20:17:18.548Z                                    </text>
+<text x="14.0" y="237.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  pid 1514  bash  /bin/bash  2026-12-07T02:32:13.463Z .. running                                                 </text>
+<text x="14.0" y="255.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  pid 1510  tmux: server  /usr/bin/tmux  2026-12-07T02:32:03.463Z .. running                                     </text>
+<text x="14.0" y="273.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  pid 1502  alacritty  /usr/bin/alacritty  2026-12-07T02:31:53.463Z .. running                                   </text>
+<text x="14.0" y="291.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  pid 1475  i3  /usr/bin/i3  2026-12-06T23:47:03.463Z .. running                                                 </text>
+<text x="14.0" y="309.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  ... (truncated at depth 5)                                                                                     </text>
+<text x="14.0" y="345.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">Exec chain                                                                                                       </text>
+<text x="14.0" y="363.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  ... (truncated at depth 5)                                                                                     </text>
+<text x="14.0" y="381.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  pid 1475  i3  /usr/bin/i3  e290d288  2026-12-06T23:47:03.463Z  [snapshot]                                      </text>
+<text x="14.0" y="399.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  pid 1502  alacritty  /usr/bin/alacritty  ef1f527a  2026-12-07T02:31:53.463Z  [snapshot]                        </text>
+<text x="14.0" y="417.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  pid 1510  tmux: server  /usr/bin/tmux  1419b4d8  2026-12-07T02:32:03.463Z  [snapshot]                          </text>
+<text x="14.0" y="435.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  pid 1514  bash  /bin/bash  d7effac3  2026-12-07T02:32:13.463Z  [snapshot]                                      </text>
+<text x="14.0" y="453.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  pid 4188  sh  /bin/sh  2ff134df  2026-12-08T20:17:14.543Z                                                      </text>
+<text x="14.0" y="471.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  pid 4196  upd  /tmp/.cache/x/upd  5b10cc2f  2026-12-08T20:17:15.967Z                                           </text>
+<text x="14.0" y="507.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">Children                                                                                                         </text>
+<text x="14.0" y="525.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  (none)                                                                                                         </text>
+<text x="14.0" y="561.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">Siblings                                                                                                         </text>
+<text x="14.0" y="579.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  pid 4191  curl  /usr/bin/curl  2026-12-08T20:17:14.583Z  exit 0                                                </text>
+<text x="14.0" y="597.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  pid 4195  chmod  /bin/chmod  2026-12-08T20:17:15.955Z  exit 0                                                  </text>
+<text x="14.0" y="615.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  since system boot 2026-12-06T15:11:53.463Z  (boot 3f2a9c1e)                                                    </text>
+<text x="14.0" y="651.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">Sockets at T                                                                                                     </text>
+<text x="14.0" y="669.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  TCP  192.168.1.50:45908 -&gt; 198.51.100.66:4444  ESTABLISHED  (beacon.evil.test)  since 2026-12-08T20:17:16.048Z </text>
+<text x="14.0" y="687.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  (unattributed pid 0 sockets are not included)                                                                  </text>
+<text x="14.0" y="723.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">Events                                                                                                           </text>
+<text x="14.0" y="741.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  [20:17:15.967] [EXEC]      PID: 4196   PPID: 4188  COMM: upd          PATH: ./upd [blake3:5b10cc2f...]         </text>
+<text x="14.0" y="759.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  [20:17:15.992] [DNS-LIST]  PID: 4196   COMM: upd   SRV: 8.8.8.8:53 Q: beacon.evil.test (A) -&gt; NOERROR (12850µs)</text>
+<text x="14.0" y="777.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  [20:17:16.022] [SOCK]      PID: 4196   TCP 192.168.1.50:45908 -&gt; 198.51.100.66:4444 [CLOSE -&gt; SYN_SENT]        </text>
+<text x="14.0" y="795.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  [20:17:16.048] [SOCK]      PID: 4196   TCP 192.168.1.50:45908 -&gt; 198.51.100.66:4444 [SYN_SENT -&gt; ESTABLISHED]  </text>
+<text x="14.0" y="813.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  [20:17:16.548] [DNS-SEEN]  PID: 4196   COMM: upd   SRV: 8.8.8.8:53 Q: update.evil.test (A) -&gt; NO-RESPONSE (0µs)</text>
+<text x="14.0" y="831.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">---- T = 2026-12-08T20:17:17.000Z ----                                                                           </text>
+<text x="14.0" y="849.5" fill="#c9d1d9" textLength="949.2" lengthAdjust="spacingAndGlyphs">  (0 earlier and 6 later events of this instance are outside the window)                                         </text>
+</g></svg>

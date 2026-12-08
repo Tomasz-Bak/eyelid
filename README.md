@@ -6,6 +6,41 @@ A lightweight, high-performance Linux system telemetry and DNS observation daemo
 
 Eyelid couples kernel-level process and socket tracing via eBPF with a passive DNS observer: plaintext DNS is read off the wire and paired into query/response records, and encrypted DNS (DoT, DoQ, known DoH) is detected from connections. Telemetry records are correlated with process identities and streamed as ANSI badges or NDJSON lines to log collectors and the `eyelid-top` dashboard. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## Screenshots
+
+Generated from a synthetic log (`scripts/screenshots.py`): documentation address ranges, `.test` names, fake hashes. The scenario includes a script that downloads and runs `/tmp/.cache/x/upd`, which beacons to a blocklisted name through `8.8.8.8`.
+
+**`eyelid-top` processes**: pid, parent, uid, age, BLAKE3 prefix and path of the binary that actually ran. Processes running at daemon start come from the boot snapshot.
+
+<img src="docs/screenshots/top-processes.svg" alt="eyelid-top processes view">
+
+**Connections**: established TCP connections with the owning process, its parent, and the name the remote address was resolved from.
+
+<img src="docs/screenshots/top-connections.svg" alt="eyelid-top connections view">
+
+**DNS**: every observed exchange (time, blocklist tag, response code, process, resolver, type, latency, name), plus per-domain counts.
+
+<img src="docs/screenshots/top-dns.svg" alt="eyelid-top DNS view">
+
+**Events**: the raw record feed.
+
+<img src="docs/screenshots/top-events.svg" alt="eyelid-top events view">
+
+**`eyelid-log filter`**: every record for one pid.
+
+<img src="docs/screenshots/log-filter.svg" alt="eyelid-log filter output">
+
+**`eyelid-log timeline --pid --at`**: state of one process at a point in time: ancestry, exec chain, siblings, open sockets, events around it.
+
+<img src="docs/screenshots/log-report.svg" alt="eyelid-log point-in-time report">
+
+<details>
+<summary><b><code>eyelid-log summary</code></b>: record counts, daemon runs, coverage gaps, tamper events, top execs, domains, DNS clients, response codes, endpoints and encrypted DNS.</summary>
+
+<img src="docs/screenshots/log-summary.svg" alt="eyelid-log summary output">
+
+</details>
+
 ## Workspace Layout
 
 ```
@@ -28,7 +63,8 @@ init/
     └── eyelidd.confd # OpenRC environment configuration
 scripts/
 ├── install.sh        # System installation and service setup script
-└── uninstall.sh      # Service teardown and uninstallation script
+├── uninstall.sh      # Service teardown and uninstallation script
+└── screenshots.py    # Renders docs/screenshots/*.svg from a synthetic log
 ```
 
 ## Prerequisites

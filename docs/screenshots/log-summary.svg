@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="784" height="1732" viewBox="0 0 784 1732">
+<rect width="784" height="1732" rx="8" fill="#0d1117"/>
+<rect width="784" height="30" rx="8" fill="#161b22"/>
+<rect y="22" width="784" height="8" fill="#161b22"/>
+<circle cx="18" cy="15" r="6" fill="#ff5f57"/><circle cx="38" cy="15" r="6" fill="#febc2e"/><circle cx="58" cy="15" r="6" fill="#28c840"/>
+<text x="392.0" y="20" fill="#8b949e" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="13">eyelid-log summary --top 3 eyelidd.ndjson</text>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="14" xml:space="preserve">
+<text x="14.0" y="57.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Span: 2026-12-06T15:25:13.463Z .. 2026-12-08T20:29:59.600Z                                </text>
+<text x="14.0" y="93.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Records                                                                                   </text>
+<text x="14.0" y="111.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">          62  process_exec                                                                </text>
+<text x="14.0" y="129.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">          32  process_exit                                                                </text>
+<text x="14.0" y="147.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">         155  socket_state                                                                </text>
+<text x="14.0" y="165.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">         102  dns_query                                                                   </text>
+<text x="14.0" y="183.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           2  encrypted_dns                                                               </text>
+<text x="14.0" y="219.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Malformed records                                                                         </text>
+<text x="14.0" y="237.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">  (none)                                                                                  </text>
+<text x="14.0" y="273.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Unparsed lines                                                                            </text>
+<text x="14.0" y="291.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">  (none)                                                                                  </text>
+<text x="14.0" y="327.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Notices                                                                                   </text>
+<text x="14.0" y="345.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">  (none)                                                                                  </text>
+<text x="14.0" y="381.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Reloads                                                                                   </text>
+<text x="14.0" y="399.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           0  reload markers                                                              </text>
+<text x="14.0" y="435.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Daemon starts                                                                             </text>
+<text x="14.0" y="453.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">  1 starts, 0 unclean, 0 clean shutdowns                                                  </text>
+<text x="14.0" y="471.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">  2026-12-08T20:11:53.463Z  boot 3f2a9c1e  v0.1.0  first in log                           </text>
+<text x="14.0" y="507.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Coverage gaps                                                                             </text>
+<text x="14.0" y="525.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">  (none)                                                                                  </text>
+<text x="14.0" y="561.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Log tamper events                                                                         </text>
+<text x="14.0" y="579.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">  (none)                                                                                  </text>
+<text x="14.0" y="615.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Snapshot execs                                                                            </text>
+<text x="14.0" y="633.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">          26  already-running processes seen at daemon start (not in the exec lists below)</text>
+<text x="14.0" y="669.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Top exec paths                                                                            </text>
+<text x="14.0" y="687.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">          18  /home/dev/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc      </text>
+<text x="14.0" y="705.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           7  /usr/bin/date                                                               </text>
+<text x="14.0" y="723.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           2  /bin/sh                                                                     </text>
+<text x="14.0" y="759.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Top exec comms                                                                            </text>
+<text x="14.0" y="777.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">          18  rustc                                                                       </text>
+<text x="14.0" y="795.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           7  date                                                                        </text>
+<text x="14.0" y="813.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           2  cargo                                                                       </text>
+<text x="14.0" y="849.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Exit codes (non-zero)                                                                     </text>
+<text x="14.0" y="867.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">  (none)                                                                                  </text>
+<text x="14.0" y="903.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Top failing comms                                                                         </text>
+<text x="14.0" y="921.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">  (none)                                                                                  </text>
+<text x="14.0" y="957.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Top DNS domains                                                                           </text>
+<text x="14.0" y="975.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">          14  github.com                                                                  </text>
+<text x="14.0" y="993.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">          12  smtp.example.com                                                            </text>
+<text x="14.0" y="1011.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">          10  docs.rs                                                                     </text>
+<text x="14.0" y="1047.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Top DNS clients                                                                           </text>
+<text x="14.0" y="1065.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">          73  Socket Process                                                              </text>
+<text x="14.0" y="1083.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">          14  thunderbird                                                                 </text>
+<text x="14.0" y="1101.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           8  upd                                                                         </text>
+<text x="14.0" y="1137.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">DNS response codes                                                                        </text>
+<text x="14.0" y="1155.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">         100  NOERROR                                                                     </text>
+<text x="14.0" y="1173.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           1  NO-RESPONSE                                                                 </text>
+<text x="14.0" y="1191.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           1  NXDOMAIN                                                                    </text>
+<text x="14.0" y="1227.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Listed domains                                                                            </text>
+<text x="14.0" y="1245.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           7  beacon.evil.test                                                            </text>
+<text x="14.0" y="1263.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           1  ads.tracker.test                                                            </text>
+<text x="14.0" y="1299.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">DNS anomalies                                                                             </text>
+<text x="14.0" y="1317.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           0  malformed datagrams                                                         </text>
+<text x="14.0" y="1335.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           0  unsolicited responses                                                       </text>
+<text x="14.0" y="1353.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           0  truncated responses                                                         </text>
+<text x="14.0" y="1389.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">DNS latency (us)                                                                          </text>
+<text x="14.0" y="1407.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">  p50 19211  p95 35224  max 37617  samples 101                                            </text>
+<text x="14.0" y="1443.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Top remote endpoints (established)                                                        </text>
+<text x="14.0" y="1461.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           6  203.0.113.10:443 (github.com)                                               </text>
+<text x="14.0" y="1479.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           5  198.51.100.30:443 (docs.rs)                                                 </text>
+<text x="14.0" y="1497.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           5  198.51.100.40:443 (en.wikipedia.org)                                        </text>
+<text x="14.0" y="1533.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Top connecting comms                                                                      </text>
+<text x="14.0" y="1551.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">          36  Socket Process                                                              </text>
+<text x="14.0" y="1569.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           2  curl                                                                        </text>
+<text x="14.0" y="1587.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           2  thunderbird                                                                 </text>
+<text x="14.0" y="1623.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Unattributed sockets                                                                      </text>
+<text x="14.0" y="1641.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           0  pid 0                                                                       </text>
+<text x="14.0" y="1677.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">Encrypted DNS                                                                             </text>
+<text x="14.0" y="1695.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           1  doh Socket Process -&gt; 104.16.248.249:443 [known_hostname]                   </text>
+<text x="14.0" y="1713.5" fill="#c9d1d9" textLength="756.0" lengthAdjust="spacingAndGlyphs">           1  dot stubby -&gt; 9.9.9.9:853 [port]                                            </text>
+</g></svg>
