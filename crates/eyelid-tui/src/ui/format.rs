@@ -40,8 +40,9 @@ pub fn dns_action_color(a: DnsAction) -> &'static str {
     }
 }
 
-/// Glyphs the UI itself draws. All are single-column and carry no terminal meaning.
-const UI_GLYPHS: [char; 5] = ['│', '█', '↑', '↓', '…'];
+/// Glyphs the UI itself draws, plus the micro sign of the `µs` latencies in event lines.
+/// All are single-column and carry no terminal meaning.
+const UI_GLYPHS: [char; 6] = ['│', '█', '↑', '↓', '…', 'µ'];
 
 /// Makes untrusted text safe to print and exactly one terminal column per `char`.
 ///
