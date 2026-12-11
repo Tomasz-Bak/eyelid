@@ -55,7 +55,7 @@ pub fn render(
             .unwrap_or("-");
         let type_str = d.qtype_name();
         let lat_str = if d.rcode.is_none() || d.unsolicited { "-".to_string() } else { format!("{}us", d.latency_us) };
-        let server_str = d.server_addr.map_or_else(|| "-".to_string(), |a| a.to_string());
+        let server_str = d.server_addr.to_string();
         // A missing response is the interesting case (dropped upstream, dead resolver): flag it.
         let rcode_text = if d.truncated {
             format!("{}+TC", d.rcode_name())

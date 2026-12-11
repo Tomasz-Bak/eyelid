@@ -165,9 +165,8 @@ impl SocketEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DnsEvent {
     pub client_addr: SocketAddr,
-    /// Resolver the query was sent to (absent in records written by older versions).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_addr: Option<SocketAddr>,
+    /// Resolver the query was sent to.
+    pub server_addr: SocketAddr,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -362,7 +361,7 @@ impl TelemetryRecord {
                 };
                 let pid_str = d.client_pid.map_or_else(|| "-".to_string(), |pid| pid.to_string());
                 let comm_str = d.client_comm.as_deref().unwrap_or("-");
-                let server_str = d.server_addr.map_or_else(|| "-".to_string(), |a| a.to_string());
+                let server_str = d.server_addr;
                 let outcome = if d.truncated {
                     format!("{}+TC", d.rcode_name())
                 } else {

@@ -13,8 +13,3 @@ pub mod wire;
 pub use capture::PacketSocket;
 pub use observer::{Observer, ATTRIBUTION_GRACE_MS, DEFAULT_RESPONSE_TIMEOUT_MS};
 pub use pid::{NoopPidResolver, PidResolver};
-pub use wire::{
-    build_query, parse_answer_addrs, parse_header, parse_query, parse_question, DnsHeader,
-    DnsQuestion, DnsWireError, QCLASS_IN, RCODE_FORMERR, RCODE_NOERROR, RCODE_NOTIMP,
-    RCODE_NXDOMAIN, RCODE_REFUSED, RCODE_SERVFAIL,
-};

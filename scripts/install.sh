@@ -2,7 +2,6 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MARK='# eyelid-managed: route DNS through eyelidd'
 
 VIEWER=""
 
@@ -84,33 +83,6 @@ if [ -n "$VIEWER" ]; then
         gpasswd -a "$VIEWER" eyelid >/dev/null
     fi
     echo "install.sh: $VIEWER can read telemetry (group eyelid); log in again or use: sg eyelid -c eyelid-top"
-fi
-
-# 4b. Legacy resolver cleanup. Earlier versions proxied DNS and, with --set-resolver, pointed
-# resolv.conf at 127.0.0.1. eyelidd now only observes DNS and nothing listens there any more, so
-# the entry must go BEFORE the new daemon starts or name resolution breaks.
-for file in /etc/resolv.conf.head /etc/resolv.conf; do
-    if [ -f "$file" ] && [ ! -L "$file" ] && grep -qxF "$MARK" "$file"; then
-        tmp="$(mktemp)"
-        trap 'rm -f "$tmp"' EXIT INT TERM
-        awk -v mark="$MARK" '
-        $0 == mark { skip = 1; next }
-        skip && $0 ~ /^nameserver[[:space:]]+127\.0\.0\.1[[:space:]]*$/ { skip = 0; next }
-        { skip = 0; print }
-        ' "$file" > "$tmp"
-        cat "$tmp" > "$file"
-        rm -f "$tmp"
-        trap - EXIT INT TERM
-        echo "install.sh: removed the legacy eyelidd nameserver entry from $file (eyelidd no longer proxies DNS)"
-    fi
-done
-
-if [ -f /etc/resolv.conf.head ] && [ ! -s /etc/resolv.conf.head ]; then
-    rm -f /etc/resolv.conf.head
-fi
-
-if [ -f /etc/resolv.conf ] && ! grep -q '^nameserver' /etc/resolv.conf; then
-    echo "install.sh: warning: /etc/resolv.conf has no nameserver left; restart your network service or edit it to restore name resolution" >&2
 fi
 
 # 5. Code-owned files (always overwrite)

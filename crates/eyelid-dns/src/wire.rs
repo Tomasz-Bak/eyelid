@@ -1,7 +1,6 @@
 //! RFC 1035 DNS wire protocol parser.
 //!
-//! Provides zero-dependency parsing of DNS headers, questions and answer addresses, plus a
-//! query builder.
+//! Provides zero-dependency parsing of DNS headers, questions and answer addresses.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -14,13 +13,8 @@ pub const DNS_HEADER_LEN: usize = 12;
 /// Standard DNS Query Classes.
 pub const QCLASS_IN: u16 = 1;
 
-/// DNS Response Codes (RCODE).
+/// DNS response code for success (RCODE 0).
 pub const RCODE_NOERROR: u8 = 0;
-pub const RCODE_FORMERR: u8 = 1;
-pub const RCODE_SERVFAIL: u8 = 2;
-pub const RCODE_NXDOMAIN: u8 = 3;
-pub const RCODE_NOTIMP: u8 = 4;
-pub const RCODE_REFUSED: u8 = 5;
 
 /// Mask indicating an RFC 1035 label compression pointer (top two bits set: 0xC0).
 pub const LABEL_POINTER_MASK: u8 = 0xC0;
@@ -89,28 +83,14 @@ pub struct DnsHeader {
     pub id: u16,
     /// Query (false) or Response (true).
     pub qr: bool,
-    /// 4-bit operation code (0 = standard query).
-    pub opcode: u8,
-    /// Authoritative Answer flag.
-    pub aa: bool,
     /// Truncation flag.
     pub tc: bool,
-    /// Recursion Desired flag.
-    pub rd: bool,
-    /// Recursion Available flag.
-    pub ra: bool,
-    /// 3-bit reserved field (should be 0).
-    pub z: u8,
     /// 4-bit response code.
     pub rcode: u8,
     /// Number of entries in Question section.
     pub qdcount: u16,
     /// Number of resource records in Answer section.
     pub ancount: u16,
-    /// Number of name server resource records in Authority section.
-    pub nscount: u16,
-    /// Number of resource records in Additional records section.
-    pub arcount: u16,
 }
 
 /// Parsed RFC 1035 DNS Question section.
@@ -120,57 +100,6 @@ pub struct DnsQuestion {
     pub domain: String,
     /// 16-bit query type (e.g. 1 = A, 28 = AAAA).
     pub qtype: u16,
-    /// 16-bit query class (typically 1 = IN).
-    pub qclass: u16,
-    /// Total byte length of this Question section in the raw packet.
-    pub question_bytes_len: usize,
-}
-
-/// Packs RFC 1035 16-bit flags.
-#[allow(clippy::too_many_arguments)]
-pub const fn pack_flags(
-    qr: bool,
-    opcode: u8,
-    aa: bool,
-    tc: bool,
-    rd: bool,
-    ra: bool,
-    z: u8,
-    rcode: u8,
-) -> u16 {
-    let mut flags = 0u16;
-    if qr {
-        flags |= 1 << 15;
-    }
-    flags |= ((opcode as u16) & 0x0F) << 11;
-    if aa {
-        flags |= 1 << 10;
-    }
-    if tc {
-        flags |= 1 << 9;
-    }
-    if rd {
-        flags |= 1 << 8;
-    }
-    if ra {
-        flags |= 1 << 7;
-    }
-    flags |= ((z as u16) & 0x07) << 4;
-    flags |= (rcode as u16) & 0x0F;
-    flags
-}
-
-/// Unpacks RFC 1035 16-bit flags.
-pub const fn unpack_flags(flags: u16) -> (bool, u8, bool, bool, bool, bool, u8, u8) {
-    let qr = (flags & (1 << 15)) != 0;
-    let opcode = ((flags >> 11) & 0x0F) as u8;
-    let aa = (flags & (1 << 10)) != 0;
-    let tc = (flags & (1 << 9)) != 0;
-    let rd = (flags & (1 << 8)) != 0;
-    let ra = (flags & (1 << 7)) != 0;
-    let z = ((flags >> 4) & 0x07) as u8;
-    let rcode = (flags & 0x0F) as u8;
-    (qr, opcode, aa, tc, rd, ra, z, rcode)
 }
 
 /// Reads the big-endian `u16` at `offset`; the caller has already bounds-checked it.
@@ -184,22 +113,14 @@ pub fn parse_header(packet: &[u8]) -> Result<DnsHeader, DnsWireError> {
         return Err(DnsWireError::PacketTooShort);
     }
 
-    let (qr, opcode, aa, tc, rd, ra, z, rcode) = unpack_flags(be16(packet, 2));
-
+    let flags = be16(packet, 2);
     Ok(DnsHeader {
         id: be16(packet, 0),
-        qr,
-        opcode,
-        aa,
-        tc,
-        rd,
-        ra,
-        z,
-        rcode,
+        qr: flags & (1 << 15) != 0,
+        tc: flags & (1 << 9) != 0,
+        rcode: (flags & 0x0F) as u8,
         qdcount: be16(packet, 4),
         ancount: be16(packet, 6),
-        nscount: be16(packet, 8),
-        arcount: be16(packet, 10),
     })
 }
 
@@ -244,16 +165,7 @@ pub fn parse_question(packet: &[u8], offset: usize) -> Result<DnsQuestion, DnsWi
     if packet.len() < curr + QUESTION_TRAILER_LEN {
         return Err(DnsWireError::TruncatedPacket);
     }
-    let qtype = be16(packet, curr);
-    let qclass = be16(packet, curr + 2);
-    curr += QUESTION_TRAILER_LEN;
-
-    Ok(DnsQuestion {
-        domain,
-        qtype,
-        qclass,
-        question_bytes_len: curr - offset,
-    })
+    Ok(DnsQuestion { domain, qtype: be16(packet, curr) })
 }
 
 /// Parses a standard DNS query datagram (header + first question).
@@ -345,30 +257,4 @@ pub fn parse_answer_addrs(packet: &[u8]) -> Vec<IpAddr> {
     }
 
     addrs
-}
-
-/// Synthesizes a raw DNS query packet.
-pub fn build_query(id: u16, domain: &str, qtype: u16, rd: bool) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(64);
-    let flags = pack_flags(false, 0, false, false, rd, false, 0, 0);
-
-    buf.extend_from_slice(&id.to_be_bytes());
-    buf.extend_from_slice(&flags.to_be_bytes());
-    buf.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
-    buf.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
-    buf.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
-    buf.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
-
-    let domain = domain.trim().trim_end_matches('.');
-    if !domain.is_empty() {
-        for label in domain.split('.') {
-            buf.push(label.len() as u8);
-            buf.extend_from_slice(label.as_bytes());
-        }
-    }
-    buf.push(0x00); // null terminator
-
-    buf.extend_from_slice(&qtype.to_be_bytes());
-    buf.extend_from_slice(&QCLASS_IN.to_be_bytes());
-    buf
 }

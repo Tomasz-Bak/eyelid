@@ -383,10 +383,7 @@ impl<R: PidResolver> Observer<R> {
 
     /// Fills in the client process if the resolver knows it; returns whether it did.
     fn attribute(&self, ev: &mut DnsEvent) -> bool {
-        let Some(server) = ev.server_addr else {
-            return false;
-        };
-        match self.resolver.resolve_udp_client(ev.client_addr.port(), server.ip()) {
+        match self.resolver.resolve_udp_client(ev.client_addr.port(), ev.server_addr.ip()) {
             Some((pid, comm)) => {
                 ev.client_pid = Some(pid);
                 ev.client_comm = comm;
@@ -400,7 +397,7 @@ impl<R: PidResolver> Observer<R> {
     fn finish(&mut self, x: Exchange, now: Instant) -> Option<DnsEvent> {
         let mut ev = DnsEvent {
             client_addr: x.client,
-            server_addr: Some(x.server),
+            server_addr: x.server,
             client_pid: None,
             client_comm: None,
             domain: x.domain,
@@ -440,7 +437,7 @@ impl<R: PidResolver> Observer<R> {
         self.malformed_last.insert(flow, now);
         let mut ev = DnsEvent {
             client_addr: client,
-            server_addr: Some(server),
+            server_addr: server,
             client_pid: None,
             client_comm: None,
             domain: MALFORMED_DOMAIN.to_string(),

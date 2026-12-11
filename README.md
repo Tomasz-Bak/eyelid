@@ -121,10 +121,6 @@ Encrypted DNS cannot be read, but connections that look like it are logged as `e
 
 `doh` is a heuristic: those hosts also serve ordinary HTTPS. DoH to a resolver that is not on the built-in list, and DoH over HTTP/3 (UDP 443), are not detected. The same process reaching the same endpoint again within 30 seconds is reported once.
 
-### Upgrading from the DNS proxy
-
-Earlier versions forwarded DNS (`listen`, `upstream`, `action`, `timeout_ms`, `workers`), could rewrite `/etc/resolv.conf` (`--set-resolver`, `--guard-resolver`) and tagged names on a domain blocklist (`blocklist`, `-b/--blocklist`, `"action":"listed"`). All of that is gone. Old keys in `eyelid.toml` are ignored; the removed command-line flags are rejected. `dns_query` records with `"action":"listed"` in old logs read as `observed`. `scripts/install.sh` removes the old `nameserver 127.0.0.1` entry from `/etc/resolv.conf` and `/etc/resolv.conf.head` before it starts the new daemon, because nothing listens there any more.
-
 ## POSIX Signals & Dynamic Reload
 
 - **Graceful Shutdown (`SIGINT` / `SIGTERM`):**
