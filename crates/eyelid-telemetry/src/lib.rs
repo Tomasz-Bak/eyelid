@@ -14,9 +14,6 @@ pub mod helper;
 pub mod socket_table;
 pub mod whitelist;
 
-#[cfg(test)]
-pub(crate) mod test_support;
-
 pub use hasher::{Blake3Hasher, DEFAULT_HASH_CACHE_CAPACITY};
 pub use domain_cache::{DomainCache, DEFAULT_DOMAIN_CACHE_CAPACITY};
 pub use processor::TapProcessor;

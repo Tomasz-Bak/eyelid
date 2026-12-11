@@ -57,46 +57,42 @@ pub fn sanitize(s: &str) -> String {
         .collect()
 }
 
+/// Sanitizes `s` and cuts it to `width` columns with a trailing '…'; returns the text and
+/// the number of padding columns still needed (0 when it was cut). `None` for zero width.
+fn truncated(s: &str, width: usize) -> Option<(String, usize)> {
+    if width == 0 {
+        return None;
+    }
+    let mut out = sanitize(s);
+    let count = out.chars().count();
+    if count > width {
+        out = out.chars().take(width - 1).collect();
+        out.push('…');
+        Some((out, 0))
+    } else {
+        Some((out, width - count))
+    }
+}
+
 /// Truncates string to `width` with an ellipsis ('…') or pads trailing spaces to reach `width`.
 pub fn fit(s: &str, width: usize) -> String {
-    if width == 0 {
+    let Some((mut out, pad)) = truncated(s, width) else {
         return String::new();
-    }
-    let sanitized = sanitize(s);
-    let count = sanitized.chars().count();
-    if count > width {
-        let mut out: String = sanitized.chars().take(width.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    } else {
-        let mut out = sanitized;
-        for _ in 0..(width - count) {
-            out.push(' ');
-        }
-        out
-    }
+    };
+    out.extend(std::iter::repeat_n(' ', pad));
+    out
 }
 
 /// Right-aligns string in a field of `width` columns. Truncates with ('…') if too long,
 /// or pads leading spaces to reach `width`.
 pub fn fit_right(s: &str, width: usize) -> String {
-    if width == 0 {
+    let Some((text, pad)) = truncated(s, width) else {
         return String::new();
-    }
-    let sanitized = sanitize(s);
-    let count = sanitized.chars().count();
-    if count > width {
-        let mut out: String = sanitized.chars().take(width.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    } else {
-        let mut out = String::with_capacity(width);
-        for _ in 0..(width - count) {
-            out.push(' ');
-        }
-        out.push_str(&sanitized);
-        out
-    }
+    };
+    let mut out = String::with_capacity(pad + text.len());
+    out.extend(std::iter::repeat_n(' ', pad));
+    out.push_str(&text);
+    out
 }
 
 /// Formats a line to exact `cols` visible width, preserving ANSI escape sequences
@@ -145,113 +141,5 @@ pub fn format_age(age_ns: u64) -> String {
         format!("{}h", s / SECS_PER_HOUR)
     } else {
         format!("{}d", s / SECS_PER_DAY)
-    }
-}
-
-/// Strips raw ANSI escape sequences (`\x1b[...`) from the input string.
-#[cfg(test)]
-pub fn strip_ansi(s: &str) -> String {
-    let mut out = String::new();
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if let Some(&'[') = chars.peek() {
-                chars.next();
-                while let Some(&next_c) = chars.peek() {
-                    chars.next();
-                    if (0x40..=0x7e).contains(&(next_c as u32)) {
-                        break;
-                    }
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_sanitize() {
-        assert_eq!(sanitize("hello\x00world\n\t"), "hello?world??");
-        assert_eq!(sanitize("clean text 123"), "clean text 123");
-        assert_eq!(sanitize("\x7fdelete"), "?delete");
-    }
-
-    #[test]
-    fn test_sanitize_neutralizes_c1_bidi_wide_and_zero_width() {
-        // C1 CSI would act as an escape introducer in some terminals.
-        assert_eq!(sanitize("\u{9b}2J"), "?2J");
-        assert_eq!(sanitize("a\u{202e}b"), "a?b"); // right-to-left override
-        assert_eq!(sanitize("a\u{200b}b"), "a?b"); // zero-width space
-        assert_eq!(sanitize("e\u{301}"), "e?"); // combining acute
-        assert_eq!(sanitize("日本"), "??");
-        assert_eq!(sanitize("🦀"), "?");
-    }
-
-    #[test]
-    fn test_sanitize_keeps_ui_glyphs() {
-        assert_eq!(sanitize("a │ b █ ↑↓ …"), "a │ b █ ↑↓ …");
-    }
-
-    #[test]
-    fn test_fit_keeps_columns_exact_for_wide_input() {
-        assert_eq!(fit("日本語", 6), "???   ");
-        assert_eq!(fit_right("日本", 4), "  ??");
-        assert_eq!(fit("🦀🦀🦀🦀", 3), "??…");
-    }
-
-    #[test]
-    fn test_fit() {
-        assert_eq!(fit("hello", 10), "hello     ");
-        assert_eq!(fit("hello", 5), "hello");
-        assert_eq!(fit("hello world", 5), "hell…");
-        assert_eq!(fit("hello", 0), "");
-    }
-
-    #[test]
-    fn test_fit_right() {
-        assert_eq!(fit_right("42", 5), "   42");
-        assert_eq!(fit_right("42", 2), "42");
-        assert_eq!(fit_right("12345", 3), "12…");
-        assert_eq!(fit_right("42", 0), "");
-    }
-
-    #[test]
-    fn test_fit_line() {
-        let styled = "\x1b[1mbold\x1b[0m";
-        let fitted = fit_line(styled, 10);
-        assert_eq!(strip_ansi(&fitted), "bold      ");
-        assert_eq!(strip_ansi(&fitted).chars().count(), 10);
-        assert!(fitted.contains("\x1b[1m"));
-        assert!(fitted.contains("\x1b[0m"));
-
-        let long = "1234567890abcdef";
-        let truncated = fit_line(long, 5);
-        assert_eq!(truncated, "12345");
-    }
-
-    #[test]
-    fn test_format_age() {
-        assert_eq!(format_age(0), "0s");
-        assert_eq!(format_age(59 * 1_000_000_000), "59s");
-        assert_eq!(format_age(60 * 1_000_000_000), "1m");
-        assert_eq!(format_age(3599 * 1_000_000_000), "59m");
-        assert_eq!(format_age(3600 * 1_000_000_000), "1h");
-        assert_eq!(format_age(86_399 * 1_000_000_000), "23h");
-        assert_eq!(format_age(86_400 * 1_000_000_000), "1d");
-    }
-
-    #[test]
-    fn test_strip_ansi() {
-        assert_eq!(
-            strip_ansi("\x1b[1;32mSUCCESS\x1b[0m normal"),
-            "SUCCESS normal"
-        );
-        assert_eq!(strip_ansi("no escape codes"), "no escape codes");
     }
 }

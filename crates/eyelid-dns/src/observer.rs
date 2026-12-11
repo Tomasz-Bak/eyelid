@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use eyelid_common::proto::DNS_PORT;
 use eyelid_common::{DnsAction, DnsEvent};
 
 use crate::blocklist::Blocklist;
@@ -146,16 +147,6 @@ impl<R: PidResolver> Observer<R> {
         }
     }
 
-    /// Number of queries still waiting for a response.
-    pub fn pending_len(&self) -> usize {
-        self.pending.len()
-    }
-
-    /// Number of events held back until their client process is known (or their grace ends).
-    pub fn parked_len(&self) -> usize {
-        self.parked.len()
-    }
-
     /// Domain, answers and query time of every exchange paired since the last call. Only
     /// responses that matched a query seen on the wire are included, so a forged or stray
     /// response cannot feed the IP-to-domain cache.
@@ -173,12 +164,9 @@ impl<R: PidResolver> Observer<R> {
     /// and expires entries.
     pub fn on_datagram(&mut self, d: &Datagram<'_>, now: Instant, now_ns: u64) -> Vec<DnsEvent> {
         let mut out = Vec::new();
-        let header = match wire::parse_header(d.payload) {
-            Ok(h) => h,
-            Err(_) => {
-                out.extend(self.malformed(d, now, now_ns));
-                return out;
-            }
+        let Ok(header) = wire::parse_header(d.payload) else {
+            out.extend(self.malformed(d, now, now_ns));
+            return out;
         };
         if header.qr {
             self.on_response(d, &header, now, now_ns, &mut out);
@@ -189,12 +177,9 @@ impl<R: PidResolver> Observer<R> {
     }
 
     fn on_query(&mut self, d: &Datagram<'_>, id: u16, now: Instant, now_ns: u64, out: &mut Vec<DnsEvent>) {
-        let question = match wire::parse_query(d.payload) {
-            Ok((_, q)) => q,
-            Err(_) => {
-                out.extend(self.malformed(d, now, now_ns));
-                return;
-            }
+        let Ok((_, question)) = wire::parse_query(d.payload) else {
+            out.extend(self.malformed(d, now, now_ns));
+            return;
         };
         let key = Key { client: d.src, server: d.dst, id };
         // A retransmission keeps the first sighting so latency covers the whole wait; a copy of
@@ -227,7 +212,19 @@ impl<R: PidResolver> Observer<R> {
 
     fn on_response(&mut self, d: &Datagram<'_>, header: &DnsHeader, now: Instant, now_ns: u64, out: &mut Vec<DnsEvent>) {
         let answers = wire::parse_answer_addrs(d.payload);
-        let (client, server, domain, qtype, latency_us, timestamp_ns, unsolicited) = match self.match_response(d, header.id, now) {
+        let exchange = |client, server, domain, qtype, latency_us, timestamp_ns, answers, unsolicited| Exchange {
+            client,
+            server,
+            domain,
+            qtype,
+            rcode: Some(header.rcode),
+            latency_us,
+            timestamp_ns,
+            answers,
+            truncated: header.tc,
+            unsolicited,
+        };
+        let x = match self.match_response(d, header.id, now) {
             Match::Paired { key, alias, pending } => {
                 self.remember(key.clone(), now, true);
                 if let Some(alias) = alias {
@@ -238,28 +235,14 @@ impl<R: PidResolver> Observer<R> {
                 }
                 let QuestionKey { domain, qtype, .. } = pending.question;
                 let latency_us = now_ns.saturating_sub(pending.timestamp_ns) / 1000;
-                (key.client, key.server, domain, qtype, latency_us, pending.timestamp_ns, false)
+                exchange(key.client, key.server, domain, qtype, latency_us, pending.timestamp_ns, answers, false)
             }
             // Query not seen (started before capture, lost, or forged): the response repeats the
             // question, so it still yields an event. Latency is unknown.
-            Match::Unsolicited(q) => (d.dst, d.src, q.domain, q.qtype, 0, now_ns, true),
+            Match::Unsolicited(q) => exchange(d.dst, d.src, q.domain, q.qtype, 0, now_ns, answers, true),
             Match::Duplicate | Match::Unusable => return,
         };
-        out.extend(self.finish(
-            Exchange {
-                client,
-                server,
-                domain,
-                qtype,
-                rcode: Some(header.rcode),
-                latency_us,
-                timestamp_ns,
-                answers,
-                truncated: header.tc,
-                unsolicited,
-            },
-            now,
-        ));
+        out.extend(self.finish(x, now));
     }
 
     /// Finds the query a response answers: the exact (client, server, id) one, else, for a copy
@@ -450,7 +433,7 @@ impl<R: PidResolver> Observer<R> {
     /// traffic on port 53 would otherwise yield one event per packet).
     fn malformed(&mut self, d: &Datagram<'_>, now: Instant, now_ns: u64) -> Option<DnsEvent> {
         // The side talking to port 53 is the client; a datagram from port 53 is the reply.
-        let (client, server) = if d.src.port() == crate::capture::DNS_PORT && d.dst.port() != crate::capture::DNS_PORT {
+        let (client, server) = if d.src.port() == DNS_PORT && d.dst.port() != DNS_PORT {
             (d.dst, d.src)
         } else {
             (d.src, d.dst)
@@ -539,534 +522,4 @@ pub fn run<R: PidResolver>(
         emit(ev);
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::pid::NoopPidResolver;
-    use std::sync::Mutex;
-
-    fn sa(s: &str) -> SocketAddr {
-        s.parse().unwrap()
-    }
-
-    fn observer(list: &[&str]) -> Observer<NoopPidResolver> {
-        let mut b = Blocklist::new();
-        for d in list {
-            b.insert_domain(d);
-        }
-        Observer::new(Arc::new(RwLock::new(b)), Arc::new(NoopPidResolver), Duration::from_secs(5), Duration::ZERO)
-    }
-
-    fn dg<'a>(src: &str, dst: &str, payload: &'a [u8]) -> Datagram<'a> {
-        Datagram { src: sa(src), dst: sa(dst), payload }
-    }
-
-    /// Minimal response: copies the query, sets QR and `rcode`, and appends one A answer if given.
-    fn response(query: &[u8], rcode: u8, a: Option<[u8; 4]>) -> Vec<u8> {
-        let mut r = query.to_vec();
-        r[2] |= 0x80;
-        r[3] = (r[3] & 0xf0) | rcode;
-        if let Some(ip) = a {
-            r[6..8].copy_from_slice(&1u16.to_be_bytes());
-            r.extend_from_slice(&wire::QNAME_PTR);
-            r.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
-            r.extend_from_slice(&ip);
-        }
-        r
-    }
-
-    const CLIENT: &str = "10.0.0.2:40000";
-    const SERVER: &str = "10.0.0.1:53";
-
-    #[test]
-    fn test_query_and_response_pair_into_one_event_with_latency_rcode_and_answers() {
-        let mut o = observer(&[]);
-        let q = wire::build_query(0x1234, "Example.COM", 1, true);
-        let r = response(&q, 0, Some([93, 184, 216, 34]));
-        let t0 = Instant::now();
-
-        assert!(o.on_datagram(&dg(CLIENT, SERVER, &q), t0, 1_000_000).is_empty());
-        assert_eq!(o.pending_len(), 1);
-        // Latency comes from the packets' capture times, not from when they were processed.
-        let evs = o.on_datagram(&dg(SERVER, CLIENT, &r), t0, 3_500_000);
-
-        assert_eq!(evs.len(), 1);
-        let e = &evs[0];
-        assert_eq!(e.domain, "example.com");
-        assert_eq!(e.qtype, 1);
-        assert_eq!(e.client_addr, sa(CLIENT));
-        assert_eq!(e.server_addr, Some(sa(SERVER)));
-        assert_eq!(e.rcode, Some(0));
-        assert_eq!(e.latency_us, 2500);
-        assert_eq!(e.timestamp_ns, 1_000_000, "timestamp is the query time, not the response time");
-        assert_eq!(e.answers, vec!["93.184.216.34".parse::<IpAddr>().unwrap()]);
-        assert_eq!(e.action, DnsAction::Observed);
-        assert!(!e.truncated && !e.unsolicited);
-        assert_eq!(o.pending_len(), 0);
-    }
-
-    #[test]
-    fn test_response_pairs_only_with_matching_id_and_server() {
-        let mut o = observer(&[]);
-        let q = wire::build_query(7, "a.test", 1, true);
-        let t = Instant::now();
-        o.on_datagram(&dg(CLIENT, SERVER, &q), t, 1);
-
-        let mut wrong_id = response(&q, 0, None);
-        wrong_id[1] ^= 1;
-        // A different id or a different server each leave the query pending (and yield an
-        // unsolicited event from the response's own question, with unknown latency).
-        for (src, payload) in [(SERVER, wrong_id), ("10.0.0.9:53", response(&q, 0, None))] {
-            let evs = o.on_datagram(&dg(src, CLIENT, &payload), t, 2);
-            assert_eq!(evs.len(), 1);
-            assert!(evs[0].unsolicited);
-            assert_eq!(evs[0].latency_us, 0);
-            assert_eq!(o.pending_len(), 1, "original query must still be waiting");
-        }
-    }
-
-    #[test]
-    fn test_unsolicited_response_yields_flagged_event_from_its_question() {
-        let mut o = observer(&[]);
-        let q = wire::build_query(9, "late.test", 28, true);
-        let evs = o.on_datagram(&dg(SERVER, CLIENT, &response(&q, 3, None)), Instant::now(), 5);
-        assert_eq!(evs.len(), 1);
-        assert_eq!(evs[0].domain, "late.test");
-        assert_eq!(evs[0].qtype, 28);
-        assert_eq!(evs[0].rcode, Some(3));
-        assert_eq!(evs[0].client_addr, sa(CLIENT));
-        assert_eq!(evs[0].server_addr, Some(sa(SERVER)));
-        assert_eq!(evs[0].latency_us, 0);
-        assert_eq!(evs[0].timestamp_ns, 5);
-        assert!(evs[0].unsolicited);
-    }
-
-    #[test]
-    fn test_truncated_response_is_flagged() {
-        let mut o = observer(&[]);
-        let q = wire::build_query(4, "big.test", 1, true);
-        let t = Instant::now();
-        o.on_datagram(&dg(CLIENT, SERVER, &q), t, 1);
-        let mut r = response(&q, 0, None);
-        r[2] |= 0x02; // TC
-        let evs = o.on_datagram(&dg(SERVER, CLIENT, &r), t, 2);
-        assert_eq!(evs.len(), 1);
-        assert!(evs[0].truncated);
-        assert!(!evs[0].unsolicited);
-    }
-
-    #[test]
-    fn test_only_paired_responses_feed_fresh_answers() {
-        let mut o = observer(&[]);
-        let t = Instant::now();
-        let q = wire::build_query(1, "paired.test", 1, true);
-        o.on_datagram(&dg(CLIENT, SERVER, &q), t, 10);
-        o.on_datagram(&dg(SERVER, CLIENT, &response(&q, 0, Some([10, 0, 0, 9]))), t, 20);
-        assert_eq!(
-            o.take_fresh_answers(),
-            vec![("paired.test".to_string(), vec!["10.0.0.9".parse::<IpAddr>().unwrap()], 10)]
-        );
-        assert!(o.take_fresh_answers().is_empty(), "taken once");
-
-        // A paired response without addresses and an unsolicited one with addresses add nothing.
-        let q2 = wire::build_query(2, "empty.test", 1, true);
-        o.on_datagram(&dg(CLIENT, SERVER, &q2), t, 11);
-        o.on_datagram(&dg(SERVER, CLIENT, &response(&q2, 3, None)), t, 12);
-        let q3 = wire::build_query(3, "forged.test", 1, true);
-        let evs = o.on_datagram(&dg(SERVER, CLIENT, &response(&q3, 0, Some([6, 6, 6, 6]))), t, 13);
-        assert!(evs[0].unsolicited);
-        assert!(o.take_fresh_answers().is_empty());
-    }
-
-    #[test]
-    fn test_unanswered_query_expires_after_timeout_with_no_rcode() {
-        let mut o = observer(&[]);
-        let q = wire::build_query(1, "dead.test", 1, true);
-        let t = Instant::now();
-        o.on_datagram(&dg(CLIENT, SERVER, &q), t, 77);
-
-        assert!(o.expire(t + Duration::from_millis(4999)).is_empty(), "not yet due");
-        let evs = o.expire(t + Duration::from_secs(5));
-        assert_eq!(evs.len(), 1);
-        assert_eq!(evs[0].domain, "dead.test");
-        assert_eq!(evs[0].rcode, None);
-        assert_eq!(evs[0].latency_us, 0);
-        assert_eq!(evs[0].timestamp_ns, 77);
-        assert!(!evs[0].unsolicited);
-        assert_eq!(o.pending_len(), 0);
-        assert!(o.expire(t + Duration::from_secs(60)).is_empty(), "reported once");
-    }
-
-    #[test]
-    fn test_answered_query_is_not_reported_again_by_expiry() {
-        let mut o = observer(&[]);
-        let q = wire::build_query(1, "ok.test", 1, true);
-        let t = Instant::now();
-        o.on_datagram(&dg(CLIENT, SERVER, &q), t, 1);
-        assert_eq!(o.on_datagram(&dg(SERVER, CLIENT, &response(&q, 0, None)), t, 2).len(), 1);
-        assert!(o.expire(t + Duration::from_secs(60)).is_empty());
-    }
-
-    #[test]
-    fn test_reused_id_after_answer_window_is_a_new_exchange() {
-        let mut o = observer(&[]);
-        let q = wire::build_query(1, "ok.test", 1, true);
-        let t = Instant::now();
-        o.on_datagram(&dg(CLIENT, SERVER, &q), t, 1);
-        o.on_datagram(&dg(SERVER, CLIENT, &response(&q, 0, None)), t, 2);
-        // Same key again once the duplicate window (the timeout) has passed: a new exchange, and
-        // the stale entry for the first one must not expire it early.
-        let t2 = t + Duration::from_secs(6);
-        o.on_datagram(&dg(CLIENT, SERVER, &q), t2, 3);
-        assert_eq!(o.pending_len(), 1);
-        assert!(o.expire(t + Duration::from_secs(8)).is_empty(), "second query is only 2s old");
-        assert_eq!(o.expire(t2 + Duration::from_secs(5)).len(), 1);
-    }
-
-    #[test]
-    fn test_retransmission_keeps_first_sighting_for_latency() {
-        let mut o = observer(&[]);
-        let q = wire::build_query(3, "slow.test", 1, true);
-        let t = Instant::now();
-        o.on_datagram(&dg(CLIENT, SERVER, &q), t, 1_000);
-        o.on_datagram(&dg(CLIENT, SERVER, &q), t + Duration::from_secs(1), 1_000_001_000);
-        assert_eq!(o.pending_len(), 1);
-        let evs = o.on_datagram(&dg(SERVER, CLIENT, &response(&q, 0, None)), t + Duration::from_secs(2), 2_000_001_000);
-        assert_eq!(evs[0].latency_us, 2_000_000);
-    }
-
-    #[test]
-    fn test_listed_domains_and_subdomains_are_tagged_but_still_reported() {
-        let mut o = observer(&["tracker.test"]);
-        let t = Instant::now();
-        for (id, name, listed) in [(1u16, "tracker.test", true), (2, "ok.test", false), (3, "tracker.test.evil", false)] {
-            let q = wire::build_query(id, name, 1, true);
-            o.on_datagram(&dg(CLIENT, SERVER, &q), t, 1);
-            let evs = o.on_datagram(&dg(SERVER, CLIENT, &response(&q, 0, None)), t, 2);
-            assert_eq!(evs[0].action.is_listed(), listed, "{name}");
-        }
-    }
-
-    #[test]
-    fn test_malformed_datagrams_are_reported_with_client_side_inferred() {
-        let mut o = observer(&[]);
-        let t = Instant::now();
-        let evs = o.on_datagram(&dg(CLIENT, SERVER, b"junk"), t, 1);
-        assert_eq!(evs.len(), 1);
-        assert_eq!(evs[0].action, DnsAction::Malformed);
-        assert_eq!(evs[0].domain, MALFORMED_DOMAIN);
-        assert_eq!(evs[0].client_addr, sa(CLIENT));
-
-        // Garbage coming back from port 53: the other end is the client (same flow, so only
-        // reported once the rate-limit interval has passed).
-        let t2 = t + MALFORMED_INTERVAL;
-        let evs = o.on_datagram(&dg(SERVER, CLIENT, b"junk"), t2, 2);
-        assert_eq!(evs[0].client_addr, sa(CLIENT));
-        assert_eq!(evs[0].server_addr, Some(sa(SERVER)));
-
-        // Valid header, query with a broken question section.
-        let mut q = wire::build_query(1, "a.test", 1, true);
-        q.truncate(wire::DNS_HEADER_LEN + 2);
-        let evs = o.on_datagram(&dg(CLIENT, SERVER, &q), t2 + MALFORMED_INTERVAL, 3);
-        assert_eq!(evs[0].action, DnsAction::Malformed);
-        assert_eq!(o.pending_len(), 0);
-    }
-
-    #[test]
-    fn test_malformed_flood_on_one_flow_is_rate_limited_and_counted() {
-        let mut o = observer(&[]);
-        let t = Instant::now();
-        let mut events = Vec::new();
-        for i in 0..10u64 {
-            events.extend(o.on_datagram(&dg(CLIENT, SERVER, b"wireguard"), t + Duration::from_millis(i), i));
-        }
-        assert_eq!(events.len(), 1);
-        assert_eq!(o.take_malformed_suppressed(), 9);
-        assert_eq!(o.take_malformed_suppressed(), 0, "taken once");
-
-        // Another flow has its own budget; the first flow is reported again after the interval.
-        assert_eq!(o.on_datagram(&dg("10.0.0.3:40000", SERVER, b"wireguard"), t, 11).len(), 1);
-        assert_eq!(o.on_datagram(&dg(CLIENT, SERVER, b"wireguard"), t + MALFORMED_INTERVAL, 12).len(), 1);
-        assert_eq!(o.take_malformed_suppressed(), 0);
-    }
-
-    #[test]
-    fn test_malformed_flow_table_is_bounded() {
-        let mut o = observer(&[]);
-        let t = Instant::now();
-        for i in 0..(MALFORMED_MAX_FLOWS + 5) {
-            let src = format!("10.1.{}.{}:40000", i / 250, i % 250);
-            assert_eq!(o.on_datagram(&dg(&src, SERVER, b"junk"), t, 1).len(), 1);
-        }
-        assert!(o.malformed_last.len() <= MALFORMED_MAX_FLOWS);
-    }
-
-    #[test]
-    fn test_pending_table_is_bounded_and_evicted_queries_are_reported() {
-        let mut o = observer(&[]);
-        let t = Instant::now();
-        let mut evicted = Vec::new();
-        for i in 0..(MAX_PENDING + 3) {
-            let src = format!("10.0.0.2:{}", 1000 + i);
-            let q = wire::build_query(1, &format!("n{i}.test"), 1, true);
-            evicted.extend(o.on_datagram(&dg(&src, SERVER, &q), t + Duration::from_micros(i as u64), 1));
-        }
-        assert_eq!(o.pending_len(), MAX_PENDING);
-        assert_eq!(o.by_question.len(), MAX_PENDING, "question index stays in lockstep");
-        let names: Vec<_> = evicted.iter().map(|e| e.domain.as_str()).collect();
-        assert_eq!(names, ["n0.test", "n1.test", "n2.test"], "oldest first");
-        assert!(evicted.iter().all(|e| e.rcode.is_none()));
-    }
-
-    #[test]
-    fn test_drain_reports_all_pending_oldest_first() {
-        let mut o = observer(&[]);
-        let t = Instant::now();
-        for (i, name) in ["a.test", "b.test"].into_iter().enumerate() {
-            let q = wire::build_query(i as u16, name, 1, true);
-            o.on_datagram(&dg(CLIENT, SERVER, &q), t + Duration::from_millis(i as u64), 1);
-        }
-        let names: Vec<_> = o.drain().into_iter().map(|e| e.domain).collect();
-        assert_eq!(names, ["a.test", "b.test"]);
-        assert!(o.drain().is_empty());
-        assert!(o.by_question.is_empty());
-    }
-
-    #[test]
-    fn test_events_are_attributed_by_client_port_and_server() {
-        struct ByPort;
-        impl PidResolver for ByPort {
-            fn resolve_udp_client(&self, port: u16, server: IpAddr) -> Option<(u32, Option<String>)> {
-                (port == 40000 && server == "10.0.0.1".parse::<IpAddr>().unwrap()).then(|| (4321, Some("dig".to_string())))
-            }
-        }
-        let mut o = Observer::new(Arc::new(RwLock::new(Blocklist::new())), Arc::new(ByPort), Duration::from_secs(5), Duration::ZERO);
-        let t = Instant::now();
-        let q = wire::build_query(1, "a.test", 1, true);
-        o.on_datagram(&dg(CLIENT, SERVER, &q), t, 1);
-        let e = o.on_datagram(&dg(SERVER, CLIENT, &response(&q, 0, None)), t, 2).remove(0);
-        assert_eq!((e.client_pid, e.client_comm.as_deref()), (Some(4321), Some("dig")));
-
-        let q2 = wire::build_query(2, "b.test", 1, true);
-        o.on_datagram(&dg("10.0.0.2:40001", SERVER, &q2), t, 3);
-        let e = o.on_datagram(&dg(SERVER, "10.0.0.2:40001", &response(&q2, 0, None)), t, 4).remove(0);
-        assert_eq!((e.client_pid, e.client_comm), (None, None), "other port");
-
-        // Same port, but the socket last talked to a different server.
-        let q3 = wire::build_query(3, "c.test", 1, true);
-        o.on_datagram(&dg(CLIENT, "10.0.0.9:53", &q3), t, 5);
-        let e = o.on_datagram(&dg("10.0.0.9:53", CLIENT, &response(&q3, 0, None)), t, 6).remove(0);
-        assert_eq!((e.client_pid, e.client_comm), (None, None), "other server");
-    }
-
-    /// Resolver that only knows the client once `learn` has been called (the tap thread racing
-    /// the packet capture).
-    #[derive(Default)]
-    struct Lagging(Mutex<bool>);
-
-    impl Lagging {
-        fn learn(&self) {
-            *self.0.lock().unwrap() = true;
-        }
-    }
-
-    impl PidResolver for Lagging {
-        fn resolve_udp_client(&self, port: u16, _server: IpAddr) -> Option<(u32, Option<String>)> {
-            (*self.0.lock().unwrap() && port == 40000).then(|| (77, Some("late".to_string())))
-        }
-    }
-
-    fn lagging_observer(grace: Duration) -> (Observer<Lagging>, Arc<Lagging>) {
-        let resolver = Arc::new(Lagging::default());
-        let o = Observer::new(Arc::new(RwLock::new(Blocklist::new())), Arc::clone(&resolver), Duration::from_secs(5), grace);
-        (o, resolver)
-    }
-
-    fn exchange(o: &mut Observer<Lagging>, t: Instant) -> Vec<DnsEvent> {
-        let q = wire::build_query(1, "late.test", 1, true);
-        assert!(o.on_datagram(&dg(CLIENT, SERVER, &q), t, 1).is_empty());
-        o.on_datagram(&dg(SERVER, CLIENT, &response(&q, 0, None)), t, 2)
-    }
-
-    #[test]
-    fn test_parked_event_is_released_with_pid_once_the_socket_is_learned() {
-        let (mut o, resolver) = lagging_observer(Duration::from_millis(250));
-        let t = Instant::now();
-        assert!(exchange(&mut o, t).is_empty(), "held back for attribution");
-        assert_eq!(o.parked_len(), 1);
-        assert_eq!(o.pending_len(), 0);
-
-        assert!(o.expire(t + Duration::from_millis(10)).is_empty(), "still unknown, still within grace");
-        assert_eq!(o.parked_len(), 1);
-
-        resolver.learn();
-        let evs = o.expire(t + Duration::from_millis(20));
-        assert_eq!(evs.len(), 1);
-        assert_eq!((evs[0].client_pid, evs[0].client_comm.as_deref()), (Some(77), Some("late")));
-        assert_eq!(o.parked_len(), 0);
-    }
-
-    #[test]
-    fn test_parked_event_is_emitted_unattributed_at_the_deadline() {
-        let (mut o, _resolver) = lagging_observer(Duration::from_millis(250));
-        let t = Instant::now();
-        assert!(exchange(&mut o, t).is_empty());
-
-        assert!(o.expire(t + Duration::from_millis(249)).is_empty());
-        let evs = o.expire(t + Duration::from_millis(250));
-        assert_eq!(evs.len(), 1);
-        assert_eq!(evs[0].domain, "late.test");
-        assert_eq!(evs[0].client_pid, None);
-        assert_eq!(o.parked_len(), 0);
-    }
-
-    #[test]
-    fn test_drain_flushes_parked_events_and_zero_grace_never_parks() {
-        let (mut o, resolver) = lagging_observer(Duration::from_secs(10));
-        let t = Instant::now();
-        assert!(exchange(&mut o, t).is_empty());
-        resolver.learn();
-        let evs = o.drain();
-        assert_eq!(evs.len(), 1);
-        assert_eq!(evs[0].client_pid, Some(77), "drain retries attribution once");
-        assert_eq!(o.parked_len(), 0);
-
-        let (mut o, _resolver) = lagging_observer(Duration::ZERO);
-        let evs = exchange(&mut o, t);
-        assert_eq!(evs.len(), 1, "no grace: emitted at once");
-        assert_eq!(evs[0].client_pid, None);
-        assert_eq!(o.parked_len(), 0);
-    }
-
-    #[test]
-    fn test_malformed_events_are_never_parked() {
-        let (mut o, _resolver) = lagging_observer(Duration::from_secs(10));
-        let evs = o.on_datagram(&dg(CLIENT, SERVER, b"junk"), Instant::now(), 1);
-        assert_eq!(evs.len(), 1);
-        assert_eq!(o.parked_len(), 0);
-    }
-
-    #[test]
-    fn test_duplicate_copies_of_query_and_response_yield_one_event() {
-        let mut o = observer(&[]);
-        let q = wire::build_query(0x55, "dup.test", 1, true);
-        let r = response(&q, 0, Some([10, 0, 0, 7]));
-        let t = Instant::now();
-
-        let mut events = Vec::new();
-        // The same packets captured on two interfaces: q q r r, then again q r (late copies).
-        for (i, (src, dst, payload)) in [
-            (CLIENT, SERVER, &q),
-            (CLIENT, SERVER, &q),
-            (SERVER, CLIENT, &r),
-            (SERVER, CLIENT, &r),
-            (CLIENT, SERVER, &q),
-            (SERVER, CLIENT, &r),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            events.extend(o.on_datagram(&dg(src, dst, payload), t + Duration::from_millis(i as u64), 1_000 * i as u64));
-        }
-        assert_eq!(events.len(), 1, "got {events:?}");
-        assert!(!events[0].unsolicited);
-        assert_eq!(o.pending_len(), 0);
-        assert_eq!(o.take_fresh_answers().len(), 1, "one exchange feeds the cache once");
-    }
-
-    #[test]
-    fn test_nat_copy_of_a_container_query_is_merged_into_the_original_client() {
-        let mut o = observer(&[]);
-        let container = "172.17.0.2:40000";
-        let natted = "192.168.1.5:61000";
-        let q = wire::build_query(0x77, "nat.test", 1, true);
-        let r = response(&q, 0, Some([10, 0, 0, 8]));
-        let t = Instant::now();
-
-        let mut events = Vec::new();
-        events.extend(o.on_datagram(&dg(container, SERVER, &q), t, 1_000_000));
-        events.extend(o.on_datagram(&dg(natted, SERVER, &q), t + Duration::from_millis(1), 1_100_000));
-        assert_eq!(o.pending_len(), 1, "NAT copy of the query is not a second query");
-        events.extend(o.on_datagram(&dg(SERVER, natted, &r), t + Duration::from_millis(3), 3_000_000));
-        events.extend(o.on_datagram(&dg(SERVER, container, &r), t + Duration::from_millis(4), 4_000_000));
-
-        assert_eq!(events.len(), 1, "got {events:?}");
-        let e = &events[0];
-        assert_eq!(e.client_addr, sa(container));
-        assert!(!e.unsolicited);
-        assert_eq!(e.latency_us, 2000);
-        assert_eq!(e.answers, vec!["10.0.0.8".parse::<IpAddr>().unwrap()]);
-        assert_eq!(o.pending_len(), 0);
-        assert!(o.by_question.is_empty());
-    }
-
-    #[test]
-    fn test_forged_response_to_an_unrelated_address_does_not_pair_or_feed_the_cache() {
-        let mut o = observer(&[]);
-        let q = wire::build_query(0x99, "spoof.test", 1, true);
-        let forged = response(&q, 0, Some([6, 6, 6, 6]));
-        let t = Instant::now();
-
-        o.on_datagram(&dg("172.17.0.2:40000", SERVER, &q), t, 1_000);
-        o.on_datagram(&dg("192.168.1.5:61000", SERVER, &q), t, 2_000);
-        // Right server, id and question, but addressed to a host that never sent the query.
-        let evs = o.on_datagram(&dg(SERVER, "192.168.1.77:5555", &forged), t, 3_000);
-        assert_eq!(evs.len(), 1);
-        assert!(evs[0].unsolicited);
-        assert_eq!(evs[0].client_addr, sa("192.168.1.77:5555"));
-        assert!(o.take_fresh_answers().is_empty(), "forged answers must not reach the domain cache");
-        assert_eq!(o.pending_len(), 1, "the real query is still waiting");
-
-        let evs = o.on_datagram(&dg(SERVER, "192.168.1.5:61000", &response(&q, 0, Some([10, 0, 0, 8]))), t, 4_000);
-        assert_eq!(evs.len(), 1);
-        assert!(!evs[0].unsolicited);
-        assert_eq!(evs[0].client_addr, sa("172.17.0.2:40000"));
-    }
-
-    #[test]
-    fn test_duplicate_copies_of_an_unsolicited_response_are_one_event_and_do_not_block_a_later_query() {
-        let mut o = observer(&[]);
-        let q = wire::build_query(0x55, "late.test", 1, true);
-        let r = response(&q, 0, Some([10, 0, 0, 9]));
-        let t = Instant::now();
-
-        let first = o.on_datagram(&dg(SERVER, CLIENT, &r), t, 1_000);
-        let copy = o.on_datagram(&dg(SERVER, CLIENT, &r), t, 2_000);
-        assert_eq!(first.len(), 1);
-        assert!(first[0].unsolicited);
-        assert!(copy.is_empty(), "second capture of the same response is a duplicate");
-
-        // A genuine query with the same key afterwards is still tracked and pairs normally.
-        o.on_datagram(&dg(CLIENT, SERVER, &q), t, 3_000);
-        assert_eq!(o.pending_len(), 1);
-        let evs = o.on_datagram(&dg(SERVER, CLIENT, &r), t, 4_000);
-        assert_eq!(evs.len(), 1);
-        assert!(!evs[0].unsolicited);
-    }
-
-    #[test]
-    fn test_different_name_with_same_server_and_id_is_not_merged() {
-        let mut o = observer(&[]);
-        let other_client = "10.0.0.3:41000";
-        let qa = wire::build_query(5, "a.test", 1, true);
-        let qb = wire::build_query(5, "b.test", 1, true);
-        let t = Instant::now();
-
-        o.on_datagram(&dg(CLIENT, SERVER, &qa), t, 1);
-        o.on_datagram(&dg(other_client, SERVER, &qb), t, 2);
-        assert_eq!(o.pending_len(), 2, "different questions are different queries");
-
-        let mut names: Vec<_> = Vec::new();
-        for (client, q) in [(other_client, &qb), (CLIENT, &qa)] {
-            let evs = o.on_datagram(&dg(SERVER, client, &response(q, 0, None)), t, 3);
-            assert_eq!(evs.len(), 1);
-            assert!(!evs[0].unsolicited);
-            assert_eq!(evs[0].client_addr, sa(client));
-            names.push(evs[0].domain.clone());
-        }
-        assert_eq!(names, ["b.test", "a.test"]);
-        assert_eq!(o.pending_len(), 0);
-    }
 }

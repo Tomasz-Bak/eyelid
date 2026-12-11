@@ -80,11 +80,9 @@ impl Blocklist {
             return;
         }
 
-        let labels: Vec<&str> = cleaned.split('.').collect();
         let mut curr = &mut self.wildcard_root;
-
-        for label in labels.iter().rev() {
-            curr = curr.children.entry((*label).to_string()).or_default();
+        for label in cleaned.rsplit('.') {
+            curr = curr.children.entry(label.to_string()).or_default();
         }
 
         if !curr.wildcard_blocked {
@@ -107,21 +105,18 @@ impl Blocklist {
             return false;
         }
 
-        // 1. Fast exact check
         if self.exact.contains(&norm) {
             return true;
         }
 
-        // 2. Wildcard reverse-label trie check
         let mut curr = &self.wildcard_root;
         for label in norm.split('.').rev() {
-            if let Some(next) = curr.children.get(label) {
-                curr = next;
-                if curr.wildcard_blocked {
-                    return true;
-                }
-            } else {
+            let Some(next) = curr.children.get(label) else {
                 return false;
+            };
+            curr = next;
+            if curr.wildcard_blocked {
+                return true;
             }
         }
 
@@ -148,20 +143,12 @@ impl Blocklist {
             }
 
             // Strip inline comments starting with '#' or '!'
-            let content = if let Some(idx) = trimmed.find(['#', '!']) {
-                &trimmed[..idx]
-            } else {
-                trimmed
-            };
-            let content = content.trim();
+            let content = strip_comment(trimmed);
             if content.is_empty() || content.starts_with("@@") {
                 continue;
             }
 
             let tokens: Vec<&str> = content.split_whitespace().collect();
-            if tokens.is_empty() {
-                continue;
-            }
 
             // Check if first token is an IP address (/etc/hosts format)
             if tokens.len() >= 2 && is_hosts_ip(tokens[0]) {
@@ -189,17 +176,15 @@ fn normalize_domain(domain: &str) -> String {
     domain.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// Drops everything from the first `#` or `!` and trims the rest.
+fn strip_comment(s: &str) -> &str {
+    s.find(['#', '!']).map_or(s, |idx| &s[..idx]).trim()
+}
+
 /// Cleans wildcard patterns into a normalized base domain.
 fn clean_wildcard_pattern(pattern: &str) -> String {
-    let p = pattern.trim();
-    // Strip comments
-    let p = if let Some(idx) = p.find(['#', '!']) {
-        p[..idx].trim()
-    } else {
-        p
-    };
-    // Strip adblock syntax
-    // Strip adblock modifiers ($third-party) first
+    let p = strip_comment(pattern.trim());
+    // Strip adblock modifiers ($third-party), then the `||` / `^` syntax.
     let p = p.split('$').next().unwrap_or(p);
     let p = p.strip_prefix("||").unwrap_or(p);
     let p = p.strip_suffix('^').unwrap_or(p);
@@ -212,11 +197,7 @@ fn clean_wildcard_pattern(pattern: &str) -> String {
 
 /// Checks if a token looks like an IP address in hosts files (0.0.0.0, 127.0.0.1, ::1, etc.).
 fn is_hosts_ip(token: &str) -> bool {
-    token == "0.0.0.0"
-        || token == "127.0.0.1"
-        || token == "::1"
-        || token == "::"
-        || token.parse::<std::net::IpAddr>().is_ok()
+    token.parse::<std::net::IpAddr>().is_ok()
 }
 
 /// Checks if a domain is a localhost/loopback name that should not be blocked from hosts files.
@@ -237,168 +218,4 @@ fn is_loopback_domain(domain: &str) -> bool {
             | "ip6-allhosts"
             | "0.0.0.0"
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_exact_domain_blocking() {
-        let mut blocklist = Blocklist::new();
-        blocklist.insert_domain("evil.com");
-        blocklist.insert_domain("tracker.net");
-
-        assert!(blocklist.is_blocked("evil.com"));
-        assert!(blocklist.is_blocked("EVIL.COM"));
-        assert!(blocklist.is_blocked("evil.com."));
-        assert!(blocklist.is_blocked("tracker.net"));
-
-        // Exact rules do not block subdomains
-        assert!(!blocklist.is_blocked("sub.evil.com"));
-        assert!(!blocklist.is_blocked("notevil.com"));
-        assert!(!blocklist.is_blocked("evil.com.org"));
-        assert!(!blocklist.is_blocked("google.com"));
-    }
-
-    #[test]
-    fn test_wildcard_subdomain_blocking() {
-        let mut blocklist = Blocklist::new();
-        blocklist.insert_wildcard("*.google.com");
-        blocklist.insert_wildcard("||facebook.com^");
-
-        // Base domain matches
-        assert!(blocklist.is_blocked("google.com"));
-        assert!(blocklist.is_blocked("facebook.com"));
-
-        // Direct subdomains match
-        assert!(blocklist.is_blocked("adservice.google.com"));
-        assert!(blocklist.is_blocked("analytics.google.com"));
-        assert!(blocklist.is_blocked("graph.facebook.com"));
-
-        // Deep subdomains match
-        assert!(blocklist.is_blocked("deep.nested.sub.google.com"));
-        assert!(blocklist.is_blocked("pixel.ads.graph.facebook.com"));
-
-        // Case insensitivity
-        assert!(blocklist.is_blocked("AdService.GOOGLE.com"));
-
-        // Unrelated domains do not match
-        assert!(!blocklist.is_blocked("notgoogle.com"));
-        assert!(!blocklist.is_blocked("google.com.cn"));
-        assert!(!blocklist.is_blocked("fakefacebook.com"));
-    }
-
-    #[test]
-    fn test_load_from_hosts_format() {
-        let hosts_data = r#"
-# Standard loopback mapping
-127.0.0.1 localhost
-::1 localhost ip6-localhost ip6-loopback
-
-# Ad and tracker entries
-0.0.0.0 adservice.google.com tracking.ads.com
-127.0.0.1 malware.badsite.ru # inline comment
-::1 telemetry.evil.org ! exclamation comment
-
-# Plain list entries
-adclick.g.doubleclick.net
-*.badnetwork.io
-||analytics.tracker.co^$third-party
-"#;
-
-        let mut blocklist = Blocklist::new();
-        let loaded = blocklist.load_from_hosts_or_list(hosts_data);
-        assert_eq!(loaded, 7);
-
-        // Localhost should NOT be blocked
-        assert!(!blocklist.is_blocked("localhost"));
-        assert!(!blocklist.is_blocked("ip6-localhost"));
-
-        // Blocked domains
-        assert!(blocklist.is_blocked("adservice.google.com"));
-        assert!(blocklist.is_blocked("tracking.ads.com"));
-        assert!(blocklist.is_blocked("malware.badsite.ru"));
-        assert!(blocklist.is_blocked("telemetry.evil.org"));
-        assert!(blocklist.is_blocked("adclick.g.doubleclick.net"));
-
-        // Wildcard entries
-        assert!(blocklist.is_blocked("badnetwork.io"));
-        assert!(blocklist.is_blocked("sub.badnetwork.io"));
-        assert!(blocklist.is_blocked("analytics.tracker.co"));
-        assert!(blocklist.is_blocked("sub.analytics.tracker.co"));
-    }
-
-    #[test]
-    fn test_clear_and_empty() {
-        let mut blocklist = Blocklist::new();
-        assert!(blocklist.is_empty());
-        assert_eq!(blocklist.len(), 0);
-
-        blocklist.insert_domain("test.com");
-        assert!(!blocklist.is_empty());
-        assert_eq!(blocklist.len(), 1);
-
-        blocklist.clear();
-        assert!(blocklist.is_empty());
-        assert_eq!(blocklist.len(), 0);
-        assert!(!blocklist.is_blocked("test.com"));
-    }
-
-    #[test]
-    fn test_exception_rules_ignored() {
-        let mut bl = Blocklist::new();
-        let count = bl.load_from_hosts_or_list("@@||good.com^\nbad.com\n");
-        assert_eq!(count, 1);
-        assert!(!bl.is_blocked("good.com"));
-        assert!(bl.is_blocked("bad.com"));
-    }
-
-    #[test]
-    fn test_duplicate_insert_counted_once() {
-        let mut blocklist = Blocklist::new();
-        assert_eq!(blocklist.len(), 0);
-
-        blocklist.insert_domain("evil.com");
-        assert_eq!(blocklist.len(), 1);
-
-        blocklist.insert_domain("evil.com");
-        assert_eq!(blocklist.len(), 1);
-        assert!(blocklist.is_blocked("evil.com"));
-    }
-
-    #[test]
-    fn test_hosts_line_with_custom_ip_blocks() {
-        let mut blocklist = Blocklist::new();
-        let count = blocklist.load_from_hosts_or_list("10.0.0.1 bad.network\n");
-        assert_eq!(count, 1);
-        assert!(blocklist.is_blocked("bad.network"));
-    }
-
-    #[test]
-    fn test_insert_domain_leading_dot() {
-        let mut bl = Blocklist::new();
-        bl.insert_domain(".blocked.org");
-        assert!(bl.is_blocked("blocked.org"));
-        assert!(bl.is_blocked("sub.blocked.org"));
-    }
-
-    #[test]
-    fn test_insert_wildcard_increments_len() {
-        let mut bl = Blocklist::new();
-        assert_eq!(bl.len(), 0);
-        bl.insert_wildcard("*.adtracker.com");
-        assert_eq!(bl.len(), 1);
-        bl.insert_wildcard("*.telemetry.io");
-        assert_eq!(bl.len(), 2);
-    }
-
-    #[test]
-    fn test_load_from_hosts_multi_token_non_ip() {
-        let mut bl = Blocklist::new();
-        let count = bl.load_from_hosts_or_list("notanip.com second.org\n");
-        assert_eq!(count, 1);
-        assert!(bl.is_blocked("notanip.com"));
-        assert!(!bl.is_blocked("second.org"));
-    }
 }

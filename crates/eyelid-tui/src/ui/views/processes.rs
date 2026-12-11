@@ -1,4 +1,4 @@
-use crate::model::Model;
+use crate::model::{Proc, Model};
 use crate::ui::format::format_age;
 use crate::ui::table::{Align, Column, Table, TableCell, TableRow};
 use crate::ui::{Frame, Tab, View};
@@ -20,7 +20,7 @@ pub fn render(
         Column::flex("PATH", Align::Left),
     ]);
 
-    let mut procs: Vec<&crate::model::Proc> = model.procs.values().collect();
+    let mut procs: Vec<&Proc> = model.procs.values().collect();
     procs.sort_by(|a, b| {
         b.started_ns
             .cmp(&a.started_ns)

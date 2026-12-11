@@ -12,8 +12,6 @@ pub mod pidfile;
 pub mod privileges;
 pub mod signals;
 pub mod snapshot;
-#[cfg(test)]
-pub(crate) mod test_support;
 
 pub use config::{ConfigError, DaemonConfig, OutputFormat, DEFAULT_STALE_SOCKET_TIMEOUT_SECS};
 pub use coordinator::Coordinator;

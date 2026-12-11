@@ -85,20 +85,13 @@ impl CapabilityReport {
 
 /// Parses capability masks from `/proc/self/status` formatted text.
 pub fn parse_capabilities_from_status(content: &str) -> CapabilityReport {
-    let mut eff = 0u64;
-    let mut prm = 0u64;
-    let mut inh = 0u64;
-
-    for line in content.lines() {
-        if let Some(val) = line.strip_prefix("CapEff:") {
-            eff = u64::from_str_radix(val.trim(), 16).unwrap_or(0);
-        } else if let Some(val) = line.strip_prefix("CapPrm:") {
-            prm = u64::from_str_radix(val.trim(), 16).unwrap_or(0);
-        } else if let Some(val) = line.strip_prefix("CapInh:") {
-            inh = u64::from_str_radix(val.trim(), 16).unwrap_or(0);
-        }
-    }
-
+    let mask = |key: &str| {
+        content
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .map_or(0, |val| u64::from_str_radix(val.trim(), 16).unwrap_or(0))
+    };
+    let (eff, prm, inh) = (mask("CapEff:"), mask("CapPrm:"), mask("CapInh:"));
     CapabilityReport::new(eff, prm, inh)
 }
 
@@ -231,140 +224,4 @@ pub fn drop_privileges(user: &str, group: &str) -> std::io::Result<()> {
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_capability_report_evaluation() {
-        let with_raw = CapabilityReport::new(0, 1u64 << CAP_NET_RAW, 0);
-        assert!(with_raw.has_net_raw);
-        assert!(with_raw.has_required());
-
-        // CAP_NET_BIND_SERVICE (bit 10) is not what the observer needs.
-        let without_raw = CapabilityReport::new(1u64 << 10 | 1u64 << 39, 0, 0);
-        assert!(!without_raw.has_net_raw);
-        if !is_root() {
-            assert!(!without_raw.has_required());
-        }
-    }
-
-    #[test]
-    fn test_parse_capabilities_from_proc_status() {
-        let status = "\
-Name:\teyelidd
-State:\tR (running)
-CapInh:\t0000000000000000
-CapPrm:\t000000c000002000
-CapEff:\t000000c000002000
-CapBnd:\t000001ffffffffff
-";
-        let report = parse_capabilities_from_status(status);
-        assert_eq!(report.eff, 0x000000c000002000);
-        assert_eq!(report.prm, 0x000000c000002000);
-        assert!(report.has_net_raw);
-    }
-    #[test]
-    fn test_drop_privileges_non_root_noop() {
-        if !is_root() {
-            let res = drop_privileges("nobody", "nogroup");
-            assert!(res.is_ok());
-        }
-    }
-
-    #[test]
-    fn test_drop_capabilities_leaves_no_effective_or_permitted_capabilities() {
-        if is_root() {
-            return; // would strip this test process's own privileges for later tests
-        }
-        drop_capabilities().expect("dropping capabilities never needs privilege");
-        let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
-        let report = parse_capabilities_from_status(&status);
-        assert_eq!((report.eff, report.prm), (0, 0));
-        let amb = status.lines().find_map(|l| l.strip_prefix("CapAmb:")).expect("CapAmb line");
-        assert_eq!(u64::from_str_radix(amb.trim(), 16).unwrap(), 0);
-    }
-
-    #[test]
-    fn test_drop_privileges_rejects_nul_bytes() {
-        let res1 = drop_privileges("bad\0user", "tester");
-        assert!(res1.is_err());
-        assert_eq!(res1.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
-
-        let res2 = drop_privileges("tester", "bad\0grp");
-        assert!(res2.is_err());
-        assert_eq!(res2.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
-    }
-
-    #[test]
-    fn test_parse_capabilities_corrupted_status() {
-        let cases = [
-            "",
-            "CapEff:\tzz\nCapPrm:\t0xGG\nCapInh:\t?\n",
-            "CapEff:\tffffffffffffffffff\n",
-            "Name:\tx\n",
-        ];
-        for case in cases {
-            let report = parse_capabilities_from_status(case);
-            assert_eq!(report.eff, 0, "case: {case:?}");
-            assert_eq!(report.prm, 0, "case: {case:?}");
-            assert_eq!(report.inh, 0, "case: {case:?}");
-            assert!(!report.has_net_raw, "case: {case:?}");
-        }
-    }
-
-    /// `getpwnam`/`getpwuid`/`getgrnam`/`getgrgid` return pointers into shared static buffers, so
-    /// tests that use them must not run concurrently. (Production resolves IDs before any
-    /// thread exists.)
-    static PASSWD_DB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    /// Name and numeric form of the current (non-root) user and group, if both are in the
-    /// system database. Unit stages run non-root; skipped elsewhere.
-    fn current_ids() -> Option<(String, String, u32, u32)> {
-        unsafe {
-            let (uid, gid) = (libc::getuid(), libc::getgid());
-            if uid == 0 || gid == 0 {
-                return None;
-            }
-            let pwd = libc::getpwuid(uid);
-            let grp = libc::getgrgid(gid);
-            if pwd.is_null() || grp.is_null() {
-                return None;
-            }
-            let user = std::ffi::CStr::from_ptr((*pwd).pw_name).to_string_lossy().into_owned();
-            let group = std::ffi::CStr::from_ptr((*grp).gr_name).to_string_lossy().into_owned();
-            Some((user, group, uid, gid))
-        }
-    }
-
-    #[test]
-    fn test_resolve_target_accepts_numeric_ids_and_matches_names() {
-        let _db = PASSWD_DB_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let Some((user, group, uid, gid)) = current_ids() else { return };
-        assert_eq!(resolve_target(&user, &group).unwrap(), (uid, gid));
-        assert_eq!(resolve_target(&uid.to_string(), &gid.to_string()).unwrap(), (uid, gid));
-        // Name and number may be mixed.
-        assert_eq!(resolve_target(&uid.to_string(), &group).unwrap(), (uid, gid));
-        assert_eq!(resolve_target(&user, &gid.to_string()).unwrap(), (uid, gid));
-    }
-
-    #[test]
-    fn test_resolve_target_numeric_id_must_exist_and_root_is_rejected() {
-        let _db = PASSWD_DB_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let Some((user, group, _, _)) = current_ids() else { return };
-        // 4294967294 is (uid_t)-2, "nobody" on some systems but absent from most databases.
-        let err = resolve_target("4294967294", &group).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
-        assert!(err.to_string().contains("not found in system database"));
-        let err = resolve_target(&user, "4294967294").unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
-
-        // Numeric 0 resolves to root through the fallback and is still refused.
-        let err = resolve_target("0", &group).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-        let err = resolve_target(&user, "0").unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-    }
 }

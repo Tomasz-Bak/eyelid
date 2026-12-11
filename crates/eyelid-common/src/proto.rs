@@ -15,7 +15,7 @@ pub const DNS_PORT: u16 = 53;
 
 /// Kernel TCP state: ESTABLISHED (Linux TCP_ESTABLISHED).
 pub const TCP_ESTABLISHED: u8 = 1;
-/// Kernel TCP state: SYN_SENT (Linux TCP_SYN_SENT).
+/// Kernel TCP state: SYN_RECV (Linux TCP_SYN_RECV).
 pub const TCP_SYN_RECV: u8 = 3;
 /// Kernel TCP state: FIN_WAIT1 (Linux TCP_FIN_WAIT1).
 pub const TCP_FIN_WAIT1: u8 = 4;

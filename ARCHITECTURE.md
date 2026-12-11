@@ -26,7 +26,7 @@ graph TD
 
 | Crate | Responsibility | Key Public Types / Functions | External Dependencies |
 |---|---|---|---|
-| `eyelid-common` | Shared event schemas, protocol constants, time, and hex encoding helpers | `ProcessEvent`, `ProcessExitEvent`, `SocketEvent`, `DnsEvent`, `EncryptedDnsEvent`, `TelemetryRecord`, `EventType`, `DnsAction`, `proto::*`, `util::*` | `serde` (`serde_json` for dev/tests) |
+| `eyelid-common` | Shared event schemas, protocol constants, time, and hex encoding helpers | `ProcessEvent`, `ProcessExitEvent`, `SocketEvent`, `DnsEvent`, `EncryptedDnsEvent`, `TelemetryRecord`, `EventType`, `DnsAction`, `proto::*`, `util::*` | `serde` |
 | `eyelid-dns` | Passive DNS observer: `AF_PACKET` capture with a locked kernel filter, IP/UDP and RFC 1035 decoding, query/response pairing, blocklist tagging, and query PID resolver hooks | `PacketSocket`, `Observer`, `observer::run`, `Blocklist`, `PidResolver`, `packet::*`, `wire::*`, `DEFAULT_RESPONSE_TIMEOUT_MS` | `libc` |
 | `eyelid-bpf` | Custom ELF64/BTF loader, tracepoint attachers via perf event ioctls, kernel ringbuf consumer, and event decoder | `Taps`, `TapsConfig`, `RingBuf`, `decode_event`, `RawBpfEvent` | `libc` |
 | `eyelid-telemetry` | Process binary BLAKE3 hashing with inode cache, concurrent socket tracking table, domain cache, whitelist filtering, and event processor | `Blake3Hasher`, `DEFAULT_HASH_CACHE_CAPACITY`, `SocketTable`, `DomainCache`, `DEFAULT_DOMAIN_CACHE_CAPACITY`, `Whitelist`, `TapProcessor` | `libc`, `blake3` |
@@ -402,7 +402,7 @@ System user and group:
 
 ## 10. Log Integrity and Threat Model
 
-Status: controls 1, 2, 3, 4 and 6 are implemented; 5 (rendering safety) remains a proposal. Nothing here has been verified against a real root run of the installed service (append-only flag, logrotate restart, fanotify tap); the unit tests and the non-root fanotify test cover only the pure pieces and one kernel.
+Status: controls 1, 2, 3, 4 and 6 are implemented; 5 (rendering safety) remains a proposal. Nothing here has been verified against a real root run of the installed service (append-only flag, logrotate restart, fanotify tap).
 
 ### 10.1 Assets and trust boundaries
 
@@ -443,3 +443,9 @@ Out of scope: an attacker who controls root and wants to hide completely. They c
 - Should the daemon open the log itself (so it knows the path and can reopen after rotation) instead of relying on `supervise-daemon` redirection? That would remove the restart-per-rotation scheme and the dependence on how the supervisor opens the file (the append-mode check at startup exists because the daemon cannot verify that), but it needs the file opened before the privilege drop and a reopen signal. Still open.
 - Heartbeat interval versus log growth: at 30 s that is about 2,900 small lines a day.
 - Is tamper-evidence enough, or is off-host shipping (syslog, a network sink) in scope for the project?
+
+## 11. Known Limitations
+
+- **Linear eviction scans.** Bounded caches (`Blake3Hasher` inode cache, 4,096 entries; `DomainCache`, 16,384; the `eyelid-top` model) find the oldest entry with a `min_by_key` scan once at capacity. Accepted: the hasher scan runs only on a miss that already hashes a file. Revisit with a measurement if a cap is raised substantially (an LRU queue, or batch-evicting the oldest quarter as `TapProcessor` does).
+- **`SocketTable` keys by port alone.** `by_endpoint` is `HashMap<(protocol, port), SocketEntry>`, so an IPv4 and an IPv6 socket of the same protocol on the same port overwrite each other and one loses attribution. Rare with ephemeral ports; the fix is keying by address family too.
+- **Short-lived DNS clients.** A client such as `dig` can exit, and its `ProcessExit` remove the `SocketTable` entry, before a parked DNS event's attribution retry runs, so the exchange is logged without a PID. The 250 ms grace covers a socket learned late, not one removed early; a fix would keep removed UDP entries for a short tombstone period.

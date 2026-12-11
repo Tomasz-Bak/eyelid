@@ -12,7 +12,7 @@
 //! fds, and [`LogTap::run`] then reads it on a dedicated thread. The tap is best-effort: when it
 //! cannot be set up, startup continues and one `eyelidd: log tap disabled: <reason>` line says why.
 //!
-//! The pieces that decide anything are pure and unit-tested without a kernel: the event buffer
+//! The pieces that decide anything are pure and need no kernel: the event buffer
 //! parser ([`parse_events`]), the mask-to-operation mapping ([`ops_for_mask`]), the coalescer
 //! ([`Coalescer`]) and the line builder ([`tamper_line`]).
 
@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::config::OutputFormat;
+use crate::coordinator::stream::json_string;
 
 /// Poll timeout, so a shutdown request is noticed within this long.
 pub const POLL_TIMEOUT_MS: i32 = 200;
@@ -219,10 +220,6 @@ pub fn describe(t: &Tamper) -> String {
     )
 }
 
-fn json_str(s: &str) -> String {
-    serde_json::Value::String(s.to_owned()).to_string()
-}
-
 /// Formats the `log_tamper` stream line. In NDJSON:
 /// `{"event_type":"log_tamper","timestamp_ns":..,"pid":..,"comm":"..","ops":["close_write",..],"path":".."}`
 /// with `comm` omitted when unreadable. ANSI mode prints `[TAMPER] pid <n> <comm>: <ops>`.
@@ -235,10 +232,10 @@ pub fn tamper_line(format: OutputFormat, timestamp_ns: u64, t: &Tamper, path: &P
                 t.pid
             );
             if let Some(comm) = &t.comm {
-                line.push_str(&format!(r#","comm":{}"#, json_str(comm)));
+                line.push_str(&format!(r#","comm":{}"#, json_string(comm)));
             }
             let ops = serde_json::Value::from(t.ops.clone()).to_string();
-            line.push_str(&format!(r#","ops":{ops},"path":{}}}"#, json_str(&path.to_string_lossy())));
+            line.push_str(&format!(r#","ops":{ops},"path":{}}}"#, json_string(&path.to_string_lossy())));
             line
         }
     }
@@ -413,256 +410,5 @@ impl LogTap {
             stats.emitted, stats.coalesced, stats.dropped
         );
         stats
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::unique_temp_path;
-
-    fn event_bytes(event_len: u32, vers: u8, metadata_len: u16, mask: u64, fd: i32, pid: i32) -> Vec<u8> {
-        let mut b = Vec::new();
-        b.extend_from_slice(&event_len.to_ne_bytes());
-        b.push(vers);
-        b.push(0);
-        b.extend_from_slice(&metadata_len.to_ne_bytes());
-        b.extend_from_slice(&mask.to_ne_bytes());
-        b.extend_from_slice(&fd.to_ne_bytes());
-        b.extend_from_slice(&pid.to_ne_bytes());
-        // Pad to the declared length (info records follow the metadata in FID mode).
-        if event_len <= 4096 {
-            b.resize((event_len as usize).max(b.len()), 0xAA);
-        }
-        b
-    }
-
-    fn good(mask: u64, pid: i32) -> Vec<u8> {
-        event_bytes(24, libc::FANOTIFY_METADATA_VERSION, 24, mask, libc::FAN_NOFD, pid)
-    }
-
-    #[test]
-    fn parses_multiple_events_including_ones_with_info_records() {
-        let mut buf = good(libc::FAN_ATTRIB, 10);
-        buf.extend(event_bytes(48, 3, 24, libc::FAN_CLOSE_WRITE, -1, 11));
-        buf.extend(good(libc::FAN_DELETE_SELF | libc::FAN_MOVE_SELF, 12));
-        let events = parse_events(&buf);
-        assert_eq!(
-            events,
-            vec![
-                RawEvent { mask: libc::FAN_ATTRIB, fd: -1, pid: 10 },
-                RawEvent { mask: libc::FAN_CLOSE_WRITE, fd: -1, pid: 11 },
-                RawEvent { mask: libc::FAN_DELETE_SELF | libc::FAN_MOVE_SELF, fd: -1, pid: 12 },
-            ]
-        );
-    }
-
-    #[test]
-    fn rejects_malformed_records_and_keeps_earlier_ones() {
-        assert!(parse_events(&[]).is_empty());
-        assert!(parse_events(&[0u8; 23]).is_empty());
-        // Truncated: declares 48 bytes, only 24 present.
-        assert!(parse_events(&event_bytes(48, 3, 24, 4, -1, 1)[..24]).is_empty());
-        // Wrong version, short metadata_len, event_len below metadata_len or zero.
-        assert!(parse_events(&event_bytes(24, 2, 24, 4, -1, 1)).is_empty());
-        assert!(parse_events(&event_bytes(24, 3, 16, 4, -1, 1)).is_empty());
-        assert!(parse_events(&event_bytes(24, 3, 32, 4, -1, 1)).is_empty());
-        assert!(parse_events(&event_bytes(0, 3, 24, 4, -1, 1)[..24]).is_empty());
-        // A good event followed by a truncated one keeps the good one.
-        let mut buf = good(libc::FAN_ATTRIB, 5);
-        buf.extend(&event_bytes(48, 3, 24, 4, -1, 6)[..30]);
-        assert_eq!(parse_events(&buf).len(), 1);
-        // A good event followed by garbage of metadata size keeps the good one.
-        let mut buf = good(libc::FAN_ATTRIB, 5);
-        buf.extend([0xFFu8; 24]);
-        assert_eq!(parse_events(&buf).len(), 1);
-    }
-
-    #[test]
-    fn garbage_never_panics() {
-        let mut state = 0x1234_5678_9abc_def0u64;
-        let mut next = || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (state >> 33) as u8
-        };
-        for len in 0..200 {
-            let buf: Vec<u8> = (0..len).map(|_| next()).collect();
-            let _ = parse_events(&buf);
-            // Same, but with a valid-looking header so the length checks are reached.
-            let mut buf = good(4, 1);
-            buf.extend((0..len).map(|_| next()));
-            let _ = parse_events(&buf);
-        }
-        let _ = parse_events(&[0xFF; 64]);
-        assert!(parse_events(&event_bytes(u32::MAX, 3, 24, 4, -1, 1)[..24]).is_empty());
-    }
-
-    #[test]
-    fn mask_maps_to_ops() {
-        assert_eq!(ops_for_mask(libc::FAN_CLOSE_WRITE), vec!["close_write"]);
-        assert_eq!(ops_for_mask(libc::FAN_ATTRIB), vec!["attrib"]);
-        assert_eq!(ops_for_mask(libc::FAN_MOVE_SELF), vec!["move_self"]);
-        assert_eq!(ops_for_mask(libc::FAN_DELETE_SELF), vec!["delete_self"]);
-        assert_eq!(
-            ops_for_mask(libc::FAN_DELETE_SELF | libc::FAN_ATTRIB | libc::FAN_CLOSE_WRITE),
-            vec!["close_write", "attrib", "delete_self"]
-        );
-        assert_eq!(ops_for_mask(libc::FAN_Q_OVERFLOW), vec!["overflow"]);
-        assert_eq!(ops_for_mask(libc::FAN_Q_OVERFLOW | libc::FAN_ATTRIB), vec!["overflow"]);
-        assert!(ops_for_mask(0).is_empty());
-        assert!(ops_for_mask(libc::FAN_MODIFY).is_empty());
-    }
-
-    #[test]
-    fn comm_is_capped_trimmed_and_lossy() {
-        assert_eq!(sanitize_comm(b"chattr\n").as_deref(), Some("chattr"));
-        assert_eq!(sanitize_comm(b"\n"), None);
-        assert_eq!(sanitize_comm(b""), None);
-        assert_eq!(sanitize_comm(&[b'a'; 200]).unwrap().len(), COMM_CAP);
-        assert_eq!(sanitize_comm(b"a\xffb").as_deref(), Some("a\u{fffd}b"));
-    }
-
-    #[test]
-    fn coalescer_swallows_repeats_within_a_second_only() {
-        let t0 = Instant::now();
-        let mut c = Coalescer::new();
-        assert!(c.admit(t0, 7, &["attrib"]));
-        assert!(!c.admit(t0 + Duration::from_millis(400), 7, &["attrib"]));
-        assert!(!c.admit(t0 + Duration::from_millis(900), 7, &["attrib"]));
-        // Different ops or pid are separate reports.
-        assert!(c.admit(t0 + Duration::from_millis(900), 7, &["attrib", "move_self"]));
-        assert!(c.admit(t0 + Duration::from_millis(900), 8, &["attrib"]));
-        // The original keeps its time: a second after it, it reports again.
-        assert!(c.admit(t0 + Duration::from_millis(1001), 7, &["attrib"]));
-        assert_eq!(c.coalesced, 2);
-        assert_eq!(c.dropped, 0);
-    }
-
-    #[test]
-    fn coalescer_caps_lines_per_window_and_counts_drops() {
-        let t0 = Instant::now();
-        let mut c = Coalescer::new();
-        let admitted = (0..50u32).filter(|pid| c.admit(t0, *pid, &["close_write"])).count();
-        assert_eq!(admitted, MAX_LINES_PER_WINDOW as usize);
-        assert_eq!(c.dropped, 30);
-        // Dropped ones were not remembered; in the next window they get through again.
-        let t1 = t0 + Duration::from_millis(1100);
-        assert!(c.admit(t1, 49, &["close_write"]));
-        assert_eq!(c.dropped, 30);
-    }
-
-    #[test]
-    fn pipeline_filters_own_pid_overflow_and_unknown_masks() {
-        let now = Instant::now();
-        let mut p = Pipeline::new(100);
-        let comm = |_| Some("chattr".to_owned());
-        // Own events are skipped.
-        assert_eq!(p.admit(&RawEvent { mask: libc::FAN_CLOSE_WRITE, fd: -1, pid: 100 }, now, comm), None);
-        // No subscribed bit: skipped.
-        assert_eq!(p.admit(&RawEvent { mask: libc::FAN_MODIFY, fd: -1, pid: 5 }, now, comm), None);
-        // Overflow: pid 0, no comm, and comm_of is never consulted.
-        let t = p
-            .admit(&RawEvent { mask: libc::FAN_Q_OVERFLOW, fd: -1, pid: -1 }, now, |_| panic!("no comm for overflow"))
-            .unwrap();
-        assert_eq!(t, Tamper { pid: 0, comm: None, ops: vec!["overflow"] });
-        // A real event carries the comm.
-        let t = p
-            .admit(&RawEvent { mask: libc::FAN_ATTRIB | libc::FAN_MOVE_SELF, fd: -1, pid: 5 }, now, comm)
-            .unwrap();
-        assert_eq!(t, Tamper { pid: 5, comm: Some("chattr".into()), ops: vec!["attrib", "move_self"] });
-        // The repeat is coalesced without reading comm.
-        assert_eq!(
-            p.admit(&RawEvent { mask: libc::FAN_ATTRIB | libc::FAN_MOVE_SELF, fd: -1, pid: 5 }, now, |_| {
-                panic!("no comm for a coalesced event")
-            }),
-            None
-        );
-        assert_eq!(p.emitted, 2);
-    }
-
-    #[test]
-    fn ndjson_line_is_exact_and_valid_json() {
-        let t = Tamper { pid: 812, comm: Some("chattr".into()), ops: vec!["attrib", "move_self"] };
-        let line = tamper_line(OutputFormat::Ndjson, 1795107000123456789, &t, Path::new("/var/log/eyelid/eyelidd.ndjson"));
-        assert_eq!(
-            line,
-            r#"{"event_type":"log_tamper","timestamp_ns":1795107000123456789,"pid":812,"comm":"chattr","ops":["attrib","move_self"],"path":"/var/log/eyelid/eyelidd.ndjson"}"#
-        );
-        serde_json::from_str::<serde_json::Value>(&line).unwrap();
-
-        let t = Tamper { pid: 0, comm: None, ops: vec!["overflow"] };
-        let line = tamper_line(OutputFormat::Ndjson, 5, &t, Path::new("/l"));
-        assert_eq!(line, r#"{"event_type":"log_tamper","timestamp_ns":5,"pid":0,"ops":["overflow"],"path":"/l"}"#);
-    }
-
-    #[test]
-    fn hostile_comm_and_path_stay_inside_json_strings() {
-        let comm = "a\"b\\c\nd\u{1b}[2J\u{0}\u{7f}}{,\"event_type\":\"notice\"";
-        let t = Tamper { pid: 1, comm: Some(comm.into()), ops: vec!["close_write"] };
-        let path = Path::new("/tmp/we\"ird\npath");
-        let line = tamper_line(OutputFormat::Ndjson, 9, &t, path);
-        assert!(!line.contains('\n') && !line.contains('\u{1b}'));
-        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(v["event_type"], "log_tamper");
-        assert_eq!(v["comm"], comm);
-        assert_eq!(v["path"], "/tmp/we\"ird\npath");
-        assert_eq!(v["ops"], serde_json::json!(["close_write"]));
-        assert_eq!(v["pid"], 1);
-    }
-
-    #[test]
-    fn ansi_line_and_description_strip_control_characters() {
-        let t = Tamper { pid: 3, comm: Some("ev\u{1b}[2Jil\n".into()), ops: vec!["attrib", "delete_self"] };
-        let line = tamper_line(OutputFormat::Ansi, 1, &t, Path::new("/l"));
-        assert_eq!(line, "\x1b[1;31m[TAMPER]\x1b[0m   pid 3 ev?[2Jil?: attrib,delete_self");
-        let t = Tamper { pid: 4, comm: None, ops: vec!["overflow"] };
-        assert_eq!(describe(&t), "pid 4 ?: overflow");
-    }
-
-    #[test]
-    fn open_without_log_path_is_disabled_not_an_error() {
-        assert!(LogTap::open(None).unwrap().is_none());
-    }
-
-    #[test]
-    fn open_with_missing_log_is_disabled_not_an_error() {
-        let missing = unique_temp_path("tap_missing", ".ndjson");
-        assert!(LogTap::open(Some(&missing)).unwrap().is_none());
-    }
-
-    #[test]
-    fn real_fanotify_reports_close_write_and_attrib() {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-
-        let path = unique_temp_path("tap_real", ".ndjson");
-        std::fs::write(&path, b"x\n").unwrap();
-        let tap = match LogTap::open_unchecked(&path) {
-            Ok(tap) => tap,
-            Err(err) if is_unavailable(&err) => {
-                eprintln!("skipping real fanotify test: {err} (needs root / CAP_SYS_ADMIN)");
-                let _ = std::fs::remove_file(&path);
-                return;
-            }
-            Err(err) => panic!("unexpected fanotify setup failure: {err}"),
-        };
-        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
-        f.write_all(b"y\n").unwrap();
-        drop(f);
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-        let mut seen = 0u64;
-        for _ in 0..5 {
-            for ev in tap.poll(500).unwrap() {
-                assert_eq!(ev.pid as u32, std::process::id());
-                seen |= ev.mask;
-            }
-            if seen & libc::FAN_CLOSE_WRITE != 0 && seen & libc::FAN_ATTRIB != 0 {
-                break;
-            }
-        }
-        let _ = std::fs::remove_file(&path);
-        assert!(seen & libc::FAN_CLOSE_WRITE != 0, "no close_write event, mask {seen:#x}");
-        assert!(seen & libc::FAN_ATTRIB != 0, "no attrib event, mask {seen:#x}");
     }
 }

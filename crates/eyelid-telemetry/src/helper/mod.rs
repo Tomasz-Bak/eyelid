@@ -20,7 +20,36 @@ pub mod wire;
 pub use client::{HelperClient, Resolution, ResolvedExe};
 
 use std::io;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+
+/// `send(2)` on a datagram socket, retrying when interrupted by a signal.
+pub(crate) fn send_retry(fd: RawFd, data: &[u8]) -> io::Result<()> {
+    loop {
+        let sent = unsafe { libc::send(fd, data.as_ptr().cast(), data.len(), libc::MSG_NOSIGNAL) };
+        if sent >= 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+/// `recv(2)` on a datagram socket, retrying when interrupted by a signal. Returns the datagram
+/// length; 0 means the peer closed the socket.
+pub(crate) fn recv_retry(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
 
 /// Creates the connected `SOCK_SEQPACKET` pair used between daemon and helper.
 /// Returns `(daemon_end, helper_end)`; both are close-on-exec.

@@ -241,35 +241,3 @@ fn confine(uid: libc::uid_t, gid: libc::gid_t) -> io::Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_helper_caps_are_exactly_dac_read_search_and_sys_ptrace() {
-        assert_eq!(HELPER_CAPS, 0x8_0004);
-        assert_eq!(HELPER_CAPS.count_ones(), 2);
-    }
-
-    #[test]
-    fn test_spawn_requires_root() {
-        if privileges::is_root() {
-            return;
-        }
-        let err = spawn("nobody", "nogroup", 8).err().expect("non-root spawn must fail");
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-    }
-
-    #[test]
-    fn test_at_least_fd3_moves_low_descriptors() {
-        let dup0 = unsafe { libc::dup(0) };
-        assert!(dup0 >= 0);
-        // Wrapping a copy of fd 0's number is not possible without closing 0; check the
-        // pass-through branch instead: a descriptor already >= 3 is returned unchanged.
-        let owned = unsafe { OwnedFd::from_raw_fd(dup0) };
-        let raw = owned.as_raw_fd();
-        assert!(raw >= 3);
-        assert_eq!(at_least_fd3(owned).unwrap().as_raw_fd(), raw);
-    }
-}

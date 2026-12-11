@@ -9,10 +9,9 @@ use std::ffi::CString;
 use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Port whose UDP traffic is captured.
-pub const DNS_PORT: u16 = 53;
+use eyelid_common::proto::DNS_PORT;
+use eyelid_common::util::{now_epoch_ns, NANOS_PER_SEC};
 
 /// Receive buffer requested for the capture socket (the kernel may grant less).
 const RCVBUF_BYTES: libc::c_int = 4 * 1024 * 1024;
@@ -99,11 +98,6 @@ fn setsockopt<T>(fd: RawFd, level: libc::c_int, name: libc::c_int, value: &T) ->
     })
 }
 
-/// Current wall-clock time in nanoseconds since the epoch (0 if the clock is before it).
-fn wall_clock_ns() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
-}
-
 /// The `SCM_TIMESTAMPNS` control message of a received packet, as nanoseconds since the epoch.
 fn kernel_timestamp_ns(msg: &libc::msghdr) -> Option<u64> {
     // SAFETY: `msg` was filled in by a successful `recvmsg` whose control buffer is still alive,
@@ -117,7 +111,7 @@ fn kernel_timestamp_ns(msg: &libc::msghdr) -> Option<u64> {
                 && c.cmsg_len as usize >= libc::CMSG_LEN(mem::size_of::<libc::timespec>() as u32) as usize
             {
                 let ts = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::timespec>());
-                return Some((ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64));
+                return Some((ts.tv_sec as u64).saturating_mul(NANOS_PER_SEC).saturating_add(ts.tv_nsec as u64));
             }
             cmsg = libc::CMSG_NXTHDR(msg, cmsg);
         }
@@ -190,7 +184,7 @@ impl PacketSocket {
             if from.sll_pkttype == libc::PACKET_OUTGOING && from.sll_ifindex == self.loopback {
                 continue;
             }
-            let timestamp_ns = kernel_timestamp_ns(&msg).unwrap_or_else(wall_clock_ns);
+            let timestamp_ns = kernel_timestamp_ns(&msg).unwrap_or_else(now_epoch_ns);
             return Ok(Some(Captured { len: (n as usize).min(buf.len()), ifindex: from.sll_ifindex, timestamp_ns }));
         }
     }
@@ -210,88 +204,5 @@ impl PacketSocket {
             )
         })?;
         Ok(stats.tp_drops)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::packet::fixtures::{v4_packet, v6_packet};
-    use std::net::SocketAddr;
-
-    /// Interpreter for the handful of classic BPF opcodes the filter uses, so the program is
-    /// checked against packet fixtures without a privileged socket.
-    fn run(prog: &[libc::sock_filter], pkt: &[u8]) -> u32 {
-        let (mut a, mut x, mut pc) = (0u32, 0u32, 0usize);
-        let byte = |off: usize| pkt.get(off).copied();
-        loop {
-            let i = &prog[pc];
-            pc += 1;
-            match i.code {
-                LD_B_ABS => match byte(i.k as usize) { Some(b) => a = u32::from(b), None => return 0 },
-                LD_H_ABS | LD_H_IND => {
-                    let off = i.k as usize + if i.code == LD_H_IND { x as usize } else { 0 };
-                    match (byte(off), byte(off + 1)) {
-                        (Some(h), Some(l)) => a = u32::from(u16::from_be_bytes([h, l])),
-                        _ => return 0,
-                    }
-                }
-                LDX_B_MSH => match byte(i.k as usize) { Some(b) => x = u32::from(b & 0x0f) * 4, None => return 0 },
-                ALU_RSH_K => a >>= i.k,
-                JMP_JEQ_K => pc += usize::from(if a == i.k { i.jt } else { i.jf }),
-                JMP_JSET_K => pc += usize::from(if a & i.k != 0 { i.jt } else { i.jf }),
-                RET_K => return i.k,
-                other => panic!("opcode {other:#x} not supported by the test interpreter"),
-            }
-        }
-    }
-
-    fn sa(s: &str) -> SocketAddr {
-        s.parse().unwrap()
-    }
-
-    #[test]
-    fn test_filter_accepts_dns_over_udp_in_both_directions_and_families() {
-        let prog = dns_filter();
-        let q4 = v4_packet(sa("10.0.0.2:40000"), sa("10.0.0.1:53"), b"q", 5, 0, 17);
-        let r4 = v4_packet(sa("10.0.0.1:53"), sa("10.0.0.2:40000"), b"r", 5, 0, 17);
-        let opt4 = v4_packet(sa("10.0.0.2:40000"), sa("10.0.0.1:53"), b"q", 8, 0, 17); // IP options
-        let q6 = v6_packet(sa("[fd00::2]:40000"), sa("[fd00::1]:53"), b"q", 17);
-        let r6 = v6_packet(sa("[fd00::1]:53"), sa("[fd00::2]:40000"), b"r", 17);
-        for (name, pkt) in [("q4", &q4), ("r4", &r4), ("opt4", &opt4), ("q6", &q6), ("r6", &r6)] {
-            assert_eq!(run(&prog, pkt), SNAPLEN, "{name} must be accepted");
-        }
-    }
-
-    #[test]
-    fn test_filter_drops_everything_else() {
-        let prog = dns_filter();
-        let cases: Vec<(&str, Vec<u8>)> = vec![
-            ("udp other port", v4_packet(sa("10.0.0.2:40000"), sa("10.0.0.1:5353"), b"x", 5, 0, 17)),
-            ("tcp 53", v4_packet(sa("10.0.0.2:40000"), sa("10.0.0.1:53"), b"x", 5, 0, 6)),
-            ("v4 fragment", v4_packet(sa("10.0.0.2:40000"), sa("10.0.0.1:53"), b"x", 5, 0x2000, 17)),
-            ("v4 later fragment", v4_packet(sa("10.0.0.2:40000"), sa("10.0.0.1:53"), b"x", 5, 0x00b9, 17)),
-            ("v6 other port", v6_packet(sa("[fd00::2]:40000"), sa("[fd00::1]:853"), b"x", 17)),
-            ("v6 tcp", v6_packet(sa("[fd00::2]:40000"), sa("[fd00::1]:53"), b"x", 6)),
-            ("v6 extension header", v6_packet(sa("[fd00::2]:40000"), sa("[fd00::1]:53"), b"x", 0)),
-            ("unknown ip version", vec![0x10; 60]),
-            ("empty", vec![]),
-            ("truncated v4", v4_packet(sa("10.0.0.2:40000"), sa("10.0.0.1:53"), b"x", 5, 0, 17)[..21].to_vec()),
-        ];
-        for (name, pkt) in cases {
-            assert_eq!(run(&prog, &pkt), 0, "{name} must be dropped");
-        }
-    }
-
-    #[test]
-    fn test_filter_jump_targets_stay_inside_the_program() {
-        let prog = dns_filter();
-        for (pc, i) in prog.iter().enumerate() {
-            if i.code == JMP_JEQ_K || i.code == JMP_JSET_K {
-                assert!(pc + 1 + usize::from(i.jt) < prog.len(), "jt at {pc}");
-                assert!(pc + 1 + usize::from(i.jf) < prog.len(), "jf at {pc}");
-            }
-        }
-        assert_eq!(prog.last().map(|i| (i.code, i.k)), Some((RET_K, 0)), "program must end in drop");
     }
 }

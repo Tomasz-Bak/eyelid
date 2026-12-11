@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use crate::model::Model;
+use crate::model::{Conn, Model};
 use crate::ui::format::format_age;
 use crate::ui::table::{Align, Column, Table, TableCell, TableRow};
 use crate::ui::{Frame, Tab, View};
@@ -22,7 +22,7 @@ pub fn render(
         Column::flex("REMOTE", Align::Left),
     ]);
 
-    let mut conns: Vec<&crate::model::Conn> = model.conns.values().collect();
+    let mut conns: Vec<&Conn> = model.conns.values().collect();
     conns.sort_by(|a, b| {
         b.since_ns
             .cmp(&a.since_ns)

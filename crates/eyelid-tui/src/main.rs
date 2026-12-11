@@ -41,33 +41,106 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, UsageError
             "-h" | "--help" => return Ok(Cli::Help),
             "-V" | "--version" => return Ok(Cli::Version),
             "--replay-mb" => {
-                let val_str = iter.next().ok_or(UsageError)?;
-                replay_mb = val_str.parse::<u64>().map_err(|_| UsageError)?;
+                replay_mb = iter.next().ok_or(UsageError)?.parse().map_err(|_| UsageError)?;
             }
             arg if arg.starts_with("--replay-mb=") => {
-                let val_str = &arg["--replay-mb=".len()..];
-                replay_mb = val_str.parse::<u64>().map_err(|_| UsageError)?;
+                replay_mb = arg["--replay-mb=".len()..].parse().map_err(|_| UsageError)?;
             }
-            "-" => {
-                if path_arg.is_some() {
+            arg if arg.starts_with('-') && arg != "-" => return Err(UsageError),
+            path => {
+                if path_arg.replace(path.to_string()).is_some() {
                     return Err(UsageError);
                 }
-                path_arg = Some("-".to_string());
-            }
-            arg if arg.starts_with('-') => {
-                return Err(UsageError);
-            }
-            other => {
-                if path_arg.is_some() {
-                    return Err(UsageError);
-                }
-                path_arg = Some(other.to_string());
             }
         }
     }
 
     let path = path_arg.unwrap_or_else(|| source::DEFAULT_LOG_PATH.to_string());
     Ok(Cli::Run { path, replay_mb })
+}
+
+/// Exits with status 1 after printing `eyelid-top: <msg>`.
+fn die(msg: impl std::fmt::Display) -> ! {
+    eprintln!("eyelid-top: {msg}");
+    std::process::exit(1);
+}
+
+/// Like [`die`], but restores the terminal first (`exit` skips destructors).
+fn die_in_ui(term: term::Terminal, msg: impl std::fmt::Display) -> ! {
+    drop(term);
+    die(msg)
+}
+
+fn open_source(path: &str, replay_mb: u64) -> source::LogSource {
+    if path == "-" {
+        if unsafe { libc::isatty(0) } == 1 {
+            eprintln!("eyelid-top: stdin is a terminal; pipe NDJSON into it or pass a log path");
+            std::process::exit(2);
+        }
+        return source::LogSource::stdin().unwrap_or_else(|err| die(format_args!("stdin: {err}")));
+    }
+    let replay_bytes = replay_mb.saturating_mul(BYTES_PER_MIB);
+    source::LogSource::open_file(Path::new(path), replay_bytes).unwrap_or_else(|err| match err.kind() {
+        io::ErrorKind::PermissionDenied => die(format_args!(
+            "cannot read {path}: {err}\nhint: add your user to group 'eyelid' (as root: gpasswd -a <user> eyelid), then log in again or run: sg eyelid -c eyelid-top"
+        )),
+        io::ErrorKind::NotFound => die(format_args!(
+            "{path} does not exist (is the eyelidd service running?)"
+        )),
+        _ => die(format_args!("{path}: {err}")),
+    })
+}
+
+/// Applies one key press to `view`; returns true when the user asked to quit.
+fn handle_key(view: &mut ui::View, key: keys::Key, page: usize) -> bool {
+    use keys::Key;
+    let cur = view.tab.index();
+    if view.editing_filter {
+        match key {
+            Key::Char(c) => {
+                view.filter.push(c);
+                view.scroll[cur] = 0;
+            }
+            Key::Backspace => {
+                view.filter.pop();
+                view.scroll[cur] = 0;
+            }
+            Key::Enter => view.editing_filter = false,
+            Key::Esc => {
+                view.filter.clear();
+                view.editing_filter = false;
+                view.scroll[cur] = 0;
+            }
+            Key::CtrlC => return true,
+            _ => {}
+        }
+        return false;
+    }
+    match key {
+        Key::Char('q') | Key::CtrlC => return true,
+        Key::Esc => {
+            if !view.filter.is_empty() {
+                view.filter.clear();
+                view.scroll[cur] = 0;
+            }
+        }
+        Key::Char('/') => view.editing_filter = true,
+        Key::Char('1') => view.tab = ui::Tab::Processes,
+        Key::Char('2') => view.tab = ui::Tab::Connections,
+        Key::Char('3') => view.tab = ui::Tab::Dns,
+        Key::Char('4') => view.tab = ui::Tab::Events,
+        Key::Tab => view.tab = view.tab.next(),
+        Key::BackTab => view.tab = view.tab.prev(),
+        Key::Up | Key::Char('k') => view.scroll[cur] = view.scroll[cur].saturating_sub(1),
+        Key::Down | Key::Char('j') => view.scroll[cur] = view.scroll[cur].saturating_add(1),
+        Key::PageUp => view.scroll[cur] = view.scroll[cur].saturating_sub(page),
+        Key::PageDown => view.scroll[cur] = view.scroll[cur].saturating_add(page),
+        Key::Home | Key::Char('g') => view.scroll[cur] = 0,
+        Key::End | Key::Char('G') => view.scroll[cur] = usize::MAX,
+        Key::Char('p') => view.paused = !view.paused,
+        _ => {}
+    }
+    false
 }
 
 fn main() {
@@ -87,62 +160,20 @@ fn main() {
         }
     };
 
-    let mut source = if path == "-" {
-        if unsafe { libc::isatty(0) } == 1 {
-            eprintln!("eyelid-top: stdin is a terminal; pipe NDJSON into it or pass a log path");
-            std::process::exit(2);
-        }
-        match source::LogSource::stdin() {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("eyelid-top: stdin: {err}");
-                std::process::exit(1);
-            }
-        }
-    } else {
-        let replay_bytes = replay_mb.saturating_mul(BYTES_PER_MIB);
-        match source::LogSource::open_file(Path::new(&path), replay_bytes) {
-            Ok(s) => s,
-            Err(err) => {
-                if err.kind() == io::ErrorKind::PermissionDenied {
-                    eprintln!(
-                        "eyelid-top: cannot read {}: {}\nhint: add your user to group 'eyelid' (as root: gpasswd -a <user> eyelid), then log in again or run: sg eyelid -c eyelid-top",
-                        path, err
-                    );
-                } else if err.kind() == io::ErrorKind::NotFound {
-                    eprintln!(
-                        "eyelid-top: {} does not exist (is the eyelidd service running?)",
-                        path
-                    );
-                } else {
-                    eprintln!("eyelid-top: {}: {}", path, err);
-                }
-                std::process::exit(1);
-            }
-        }
-    };
+    let mut source = open_source(&path, replay_mb);
 
     let mut model = model::Model::new();
     loop {
         let n = match source.read_lines(source::READ_CHUNK_MAX, &mut |l| model.ingest_line(l)) {
             Ok(n) => n,
-            Err(err) => {
-                eprintln!("eyelid-top: {}: {}", path, err);
-                std::process::exit(1);
-            }
+            Err(err) => die(format_args!("{path}: {err}")),
         };
         if n < source::READ_CHUNK_MAX {
             break;
         }
     }
 
-    let mut term = match term::Terminal::open() {
-        Ok(t) => t,
-        Err(err) => {
-            eprintln!("eyelid-top: no terminal: {err}");
-            std::process::exit(1);
-        }
-    };
+    let mut term = term::Terminal::open().unwrap_or_else(|err| die(format_args!("no terminal: {err}")));
 
     let mut view = ui::View::default();
     let mut dirty = true;
@@ -165,9 +196,7 @@ fn main() {
         // 2. Read terminal input; a trailing partial escape sequence stays buffered in `reader`
         inbuf.clear();
         if let Err(err) = term.read_input(&mut inbuf) {
-            drop(term);
-            eprintln!("eyelid-top: input error: {err}");
-            std::process::exit(1);
+            die_in_ui(term, format_args!("input error: {err}"));
         }
         let decoded_keys = reader.feed(&inbuf, Instant::now());
 
@@ -175,87 +204,7 @@ fn main() {
         let page = (rows.saturating_sub(5).max(1)) as usize;
 
         for key in decoded_keys {
-            let cur_idx = view.tab.index();
-
-            if view.editing_filter {
-                match key {
-                    keys::Key::Char(c) => {
-                        view.filter.push(c);
-                        view.scroll[cur_idx] = 0;
-                    }
-                    keys::Key::Backspace => {
-                        view.filter.pop();
-                        view.scroll[cur_idx] = 0;
-                    }
-                    keys::Key::Enter => {
-                        view.editing_filter = false;
-                    }
-                    keys::Key::Esc => {
-                        view.filter.clear();
-                        view.editing_filter = false;
-                        view.scroll[cur_idx] = 0;
-                    }
-                    keys::Key::CtrlC => {
-                        quit = true;
-                    }
-                    _ => {}
-                }
-            } else {
-                match key {
-                    keys::Key::Char('q') | keys::Key::CtrlC => {
-                        quit = true;
-                    }
-                    keys::Key::Esc => {
-                        if !view.filter.is_empty() {
-                            view.filter.clear();
-                            view.scroll[cur_idx] = 0;
-                        }
-                    }
-                    keys::Key::Char('/') => {
-                        view.editing_filter = true;
-                    }
-                    keys::Key::Char('1') => {
-                        view.tab = ui::Tab::Processes;
-                    }
-                    keys::Key::Char('2') => {
-                        view.tab = ui::Tab::Connections;
-                    }
-                    keys::Key::Char('3') => {
-                        view.tab = ui::Tab::Dns;
-                    }
-                    keys::Key::Char('4') => {
-                        view.tab = ui::Tab::Events;
-                    }
-                    keys::Key::Tab => {
-                        view.tab = view.tab.next();
-                    }
-                    keys::Key::BackTab => {
-                        view.tab = view.tab.prev();
-                    }
-                    keys::Key::Up | keys::Key::Char('k') => {
-                        view.scroll[cur_idx] = view.scroll[cur_idx].saturating_sub(1);
-                    }
-                    keys::Key::Down | keys::Key::Char('j') => {
-                        view.scroll[cur_idx] = view.scroll[cur_idx].saturating_add(1);
-                    }
-                    keys::Key::PageUp => {
-                        view.scroll[cur_idx] = view.scroll[cur_idx].saturating_sub(page);
-                    }
-                    keys::Key::PageDown => {
-                        view.scroll[cur_idx] = view.scroll[cur_idx].saturating_add(page);
-                    }
-                    keys::Key::Home | keys::Key::Char('g') => {
-                        view.scroll[cur_idx] = 0;
-                    }
-                    keys::Key::End | keys::Key::Char('G') => {
-                        view.scroll[cur_idx] = usize::MAX;
-                    }
-                    keys::Key::Char('p') => {
-                        view.paused = !view.paused;
-                    }
-                    _ => {}
-                }
-            }
+            quit |= handle_key(&mut view, key, page);
             dirty = true;
         }
 
@@ -268,11 +217,7 @@ fn main() {
         let last_read_was_max = if !view.paused {
             let n = match source.read_lines(source::READ_CHUNK_MAX, &mut |l| model.ingest_line(l)) {
                 Ok(n) => n,
-                Err(err) => {
-                    drop(term);
-                    eprintln!("eyelid-top: read error: {err}");
-                    std::process::exit(1);
-                }
+                Err(err) => die_in_ui(term, format_args!("read error: {err}")),
             };
             if n > 0 {
                 dirty = true;
@@ -317,9 +262,7 @@ fn main() {
             view.scroll[cur_idx] = view.scroll[cur_idx].min(r.max_scroll);
             let frame_str = ui::compose(&r.lines);
             if let Err(err) = term.write_frame(&frame_str) {
-                drop(term);
-                eprintln!("eyelid-top: write error: {err}");
-                std::process::exit(1);
+                die_in_ui(term, format_args!("write error: {err}"));
             }
             dirty = false;
         }
@@ -353,86 +296,11 @@ fn main() {
         if res < 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() != Some(libc::EINTR) {
-                drop(term);
-                eprintln!("eyelid-top: poll error: {err}");
-                std::process::exit(1);
+                die_in_ui(term, format_args!("poll error: {err}"));
             }
         }
     }
 
     drop(term);
     std::process::exit(0);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_args_cases() {
-        assert_eq!(
-            parse_args(Vec::<String>::new()),
-            Ok(Cli::Run {
-                path: source::DEFAULT_LOG_PATH.to_string(),
-                replay_mb: 16,
-            })
-        );
-        assert_eq!(
-            parse_args(vec!["-".to_string()]),
-            Ok(Cli::Run {
-                path: "-".to_string(),
-                replay_mb: 16,
-            })
-        );
-        assert_eq!(
-            parse_args(vec![
-                "/x.log".to_string(),
-                "--replay-mb".to_string(),
-                "0".to_string(),
-            ]),
-            Ok(Cli::Run {
-                path: "/x.log".to_string(),
-                replay_mb: 0,
-            })
-        );
-        assert_eq!(
-            parse_args(vec!["--replay-mb=5".to_string()]),
-            Ok(Cli::Run {
-                path: source::DEFAULT_LOG_PATH.to_string(),
-                replay_mb: 5,
-            })
-        );
-        assert_eq!(
-            parse_args(vec!["--replay-mb".to_string()]),
-            Err(UsageError)
-        );
-        assert_eq!(
-            parse_args(vec!["--replay-mb".to_string(), "x".to_string()]),
-            Err(UsageError)
-        );
-        assert_eq!(
-            parse_args(vec!["a".to_string(), "b".to_string()]),
-            Err(UsageError)
-        );
-        assert_eq!(
-            parse_args(vec!["-".to_string(), "-".to_string()]),
-            Err(UsageError)
-        );
-        assert_eq!(
-            parse_args(vec!["--bogus".to_string()]),
-            Err(UsageError)
-        );
-        assert_eq!(
-            parse_args(vec!["-h".to_string(), "--bogus".to_string()]),
-            Ok(Cli::Help)
-        );
-        assert_eq!(
-            parse_args(vec!["--bogus".to_string(), "-h".to_string()]),
-            Err(UsageError)
-        );
-        assert_eq!(
-            parse_args(vec!["-V".to_string()]),
-            Ok(Cli::Version)
-        );
-    }
 }

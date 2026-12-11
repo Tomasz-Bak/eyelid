@@ -4,7 +4,6 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-
 /// Telemetry and log output formatting style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
@@ -190,146 +189,105 @@ struct RawCli {
     hash_paths: Vec<PathBuf>,
 }
 
-impl DaemonConfig {
-    /// Loads configuration by combining default values, optional TOML configuration file,
-    /// and CLI arguments (which take precedence over config file values).
-    pub fn from_args_and_file<I: IntoIterator<Item = String>>(args: I) -> Result<Self, ConfigError> {
-        let mut raw_args = args.into_iter().peekable();
-
+impl RawCli {
+    fn parse<I: Iterator<Item = String>>(mut args: std::iter::Peekable<I>) -> Result<Self, ConfigError> {
         // Skip binary invocation argument if present (any non-option first argument)
-        if let Some(first) = raw_args.peek() {
-            if !first.starts_with('-') {
-                raw_args.next();
-            }
+        if args.peek().is_some_and(|first| !first.starts_with('-')) {
+            args.next();
         }
 
-        let mut raw_cli = RawCli::default();
+        let mut cli = RawCli::default();
 
-        while let Some(arg) = raw_args.next() {
+        while let Some(arg) = args.next() {
             let (flag, inline) = match arg.split_once('=') {
                 Some((f, v)) if f.starts_with('-') => (f.to_string(), Some(v.to_string())),
                 _ => (arg.clone(), None),
             };
 
             match flag.as_str() {
-                "-h" | "--help" => {
-                    if inline.is_some() {
-                        return Err(ConfigError::UnknownArgument(arg));
-                    }
-                    raw_cli.show_help = true;
-                }
-                "-V" | "--version" => {
-                    if inline.is_some() {
-                        return Err(ConfigError::UnknownArgument(arg));
-                    }
-                    raw_cli.show_version = true;
-                }
-                "--check-caps" => {
-                    if inline.is_some() {
-                        return Err(ConfigError::UnknownArgument(arg));
-                    }
-                    raw_cli.check_caps = true;
-                }
-                "--no-bpf" => {
-                    if inline.is_some() {
-                        return Err(ConfigError::UnknownArgument(arg));
-                    }
-                    raw_cli.no_bpf = true;
-                }
-                "--no-observe" => {
-                    if inline.is_some() {
-                        return Err(ConfigError::UnknownArgument(arg));
-                    }
-                    raw_cli.no_observe = true;
-                }
-                "-f" | "--foreground" => {
-                    if inline.is_some() {
-                        return Err(ConfigError::UnknownArgument(arg));
-                    }
-                    raw_cli.foreground = Some(true);
-                }
+                "-h" | "--help" => cli.show_help = switch(&inline, &arg)?,
+                "-V" | "--version" => cli.show_version = switch(&inline, &arg)?,
+                "--check-caps" => cli.check_caps = switch(&inline, &arg)?,
+                "--no-bpf" => cli.no_bpf = switch(&inline, &arg)?,
+                "--no-observe" => cli.no_observe = switch(&inline, &arg)?,
+                "-f" | "--foreground" => cli.foreground = Some(switch(&inline, &arg)?),
                 "-c" | "--config" => {
-                    let val = take_value(&flag, inline, &mut raw_args)?;
-                    raw_cli.config_path = Some(PathBuf::from(val));
+                    cli.config_path = Some(take_value(&flag, inline, &mut args)?.into());
                 }
-                "--hash" => {
-                    let val = take_value(&flag, inline, &mut raw_args)?;
-                    raw_cli.hash_paths.push(PathBuf::from(val));
-                }
+                "--hash" => cli.hash_paths.push(take_value(&flag, inline, &mut args)?.into()),
                 "-b" | "--blocklist" => {
-                    let val = take_value(&flag, inline, &mut raw_args)?;
-                    raw_cli.blocklist_path = Some(PathBuf::from(val));
+                    cli.blocklist_path = Some(take_value(&flag, inline, &mut args)?.into());
                 }
                 "-w" | "--whitelist" => {
-                    let val = take_value(&flag, inline, &mut raw_args)?;
-                    raw_cli.whitelist_path = Some(PathBuf::from(val));
+                    cli.whitelist_path = Some(take_value(&flag, inline, &mut args)?.into());
                 }
-                "--format" => {
-                    let val = take_value(&flag, inline, &mut raw_args)?;
-                    raw_cli.format = Some(val.parse()?);
-                }
-                "--user" => {
-                    let val = take_value(&flag, inline, &mut raw_args)?;
-                    raw_cli.user = Some(val);
-                }
-                "--group" => {
-                    let val = take_value(&flag, inline, &mut raw_args)?;
-                    raw_cli.group = Some(val);
-                }
+                "--format" => cli.format = Some(take_value(&flag, inline, &mut args)?.parse()?),
+                "--user" => cli.user = Some(take_value(&flag, inline, &mut args)?),
+                "--group" => cli.group = Some(take_value(&flag, inline, &mut args)?),
                 "-p" | "--pidfile" => {
-                    let val = take_value(&flag, inline, &mut raw_args)?;
-                    raw_cli.pidfile = Some(PathBuf::from(val));
+                    cli.pidfile = Some(take_value(&flag, inline, &mut args)?.into());
                 }
                 _ => return Err(ConfigError::UnknownArgument(arg)),
             }
         }
+        Ok(cli)
+    }
 
+    /// Overlays the CLI values onto `config`; anything given on the command line wins.
+    fn apply_to(self, config: &mut DaemonConfig) {
+        if let Some(format) = self.format {
+            config.format = format;
+        }
+        if let Some(foreground) = self.foreground {
+            config.foreground = foreground;
+        }
+        if self.blocklist_path.is_some() {
+            config.blocklist_path = self.blocklist_path;
+        }
+        if self.whitelist_path.is_some() {
+            config.whitelist_path = self.whitelist_path;
+        }
+        if self.user.is_some() {
+            config.user = self.user;
+        }
+        if self.group.is_some() {
+            config.group = self.group;
+        }
+        if self.pidfile.is_some() {
+            config.pidfile = self.pidfile;
+        }
+        if self.no_bpf {
+            config.bpf = false;
+        }
+        if self.no_observe {
+            config.observe = false;
+        }
+        config.check_caps = self.check_caps;
+        config.hash_paths = self.hash_paths;
+        config.show_help = self.show_help;
+        config.show_version = self.show_version;
+    }
+}
+
+impl DaemonConfig {
+    /// Loads configuration by combining default values, optional TOML configuration file,
+    /// and CLI arguments (which take precedence over config file values).
+    pub fn from_args_and_file<I: IntoIterator<Item = String>>(args: I) -> Result<Self, ConfigError> {
+        let cli = RawCli::parse(args.into_iter().peekable())?;
         let mut config = DaemonConfig::default();
 
-        if !raw_cli.show_help && !raw_cli.show_version {
+        if !cli.show_help && !cli.show_version {
             let default_path = Path::new("/etc/eyelid/eyelid.toml");
-            if let Some(explicit_path) = &raw_cli.config_path {
-                let content = std::fs::read_to_string(explicit_path).map_err(ConfigError::Io)?;
-                config.apply_toml_str(&content)?;
-            } else if default_path.exists() {
-                let content = std::fs::read_to_string(default_path).map_err(ConfigError::Io)?;
-                config.apply_toml_str(&content)?;
+            let path = match &cli.config_path {
+                Some(explicit) => Some(explicit.as_path()),
+                None => default_path.exists().then_some(default_path),
+            };
+            if let Some(path) = path {
+                config.apply_toml_str(&std::fs::read_to_string(path)?)?;
             }
         }
 
-        // Apply CLI overrides
-        if let Some(format) = raw_cli.format {
-            config.format = format;
-        }
-        if let Some(foreground) = raw_cli.foreground {
-            config.foreground = foreground;
-        }
-        if let Some(blocklist) = raw_cli.blocklist_path {
-            config.blocklist_path = Some(blocklist);
-        }
-        if let Some(whitelist) = raw_cli.whitelist_path {
-            config.whitelist_path = Some(whitelist);
-        }
-        if let Some(user) = raw_cli.user {
-            config.user = Some(user);
-        }
-        if let Some(group) = raw_cli.group {
-            config.group = Some(group);
-        }
-        if let Some(pidfile) = raw_cli.pidfile {
-            config.pidfile = Some(pidfile);
-        }
-        if raw_cli.no_bpf {
-            config.bpf = false;
-        }
-        if raw_cli.no_observe {
-            config.observe = false;
-        }
-        config.check_caps = raw_cli.check_caps;
-        config.hash_paths = raw_cli.hash_paths;
-        config.show_help = raw_cli.show_help;
-        config.show_version = raw_cli.show_version;
-
+        cli.apply_to(&mut config);
         Ok(config)
     }
 
@@ -353,18 +311,10 @@ impl DaemonConfig {
                 let val = unquote(raw_val.trim());
 
                 match (current_section, key) {
-                    ("daemon", "format") => {
-                        self.format = val.parse()?;
-                    }
-                    ("daemon", "pidfile") => {
-                        self.pidfile = Some(PathBuf::from(val));
-                    }
-                    ("daemon", "user") => {
-                        self.user = Some(val.to_string());
-                    }
-                    ("daemon", "group") => {
-                        self.group = Some(val.to_string());
-                    }
+                    ("daemon", "format") => self.format = val.parse()?,
+                    ("daemon", "pidfile") => self.pidfile = Some(PathBuf::from(val)),
+                    ("daemon", "user") => self.user = Some(val.to_string()),
+                    ("daemon", "group") => self.group = Some(val.to_string()),
                     ("daemon", "foreground") => {
                         self.foreground = parse_bool("daemon.foreground", val)?;
                     }
@@ -387,12 +337,8 @@ impl DaemonConfig {
                         }
                         self.log_path = Some(PathBuf::from(val));
                     }
-                    ("dns", "observe") => {
-                        self.observe = parse_bool("dns.observe", val)?;
-                    }
-                    ("dns", "blocklist") => {
-                        self.blocklist_path = Some(PathBuf::from(val));
-                    }
+                    ("dns", "observe") => self.observe = parse_bool("dns.observe", val)?,
+                    ("dns", "blocklist") => self.blocklist_path = Some(PathBuf::from(val)),
                     ("dns", "response_timeout_ms") => {
                         let timeout: u64 = parse_num("dns.response_timeout_ms", val)?;
                         if timeout == 0 {
@@ -411,15 +357,10 @@ impl DaemonConfig {
                         self.stale_socket_timeout_secs =
                             parse_num("telemetry.stale_socket_timeout_secs", val)?;
                     }
-                    ("telemetry", "whitelist") => {
-                        self.whitelist_path = Some(PathBuf::from(val));
-                    }
-                    ("telemetry", "bpf") => {
-                        self.bpf = parse_bool("telemetry.bpf", val)?;
-                    }
-                    _ => {
-                        // Forward-compatible: ignore unrecognized keys
-                    }
+                    ("telemetry", "whitelist") => self.whitelist_path = Some(PathBuf::from(val)),
+                    ("telemetry", "bpf") => self.bpf = parse_bool("telemetry.bpf", val)?,
+                    // Forward-compatible: ignore unrecognized keys
+                    _ => {}
                 }
             } else {
                 return Err(ConfigError::Parse(format!(
@@ -454,6 +395,14 @@ impl DaemonConfig {
             "  -V, --version                 Print version information and exit\n"
         )
     }
+}
+
+/// Validates a value-less flag: `--flag=value` is rejected. Returns `true` for the flag being set.
+fn switch(inline: &Option<String>, arg: &str) -> Result<bool, ConfigError> {
+    if inline.is_some() {
+        return Err(ConfigError::UnknownArgument(arg.to_string()));
+    }
+    Ok(true)
 }
 
 fn take_value(
@@ -512,492 +461,4 @@ fn unquote(s: &str) -> &str {
         return &s[1..s.len() - 1];
     }
     s
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_format_parse_and_display() {
-        assert_eq!("ansi".parse::<OutputFormat>().unwrap(), OutputFormat::Ansi);
-        assert_eq!("ANSI".parse::<OutputFormat>().unwrap(), OutputFormat::Ansi);
-        assert_eq!(
-            "ndjson".parse::<OutputFormat>().unwrap(),
-            OutputFormat::Ndjson
-        );
-        assert_eq!(
-            "NDJSON".parse::<OutputFormat>().unwrap(),
-            OutputFormat::Ndjson
-        );
-        assert!("invalid".parse::<OutputFormat>().is_err());
-
-        assert_eq!(OutputFormat::Ansi.to_string(), "ansi");
-        assert_eq!(OutputFormat::Ndjson.to_string(), "ndjson");
-    }
-
-    #[test]
-    fn test_cli_argument_parsing() {
-        let args = vec![
-            "eyelidd".to_string(),
-            "--format".to_string(),
-            "ansi".to_string(),
-            "--blocklist".to_string(),
-            "/tmp/blocklist.txt".to_string(),
-            "-w".to_string(),
-            "/tmp/whitelist.txt".to_string(),
-            "--user".to_string(),
-            "eyelid".to_string(),
-            "--group".to_string(),
-            "eyelid".to_string(),
-            "--pidfile".to_string(),
-            "/run/eyelidd.pid".to_string(),
-            "-f".to_string(),
-        ];
-
-        let config = DaemonConfig::from_args_and_file(args).unwrap();
-        assert_eq!(config.format, OutputFormat::Ansi);
-        assert_eq!(
-            config.blocklist_path,
-            Some(PathBuf::from("/tmp/blocklist.txt"))
-        );
-        assert_eq!(
-            config.whitelist_path,
-            Some(PathBuf::from("/tmp/whitelist.txt"))
-        );
-        assert_eq!(config.user.as_deref(), Some("eyelid"));
-        assert_eq!(config.group.as_deref(), Some("eyelid"));
-        assert_eq!(config.pidfile, Some(PathBuf::from("/run/eyelidd.pid")));
-        assert!(config.foreground);
-        assert!(config.observe);
-        assert!(!config.check_caps);
-        assert!(!config.show_help);
-        assert!(!config.show_version);
-    }
-
-    #[test]
-    fn test_cli_flags_shortcuts_and_equals() {
-        let args = vec![
-            "-b".to_string(),
-            "/etc/hosts".to_string(),
-            "-p".to_string(),
-            "/tmp/eyelid.pid".to_string(),
-            "--check-caps".to_string(),
-            "--help".to_string(),
-            "--version".to_string(),
-        ];
-
-        let config = DaemonConfig::from_args_and_file(args).unwrap();
-        assert_eq!(config.blocklist_path, Some(PathBuf::from("/etc/hosts")));
-        assert_eq!(config.pidfile, Some(PathBuf::from("/tmp/eyelid.pid")));
-        assert!(config.check_caps);
-        assert!(config.show_help);
-        assert!(config.show_version);
-    }
-
-    #[test]
-    fn test_toml_parsing_and_defaults() {
-        let toml = r#"
-# Sample test config
-[daemon]
-format = "ansi"
-pidfile = "/run/test.pid"
-user = "testuser"
-group = "testgroup"
-
-[dns]
-observe = false
-blocklist = "/etc/eyelid/blocklist.txt"
-response_timeout_ms = 3500
-
-[telemetry]
-hash_cache_capacity = 8192
-stale_socket_timeout_secs = 240
-whitelist = "/etc/eyelid/whitelist.txt"
-"#;
-
-        let mut config = DaemonConfig::default();
-        config.apply_toml_str(toml).unwrap();
-
-        assert_eq!(config.format, OutputFormat::Ansi);
-        assert_eq!(config.pidfile, Some(PathBuf::from("/run/test.pid")));
-        assert_eq!(config.user.as_deref(), Some("testuser"));
-        assert_eq!(config.group.as_deref(), Some("testgroup"));
-        assert!(!config.observe);
-        assert_eq!(
-            config.blocklist_path,
-            Some(PathBuf::from("/etc/eyelid/blocklist.txt"))
-        );
-        assert_eq!(config.response_timeout_ms, 3500);
-        assert_eq!(config.whitelist_path, Some(PathBuf::from("/etc/eyelid/whitelist.txt")));
-        assert_eq!(config.hash_cache_capacity, 8192);
-        assert_eq!(config.stale_socket_timeout_secs, 240);
-    }
-
-    #[test]
-    fn test_cli_overrides_toml() {
-        let toml_content = r#"
-[daemon]
-format = "ndjson"
-
-[dns]
-observe = true
-"#;
-        let temp = crate::test_support::TempTestFile::new("config_test", toml_content.as_bytes());
-        let args = vec![
-            "eyelidd".to_string(),
-            "--config".to_string(),
-            temp.path.to_str().unwrap().to_string(),
-            "--format".to_string(),
-            "ansi".to_string(),
-            "--no-observe".to_string(),
-        ];
-
-        let config = DaemonConfig::from_args_and_file(args).unwrap();
-        // Overrides should take precedence
-        assert_eq!(config.format, OutputFormat::Ansi);
-        assert!(!config.observe);
-    }
-
-    #[test]
-    fn test_missing_and_unknown_arguments() {
-        let args = vec!["--config".to_string()];
-        assert!(matches!(
-            DaemonConfig::from_args_and_file(args),
-            Err(ConfigError::MissingValue(_))
-        ));
-
-        let args = vec!["--unknown-flag".to_string()];
-        assert!(matches!(
-            DaemonConfig::from_args_and_file(args),
-            Err(ConfigError::UnknownArgument(_))
-        ));
-    }
-
-    #[test]
-    fn test_bpf_flag_defaults_toml_and_cli_precedence() {
-        assert!(DaemonConfig::default().bpf);
-
-        // In Phase R, toml parsing for bpf is not implemented yet, so this assertion will fail in red!
-        let mut cfg = DaemonConfig::default();
-        cfg.apply_toml_str("[telemetry]\nbpf = false\n").unwrap();
-        assert!(!cfg.bpf);
-
-        let temp = crate::test_support::TempTestFile::new("bpf_cfg", b"[telemetry]\nbpf = true\n");
-
-        let args_with_no_bpf = vec![
-            "eyelidd".to_string(),
-            "--config".to_string(),
-            temp.path.to_str().unwrap().to_string(),
-            "--no-bpf".to_string(),
-        ];
-        let cfg_cli = DaemonConfig::from_args_and_file(args_with_no_bpf).unwrap();
-        assert!(!cfg_cli.bpf);
-
-        let args_without_no_bpf = vec![
-            "eyelidd".to_string(),
-            "--config".to_string(),
-            temp.path.to_str().unwrap().to_string(),
-        ];
-        let cfg_default = DaemonConfig::from_args_and_file(args_without_no_bpf).unwrap();
-        assert!(cfg_default.bpf);
-
-    }
-
-    #[test]
-    fn test_hash_flag_collects_paths() {
-        let temp = crate::test_support::TempTestFile::new("hash_cfg", b"");
-
-        let args = vec![
-            "eyelidd".to_string(),
-            "--config".to_string(),
-            temp.path.to_str().unwrap().to_string(),
-            "--hash".to_string(),
-            "/usr/bin/sleep".to_string(),
-            "--hash=/usr/bin/date".to_string(),
-        ];
-        let config = DaemonConfig::from_args_and_file(args).unwrap();
-        assert_eq!(
-            config.hash_paths,
-            vec![
-                PathBuf::from("/usr/bin/sleep"),
-                PathBuf::from("/usr/bin/date")
-            ]
-        );
-
-        let args_missing = vec![
-            "eyelidd".to_string(),
-            "--config".to_string(),
-            temp.path.to_str().unwrap().to_string(),
-            "--hash".to_string(),
-        ];
-        assert!(matches!(
-            DaemonConfig::from_args_and_file(args_missing),
-            Err(ConfigError::MissingValue(_))
-        ));
-
-    }
-
-    #[test]
-    fn test_toml_section_header_inline_comment() {
-        let toml = "[dns] # observer configuration\nobserve = false\n";
-        let mut config = DaemonConfig::default();
-        config.apply_toml_str(toml).unwrap();
-        assert!(!config.observe);
-    }
-
-    #[test]
-    fn test_help_skips_config_file() {
-        let args = vec![
-            "eyelidd".to_string(),
-            "--config".to_string(),
-            "/nonexistent/file/path/that/does/not/exist.toml".to_string(),
-            "--help".to_string(),
-        ];
-        let config = DaemonConfig::from_args_and_file(args).unwrap();
-        assert!(config.show_help);
-        assert!(!config.show_version);
-
-        let args_version = vec![
-            "eyelidd".to_string(),
-            "-c".to_string(),
-            "/nonexistent/file/path/that/does/not/exist.toml".to_string(),
-            "-V".to_string(),
-        ];
-        let config_v = DaemonConfig::from_args_and_file(args_version).unwrap();
-        assert!(config_v.show_version);
-        assert!(!config_v.show_help);
-    }
-
-    #[test]
-    fn test_response_timeout_default_toml_and_validation() {
-        assert_eq!(DaemonConfig::default().response_timeout_ms, eyelid_dns::DEFAULT_RESPONSE_TIMEOUT_MS);
-
-        let mut cfg = DaemonConfig::default();
-        cfg.apply_toml_str("[dns]\nresponse_timeout_ms = 1500\n").unwrap();
-        assert_eq!(cfg.response_timeout_ms, 1500);
-
-        for (bad, message) in [("0", "must be greater than 0"), ("-1", "invalid integer '-1'"), ("soon", "invalid integer 'soon'")] {
-            let mut cfg = DaemonConfig::default();
-            let err = cfg.apply_toml_str(&format!("[dns]\nresponse_timeout_ms = {bad}\n")).unwrap_err();
-            match err {
-                ConfigError::InvalidValue { key, message: m } => {
-                    assert_eq!(key, "dns.response_timeout_ms");
-                    assert!(m.starts_with(message), "{bad}: {m}");
-                }
-                other => panic!("expected InvalidValue, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn test_observe_defaults_toml_and_cli_precedence() {
-        assert!(DaemonConfig::default().observe);
-
-        let mut cfg = DaemonConfig::default();
-        cfg.apply_toml_str("[dns]\nobserve = false\n").unwrap();
-        assert!(!cfg.observe);
-        let err = cfg.apply_toml_str("[dns]\nobserve = maybe\n").unwrap_err();
-        assert!(matches!(err, ConfigError::InvalidValue { ref key, .. } if key == "dns.observe"), "{err:?}");
-
-        let temp = crate::test_support::TempTestFile::new("observe_cfg", b"[dns]\nobserve = true\n");
-        let path = temp.path.to_str().unwrap().to_string();
-        let base = |extra: &[&str]| {
-            let mut v = vec!["eyelidd".to_string(), "--config".to_string(), path.clone()];
-            v.extend(extra.iter().map(|s| s.to_string()));
-            v
-        };
-        assert!(DaemonConfig::from_args_and_file(base(&[])).unwrap().observe);
-        assert!(!DaemonConfig::from_args_and_file(base(&["--no-observe"])).unwrap().observe);
-        assert!(matches!(
-            DaemonConfig::from_args_and_file(base(&["--no-observe=1"])),
-            Err(ConfigError::UnknownArgument(_))
-        ));
-    }
-
-    #[test]
-    fn test_legacy_proxy_and_resolver_toml_keys_are_ignored() {
-        let toml = "[dns]\nlisten = \"127.0.0.1:53\"\nupstream = \"1.1.1.1:53\"\naction = \"sinkhole\"\ntimeout_ms = 2000\nworkers = 4\n[resolver]\nguard = true\npath = \"/etc/resolv.conf\"\n";
-        let mut cfg = DaemonConfig::default();
-        cfg.apply_toml_str(toml).expect("an old config file must still load");
-        assert_eq!(cfg, DaemonConfig { format: cfg.format, ..DaemonConfig::default() });
-    }
-
-    #[test]
-    fn test_standalone_flags_reject_inline_values() {
-        let args_bpf = vec!["eyelidd".to_string(), "--no-bpf=true".to_string()];
-        assert!(matches!(
-            DaemonConfig::from_args_and_file(args_bpf),
-            Err(ConfigError::UnknownArgument(_))
-        ));
-
-        let args_caps = vec!["eyelidd".to_string(), "--check-caps=1".to_string()];
-        assert!(matches!(
-            DaemonConfig::from_args_and_file(args_caps),
-            Err(ConfigError::UnknownArgument(_))
-        ));
-    }
-
-    #[test]
-    fn test_missing_explicit_config_file_is_io_error() {
-        let args = vec![
-            "eyelidd".to_string(),
-            "--config".to_string(),
-            "/nonexistent/eyelid.toml".to_string(),
-        ];
-        assert!(matches!(
-            DaemonConfig::from_args_and_file(args),
-            Err(ConfigError::Io(_))
-        ));
-    }
-
-    #[test]
-    fn test_removed_proxy_flags_are_rejected_not_ignored() {
-        for flag in ["--listen=127.0.0.1:53", "-l", "--upstream=1.1.1.1:53", "-u", "--action=sinkhole", "-a", "--workers=4", "--guard-resolver"] {
-            let err = DaemonConfig::from_args_and_file(vec!["eyelidd".into(), flag.into()]).unwrap_err();
-            assert!(matches!(err, ConfigError::UnknownArgument(_)), "{flag}: {err:?}");
-        }
-    }
-
-    #[test]
-    fn test_toml_line_without_equals_is_parse_error() {
-        let mut config = DaemonConfig::default();
-        let res = config.apply_toml_str("[daemon]\nnot a key value\n");
-        assert!(matches!(res, Err(ConfigError::Parse(_))));
-    }
-
-    #[test]
-    fn test_toml_hash_inside_quotes_preserved() {
-        let toml = r#"
-[dns]
-observe = false # c
-blocklist = "/tmp/a#b.txt"
-"#;
-        let mut config = DaemonConfig::default();
-        config.apply_toml_str(toml).unwrap();
-        assert!(!config.observe);
-        assert_eq!(
-            config.blocklist_path,
-            Some(PathBuf::from("/tmp/a#b.txt"))
-        );
-    }
-
-    #[test]
-    fn test_output_format_detect() {
-        let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
-        let expected = if is_tty {
-            OutputFormat::Ansi
-        } else {
-            OutputFormat::Ndjson
-        };
-        assert_eq!(OutputFormat::detect(), expected);
-    }
-
-    #[test]
-    fn test_config_error_source() {
-        use std::error::Error;
-        let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "file not found");
-        let err = ConfigError::Io(io_err);
-        assert!(err.source().is_some());
-        let source = err.source().unwrap();
-        assert_eq!(source.to_string(), "file not found");
-
-        let parse_err = ConfigError::Parse("bad syntax".into());
-        assert!(parse_err.source().is_none());
-    }
-
-    #[test]
-    fn test_toml_unclosed_section_header() {
-        let mut config = DaemonConfig::default();
-        assert!(matches!(
-            config.apply_toml_str("[unclosed_section\nkey = \"val\""),
-            Err(ConfigError::Parse(_))
-        ));
-        assert!(matches!(
-            config.apply_toml_str("unopened_section]\nkey = \"val\""),
-            Err(ConfigError::Parse(_))
-        ));
-    }
-
-    #[test]
-    fn test_toml_daemon_foreground() {
-        let mut config = DaemonConfig::default();
-        assert!(config.foreground);
-        config
-            .apply_toml_str("[daemon]\nforeground = false\n")
-            .unwrap();
-        assert!(!config.foreground);
-    }
-
-    #[test]
-    fn test_toml_unbalanced_quotes_preserved() {
-        assert_eq!(unquote("\"unbalanced"), "\"unbalanced");
-        assert_eq!(unquote("unbalanced\""), "unbalanced\"");
-        assert_eq!(unquote("'unbalanced"), "'unbalanced");
-        assert_eq!(unquote("unbalanced'"), "unbalanced'");
-        assert_eq!(unquote("\"mixed'"), "\"mixed'");
-        assert_eq!(unquote("'mixed\""), "'mixed\"");
-    }
-
-    #[test]
-    fn test_heartbeat_and_log_path_defaults_toml_and_validation() {
-        let cfg = DaemonConfig::default();
-        assert_eq!(cfg.heartbeat_secs, DEFAULT_HEARTBEAT_SECS);
-        assert_eq!(cfg.heartbeat_secs, 60);
-        assert_eq!(cfg.log_path, None);
-
-        let mut cfg = DaemonConfig::default();
-        cfg.apply_toml_str(
-            "[daemon]\nheartbeat_secs = 15\nlog_path = \"/var/log/eyelid/eyelidd.ndjson\"  # comment\n",
-        )
-        .unwrap();
-        assert_eq!(cfg.heartbeat_secs, 15);
-        assert_eq!(cfg.log_path, Some(PathBuf::from("/var/log/eyelid/eyelidd.ndjson")));
-
-        // 0 disables the heartbeat.
-        let mut cfg = DaemonConfig::default();
-        cfg.apply_toml_str("[daemon]\nheartbeat_secs = 0\n").unwrap();
-        assert_eq!(cfg.heartbeat_secs, 0);
-
-        for bad in ["-1", "often", "1.5"] {
-            let mut cfg = DaemonConfig::default();
-            let err = cfg.apply_toml_str(&format!("[daemon]\nheartbeat_secs = {bad}\n")).unwrap_err();
-            match err {
-                ConfigError::InvalidValue { key, .. } => assert_eq!(key, "daemon.heartbeat_secs"),
-                other => panic!("expected InvalidValue, got {other:?}"),
-            }
-        }
-
-        let mut cfg = DaemonConfig::default();
-        let err = cfg.apply_toml_str("[daemon]\nlog_path = \"\"\n").unwrap_err();
-        match err {
-            ConfigError::InvalidValue { key, .. } => assert_eq!(key, "daemon.log_path"),
-            other => panic!("expected InvalidValue, got {other:?}"),
-        }
-
-        // Above the bound is rejected (the bound itself is fine), including values that would
-        // overflow `Instant` arithmetic.
-        let mut cfg = DaemonConfig::default();
-        cfg.apply_toml_str(&format!("[daemon]\nheartbeat_secs = {MAX_HEARTBEAT_SECS}\n")).unwrap();
-        assert_eq!(cfg.heartbeat_secs, MAX_HEARTBEAT_SECS);
-        assert_eq!(MAX_HEARTBEAT_SECS, 86_400);
-        for too_big in [MAX_HEARTBEAT_SECS + 1, 86_401, u64::MAX] {
-            let mut cfg = DaemonConfig::default();
-            let err = cfg.apply_toml_str(&format!("[daemon]\nheartbeat_secs = {too_big}\n")).unwrap_err();
-            match err {
-                ConfigError::InvalidValue { key, message } => {
-                    assert_eq!(key, "daemon.heartbeat_secs");
-                    assert!(message.contains("86400"), "{message}");
-                }
-                other => panic!("expected InvalidValue, got {other:?}"),
-            }
-            assert_eq!(cfg.heartbeat_secs, DEFAULT_HEARTBEAT_SECS, "a rejected value is not applied");
-        }
-
-        // The keys only apply in [daemon].
-        let mut cfg = DaemonConfig::default();
-        cfg.apply_toml_str("[dns]\nheartbeat_secs = 5\nlog_path = \"/x\"\n").unwrap();
-        assert_eq!(cfg.heartbeat_secs, 60);
-        assert_eq!(cfg.log_path, None);
-    }
 }

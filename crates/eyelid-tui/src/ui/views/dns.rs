@@ -1,9 +1,9 @@
 use eyelid_common::{format_time, DnsAction};
 
-use crate::model::Model;
+use crate::model::{DomainStat, Model};
 use crate::ui::format::{dns_action_color, FG_RED, FG_YELLOW};
 use crate::ui::table::{Align, Column, Table, TableCell, TableRow};
-use crate::ui::{Frame, Tab, View};
+use crate::ui::{render_table, Frame, Tab, View};
 
 /// Numerator for domain pane fractional height.
 const DOMAIN_PANE_NUM: usize = 2;
@@ -20,9 +20,6 @@ pub fn render(
     let lower_h = body_h * DOMAIN_PANE_NUM / DOMAIN_PANE_DEN;
     let upper_h = body_h - lower_h;
 
-    let upper_data_h = upper_h.saturating_sub(1);
-    let lower_data_h = lower_h.saturating_sub(1);
-
     // Upper table: recent queries
     let mut upper_table = Table::new(vec![
         Column::fixed("TIME UTC", 12, Align::Left),
@@ -37,7 +34,6 @@ pub fn render(
     ]);
 
     for d in model.dns_recent.iter().rev() {
-        let ts_str = format_time(d.timestamp_ns);
         let action_str = match d.action {
             DnsAction::Observed => "SEEN",
             DnsAction::Listed => "LISTED",
@@ -60,10 +56,7 @@ pub fn render(
             .unwrap_or("-");
         let type_str = d.qtype_name();
         let lat_str = if d.rcode.is_none() || d.unsolicited { "-".to_string() } else { format!("{}us", d.latency_us) };
-        let server_str = match d.server_addr {
-            Some(a) => a.to_string(),
-            None => "-".to_string(),
-        };
+        let server_str = d.server_addr.map_or_else(|| "-".to_string(), |a| a.to_string());
         // A missing response is the interesting case (blocked upstream, dead resolver): flag it.
         let rcode_text = if d.truncated {
             format!("{}+TC", d.rcode_name())
@@ -77,7 +70,7 @@ pub fn render(
         };
 
         upper_table.add_row(TableRow::new(vec![
-            TableCell::plain(ts_str),
+            TableCell::plain(format_time(d.timestamp_ns)),
             TableCell::styled(action_str, action_code),
             rcode_cell,
             TableCell::plain(pid_str),
@@ -89,13 +82,6 @@ pub fn render(
         ]));
     }
 
-    let (upper_lines, upper_max_scroll) = upper_table.render(
-        cols as u16,
-        upper_data_h,
-        view.scroll[Tab::Dns.index()],
-        &view.filter,
-    );
-
     // Lower table: top domains
     let mut lower_table = Table::new(vec![
         Column::fixed("QUERIES", 8, Align::Right),
@@ -104,7 +90,7 @@ pub fn render(
         Column::flex("DOMAIN", Align::Left),
     ]);
 
-    let mut domains: Vec<&crate::model::DomainStat> = model.domains.values().collect();
+    let mut domains: Vec<&DomainStat> = model.domains.values().collect();
     domains.sort_by(|a, b| {
         b.queries
             .cmp(&a.queries)
@@ -112,9 +98,7 @@ pub fn render(
     });
 
     for stat in domains {
-        let queries_str = stat.queries.to_string();
         let listed_str = stat.listed.to_string();
-        let last_utc_str = format_time(stat.last_ns);
         let listed_cell = if stat.listed > 0 {
             TableCell::styled(listed_str, FG_RED)
         } else {
@@ -122,18 +106,16 @@ pub fn render(
         };
 
         lower_table.add_row(TableRow::new(vec![
-            TableCell::plain(queries_str),
+            TableCell::plain(stat.queries.to_string()),
             listed_cell,
-            TableCell::plain(last_utc_str),
+            TableCell::plain(format_time(stat.last_ns)),
             TableCell::plain(&stat.domain),
         ]));
     }
 
-    let (lower_lines, _lower_max_scroll) =
-        lower_table.render(cols as u16, lower_data_h, 0, &view.filter);
+    // Only the recent-queries pane scrolls; the domain pane always shows its top rows.
+    let (mut lines, max_scroll) = render_table(&upper_table, view, Tab::Dns, upper_h, cols);
+    lines.extend(lower_table.render(cols, lower_h.saturating_sub(1), 0, &view.filter).0);
 
-    let mut lines = upper_lines;
-    lines.extend(lower_lines);
-
-    (lines, upper_max_scroll)
+    (lines, max_scroll)
 }
