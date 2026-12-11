@@ -88,6 +88,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "eyelid-init"
+version = "0.1.0"
+dependencies = [
+ "eyelid-bpf",
+ "libc",
+]
+
+[[package]]
 name = "eyelid-log"
 version = "0.1.0"
 dependencies = [

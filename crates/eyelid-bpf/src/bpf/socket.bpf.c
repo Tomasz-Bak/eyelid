@@ -1,10 +1,4 @@
-#include "vmlinux_defs.h"
-
-/* Pre-allocated 8 MiB BPF ring buffer map */
-struct {
-    __uint(type, BPF_MAP_TYPE_RINGBUF);
-    __uint(max_entries, RINGBUF_BYTES);
-} ringbuf SEC(".maps");
+#include "maps.bpf.h"
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -92,6 +86,7 @@ int trace_inet_sock_set_state(struct trace_event_raw_inet_sock_set_state *ctx) {
 
     struct socket_event_t *event = bpf_ringbuf_reserve(&ringbuf, sizeof(*event), 0);
     if (!event) {
+        count_drop();
         return 0;
     }
     event->type = EVENT_TYPE_SOCKET_STATE;
@@ -150,6 +145,7 @@ int trace_fib_table_lookup(struct trace_event_raw_fib_table_lookup *ctx) {
 
     struct socket_event_t *event = bpf_ringbuf_reserve(&ringbuf, sizeof(*event), 0);
     if (!event) {
+        count_drop();
         return 0;
     }
     event->type = EVENT_TYPE_SOCKET_STATE;
@@ -200,6 +196,7 @@ int trace_fib6_table_lookup(struct trace_event_raw_fib6_table_lookup *ctx) {
 
     struct socket_event_t *event = bpf_ringbuf_reserve(&ringbuf, sizeof(*event), 0);
     if (!event) {
+        count_drop();
         return 0;
     }
     event->type = EVENT_TYPE_SOCKET_STATE;

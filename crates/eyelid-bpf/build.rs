@@ -56,6 +56,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CLANG");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={}", bpf_src_dir.join("vmlinux_defs.h").display());
+    println!("cargo:rerun-if-changed={}", bpf_src_dir.join("maps.bpf.h").display());
 
     let clang = match find_clang() {
         Some(c) => c,

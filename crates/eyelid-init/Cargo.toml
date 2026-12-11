@@ -1,0 +1,12 @@
+[package]
+name = "eyelid-init"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Early-boot loader: attaches and pins the eyelid eBPF taps, then runs the real init"
+
+[dependencies]
+eyelid-bpf = { path = "../eyelid-bpf" }
+libc = "0.2"

@@ -36,6 +36,8 @@ const MAIN_TICK: Duration = Duration::from_millis(100);
 const SOCKET_CLEANUP_INTERVAL: Duration = Duration::from_secs(5);
 /// Timeout in milliseconds for eBPF tap ringbuf polling.
 const TAP_POLL_TIMEOUT_MS: i32 = 100;
+/// Interval between checks of the kernel's lost-event counter.
+const DROP_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Master runtime coordinator managing subsystems and lifecycle.
 pub struct Coordinator {
@@ -55,6 +57,8 @@ pub struct Coordinator {
     pub exe_helper: Option<(HelperClient, HelperProcess)>,
     /// Tamper tap on the log inode (opened while root; moved into its thread by `run`).
     pub log_tap: Option<LogTap>,
+    /// Operator notices raised during setup, emitted right after the boot line.
+    pub startup_notices: Vec<String>,
     /// Interval between periodic stale socket cleanups (default `SOCKET_CLEANUP_INTERVAL`).
     pub cleanup_interval: Duration,
 }
@@ -69,8 +73,9 @@ impl Coordinator {
         let socket_table = Arc::new(SocketTable::new());
         let domain_cache = Arc::new(DomainCache::new(DEFAULT_DOMAIN_CACHE_CAPACITY));
         let whitelist = load_whitelist(&config);
+        let mut startup_notices = Vec::new();
         let (taps, exe_helper) = if config.bpf {
-            let (taps, helper) = load_taps(&config)?;
+            let (taps, helper) = load_taps(&config, &mut startup_notices)?;
             (Some(taps), Some(helper))
         } else {
             (None, None)
@@ -94,6 +99,7 @@ impl Coordinator {
             taps,
             exe_helper,
             log_tap,
+            startup_notices,
             cleanup_interval: SOCKET_CLEANUP_INTERVAL,
         })
     }
@@ -120,6 +126,9 @@ impl Coordinator {
         // The boot line is the first thing on the stream: nothing below emits before it.
         let boot = BootInfo::capture(self.config.bpf, self.config.observe);
         emit_line(&boot_line(format, &boot));
+        for message in self.startup_notices.drain(..) {
+            emit_notice(format, &message);
+        }
         let mut heartbeat = (format == OutputFormat::Ndjson)
             .then(|| Heartbeat::new(Duration::from_secs(self.config.heartbeat_secs), Instant::now()))
             .flatten();
@@ -300,12 +309,15 @@ impl Coordinator {
         let format = self.config.format;
         let shutdown = Arc::clone(shutdown);
         let handle = thread::spawn(move || {
-            // Processes already running when the taps attached: same path as live execs.
-            let clock = snapshot::ScanClock::system(snapshot_clock.0, snapshot_clock.1);
+            // Processes that predate the taps (their exec is not in the ring buffer): same path
+            // as live execs. With adopted taps the backlog that follows covers the rest.
+            let clock = snapshot::ScanClock::system(snapshot_clock.0, snapshot_clock.1, taps.attached_at_boot_ns());
             for rec in snapshot::scan(Path::new("/proc"), &clock) {
                 handle_tap_record(&mut processor, format, rec);
             }
             drop(snapshot_done);
+            let mut last_drop_check: Option<Instant> = None;
+            let mut drops_readable = true;
             while !shutdown.load(Ordering::Relaxed) {
                 if let Err(e) = taps.poll(TAP_POLL_TIMEOUT_MS, |rec| {
                     handle_tap_record(&mut processor, format, rec)
@@ -314,8 +326,16 @@ impl Coordinator {
                     signals::set_shutdown_requested(true);
                     return Err(e);
                 }
+                // First check right after the backlog: losses from before the daemon started.
+                if drops_readable && last_drop_check.is_none_or(|t| t.elapsed() >= DROP_CHECK_INTERVAL) {
+                    last_drop_check = Some(Instant::now());
+                    drops_readable = report_drops(&mut taps, format);
+                }
             }
             let _ = taps.poll(0, |rec| handle_tap_record(&mut processor, format, rec));
+            if drops_readable {
+                report_drops(&mut taps, format);
+            }
             Ok(())
         });
         (Some(handle), helper_proc)
@@ -405,8 +425,27 @@ fn load_whitelist(config: &DaemonConfig) -> Arc<Whitelist> {
     whitelist
 }
 
-/// Forks the exe helper and loads the eBPF taps; both require still being root.
-fn load_taps(config: &DaemonConfig) -> io::Result<(eyelid_bpf::Taps, (HelperClient, HelperProcess))> {
+/// Emits a notice for events the kernel lost to a full ring buffer since the last check.
+/// Returns false (after warning once) when the counter cannot be read, e.g. a kernel older than
+/// 6.5 refusing map access after the privilege drop.
+fn report_drops(taps: &mut eyelid_bpf::Taps, format: OutputFormat) -> bool {
+    match taps.take_dropped() {
+        Ok(0) => {}
+        Ok(n) => emit_notice(format, &format!("eBPF ring buffer was full: {n} events lost")),
+        Err(err) => {
+            eprintln!("Warning: cannot read the eBPF lost-event counter, lost events go unreported: {err}");
+            return false;
+        }
+    }
+    true
+}
+
+/// Forks the exe helper and opens the eBPF taps (adopting pinned ones); both require still
+/// being root. Problems an operator should see in the log are pushed to `notices`.
+fn load_taps(
+    config: &DaemonConfig,
+    notices: &mut Vec<String>,
+) -> io::Result<(eyelid_bpf::Taps, (HelperClient, HelperProcess))> {
     if !privileges::is_root() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -423,10 +462,26 @@ fn load_taps(config: &DaemonConfig) -> io::Result<(eyelid_bpf::Taps, (HelperClie
     // capabilities needed to resolve other users' `/proc/<pid>/exe`.
     let group = config.group.as_deref().unwrap_or(user);
     let helper = exe_helper::spawn(user, group, config.hash_cache_capacity)?;
-    let taps = eyelid_bpf::Taps::load()?;
-    match taps.seed_result() {
-        Ok(s) => eprintln!("eyelidd: attributed {} pre-existing sockets ({} listening) to their owning processes", s.sockets, s.listeners),
-        Err(err) => eprintln!("Warning: could not attribute pre-existing sockets: {}", err),
+    let taps = eyelid_bpf::Taps::open()?;
+    match taps.origin() {
+        eyelid_bpf::Origin::Adopted => eprintln!(
+            "eyelidd: adopted the eBPF taps pinned in {} (attached {:.1}s after boot)",
+            eyelid_bpf::PIN_DIR,
+            taps.attached_at_boot_ns() as f64 / 1e9
+        ),
+        eyelid_bpf::Origin::Loaded { seed, pinned, discarded } => {
+            if let Some(reason) = discarded {
+                notices.push(format!("discarded the pinned eBPF taps ({reason}) and loaded new ones"));
+            }
+            match seed {
+                Ok(s) => eprintln!("eyelidd: attributed {} pre-existing sockets ({} listening) to their owning processes", s.sockets, s.listeners),
+                Err(err) => eprintln!("Warning: could not attribute pre-existing sockets: {err}"),
+            }
+            match pinned {
+                Ok(()) => eprintln!("eyelidd: pinned the eBPF taps in {}; they keep recording while eyelidd is stopped", eyelid_bpf::PIN_DIR),
+                Err(err) => eprintln!("Warning: eBPF taps not pinned ({err}); events are lost while eyelidd is not running"),
+            }
+        }
     }
     Ok((taps, helper))
 }

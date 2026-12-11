@@ -5,10 +5,21 @@ use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 
 /// BPF syscall command: create a map (BPF_MAP_CREATE).
 pub(crate) const BPF_MAP_CREATE: libc::c_long = 0;
+/// BPF syscall command: read an element of a map (BPF_MAP_LOOKUP_ELEM).
+pub(crate) const BPF_MAP_LOOKUP_ELEM: libc::c_long = 1;
 /// BPF syscall command: create or update an element in a map (BPF_MAP_UPDATE_ELEM).
 pub(crate) const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
 /// BPF syscall command: load an eBPF program (BPF_PROG_LOAD).
 pub(crate) const BPF_PROG_LOAD: libc::c_long = 5;
+/// BPF syscall command: pin an object in the BPF filesystem (BPF_OBJ_PIN).
+pub(crate) const BPF_OBJ_PIN: libc::c_long = 6;
+/// BPF syscall command: open a pinned object (BPF_OBJ_GET).
+pub(crate) const BPF_OBJ_GET: libc::c_long = 7;
+/// BPF syscall command: attach a program through a link object (BPF_LINK_CREATE).
+pub(crate) const BPF_LINK_CREATE: libc::c_long = 28;
+
+/// Link attach type for a program on a perf event, including tracepoints (BPF_PERF_EVENT, Linux 5.15+).
+pub(crate) const BPF_PERF_EVENT: u32 = 41;
 
 /// BPF map type: hash table (BPF_MAP_TYPE_HASH).
 pub(crate) const BPF_MAP_TYPE_HASH: u32 = 1;
@@ -82,6 +93,23 @@ pub(crate) struct ProgLoadAttr {
 }
 
 #[repr(C)]
+struct ObjAttr {
+    pathname: u64,
+    bpf_fd: u32,
+    file_flags: u32,
+}
+
+#[repr(C)]
+struct LinkCreateAttr {
+    prog_fd: u32,
+    target_fd: u32,
+    attach_type: u32,
+    flags: u32,
+    /// `perf_event.bpf_cookie`; must be zero-filled.
+    bpf_cookie: u64,
+}
+
+#[repr(C)]
 pub(crate) struct PerfEventAttr {
     pub type_: u32,
     pub size: u32,
@@ -95,19 +123,20 @@ pub(crate) struct PerfEventAttr {
     pub config1: u64,
 }
 
-pub(crate) fn bpf_map_create(attr: &MapCreateAttr) -> io::Result<OwnedFd> {
+/// Issues `bpf(cmd, attr, sizeof attr)` and returns the non-negative result.
+fn bpf<T>(cmd: libc::c_long, attr: &T) -> io::Result<libc::c_long> {
+    // SAFETY: `attr` is a live, fully initialised `#[repr(C)]` attribute struct of the size passed.
     let ret = unsafe {
-        libc::syscall(
-            libc::SYS_bpf,
-            BPF_MAP_CREATE,
-            attr as *const _ as libc::c_long,
-            std::mem::size_of_val(attr) as libc::c_long,
-        )
+        libc::syscall(libc::SYS_bpf, cmd, attr as *const T as libc::c_long, std::mem::size_of::<T>() as libc::c_long)
     };
     if ret < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(owned_cloexec(ret as RawFd))
+    Ok(ret)
+}
+
+pub(crate) fn bpf_map_create(attr: &MapCreateAttr) -> io::Result<OwnedFd> {
+    Ok(owned_cloexec(bpf(BPF_MAP_CREATE, attr)? as RawFd))
 }
 
 pub(crate) fn bpf_map_update_elem(
@@ -123,18 +152,44 @@ pub(crate) fn bpf_map_update_elem(
         value: value as usize as u64,
         flags,
     };
-    let ret = unsafe {
-        libc::syscall(
-            libc::SYS_bpf,
-            BPF_MAP_UPDATE_ELEM,
-            &attr as *const _ as libc::c_long,
-            std::mem::size_of_val(&attr) as libc::c_long,
-        )
+    bpf(BPF_MAP_UPDATE_ELEM, &attr).map(drop)
+}
+
+/// Reads the element at `key` into `value`, which must be exactly the map's value size.
+pub(crate) fn bpf_map_lookup_elem(map_fd: RawFd, key: *const u8, value: &mut [u8]) -> io::Result<()> {
+    let attr = MapElemAttr {
+        map_fd: map_fd as u32,
+        _pad: 0,
+        key: key as usize as u64,
+        value: value.as_mut_ptr() as usize as u64,
+        flags: 0,
     };
-    if ret < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    bpf(BPF_MAP_LOOKUP_ELEM, &attr).map(drop)
+}
+
+/// Pins the BPF object behind `fd` at `path` in a BPF filesystem.
+pub(crate) fn bpf_obj_pin(fd: RawFd, path: &std::ffi::CStr) -> io::Result<()> {
+    let attr = ObjAttr { pathname: path.as_ptr() as usize as u64, bpf_fd: fd as u32, file_flags: 0 };
+    bpf(BPF_OBJ_PIN, &attr).map(drop)
+}
+
+/// Opens the BPF object pinned at `path`.
+pub(crate) fn bpf_obj_get(path: &std::ffi::CStr) -> io::Result<OwnedFd> {
+    let attr = ObjAttr { pathname: path.as_ptr() as usize as u64, bpf_fd: 0, file_flags: 0 };
+    Ok(owned_cloexec(bpf(BPF_OBJ_GET, &attr)? as RawFd))
+}
+
+/// Attaches `prog_fd` to the tracepoint perf event `perf_fd` through a link. The link holds the
+/// perf event, so the attachment outlives `perf_fd` and, once pinned, the calling process.
+pub(crate) fn bpf_link_create_perf(prog_fd: RawFd, perf_fd: RawFd) -> io::Result<OwnedFd> {
+    let attr = LinkCreateAttr {
+        prog_fd: prog_fd as u32,
+        target_fd: perf_fd as u32,
+        attach_type: BPF_PERF_EVENT,
+        flags: 0,
+        bpf_cookie: 0,
+    };
+    Ok(owned_cloexec(bpf(BPF_LINK_CREATE, &attr)? as RawFd))
 }
 
 pub(crate) fn bpf_prog_load(
@@ -161,17 +216,8 @@ pub(crate) fn bpf_prog_load(
         kern_version: 0,
         _pad: 0,
     };
-
-    let ret = unsafe {
-        libc::syscall(
-            libc::SYS_bpf,
-            BPF_PROG_LOAD,
-            &attr as *const _ as libc::c_long,
-            std::mem::size_of_val(&attr) as libc::c_long,
-        )
-    };
-    if ret >= 0 {
-        return Ok(owned_cloexec(ret as RawFd));
+    if let Ok(fd) = bpf(BPF_PROG_LOAD, &attr) {
+        return Ok(owned_cloexec(fd as RawFd));
     }
 
     // On failure, retry with log_level 1 and a 1 MiB buffer
@@ -188,19 +234,10 @@ pub(crate) fn bpf_prog_load(
         _pad: 0,
     };
 
-    let retry_ret = unsafe {
-        libc::syscall(
-            libc::SYS_bpf,
-            BPF_PROG_LOAD,
-            &retry_attr as *const _ as libc::c_long,
-            std::mem::size_of_val(&retry_attr) as libc::c_long,
-        )
+    let err = match bpf(BPF_PROG_LOAD, &retry_attr) {
+        Ok(fd) => return Ok(owned_cloexec(fd as RawFd)),
+        Err(err) => err,
     };
-    if retry_ret >= 0 {
-        return Ok(owned_cloexec(retry_ret as RawFd));
-    }
-
-    let err = io::Error::last_os_error();
     let nul_pos = log_buf.iter().position(|&b| b == 0).unwrap_or(log_buf.len());
     let valid_log = &log_buf[..nul_pos];
     let start = if valid_log.len() > BPF_LOG_TAIL_BYTES {

@@ -12,7 +12,8 @@ Eyelid couples kernel-level process and socket tracing via eBPF with a passive D
 crates/
 ├── eyelid-common     # Shared event types (ProcessEvent, SocketEvent, DnsEvent, EncryptedDnsEvent) & NDJSON formats
 ├── eyelid-dns        # Passive DNS observer: AF_PACKET capture, wire parser, query/response pairing
-├── eyelid-bpf        # C eBPF kernel probes with build.rs compilation via Clang
+├── eyelid-bpf        # C eBPF kernel probes with build.rs compilation via Clang; pinning and adoption of the taps
+├── eyelid-init       # Early-boot loader (eyelid-init): attaches and pins the taps as PID 1, then runs the real init
 ├── eyelid-telemetry  # BLAKE3 hasher with inode cache & concurrent SocketTable
 ├── eyelid-daemon     # Master coordinator engine, standalone eyelidd binary, signals & privilege dropping
 ├── eyelid-tui        # Terminal dashboard (eyelid-top)
@@ -32,7 +33,7 @@ scripts/
 
 ## Prerequisites
 
-- Linux kernel 5.8+ (for `BPF_MAP_TYPE_RINGBUF` and CO-RE)
+- Linux kernel 5.8+ (for `BPF_MAP_TYPE_RINGBUF` and CO-RE); 5.15+ for pinned taps (BPF links on tracepoints), 6.5+ for the lost-event counter after the privilege drop
 - Clang 16+ (Clang 22 tested) with BPF target support (`clang -target bpf`)
 - Rust 1.75+ (Edition 2021)
 
@@ -42,9 +43,20 @@ scripts/
 # Check all workspace crates
 cargo check --workspace
 
-# Build daemon, TUI and log tool binaries in release mode
-cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log
+# Build daemon, early-boot loader, TUI and log tool binaries in release mode
+cargo build --release -p eyelid-daemon -p eyelid-init -p eyelid-tui -p eyelid-log
 ```
+
+## Early Boot Monitoring (`eyelid-init`)
+
+The eBPF taps are pinned in the BPF filesystem (`/sys/fs/bpf/eyelid`), so they keep recording into the kernel ring buffer while no daemon runs. `eyelidd` adopts a pinned set at start and drains what it recorded in the meantime; without one it loads and pins a new set. Daemon restarts (log rotation, crashes, upgrades) therefore no longer lose process and socket events.
+
+`eyelid-init` attaches the taps before the rest of the system starts. Boot with the kernel parameter `init=/usr/local/sbin/eyelid-init` (with an initramfs this is the init it runs after switching to the real root): as PID 1 it mounts `/proc`, `/sys`, tracefs and the BPF filesystem if they are missing, attaches and pins the taps from a child process, and execs `/sbin/init` (or `eyelid_real_init=<path>`) with the same arguments, about 15 ms later. Everything after that — udev and the processes it runs for each device, module loading, mounts, network setup — is in the log once `eyelidd` starts. Loading is fail-open: an error, a crash of the loader child or a load hanging past 10 s is logged to the kernel log and the boot continues without early monitoring.
+
+- The process snapshot written at daemon start then only contains processes older than the taps (kernel-started ones and init); everything later comes from the ring buffer backlog, with its original timestamps, after the `boot` line.
+- The ring buffer holds 8 MiB (roughly 25,000 process events). When it fills before the daemon drains it, the kernel counts what it drops and the daemon reports it as a `notice` ("eBPF ring buffer was full: N events lost"); the count survives daemon restarts, so each loss is reported once.
+- Pinned taps are tied to the build that loaded them: a daemon from a different build discards them, loads its own and says so in a `notice`, as it does when the set is incomplete (for example after someone removed a pin).
+- `eyelid-init --load` attaches and pins the taps on a running system; `eyelid-init --unload` removes the pins (a running `eyelidd` keeps its own until it exits). Pins otherwise last until reboot.
 
 ## Standalone Execution (`eyelidd`)
 

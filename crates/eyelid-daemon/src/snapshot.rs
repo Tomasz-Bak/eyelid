@@ -1,10 +1,12 @@
-//! Boot-time snapshot of the processes that are already running when the daemon starts.
+//! Boot-time snapshot of the running processes that predate the eBPF taps.
 //!
-//! The eBPF taps only see execs that happen after they attach, so every consumer of the stream
+//! The taps only see execs that happen after they attach, so every consumer of the stream
 //! would otherwise lack the process identity of long-lived processes (sshd, the shell, ...).
-//! At start the daemon scans `/proc` once and turns each live process into a `process_exec`
-//! record flagged `"snapshot":true`, which then goes through the same `TapProcessor` path as a
-//! live exec (hash enrichment, whitelist suppression).
+//! At start the daemon scans `/proc` once and turns each live process started before the taps
+//! attached into a `process_exec` record flagged `"snapshot":true`, which then goes through the
+//! same `TapProcessor` path as a live exec (hash enrichment, whitelist suppression). When the
+//! taps were attached earlier (by `eyelid-init` at boot, or before a daemon restart), later
+//! processes are left out: their execs are in the ring buffer backlog.
 //!
 //! Everything read from `/proc` is untrusted text: parsing never panics, and a process that
 //! vanishes or has unparseable files mid-scan is skipped, not an error.
@@ -69,11 +71,13 @@ pub struct ScanClock {
     pub now_ns: u64,
     /// Timestamp to use when the start time cannot be computed (the boot line's timestamp).
     pub fallback_ns: u64,
+    /// `CLOCK_BOOTTIME` nanoseconds at which the taps attached; later processes are skipped.
+    pub taps_attached_at_boot_ns: u64,
 }
 
 impl ScanClock {
     /// Clock for the running system. `fallback_ns` is the boot line's timestamp.
-    pub fn system(boot_time_ns: Option<u64>, fallback_ns: u64) -> Self {
+    pub fn system(boot_time_ns: Option<u64>, fallback_ns: u64, taps_attached_at_boot_ns: u64) -> Self {
         // SAFETY: sysconf has no preconditions.
         let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
         Self {
@@ -81,7 +85,18 @@ impl ScanClock {
             clk_tck: if ticks > 0 { ticks as u64 } else { 100 },
             now_ns: eyelid_common::util::now_epoch_ns(),
             fallback_ns,
+            taps_attached_at_boot_ns,
         }
+    }
+
+    /// Whether a process that started `ticks` clock ticks after boot may predate the taps. The
+    /// start time has tick resolution, so a process in the attach tick counts as earlier: a
+    /// duplicate snapshot record beats a process with no exec record at all.
+    pub(crate) fn predates_taps(&self, ticks: u64) -> bool {
+        let tck = u128::from(self.clk_tck.max(1));
+        let start_ns = u128::from(ticks) * u128::from(eyelid_common::util::NANOS_PER_SEC) / tck;
+        let tick_ns = u128::from(eyelid_common::util::NANOS_PER_SEC) / tck;
+        start_ns <= u128::from(self.taps_attached_at_boot_ns) + tick_ns
     }
 
     /// Epoch timestamp of a process that started `ticks` clock ticks after boot. Falls back to
@@ -120,6 +135,9 @@ fn read_process(proc_root: &Path, pid: u32, clock: &ScanClock) -> Option<Process
     // Kernel threads are not exec'd programs. Zombies already exited; their exit event is
     // gone, so a snapshot exec would never be closed.
     if stat.flags & PF_KTHREAD != 0 || pid == 2 || stat.ppid == 2 || matches!(stat.state, 'Z' | 'X' | 'x') {
+        return None;
+    }
+    if !clock.predates_taps(stat.starttime_ticks) {
         return None;
     }
     let (uid, gid) = parse_status_ids(&String::from_utf8_lossy(&std::fs::read(dir.join("status")).ok()?))?;

@@ -11,6 +11,7 @@ Eyelid is a lightweight, high-performance Linux system telemetry and DNS observa
 ```mermaid
 graph TD
     daemon[eyelid-daemon] --> bpf[eyelid-bpf]
+    init[eyelid-init] --> bpf
     daemon --> telemetry[eyelid-telemetry]
     daemon --> dns[eyelid-dns]
     daemon --> common[eyelid-common]
@@ -28,7 +29,8 @@ graph TD
 |---|---|---|---|
 | `eyelid-common` | Shared event schemas, protocol constants, time, and hex encoding helpers | `ProcessEvent`, `ProcessExitEvent`, `SocketEvent`, `DnsEvent`, `EncryptedDnsEvent`, `TelemetryRecord`, `EventType`, `DnsAction`, `proto::*`, `util::*` | `serde` |
 | `eyelid-dns` | Passive DNS observer: `AF_PACKET` capture with a locked kernel filter, IP/UDP and RFC 1035 decoding, query/response pairing, and query PID resolver hooks | `PacketSocket`, `Observer`, `observer::run`, `PidResolver`, `packet::*`, `wire::*`, `DEFAULT_RESPONSE_TIMEOUT_MS` | `libc` |
-| `eyelid-bpf` | Custom ELF64/BTF loader, tracepoint attachers via perf event ioctls, kernel ringbuf consumer, and event decoder | `Taps`, `TapsConfig`, `RingBuf`, `decode_event`, `RawBpfEvent` | `libc` |
+| `eyelid-bpf` | Custom ELF64/BTF loader, tracepoint attachment through BPF links, pinning and adoption of the taps in the BPF filesystem, kernel ringbuf consumer, lost-event counter, and event decoder | `Taps` (`open`, `pin_detached`, `unpin`, `poll`, `take_dropped`), `Origin`, `PinOutcome`, `PIN_DIR`, `decode_event` | `libc` |
+| `eyelid-init` | Early-boot loader (`eyelid-init`): as PID 1 mounts the pseudo filesystems it needs, attaches and pins the taps from a child, then execs the real init; `--load`/`--unload` outside PID 1 | binary only | `libc` |
 | `eyelid-telemetry` | Process binary BLAKE3 hashing with inode cache, concurrent socket tracking table, domain cache, whitelist filtering, and event processor | `Blake3Hasher`, `DEFAULT_HASH_CACHE_CAPACITY`, `SocketTable`, `DomainCache`, `DEFAULT_DOMAIN_CACHE_CAPACITY`, `Whitelist`, `TapProcessor` | `libc`, `blake3` |
 | `eyelid-daemon` | Central coordinator daemon runtime, OpenRC lifecycle management, CLI and TOML configuration, Linux privilege dropping, signal handling, and output formatting (`eyelidd`) | `Coordinator`, `DaemonConfig`, `OutputFormat`, `ConfigError`, `privileges::drop_privileges`, `privileges::drop_capabilities` | `libc`, `serde_json` |
 | `eyelid-tui` | Terminal user interface dashboard (`eyelid-top`) for real-time telemetry monitoring | `LogSource`, `Model`, `Term`, `View`, `Tab` | `libc`, `serde_json` |
@@ -43,14 +45,16 @@ The `eyelidd` daemon is managed under OpenRC using `supervise-daemon`. Its execu
 1. **Root Initialization Phase (EUID 0):**
    - The daemon starts with root privileges to acquire privileged resources.
    - Opens the `AF_PACKET` DNS capture socket (needs `CAP_NET_RAW`), attaches its kernel filter and locks it with `SO_LOCK_FILTER`.
-   - Instantiates `Taps::load`, which reads kernel BTF from `/sys/kernel/btf/vmlinux` to determine dynamic field offsets within kernel structures (`task_struct`, `sock`).
-   - Creates the five eBPF maps: `ringbuf` (8 MiB ring buffer), `task_offsets`, `sk_pids` (socket-to-PID map), `listen_pids` (listening socket tracker), and `seed_pids` (pre-existing sockets).
-   - Loads and attaches eBPF tracepoint programs via perf event file descriptors (`PERF_EVENT_IOC_SET_BPF`):
+   - Calls `Taps::open`. If `/sys/fs/bpf/eyelid` holds a complete set pinned by the same build (section 3.1), it is adopted: the daemon opens the pinned ring buffer, counter and links and skips the rest of this list. Otherwise (nothing pinned, or a set that is incomplete or from another build, which is removed and reported in a `notice`) it loads a new set:
+   - Reads kernel BTF from `/sys/kernel/btf/vmlinux` to determine dynamic field offsets within kernel structures (`task_struct`).
+   - Creates the eBPF maps: `ringbuf` (8 MiB ring buffer), `drops` (events lost to a full ring buffer), `meta` (userspace only, section 3.1), `task_offsets`, `sk_pids` (socket-to-PID map), `listen_pids` (listening socket tracker), and `seed_pids` (pre-existing sockets).
+   - Loads the eBPF tracepoint programs and attaches each through a BPF link on a tracepoint perf event (`BPF_LINK_CREATE`, `BPF_PERF_EVENT`, Linux 5.15+; older kernels fall back to `PERF_EVENT_IOC_SET_BPF`, which cannot be pinned):
      - `sched:sched_process_exec` (process start)
      - `sched:sched_process_exit` (process termination)
      - `sock:inet_sock_set_state` (TCP socket state transitions)
      - `fib:fib_table_lookup` and `fib6:fib6_table_lookup` (optional FIB routing lookups for UDP DNS (53) and DNS-over-QUIC (853) client attribution)
    - Seeds active sockets by scanning `/proc/net/tcp` and `/proc/net/tcp6`, mapping current socket inodes to existing system processes into `seed_pids`.
+   - Pins the set (section 3.1), so it keeps recording after the daemon exits. Failing to pin is a warning: the taps then live only as long as the daemon.
    - Opens the log tap: a `fanotify` group with an inode mark on `[daemon] log_path` (best-effort; skipped with one `eyelidd: log tap disabled: <reason>` line when unavailable). Done here because `fanotify_init` needs `CAP_SYS_ADMIN`; the descriptor is used after the privilege drop.
 
 2. **Privilege Dropping Phase:**
@@ -71,8 +75,16 @@ The `eyelidd` daemon is managed under OpenRC using `supervise-daemon`. Its execu
    - **Main Coordinator Tick:** Periodically checks shutdown signals (`SIGINT`, `SIGTERM`), processes hot-reloads on `SIGHUP` (reloading the whitelist), evicts expired socket entries from `SocketTable` every 5 seconds, checks every 5 seconds that stdout still reaches its log file (`log_guard`, section 10.4), and writes a `heartbeat` line every `heartbeat_secs` seconds.
    - **DNS Observer (`dns-observer` thread):** `eyelid_dns::observer::run` reads the `AF_PACKET` capture socket (kernel-filtered to UDP port 53, filter locked), decodes each datagram (`packet::decode_udp`, `wire::*`), pairs responses with queries by `(client, server, transaction id)` and emits one `DnsEvent` per exchange. Unanswered queries are reported after `response_timeout_ms` (and at shutdown); the pending table is bounded (4096) and evicts oldest first. The `SocketTable` attributes the client port, and kernel packet drops are polled every 5 s and reported as a `notice`. The observer never sends a packet.
    - **BPF Tap Poller Thread (`taps-poller`):** Continuously drains events from the 8 MiB kernel ring buffer using `libc::poll` and `RingBuf::drain`, passes raw events through `decode_event`, and feeds them into `TapProcessor` for binary hashing, whitelist suppression, and socket table maintenance.
-   - **Boot Snapshot (`taps-poller`, before its poll loop):** with BPF taps enabled, the tap thread first scans `/proc` and emits one `snapshot` `process_exec` per already-running user-space process through `TapProcessor`, then starts draining the ring buffer. The DNS observer thread blocks on a channel until the snapshot is out, so no live event precedes it. The `boot` line is written earlier, from the main thread, right after the privilege drop. A clean stop ends with a `shutdown` line after both threads have joined. See "Out-of-Band Boot and Shutdown Records".
+   - **Boot Snapshot (`taps-poller`, before its poll loop):** with BPF taps enabled, the tap thread first scans `/proc` and emits one `snapshot` `process_exec` per running user-space process that started before the taps attached (all of them for a freshly loaded set; section 3.1) through `TapProcessor`, then starts draining the ring buffer. The DNS observer thread blocks on a channel until the snapshot is out, so no live event precedes it. The `boot` line is written earlier, from the main thread, right after the privilege drop. A clean stop ends with a `shutdown` line after both threads have joined. See "Out-of-Band Boot and Shutdown Records".
    - **Log Tamper Tap (`log-tap` thread):** with `[daemon] log_path` set, the thread reads the `fanotify` descriptor opened during root initialization, polls it with a 200 ms timeout so shutdown stays prompt, and writes a `log_tamper` line for each event that is not the daemon's own (coalesced and rate-limited). It is joined before the `shutdown` line. See section 10.4, control 6, and "Out-of-Band Log Tamper Record".
+
+### 3.1 Pinned Taps and Early Boot
+
+The taps are kept in the BPF filesystem under `/sys/fs/bpf/eyelid` (`eyelid_bpf::PIN_DIR`): the `ringbuf` and `drops` maps, one `link_<tracepoint>` per attached program, and `meta`, pinned last so its presence marks a complete set. `meta` holds the ABI hash of the build that loaded the programs (FNV-1a over both BPF objects and the ring buffer size), the `CLOCK_BOOTTIME` time at which they attached, and the number of drops already reported. A pinned link keeps its program attached without any process; removing the pins detaches the programs once no process holds the links.
+
+- **`eyelid-init`** (`init=/usr/local/sbin/eyelid-init`) runs as PID 1 right after the root filesystem is mounted. It mounts `proc`, `sysfs`, `tracefs` and the BPF filesystem (mode 0700) when absent (OpenRC's `sysfs` service later finds them mounted and skips them), forks a child that calls `Taps::pin_detached` and exits, waits for it for at most 10 s (killing it after that), and execs the real init (`eyelid_real_init` from the kernel command line, else `/sbin/init`, `/etc/init`, `/bin/init`, `/bin/sh`) with PID 1's arguments. Every failure is written to `/dev/kmsg` and the boot continues; the loader never runs in PID 1 itself, so a crash cannot take init down.
+- **Adoption**: `eyelidd` drains the backlog the kernel buffered since the taps attached (records keep their `CLOCK_BOOTTIME` timestamps, converted with the current `REALTIME - BOOTTIME` offset, so the wall clock set later by `hwclock`/NTP applies to them too). The boot snapshot is limited to processes that started before the attach time, with one clock tick of slack (section 3, phase 4); later ones are in the backlog.
+- **Losses**: every program counts a failed `bpf_ringbuf_reserve` in `drops`. The tap thread reads it right after the first drain and then every 5 s, and emits `eBPF ring buffer was full: N events lost` for the part not yet reported, which it records in `meta`. On kernels before 6.5 the lookup is refused after the privilege drop; the daemon then warns once and stops checking.
 
 ## 4. Data Flow
 
@@ -274,7 +286,7 @@ In interactive ANSI mode, this displays as:
 
 ### Out-of-Band Notice Record
 
-Operator-visible warnings from the daemon (currently: the exe helper was lost) are emitted as an unnested record. `eyelid-top` turns the header red and shows the message until restart.
+Operator-visible warnings from the daemon (the exe helper was lost, events lost to a full eBPF ring buffer, pinned taps discarded) are emitted as an unnested record. `eyelid-top` turns the header red and shows the message until restart.
 
 ```json
 {"event_type": "notice", "level": "warning", "message": "exe helper lost: falling back to path-based hashing; relative and fd-based execs are now unresolved"}
@@ -293,7 +305,7 @@ In ANSI mode this prints as `[WARN]     <message>`, and the daemon also writes `
 
 - `boot` is the first stream line, written at the start of `Coordinator::run` after the privilege drop and before any tap or observer thread emits. `boot_time_ns` is the epoch time of system boot (`CLOCK_REALTIME - CLOCK_BOOTTIME`, `eyelid_bpf::realtime_boot_offset_ns`); `boot_id` is `/proc/sys/kernel/random/boot_id`, trimmed. Each of the two fields is omitted, not an error, when it cannot be read. `bpf` / `observe` say which collectors this run has.
 - `shutdown` is the last line of a clean stop (`SIGINT`/`SIGTERM`), written after the observer and tap threads have drained. It is absent after a crash, a `SIGKILL` or a tap-thread failure, so a `boot` with no `shutdown` before the next `boot` marks an unclean end.
-- `boot` is written once per daemon start. Rotation restarts the daemon (`init/logrotate/eyelidd`, section 10.4 control 3), so each rotated file normally ends with `shutdown` and the next starts with `boot` and the snapshot. A file that was truncated or edited, or one rotated with an older `copytruncate` configuration, may lack a `boot` line; `eyelid-log` then falls back to its pid-drop boot heuristic, and reading the rotated files in order (`zcat … | eyelid-log … -`) keeps the markers.
+- `boot` is written once per daemon start. Rotation restarts the daemon (`init/logrotate/eyelidd`, section 10.4 control 3), so each rotated file normally ends with `shutdown` and the next starts with `boot`, the snapshot, and the events the pinned taps recorded while the daemon was restarting (timestamped before the `boot` line). A file that was truncated or edited, or one rotated with an older `copytruncate` configuration, may lack a `boot` line; `eyelid-log` then falls back to its pid-drop boot heuristic, and reading the rotated files in order (`zcat … | eyelid-log … -`) keeps the markers.
 - In ANSI mode they print as `[BOOT]` / `[SHUTDOWN]` one-liners.
 
 ### Out-of-Band Heartbeat Record
@@ -419,7 +431,7 @@ On 2026-11-19 the live log ends at 19:10:04Z with a `vim` exec by uid 0, and the
 | Truncate or edit records in place | root | History rewritten | Partly: truncation shows as a `seq` reset or coverage gap (controls 2, 4); in-place edits that keep the line count and `seq` are not detected |
 | Delete the file | root | Same as replace | Yes: orphaned-output notice (control 1) |
 | Close after writing, `chattr`, rename or unlink the log | root, or an operator | Edit or replace the file; under `+a` only after clearing the flag | Yes, when the event reaches the inode: `log_tamper` names pid and `comm` (control 6). Failed attempts under `+a` are not seen |
-| Stop or kill the daemon | root | Coverage gap | Partly: a `boot` without a preceding `shutdown` marks an unclean end; missing heartbeats show the gap (control 2, 4) |
+| Stop or kill the daemon | root | Coverage gap | Partly: a `boot` without a preceding `shutdown` marks an unclean end; missing heartbeats show the gap (control 2, 4). Process and socket events of the downtime are still recorded by the pinned taps and drained at the next start (section 3.1); DNS observation has no such buffer. Removing the pins as well detaches the taps; the next start then loads a new set (nothing pinned is indistinguishable from a first start) |
 | Compromised daemon | the `eyelid` user (daemon running as `eyelid`, owns the log file) | Can rewrite its own log, or stop heartbeating and resume | No. Out of scope for local controls: the process that writes the log is the one being trusted |
 | Poison fields (`comm`, future exec args) | any local process | Terminal escape injection, misleading joins, log bloat | Partly: `comm` is length-bounded by the kernel; rendering is not escaped |
 

@@ -1,10 +1,4 @@
-#include "vmlinux_defs.h"
-
-/* Pre-allocated 8 MiB BPF ring buffer map */
-struct {
-    __uint(type, BPF_MAP_TYPE_RINGBUF);
-    __uint(max_entries, RINGBUF_BYTES);
-} ringbuf SEC(".maps");
+#include "maps.bpf.h"
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -25,6 +19,7 @@ int trace_sched_process_exec(struct trace_event_raw_sched_process_exec *ctx) {
 
     struct process_event_t *event = bpf_ringbuf_reserve(&ringbuf, sizeof(*event), 0);
     if (!event) {
+        count_drop();
         return 0;
     }
 
@@ -84,6 +79,7 @@ int trace_sched_process_exit(struct trace_event_raw_sched_process_exit *ctx) {
 
     struct process_exit_event_t *event = bpf_ringbuf_reserve(&ringbuf, sizeof(*event), 0);
     if (!event) {
+        count_drop();
         return 0;
     }
 
