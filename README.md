@@ -11,7 +11,7 @@ Eyelid couples kernel-level process and socket tracing via eBPF with a passive D
 ```
 crates/
 ├── eyelid-common     # Shared event types (ProcessEvent, SocketEvent, DnsEvent, EncryptedDnsEvent) & NDJSON formats
-├── eyelid-dns        # Passive DNS observer: AF_PACKET capture, wire parser, query/response pairing, blocklist tagging
+├── eyelid-dns        # Passive DNS observer: AF_PACKET capture, wire parser, query/response pairing
 ├── eyelid-bpf        # C eBPF kernel probes with build.rs compilation via Clang
 ├── eyelid-telemetry  # BLAKE3 hasher with inode cache & concurrent SocketTable
 ├── eyelid-daemon     # Master coordinator engine, standalone eyelidd binary, signals & privilege dropping
@@ -19,7 +19,6 @@ crates/
 └── eyelid-log        # NDJSON log parser: filter, summary, per-process timeline and point-in-time report (eyelid-log)
 init/
 ├── eyelid.toml       # Production configuration template
-├── blocklist.txt     # Domain blocklist rules template
 ├── whitelist.txt     # Trusted executable hash whitelist template
 ├── logrotate/
 │   └── eyelidd       # Logrotate configuration for daemon NDJSON logs
@@ -58,7 +57,6 @@ Options:
   -c, --config <PATH>           Path to TOML configuration file [default: /etc/eyelid/eyelid.toml]
       --format <ansi|ndjson>    Telemetry output format [default: auto (ansi on TTY, ndjson on pipe)]
   -f, --foreground              Run daemon in foreground [default: true in standalone]
-  -b, --blocklist <PATH>        Path to domain blocklist or /etc/hosts file
   -w, --whitelist <PATH>        Path to trusted binary checksum whitelist
       --user <NAME|UID>         Target unprivileged user (name, or numeric UID if no such name) for privilege dropping if started as root
       --group <NAME|GID>        Target unprivileged group (name, or numeric GID if no such name) for privilege dropping if started as root
@@ -75,13 +73,13 @@ Options:
 
 ```bash
 # Interactive terminal execution with colored ANSI badges (needs root or CAP_NET_RAW):
-sudo eyelidd --no-bpf --blocklist /etc/eyelid/blocklist.txt --format ansi
+sudo eyelidd --no-bpf --format ansi
 
 # Piped line-delimited NDJSON streaming to log collectors or files:
 sudo eyelidd --no-bpf --format ndjson | jq .
 
 # Root startup with automated privilege dropping to unprivileged credentials:
-sudo eyelidd --user eyelid --group eyelid --blocklist /etc/eyelid/blocklist.txt
+sudo eyelidd --user eyelid --group eyelid
 
 # Taps only, no DNS observation:
 sudo eyelidd --no-observe --user eyelid --group eyelid
@@ -107,7 +105,6 @@ Eyelid supports two execution models:
 `eyelidd` is not in the DNS path. It reads a copy of the plaintext DNS traffic from the wire (an `AF_PACKET` socket on every interface, with a kernel filter for UDP port 53 that is locked with `SO_LOCK_FILTER`), pairs each query with its response and logs one `dns_query` record per exchange: the client, the resolver it went to (`server_addr`), the name, the type, the response code (`rcode`), the latency, the answers and the process that sent it. Because it only watches, stopping or crashing `eyelidd` can never interrupt name resolution, and no resolver setting (`/etc/resolv.conf` or otherwise) is changed.
 
 - Queries to *any* server are seen, including ones that bypass the configured resolver. A query with no response within `response_timeout_ms` is logged without `rcode`.
-- The blocklist only tags: a match is logged with `"action":"listed"` and is still answered by whatever resolver was asked. Nothing is blocked.
 - Not seen: DNS over TCP, fragmented datagrams, and IPv6 packets with extension headers.
 - The kernel's packet-drop counter is polled; if the observer cannot keep up, a `notice` record says how many packets were lost.
 - The socket is opened while still privileged and the daemon keeps only that descriptor, so a compromised daemon can read DNS datagrams and nothing else on the wire.
@@ -126,14 +123,14 @@ Encrypted DNS cannot be read, but connections that look like it are logged as `e
 
 ### Upgrading from the DNS proxy
 
-Earlier versions forwarded DNS (`listen`, `upstream`, `action`, `timeout_ms`, `workers`) and could rewrite `/etc/resolv.conf` (`--set-resolver`, `--guard-resolver`). All of that is gone. Old keys in `eyelid.toml` are ignored; the removed command-line flags are rejected. `scripts/install.sh` removes the old `nameserver 127.0.0.1` entry from `/etc/resolv.conf` and `/etc/resolv.conf.head` before it starts the new daemon, because nothing listens there any more.
+Earlier versions forwarded DNS (`listen`, `upstream`, `action`, `timeout_ms`, `workers`), could rewrite `/etc/resolv.conf` (`--set-resolver`, `--guard-resolver`) and tagged names on a domain blocklist (`blocklist`, `-b/--blocklist`, `"action":"listed"`). All of that is gone. Old keys in `eyelid.toml` are ignored; the removed command-line flags are rejected. `dns_query` records with `"action":"listed"` in old logs read as `observed`. `scripts/install.sh` removes the old `nameserver 127.0.0.1` entry from `/etc/resolv.conf` and `/etc/resolv.conf.head` before it starts the new daemon, because nothing listens there any more.
 
 ## POSIX Signals & Dynamic Reload
 
 - **Graceful Shutdown (`SIGINT` / `SIGTERM`):**
   Signals a clean shutdown, reports queries still waiting for a response, flushes telemetry, and empties the PID file (it is left in place on purpose: the `flock` lives on its inode, and unlinking it would let two daemons lock different inodes).
-- **Dynamic Blocklist Reload (`SIGHUP`):**
-  Triggers a non-disruptive hot-reload of the domain blocklist from disk. Observation continues uninterrupted while new rules are parsed and atomically swapped into memory.
+- **Dynamic Whitelist Reload (`SIGHUP`):**
+  Re-reads the trusted binary whitelist from disk without restarting. Observation continues uninterrupted; if the file cannot be read, the previous entries are kept.
 
 ## OpenRC Service Integration
 
@@ -158,7 +155,7 @@ rc-service eyelidd checkconfig
 # Start service
 rc-service eyelidd start
 
-# Hot-reload blocklist without restarting daemon
+# Hot-reload whitelist without restarting daemon
 rc-service eyelidd reload
 
 # Stop service

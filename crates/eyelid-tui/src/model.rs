@@ -42,7 +42,6 @@ pub struct Conn {
 pub struct DomainStat {
     pub domain: String,
     pub queries: u64,
-    pub listed: u64,
     pub last_ns: u64,
 }
 
@@ -52,7 +51,6 @@ pub struct Counters {
     pub exit: u64,
     pub socket: u64,
     pub dns: u64,
-    pub dns_listed: u64,
     pub encrypted_dns: u64,
     pub reloads: u64,
     pub skipped: u64,
@@ -278,10 +276,6 @@ impl Model {
             }
             TelemetryRecord::DnsQuery(d) => {
                 self.counters.dns += 1;
-                let is_listed = d.action.is_listed();
-                if is_listed {
-                    self.counters.dns_listed += 1;
-                }
                 self.dns_recent.push_back(d.clone());
                 if self.dns_recent.len() > MAX_DNS_RECENT {
                     self.dns_recent.pop_front();
@@ -293,13 +287,9 @@ impl Model {
                     .or_insert_with(|| DomainStat {
                         domain: d.domain.clone(),
                         queries: 0,
-                        listed: 0,
                         last_ns: d.timestamp_ns,
                     });
                 entry.queries += 1;
-                if is_listed {
-                    entry.listed += 1;
-                }
                 entry.last_ns = d.timestamp_ns;
             }
             TelemetryRecord::EncryptedDns(_) => {

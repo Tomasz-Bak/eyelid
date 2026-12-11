@@ -1,5 +1,0 @@
-# /etc/eyelid/blocklist.txt — Eyelid domain blocklist
-# Formats: hosts lines (0.0.0.0 domain), plain domains (also block subdomains),
-# wildcards (*.example.com), adblock rules (||example.com^). Comments: # or !
-# Apply changes without restart: rc-service eyelidd reload
-blocked.eyelid.test

@@ -11,8 +11,6 @@ pub const SGR_BOLD: &str = "\x1b[1m";
 pub const SGR_REVERSE: &str = "\x1b[7m";
 /// ANSI SGR bold reverse video sequence.
 pub const SGR_BOLD_REVERSE: &str = "\x1b[1;7m";
-/// ANSI foreground red sequence.
-pub const FG_RED: &str = "\x1b[31m";
 /// ANSI foreground green sequence.
 pub const FG_GREEN: &str = "\x1b[32m";
 /// ANSI foreground yellow sequence.
@@ -35,7 +33,6 @@ const SECS_PER_DAY: u64 = 86400;
 pub fn dns_action_color(a: DnsAction) -> &'static str {
     match a {
         DnsAction::Observed => FG_GREEN,
-        DnsAction::Listed => FG_RED,
         DnsAction::Malformed => FG_MAGENTA,
     }
 }

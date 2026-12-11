@@ -1,7 +1,7 @@
 use eyelid_common::{format_time, DnsAction};
 
 use crate::model::{DomainStat, Model};
-use crate::ui::format::{dns_action_color, FG_RED, FG_YELLOW};
+use crate::ui::format::{dns_action_color, FG_YELLOW};
 use crate::ui::table::{Align, Column, Table, TableCell, TableRow};
 use crate::ui::{render_table, Frame, Tab, View};
 
@@ -36,7 +36,6 @@ pub fn render(
     for d in model.dns_recent.iter().rev() {
         let action_str = match d.action {
             DnsAction::Observed => "SEEN",
-            DnsAction::Listed => "LISTED",
             DnsAction::Malformed => "MALFORMED",
         };
         let action_code = dns_action_color(d.action);
@@ -57,7 +56,7 @@ pub fn render(
         let type_str = d.qtype_name();
         let lat_str = if d.rcode.is_none() || d.unsolicited { "-".to_string() } else { format!("{}us", d.latency_us) };
         let server_str = d.server_addr.map_or_else(|| "-".to_string(), |a| a.to_string());
-        // A missing response is the interesting case (blocked upstream, dead resolver): flag it.
+        // A missing response is the interesting case (dropped upstream, dead resolver): flag it.
         let rcode_text = if d.truncated {
             format!("{}+TC", d.rcode_name())
         } else {
@@ -85,7 +84,6 @@ pub fn render(
     // Lower table: top domains
     let mut lower_table = Table::new(vec![
         Column::fixed("QUERIES", 8, Align::Right),
-        Column::fixed("LISTED", 8, Align::Right),
         Column::fixed("LAST UTC", 12, Align::Left),
         Column::flex("DOMAIN", Align::Left),
     ]);
@@ -98,16 +96,8 @@ pub fn render(
     });
 
     for stat in domains {
-        let listed_str = stat.listed.to_string();
-        let listed_cell = if stat.listed > 0 {
-            TableCell::styled(listed_str, FG_RED)
-        } else {
-            TableCell::plain(listed_str)
-        };
-
         lower_table.add_row(TableRow::new(vec![
             TableCell::plain(stat.queries.to_string()),
-            listed_cell,
             TableCell::plain(format_time(stat.last_ns)),
             TableCell::plain(&stat.domain),
         ]));

@@ -139,12 +139,6 @@ else
     echo "install.sh: keeping existing /etc/eyelid/eyelid.toml"
 fi
 
-if [ ! -e /etc/eyelid/blocklist.txt ]; then
-    install -D -m 0644 "$REPO/init/blocklist.txt" /etc/eyelid/blocklist.txt
-else
-    echo "install.sh: keeping existing /etc/eyelid/blocklist.txt"
-fi
-
 if [ ! -e /etc/eyelid/whitelist.txt ]; then
     install -D -m 0644 "$REPO/init/whitelist.txt" /etc/eyelid/whitelist.txt
 else
@@ -204,5 +198,5 @@ echo "install.sh: service status:"
 rc-service eyelidd status
 echo "install.sh: log path: /var/log/eyelid/eyelidd.ndjson"
 echo "install.sh: dashboard: eyelid-top (requires membership in group eyelid)"
-echo "install.sh: reload blocklist without restart: rc-service eyelidd reload"
+echo "install.sh: reload whitelist without restart: rc-service eyelidd reload"
 echo "install.sh: uninstall: $REPO/scripts/uninstall.sh"

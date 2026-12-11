@@ -222,7 +222,7 @@ pub(super) fn check_log_output(
     }
 }
 
-/// Formats the `reload` line announcing that `target` (`"blocklist"` / `"whitelist"`) was
+/// Formats the `reload` line announcing that `target` (e.g. `"whitelist"`) was
 /// re-read; `label` is its capitalised form for ANSI output.
 pub(super) fn reload_line(
     format: OutputFormat,

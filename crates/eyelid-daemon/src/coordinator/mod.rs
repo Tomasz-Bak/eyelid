@@ -7,12 +7,12 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eyelid_common::events::{DnsEvent, TelemetryRecord};
-use eyelid_dns::{Blocklist, Observer, PacketSocket, ATTRIBUTION_GRACE_MS};
+use eyelid_dns::{Observer, PacketSocket, ATTRIBUTION_GRACE_MS};
 use eyelid_telemetry::helper::HelperClient;
 use eyelid_telemetry::{DomainCache, SocketTable, TapProcessor, Whitelist, DEFAULT_DOMAIN_CACHE_CAPACITY};
 
@@ -43,8 +43,6 @@ pub struct Coordinator {
     pub config: DaemonConfig,
     /// DNS capture socket, opened while still privileged and moved into the observer thread.
     pub capture: Option<PacketSocket>,
-    /// Thread-safe in-memory domain blocklist (detection only: matches are tagged, never blocked).
-    pub blocklist: Arc<RwLock<Blocklist>>,
     /// Thread-safe active socket table tracking open sockets and mapping client ports to PIDs.
     pub socket_table: Arc<SocketTable>,
     /// Bounded IP→domain cache fed by DNS answers, used to enrich ESTABLISHED socket events.
@@ -68,7 +66,6 @@ impl Coordinator {
     /// is denied, a diagnostic remediation hint is printed.
     pub fn new(config: DaemonConfig) -> io::Result<Self> {
         let capture = if config.observe { Some(open_capture()?) } else { None };
-        let blocklist = Arc::new(RwLock::new(load_blocklist(&config)));
         let socket_table = Arc::new(SocketTable::new());
         let domain_cache = Arc::new(DomainCache::new(DEFAULT_DOMAIN_CACHE_CAPACITY));
         let whitelist = load_whitelist(&config);
@@ -91,7 +88,6 @@ impl Coordinator {
         Ok(Self {
             config,
             capture,
-            blocklist,
             socket_table,
             domain_cache,
             whitelist,
@@ -108,7 +104,7 @@ impl Coordinator {
     ///    outright), keeping only the already-open capture socket and tap descriptors.
     /// 2. Spawns the DNS observer thread, which emits one `dns_query` record per exchange.
     /// 3. Formats and streams telemetry records to STDOUT according to `config.format`.
-    /// 4. Handles dynamic blocklist reload on `SIGHUP`.
+    /// 4. Handles dynamic whitelist reload on `SIGHUP`.
     /// 5. Performs graceful shutdown on `SIGINT` / `SIGTERM`.
     pub fn run(mut self) -> io::Result<()> {
         self.drop_privileges()?;
@@ -246,7 +242,6 @@ impl Coordinator {
             Duration::ZERO
         };
         let mut observer = Observer::new(
-            Arc::clone(&self.blocklist),
             Arc::clone(&self.socket_table),
             Duration::from_millis(self.config.response_timeout_ms),
             attribution_grace,
@@ -342,29 +337,13 @@ impl Coordinator {
             .ok()
     }
 
-    /// `SIGHUP` handler body: re-reads the blocklist and whitelist files, keeping the previous
-    /// rules when a file cannot be read.
+    /// `SIGHUP` handler body: re-reads the whitelist file, keeping the previous rules when it
+    /// cannot be read.
     fn reload(&self) {
         let format = self.config.format;
         let start = Instant::now();
-        if self.config.blocklist_path.is_none() && self.config.whitelist_path.is_none() {
-            eprintln!("Warning: Reload requested via SIGHUP, but neither blocklist nor whitelist path configured.");
-        }
-        if let Some(path) = &self.config.blocklist_path {
-            match std::fs::read_to_string(path) {
-                Ok(content) => {
-                    let mut new_blocklist = Blocklist::new();
-                    let count = new_blocklist.load_from_hosts_or_list(&content);
-                    let elapsed_ms = start.elapsed().as_millis();
-                    *self.blocklist.write().unwrap_or_else(|p| p.into_inner()) = new_blocklist;
-                    emit_line(&reload_line(format, "blocklist", "Blocklist", count, path, elapsed_ms));
-                }
-                Err(err) => eprintln!(
-                    "Warning: Reload failed: unable to read blocklist file '{}': {}. Previous rules retained.",
-                    path.display(),
-                    err
-                ),
-            }
+        if self.config.whitelist_path.is_none() {
+            eprintln!("Warning: Reload requested via SIGHUP, but no whitelist path configured.");
         }
         if let Some(path) = &self.config.whitelist_path {
             match self.whitelist.load_from_file(path) {
@@ -403,27 +382,6 @@ fn open_capture() -> io::Result<PacketSocket> {
         }
         io::Error::new(err.kind(), format!("cannot open the DNS capture socket: {err}"))
     })
-}
-
-/// Loads the configured blocklist; an unreadable file only warns and leaves it empty.
-fn load_blocklist(config: &DaemonConfig) -> Blocklist {
-    let mut blocklist = Blocklist::new();
-    if let Some(path) = &config.blocklist_path {
-        match std::fs::read_to_string(path) {
-            Ok(content) => {
-                let count = blocklist.load_from_hosts_or_list(&content);
-                if config.format == OutputFormat::Ansi {
-                    println!("Loaded {} rules from blocklist '{}'", count, path.display());
-                }
-            }
-            Err(err) => eprintln!(
-                "Warning: Failed to load initial blocklist file '{}': {}. Starting with empty blocklist.",
-                path.display(),
-                err
-            ),
-        }
-    }
-    blocklist
 }
 
 /// Loads the configured whitelist; failures only warn and leave it empty.

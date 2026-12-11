@@ -5,7 +5,7 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Modular system monitor and DNS filter daemon"
+description = "Modular system monitor and DNS observer daemon"
 
 [dependencies]
 eyelid-common = { path = "../eyelid-common" }

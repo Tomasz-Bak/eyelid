@@ -35,14 +35,14 @@ impl fmt::Display for EventType {
     }
 }
 
-/// What the observer concluded about a DNS query it saw. Nothing is ever blocked.
+/// What the observer concluded about a DNS query it saw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DnsAction {
-    /// Seen and recorded.
+    /// Seen and recorded. Logs written before blocklist tagging was removed may say `listed`;
+    /// those read as observed.
+    #[serde(alias = "listed")]
     Observed,
-    /// The queried name is on the operator's blocklist (detection only; the query was not blocked).
-    Listed,
     /// The datagram could not be parsed as a DNS query.
     Malformed,
 }
@@ -52,14 +52,8 @@ impl DnsAction {
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Observed => "observed",
-            Self::Listed => "listed",
             Self::Malformed => "malformed",
         }
-    }
-
-    /// Returns true when the queried name is on the blocklist.
-    pub const fn is_listed(&self) -> bool {
-        matches!(self, Self::Listed)
     }
 }
 
@@ -364,7 +358,6 @@ impl TelemetryRecord {
             Self::DnsQuery(d) => {
                 let badge = match d.action {
                     DnsAction::Observed => badge(ansi, "1;32", "[DNS-SEEN]", ""),
-                    DnsAction::Listed => badge(ansi, "1;31", "[DNS-LIST]", ""),
                     DnsAction::Malformed => badge(ansi, "1;35", "[DNS-MALF]", ""),
                 };
                 let pid_str = d.client_pid.map_or_else(|| "-".to_string(), |pid| pid.to_string());

@@ -1,18 +1,17 @@
 //! Passive DNS observer: pairs captured queries with their responses and turns each exchange
-//! into one [`DnsEvent`]. Nothing is forwarded, answered or blocked.
+//! into one [`DnsEvent`]. Nothing is forwarded or answered.
 
 use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eyelid_common::proto::DNS_PORT;
 use eyelid_common::{DnsAction, DnsEvent};
 
-use crate::blocklist::Blocklist;
 use crate::capture::PacketSocket;
 use crate::packet::{decode_udp, Datagram};
 use crate::pid::PidResolver;
@@ -117,19 +116,13 @@ pub struct Observer<R: PidResolver> {
     fresh_answers: Vec<(String, Vec<IpAddr>, u64)>,
     malformed_last: HashMap<(SocketAddr, SocketAddr), Instant>,
     malformed_suppressed: u64,
-    blocklist: Arc<RwLock<Blocklist>>,
     resolver: Arc<R>,
     timeout: Duration,
     attribution_grace: Duration,
 }
 
 impl<R: PidResolver> Observer<R> {
-    pub fn new(
-        blocklist: Arc<RwLock<Blocklist>>,
-        resolver: Arc<R>,
-        timeout: Duration,
-        attribution_grace: Duration,
-    ) -> Self {
+    pub fn new(resolver: Arc<R>, timeout: Duration, attribution_grace: Duration) -> Self {
         Self {
             pending: HashMap::new(),
             order: VecDeque::new(),
@@ -140,7 +133,6 @@ impl<R: PidResolver> Observer<R> {
             fresh_answers: Vec::new(),
             malformed_last: HashMap::new(),
             malformed_suppressed: 0,
-            blocklist,
             resolver,
             timeout,
             attribution_grace,
@@ -406,7 +398,6 @@ impl<R: PidResolver> Observer<R> {
 
     /// Builds the event; returns `None` when it was parked to wait for attribution instead.
     fn finish(&mut self, x: Exchange, now: Instant) -> Option<DnsEvent> {
-        let listed = self.blocklist.read().map(|b| b.is_blocked(&x.domain)).unwrap_or(false);
         let mut ev = DnsEvent {
             client_addr: x.client,
             server_addr: Some(x.server),
@@ -414,7 +405,7 @@ impl<R: PidResolver> Observer<R> {
             client_comm: None,
             domain: x.domain,
             qtype: x.qtype,
-            action: if listed { DnsAction::Listed } else { DnsAction::Observed },
+            action: DnsAction::Observed,
             rcode: x.rcode,
             latency_us: x.latency_us,
             timestamp_ns: x.timestamp_ns,

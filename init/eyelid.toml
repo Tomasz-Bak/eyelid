@@ -23,16 +23,12 @@ heartbeat_secs = 60
 [dns]
 # Passively observe plaintext DNS (UDP port 53) on every interface: each query is paired with its
 # response and logged with the resolver it went to, the answer code, the latency and the process
-# that sent it. Nothing is forwarded, answered or blocked, so no resolver setting is changed.
+# that sent it. Nothing is forwarded or answered, so no resolver setting is changed.
 # Needs CAP_NET_RAW (the service starts as root and drops privileges after opening the capture).
 observe = true
 
 # How long a query waits for its response before it is logged as unanswered, in milliseconds
 response_timeout_ms = 5000
-
-# Path to a domain list (hosts syntax or plain domain list). Matching queries are logged with
-# action "listed"; they are never blocked. Reload without restart: rc-service eyelidd reload
-blocklist = "/etc/eyelid/blocklist.txt"
 
 [telemetry]
 # Capacity of BLAKE3 inode cache for process binary hashing

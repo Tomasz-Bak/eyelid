@@ -97,8 +97,6 @@ impl From<std::io::Error> for ConfigError {
 pub struct DaemonConfig {
     /// Output streaming format.
     pub format: OutputFormat,
-    /// Optional path to domain blocklist or hosts file.
-    pub blocklist_path: Option<PathBuf>,
     /// Optional path to trusted binary checksum whitelist.
     pub whitelist_path: Option<PathBuf>,
     /// Target unprivileged user for privilege dropping if started as root.
@@ -150,7 +148,6 @@ impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             format: OutputFormat::detect(),
-            blocklist_path: None,
             whitelist_path: None,
             user: None,
             group: None,
@@ -176,7 +173,6 @@ struct RawCli {
     config_path: Option<PathBuf>,
     format: Option<OutputFormat>,
     foreground: Option<bool>,
-    blocklist_path: Option<PathBuf>,
     whitelist_path: Option<PathBuf>,
     user: Option<String>,
     group: Option<String>,
@@ -215,9 +211,6 @@ impl RawCli {
                     cli.config_path = Some(take_value(&flag, inline, &mut args)?.into());
                 }
                 "--hash" => cli.hash_paths.push(take_value(&flag, inline, &mut args)?.into()),
-                "-b" | "--blocklist" => {
-                    cli.blocklist_path = Some(take_value(&flag, inline, &mut args)?.into());
-                }
                 "-w" | "--whitelist" => {
                     cli.whitelist_path = Some(take_value(&flag, inline, &mut args)?.into());
                 }
@@ -240,9 +233,6 @@ impl RawCli {
         }
         if let Some(foreground) = self.foreground {
             config.foreground = foreground;
-        }
-        if self.blocklist_path.is_some() {
-            config.blocklist_path = self.blocklist_path;
         }
         if self.whitelist_path.is_some() {
             config.whitelist_path = self.whitelist_path;
@@ -338,7 +328,6 @@ impl DaemonConfig {
                         self.log_path = Some(PathBuf::from(val));
                     }
                     ("dns", "observe") => self.observe = parse_bool("dns.observe", val)?,
-                    ("dns", "blocklist") => self.blocklist_path = Some(PathBuf::from(val)),
                     ("dns", "response_timeout_ms") => {
                         let timeout: u64 = parse_num("dns.response_timeout_ms", val)?;
                         if timeout == 0 {
@@ -382,7 +371,6 @@ impl DaemonConfig {
             "  -c, --config <PATH>           Path to TOML configuration file [default: /etc/eyelid/eyelid.toml]\n",
             "      --format <ansi|ndjson>    Telemetry output format [default: auto (ansi on TTY, ndjson on pipe)]\n",
             "  -f, --foreground              Run daemon in foreground [default: true in standalone]\n",
-            "  -b, --blocklist <PATH>        Path to domain blocklist or /etc/hosts file\n",
             "  -w, --whitelist <PATH>        Path to trusted binary checksum whitelist\n",
             "      --user <NAME|UID>         Target unprivileged user (name, or numeric UID if no such name) for privilege dropping if started as root\n",
             "      --group <NAME|GID>        Target unprivileged group (name, or numeric GID if no such name) for privilege dropping if started as root\n",

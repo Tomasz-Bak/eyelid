@@ -33,8 +33,7 @@ impl DomainCache {
     ///
     /// Callers pass only answers from paired (solicited) exchanges: an unpaired response may be
     /// forged and would mislabel connections. Empty answers and unspecified addresses are
-    /// ignored. Answers for listed names are kept: they label connections to those names.
-    /// Overwrites existing IP mappings (newest timestamp wins). If at capacity, evicts
+    /// ignored. Overwrites existing IP mappings (newest timestamp wins). If at capacity, evicts
     /// the entry with the oldest `seen_ns`.
     pub fn record(&self, domain: &str, answers: &[IpAddr], seen_ns: u64) {
         if answers.is_empty() || self.capacity == 0 {

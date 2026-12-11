@@ -139,7 +139,6 @@ pub struct Summary {
     pub top_domains: Vec<Count>,
     pub top_dns_clients: Vec<Count>,
     pub rcodes: Vec<Count>,
-    pub listed_domains: Vec<Count>,
     /// Decoded records whose `action` is `malformed` (a bad DNS datagram); unrelated to
     /// [`Summary::malformed`], which counts log lines that failed the schema.
     pub dns_malformed: u64,
@@ -207,7 +206,6 @@ pub struct SummaryBuilder {
     domains: Tally,
     dns_clients: Tally,
     rcodes: Tally,
-    listed_domains: Tally,
     dns_malformed: u64,
     dns_unsolicited: u64,
     dns_truncated: u64,
@@ -246,7 +244,6 @@ impl SummaryBuilder {
             domains: Tally::default(),
             dns_clients: Tally::default(),
             rcodes: Tally::default(),
-            listed_domains: Tally::default(),
             dns_malformed: 0,
             dns_unsolicited: 0,
             dns_truncated: 0,
@@ -392,9 +389,6 @@ impl SummaryBuilder {
                     .unwrap_or("?");
                 self.dns_clients.add(client);
                 self.rcodes.add(e.rcode_name());
-                if e.action.is_listed() {
-                    self.listed_domains.add(&e.domain);
-                }
                 if e.action == DnsAction::Malformed {
                     self.dns_malformed += 1;
                 }
@@ -481,7 +475,6 @@ impl SummaryBuilder {
             top_domains: self.domains.into_sorted(top),
             top_dns_clients: self.dns_clients.into_sorted(top),
             rcodes: self.rcodes.into_sorted(top),
-            listed_domains: self.listed_domains.into_sorted(None),
             dns_malformed: self.dns_malformed,
             dns_unsolicited: self.dns_unsolicited,
             dns_truncated: self.dns_truncated,
@@ -672,7 +665,6 @@ impl fmt::Display for Summary {
         section(f, "Top DNS domains", &self.top_domains)?;
         section(f, "Top DNS clients", &self.top_dns_clients)?;
         section(f, "DNS response codes", &self.rcodes)?;
-        section(f, "Listed domains", &self.listed_domains)?;
         writeln!(f, "\nDNS anomalies")?;
         count_row(f, self.dns_malformed, "malformed datagrams")?;
         count_row(f, self.dns_unsolicited, "unsolicited responses")?;
