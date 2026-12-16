@@ -12,8 +12,8 @@ eyelid-common = { path = "../eyelid-common" }
 eyelid-dns = { path = "../eyelid-dns" }
 eyelid-bpf = { path = "../eyelid-bpf" }
 eyelid-telemetry = { path = "../eyelid-telemetry" }
+eyelid-logfmt = { path = "../eyelid-logfmt" }
 libc = "0.2"
-serde_json = { workspace = true }
 
 [[bin]]
 name = "eyelidd"

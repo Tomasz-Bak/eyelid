@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-Eyelid is a lightweight, high-performance Linux system telemetry and DNS observation suite composed of two primary binaries, `eyelidd` and `eyelid-top`, plus the offline analysis tool `eyelid-log`. The daemon `eyelidd` combines kernel-level process and socket tracing via eBPF with a passive DNS observer that reads plaintext DNS off the wire and detects encrypted DNS from connection metadata. It never sits in the DNS path: nothing is forwarded, answered, blocked or reconfigured. Socket lifecycle events and DNS exchanges are correlated in real time to attribute network traffic to specific process identities and cryptographic binary hashes. The companion tool `eyelid-top` provides an interactive terminal dashboard that ingests the streaming telemetry for live process, connection, and DNS inspection. `eyelid-log` reads the NDJSON log after the fact to filter records, summarize them and reconstruct per-process history.
+Eyelid is a lightweight, high-performance Linux system telemetry and DNS observation suite composed of two primary binaries, `eyelidd` and `eyelid-top`, plus the offline analysis tool `eyelid-log`. The daemon `eyelidd` combines kernel-level process and socket tracing via eBPF with a passive DNS observer that reads plaintext DNS off the wire and detects encrypted DNS from connection metadata. It never sits in the DNS path: nothing is forwarded, answered, blocked or reconfigured. Socket lifecycle events and DNS exchanges are correlated in real time to attribute network traffic to specific process identities and cryptographic binary hashes. The companion tool `eyelid-top` provides an interactive terminal dashboard that ingests the streaming telemetry for live process, connection, and DNS inspection. `eyelid-log` reads the sealed binary log after the fact, verifies its integrity to filter records, summarize them and reconstruct per-process history.
 
 ## 2. Crate Map
 
@@ -15,28 +15,33 @@ graph TD
     daemon --> telemetry[eyelid-telemetry]
     daemon --> dns[eyelid-dns]
     daemon --> common[eyelid-common]
+    daemon --> logfmt[eyelid-logfmt]
     telemetry --> dns
     telemetry --> common
     bpf --> common
     dns --> common
+    logfmt --> common
     tui[eyelid-tui] --> common
+    tui --> logfmt
     log[eyelid-log] --> common
+    log --> logfmt
 ```
 
 ### Workspace Crates
 
 | Crate | Responsibility | Key Public Types / Functions | External Dependencies |
 |---|---|---|---|
-| `eyelid-common` | Shared event schemas, protocol constants, time, and hex encoding helpers | `ProcessEvent`, `ProcessExitEvent`, `SocketEvent`, `DnsEvent`, `EncryptedDnsEvent`, `TelemetryRecord`, `EventType`, `DnsAction`, `proto::*`, `util::*` | `serde` |
+| `eyelid-common` | Shared event schemas, protocol constants, time, and hex encoding helpers | `ProcessEvent`, `ProcessExitEvent`, `SocketEvent`, `DnsEvent`, `EncryptedDnsEvent`, `TelemetryRecord`, `EventType`, `DnsAction`, `proto::*`, `util::*` | none |
 | `eyelid-dns` | Passive DNS observer: `AF_PACKET` capture with a locked kernel filter, IP/UDP and RFC 1035 decoding, query/response pairing, and query PID resolver hooks | `PacketSocket`, `Observer`, `observer::run`, `PidResolver`, `packet::*`, `wire::*`, `DEFAULT_RESPONSE_TIMEOUT_MS` | `libc` |
 | `eyelid-bpf` | Custom ELF64/BTF loader, tracepoint attachment through BPF links, pinning and adoption of the taps in the BPF filesystem, kernel ringbuf consumer, lost-event counter, and event decoder | `Taps` (`open`, `pin_detached`, `unpin`, `poll`, `take_dropped`), `Origin`, `PinOutcome`, `PIN_DIR`, `decode_event` | `libc` |
 | `eyelid-init` | Early-boot loader (`eyelid-init`): as PID 1 mounts the pseudo filesystems it needs, attaches and pins the taps from a child, then execs the real init; `--load`/`--unload` outside PID 1 | binary only | `libc` |
 | `eyelid-telemetry` | Process binary BLAKE3 hashing with inode cache, concurrent socket tracking table, domain cache, whitelist filtering, and event processor | `Blake3Hasher`, `DEFAULT_HASH_CACHE_CAPACITY`, `SocketTable`, `DomainCache`, `DEFAULT_DOMAIN_CACHE_CAPACITY`, `Whitelist`, `TapProcessor` | `libc`, `blake3` |
-| `eyelid-daemon` | Central coordinator daemon runtime, OpenRC lifecycle management, CLI and TOML configuration, Linux privilege dropping, signal handling, and output formatting (`eyelidd`) | `Coordinator`, `DaemonConfig`, `OutputFormat`, `ConfigError`, `privileges::drop_privileges`, `privileges::drop_capabilities` | `libc`, `serde_json` |
-| `eyelid-tui` | Terminal user interface dashboard (`eyelid-top`) for real-time telemetry monitoring | `LogSource`, `Model`, `Term`, `View`, `Tab` | `libc`, `serde_json` |
-| `eyelid-log` | NDJSON log parser library and `eyelid-log` CLI: filter, summary, process timeline, point-in-time report | `reader::parse_line`, `filter::Filter`, `summary::SummaryBuilder`, `timeline::TimelineBuilder`, `report::ReportBuilder` | `libc`, `serde`, `serde_json` (plus workspace crate `eyelid-common`) |
+| `eyelid-daemon` | Central coordinator daemon runtime, OpenRC lifecycle management, CLI and TOML configuration, Linux privilege dropping, signal handling, the log keeper process, and output (`eyelidd`) | `Coordinator`, `DaemonConfig`, `OutputFormat` (`ansi`, `binary`), `Stream`, `SealStore`, `log_keeper`, `ConfigError`, `privileges::drop_privileges`, `privileges::drop_capabilities` | `libc` (plus workspace crates `eyelid-common`, `eyelid-logfmt`) |
+| `eyelid-tui` | Terminal user interface dashboard (`eyelid-top`) for real-time telemetry monitoring | `LogSource`, `Model`, `Term`, `View`, `Tab` | `libc` (plus workspace crates `eyelid-common`, `eyelid-logfmt`) |
+| `eyelid-logfmt` | Binary log format (version 1): frame encoder and total, sans-IO stream decoder, BLAKE3 hash chain, forward-secure seals, segment listing and cross-segment history verification | `FrameEncoder`, `StreamDecoder`, `FrameReader`, `FrameKind`, `KindMask`, `Anomaly`, `HistoryVerifier`, `SealKey`, `segment_name`, `list_segments`, `tail_link`, `DEFAULT_LOG_DIR`, `DEFAULT_SEAL_KEY_PATH` | `libc`, `blake3` (plus workspace crate `eyelid-common`) |
+| `eyelid-log` | Log reader library and `eyelid-log` CLI: filter, summary, process timeline, point-in-time report, `verify` (chain, seals, segment history), `setup-keys` (create the seal state) | `filter::Filter`, `summary::SummaryBuilder`, `timeline::TimelineBuilder`, `report::ReportBuilder` | `libc` (plus workspace crates `eyelid-common`, `eyelid-logfmt`) |
 
-Across the entire workspace, external dependencies are strictly confined to four trusted crates: `libc`, `serde`, `serde_json`, and `blake3`.
+Across the entire workspace, external dependencies are strictly confined to two trusted crates: `libc` and `blake3`.
 
 ## 3. Runtime Process Model
 
@@ -45,7 +50,7 @@ The `eyelidd` daemon is managed under OpenRC using `supervise-daemon`. Its execu
 1. **Root Initialization Phase (EUID 0):**
    - The daemon starts with root privileges to acquire privileged resources.
    - Opens the `AF_PACKET` DNS capture socket (needs `CAP_NET_RAW`), attaches its kernel filter and locks it with `SO_LOCK_FILTER`.
-   - Calls `Taps::open`. If `/sys/fs/bpf/eyelid` holds a complete set pinned by the same build (section 3.1), it is adopted: the daemon opens the pinned ring buffer, counter and links and skips the rest of this list. Otherwise (nothing pinned, or a set that is incomplete or from another build, which is removed and reported in a `notice`) it loads a new set:
+   - Forks the exe helper (phase 3; `load_taps` does this first, while the process is still single-threaded and before any BPF object exists), then calls `Taps::open`. If `/sys/fs/bpf/eyelid` holds a complete set pinned by the same build (section 3.1), it is adopted: the daemon opens the pinned ring buffer, counter and links and skips the rest of this list. Otherwise (nothing pinned, or a set that is incomplete or from another build, which is removed and reported in a `notice`) it loads a new set:
    - Reads kernel BTF from `/sys/kernel/btf/vmlinux` to determine dynamic field offsets within kernel structures (`task_struct`).
    - Creates the eBPF maps: `ringbuf` (8 MiB ring buffer), `drops` (events lost to a full ring buffer), `meta` (userspace only, section 3.1), `task_offsets`, `sk_pids` (socket-to-PID map), `listen_pids` (listening socket tracker), and `seed_pids` (pre-existing sockets).
    - Loads the eBPF tracepoint programs and attaches each through a BPF link on a tracepoint perf event (`BPF_LINK_CREATE`, `BPF_PERF_EVENT`, Linux 5.15+; older kernels fall back to `PERF_EVENT_IOC_SET_BPF`, which cannot be pinned):
@@ -55,28 +60,36 @@ The `eyelidd` daemon is managed under OpenRC using `supervise-daemon`. Its execu
      - `fib:fib_table_lookup` and `fib6:fib6_table_lookup` (optional FIB routing lookups for UDP DNS (53) and DNS-over-QUIC (853) client attribution)
    - Seeds active sockets by scanning `/proc/net/tcp` and `/proc/net/tcp6`, mapping current socket inodes to existing system processes into `seed_pids`.
    - Pins the set (section 3.1), so it keeps recording after the daemon exits. Failing to pin is a warning: the taps then live only as long as the daemon.
-   - Opens the log tap: a `fanotify` group with an inode mark on `[daemon] log_path` (best-effort; skipped with one `eyelidd: log tap disabled: <reason>` line when unavailable). Done here because `fanotify_init` needs `CAP_SYS_ADMIN`; the descriptor is used after the privilege drop.
+   - Opens the log directory (`O_DIRECTORY | O_NOFOLLOW`), forks the log keeper (phase 4) and opens the log tap: a `fanotify` group with a directory mark on `[log] dir` (best-effort; skipped with one `eyelidd: log tap disabled: <reason>` line when unavailable). The tap is opened here because `fanotify_init` needs `CAP_SYS_ADMIN`; the descriptor is used after the privilege drop. Both forks and the tap come before the seal key is opened, so neither child process inherits the key descriptor.
+   - Only then opens the seal state `[daemon] seal_key` (`/var/lib/eyelid/seal.key`, `O_NOFOLLOW`, must be `root`-owned with no group or other access) and takes an exclusive non-blocking `flock` on it for the life of the daemon; a missing or unusable file, or a key already held by another `eyelidd`, is a startup notice and the run is unsealed (two daemons must never share one seal state). `heartbeat_secs = 0` with a seal key present is a startup error (sealing needs heartbeats; remove the key or set a non-zero interval). Stdout mode (`[log] dir = ""`) is never sealed.
 
 2. **Privilege Dropping Phase:**
    - Once sockets are bound and BPF programs are attached, `privileges::drop_privileges` is invoked.
    - Clears supplementary groups with `libc::setgroups(0, NULL)`.
    - Permanently drops group and user credentials via `libc::setgid(target_gid)` and `libc::setuid(target_uid)`.
    - Sets the `PR_SET_NO_NEW_PRIVS` bit via `prctl` to prevent subsequent privilege escalation.
-   - A separate process, the **exe helper**, is forked from `Coordinator::new` *before* this drop (while root and still single-threaded) and is the only thing that keeps privileges (see phase 3).
+   - Two separate processes, the **exe helper** and the **log keeper**, are forked from `Coordinator::new` *before* this drop (while root and still single-threaded) and are the only things that keep privileges (see phases 3 and 4). The log stream is built after the drop; its first act is to ask the keeper for the first segment.
 
 3. **Exe Helper Process (`exe_helper::spawn`, `eyelid_telemetry::helper`):**
    - Forked as a separate process, never a privileged thread: the DNS observer parses untrusted packets in the daemon's address space.
-   - Closes every inherited descriptor except its socketpair end (so the pidfile `flock`, DNS socket and BPF fds cannot outlive the daemon), points stdin/stdout at `/dev/null`, sets `PR_SET_PDEATHSIG(SIGKILL)` and exits on socket EOF.
+   - Closes every inherited descriptor except its socketpair end (so the pidfile `flock`, DNS socket, BPF fds and the seal key cannot outlive the daemon), points stdin/stdout at `/dev/null`, sets `PR_SET_PDEATHSIG(SIGKILL)` and exits on socket EOF.
    - Drops to the daemon's `--user`/`--group` but keeps exactly `CAP_DAC_READ_SEARCH` and `CAP_SYS_PTRACE` (`PR_SET_KEEPCAPS` + `capset`; bounding and ambient sets cleared; `NO_NEW_PRIVS`; non-dumpable so the same-uid daemon cannot ptrace it). It verifies `CapEff`/`CapPrm` from `/proc/self/status` before serving.
    - Protocol: fixed-layout request (`pid`, `comm`) and response (`status`, BLAKE3, path) over a `SOCK_SEQPACKET` socketpair. The helper opens `/proc/<pid>/exe`, checks the PID's comm still matches the exec event (guards PID reuse and a second exec), reads the path from the open descriptor and hashes that descriptor, so the digest belongs to the file that actually ran. This resolves relative execs, `/proc/self/exe` re-execs, memfd/fexecve, mode-0111 binaries and other mount namespaces.
    - `TapProcessor` resolution order: helper result, else hash by absolute non-pseudo path (the pre-helper behavior), else unresolved (never trusted). If the helper dies, times out (5 s) or breaks the protocol, the daemon logs once, emits a `notice` record and degrades to the path-hash fallback.
 
-4. **Thread Architecture:**
-   - **Main Coordinator Tick:** Periodically checks shutdown signals (`SIGINT`, `SIGTERM`), processes hot-reloads on `SIGHUP` (reloading the whitelist), evicts expired socket entries from `SocketTable` every 5 seconds, checks every 5 seconds that stdout still reaches its log file (`log_guard`, section 10.4), and writes a `heartbeat` line every `heartbeat_secs` seconds.
+4. **Log Keeper Process (`log_keeper::spawn`):**
+   - Forked after the exe helper and the log directory fd, but before the seal key is opened, while root and single-threaded, as a separate process: rotating an append-only file means setting and clearing the inode flag (`FS_IOC_SETFLAGS`), which needs `CAP_LINUX_IMMUTABLE`, and the daemon parses untrusted DNS packets, so it never holds that capability.
+   - Same scaffolding as the exe helper: descriptors closed except its socketpair end and the log directory fd, stdio on `/dev/null`, `PR_SET_PDEATHSIG(SIGKILL)`, exit on socket EOF, non-dumpable, drops to `--user`/`--group` and keeps exactly `CAP_LINUX_IMMUTABLE` (`privileges::confine_with_caps`).
+   - Works only relative to the directory fd (`openat`, `unlinkat`, `symlinkat`, `renameat`), so replacing the directory path cannot redirect it. Protocol: `Open { Start | Size | Age }` over a `SOCK_SEQPACKET` socketpair; the answer carries the new segment fd (`SCM_RIGHTS`), the previous segment's tail link, and the segments retired by retention. The keeper checks the request itself (`Size`/`Age` only when its own `fstat` shows the limit reached) and never trusts the daemon's claim.
+   - Creates `eyelidd-<index>.elog` (`O_APPEND | O_CREAT | O_EXCL | O_NOFOLLOW`, `0640`), sets `+a`, swaps the `current.elog` symlink, then enforces retention (oldest first against `retain_bytes`/`retain_age`, never younger than `retain_min_age`). Segments are never renamed, truncated or reopened for writing.
+   - When the daemon is not root (development runs) the keeper runs as the same user without the capability; segments are then created without `+a` and a notice says so. When the daemon runs as root without `--user`, the keeper keeps `CAP_DAC_OVERRIDE | CAP_FOWNER` as well (it must still manage files owned by other accounts); with a `--user` drop it keeps only `CAP_LINUX_IMMUTABLE`. If the keeper dies, rotation stops for the run and a notice is written: keeping the evidence wins over disk space.
+
+5. **Thread Architecture:**
+   - **Main Coordinator Tick:** Periodically checks shutdown signals (`SIGINT`, `SIGTERM`), processes hot-reloads on `SIGHUP` (reloading the whitelist), evicts expired socket entries from `SocketTable` every 5 seconds, checks every 5 seconds that the writer's segment is still the file at its path (`log_guard`, section 10.4), rotates the segment when `segment_max_age` has passed, and writes a sealed `heartbeat` frame every `heartbeat_secs` seconds.
    - **DNS Observer (`dns-observer` thread):** `eyelid_dns::observer::run` reads the `AF_PACKET` capture socket (kernel-filtered to UDP port 53, filter locked), decodes each datagram (`packet::decode_udp`, `wire::*`), pairs responses with queries by `(client, server, transaction id)` and emits one `DnsEvent` per exchange. Unanswered queries are reported after `response_timeout_ms` (and at shutdown); the pending table is bounded (4096) and evicts oldest first. The `SocketTable` attributes the client port, and kernel packet drops are polled every 5 s and reported as a `notice`. The observer never sends a packet.
    - **BPF Tap Poller Thread (`taps-poller`):** Continuously drains events from the 8 MiB kernel ring buffer using `libc::poll` and `RingBuf::drain`, passes raw events through `decode_event`, and feeds them into `TapProcessor` for binary hashing, whitelist suppression, and socket table maintenance.
-   - **Boot Snapshot (`taps-poller`, before its poll loop):** with BPF taps enabled, the tap thread first scans `/proc` and emits one `snapshot` `process_exec` per running user-space process that started before the taps attached (all of them for a freshly loaded set; section 3.1) through `TapProcessor`, then starts draining the ring buffer. The DNS observer thread blocks on a channel until the snapshot is out, so no live event precedes it. The `boot` line is written earlier, from the main thread, right after the privilege drop. A clean stop ends with a `shutdown` line after both threads have joined. See "Out-of-Band Boot and Shutdown Records".
-   - **Log Tamper Tap (`log-tap` thread):** with `[daemon] log_path` set, the thread reads the `fanotify` descriptor opened during root initialization, polls it with a 200 ms timeout so shutdown stays prompt, and writes a `log_tamper` line for each event that is not the daemon's own (coalesced and rate-limited). It is joined before the `shutdown` line. See section 10.4, control 6, and "Out-of-Band Log Tamper Record".
+   - **Boot Snapshot (`taps-poller`, before its poll loop):** with BPF taps enabled, the tap thread first scans `/proc` and emits one `snapshot` `process_exec` per running user-space process that started before the taps attached (all of them for a freshly loaded set; section 3.1) through `TapProcessor`, then starts draining the ring buffer. The DNS observer thread blocks on a channel until the snapshot is out, so no live event precedes it. The `Boot` frame is written earlier, from the main thread, right after the privilege drop. A clean stop ends with a sealed `Shutdown` frame after both threads have joined. See "Boot and Shutdown Frames".
+   - **Log Tamper Tap (`log-tap` thread):** the thread reads the `fanotify` descriptor opened during root initialization, polls it with a 200 ms timeout so shutdown stays prompt, and writes a `LogTamper` frame for each event that is not the daemon's own (coalesced and rate-limited). It is joined before the `Shutdown` frame. See section 10.4, control 6, and "LogTamper Frame".
 
 ### 3.1 Pinned Taps and Early Boot
 
@@ -106,14 +119,15 @@ flowchart LR
         DC[DomainCache]
         Obs[Observer<br/>AF_PACKET capture + pairing]
         Snap["/proc snapshot<br/>boot + snapshot execs"]
-        Tap["log-tap thread<br/>fanotify on the log inode"]
+        Tap["log-tap thread<br/>fanotify on the log directory"]
+        Keeper["log keeper process<br/>CAP_LINUX_IMMUTABLE only"]
     end
 
     subgraph Storage [Telemetry Distribution]
-        STDOUT[stdout: NDJSON / ANSI]
-        LOGFILE[/var/log/eyelid/eyelidd.ndjson]
+        STDOUT[Stream: ANSI / binary frames]
+        LOGFILE[/var/log/eyelid/<br/>eyelidd-*.elog + current.elog/]
         TUI[eyelid-top Dashboard]
-        LOGCLI[eyelid-log CLI<br/>filter / summary / timeline / report]
+        LOGCLI[eyelid-log CLI<br/>filter / summary / timeline / report / verify]
     end
 
     subgraph Network [DNS on the wire]
@@ -137,9 +151,11 @@ flowchart LR
     Obs --> STDOUT
 
     STDOUT --> LOGFILE
+    STDOUT <-->|open / rotate / retire<br/>segment fd via SCM_RIGHTS| Keeper
+    Keeper -->|create, chattr +a,<br/>current.elog, retention| LOGFILE
     Tap -->|log_tamper| STDOUT
-    LOGFILE -.->|close_write, attrib,<br/>move_self, delete_self| Tap
-    LOGFILE -->|Tail / Read| TUI
+    LOGFILE -.->|close_write, attrib, create,<br/>delete, moved, dir gone| Tap
+    LOGFILE -->|Tail current.elog| TUI
     LOGFILE -->|Read / report| LOGCLI
 ```
 
@@ -165,175 +181,142 @@ Attributing ephemeral socket operations and DNS queries back to process identiti
 6. **Encrypted DNS Detection (`TapProcessor`):**
    ESTABLISHED TCP events and UDP/853 routing events are classified by `eyelid_telemetry::encrypted_dns::classify`: port 853 is DoT (TCP) or DoQ (UDP); port 443 to a built-in list of public DoH resolvers, matched by address or by the hostname the address was resolved from (`DomainCache`), is DoH. Detections are queued in the processor (`take_derived`) and emitted right after the event that caused them; the same `(pid, protocol, address, port)` is reported at most once per 30 s.
 
-## 6. Event Schema
+## 6. Log Format
 
-### TelemetryRecord Root Container
+The daemon writes a framed binary log, version 1 (`eyelid-logfmt`). All integers are little-endian. There is no JSON or NDJSON output and no compatibility with the earlier NDJSON log.
 
-All streaming events serialize into a unified NDJSON structure:
+- A **segment** is one file. It always begins with a `SegmentStart` frame (seq 0) and ends with `SegmentEnd` (rotation), `Shutdown` (clean stop), or nothing (crash). Each file carries its own chain anchor; there is no separate file header.
+- The **history** is the segments of the log directory in index order. The chain runs unbroken across segments and daemon runs.
+- A **run** is the frames from one `Boot` to its `Shutdown`. A run may span several segments. Every run starts in a fresh segment: the daemon never appends to a segment it did not create in this run.
+- In stdout mode (`[log] dir = ""`), the stream is one segment with index 0 and no predecessor. It is never sealed.
 
-```json
-{"event_type": "<type>", "data": { ... }}
+### Frame
+
+```
+off      size  field
+0        2     magic    0xE7 0x1D
+2        1     version  0x01
+3        1     kind     FrameKind (exactly one per frame)
+4        4     len      payload length; 0 < len <= MAX_PAYLOAD (65536)
+8        8     ts       epoch ns = the record's timestamp (not monotonic: snapshot execs, BPF backlog)
+16       8     seq      0 for SegmentStart, +1 per frame within the segment
+24       len   payload
+24+len   16    link     chain state s_n (section 10.4, control 7)
 ```
 
-The supported `event_type` variants are:
+The overhead is 40 bytes per frame. `timestamp_ns` lives only in the header; payloads omit it.
 
-- `process_exec`: Emitted on binary execution (`sched:sched_process_exec`).
-  ```json
-  {
-    "event_type": "process_exec",
-    "data": {
-      "timestamp_ns": 1700000000000000000,
-      "pid": 1234,
-      "ppid": 1000,
-      "comm": "curl",
-      "filename": "/usr/bin/curl",
-      "exe_hash": "a1b2c3d4e5f6... (64 hex lowercase)",
-      "exe_path": "/opt/app/bin/curl (optional: resolved absolute path, present only when it differs from filename)",
-      "uid": 1000,
-      "gid": 1000
-    }
-  }
-  ```
-  `"snapshot": true` appears only on records synthesized at daemon start for processes that were already running (see "Boot and Shutdown Records"); there `timestamp_ns` is the process start time. Live execs never carry the key.
-- `process_exit`: Emitted on process termination (`sched:sched_process_exit`).
-  ```json
-  {
-    "event_type": "process_exit",
-    "data": {
-      "timestamp_ns": 1700000000500000000,
-      "pid": 1234,
-      "exit_code": 0,
-      "duration_ms": 500
-    }
-  }
-  ```
-- `socket_state`: Emitted on TCP state transitions (`sock:inet_sock_set_state`).
-  ```json
-  {
-    "event_type": "socket_state",
-    "data": {
-      "timestamp_ns": 1700000000100000000,
-      "pid": 1234,
-      "protocol": 6,
-      "family": 2,
-      "old_state": 2,
-      "new_state": 1,
-      "saddr": "192.168.1.50",
-      "sport": 54321,
-      "daddr": "93.184.216.34",
-      "dport": 443
-    }
-  }
-  ```
-- `dns_query`: One observed plaintext DNS exchange (query paired with its response).
-  ```json
-  {
-    "event_type": "dns_query",
-    "data": {
-      "timestamp_ns": 1700000000050000000,
-      "client_pid": 1234,
-      "client_comm": "curl",
-      "client_addr": "127.0.0.1:54321",
-      "server_addr": "192.168.1.1:53",
-      "domain": "example.com",
-      "qtype": 1,
-      "action": "observed",
-      (action is "observed" or "malformed"; "listed" in logs from older versions reads as "observed")
-      "rcode": 0,
-      (rcode is the DNS response code; absent when no response arrived within response_timeout_ms)
-      "latency_us": 12000,
-      "answers": ["93.184.216.34"]
-    }
-  }
-  ```
-  `timestamp_ns` is when the query was seen. `client_pid`/`client_comm` come from the eBPF taps and are absent without them (`--no-bpf`) or when the socket was not seen.
-- `encrypted_dns`: A connection that looks like encrypted DNS (see README "Encrypted DNS"). The payload is not readable, so only the endpoint and the reason are recorded.
-  ```json
-  {
-    "event_type": "encrypted_dns",
-    "data": {
-      "timestamp_ns": 1700000000060000000,
-      "pid": 1234,
-      "comm": "stubby",
-      "kind": "dot",
-      "protocol": 6,
-      "daddr": "9.9.9.9",
-      "dport": 853,
-      "basis": "port",
-      "remote_domain": "dns.quad9.net (optional: name the address was resolved from)"
-    }
-  }
-  ```
-  `kind` is `dot`, `doq` or `doh`; `basis` is `port`, `known_address` or `known_hostname`.
+| Kind | Name | Meaning |
+|---|---|---|
+| 0 | `ProcessExec` | Binary execution (`sched:sched_process_exec`) |
+| 1 | `ProcessExit` | Process termination (`sched:sched_process_exit`) |
+| 2 | `SocketState` | TCP state transition (`sock:inet_sock_set_state`) |
+| 3 | `DnsQuery` | One observed plaintext DNS exchange (query paired with its response) |
+| 4 | `EncryptedDns` | A connection that looks like encrypted DNS (see README "Encrypted DNS") |
+| 5 | `Boot` | First frame of a run (after `SegmentStart`) |
+| 6 | `Shutdown` | Clean end of a run, sealed |
+| 7 | `Heartbeat` | Liveness and seal, every `heartbeat_secs` |
+| 8 | `Notice` | Operator-visible warning |
+| 9 | `Reload` | Whitelist reload confirmation |
+| 10 | `LogTamper` | Another process touched the log directory |
+| 11 | `SegmentStart` | First frame of every segment |
+| 12 | `SegmentEnd` | Last frame of a rotated segment, sealed |
+| 13 | `Retire` | A segment was deleted by retention |
 
-### Out-of-Band Reload Record
+Kinds 0-4 are the telemetry records; the others are out-of-band. `eyelid-top` ignores `Boot`, `Shutdown` and `Heartbeat`. An unknown kind byte makes the header invalid.
 
-Dynamic reloads triggered by `SIGHUP` emit an unnested reload confirmation record:
+### Primitives
 
-```json
-{
-  "event_type": "reload",
-  "target": "whitelist",
-  "status": "success",
-  "rules": 12,
-  "path": "/etc/eyelid/whitelist.txt",
-  "elapsed_ms": 3
-}
-```
+| Name | Encoding |
+|---|---|
+| `u8/u16/u32/u64/i32` | fixed width, LE |
+| `bool` | not stored on its own: a bit in the struct's `flags: u8`; unknown flag bits are a decode error |
+| `str` | `u16` byte length followed by UTF-8; at most 16384 bytes (the encoder truncates at a char boundary; the decoder rejects longer strings and invalid UTF-8) |
+| `ip` | `u8` tag (`4` or `6`) followed by 4 or 16 bytes |
+| `sockaddr` | `ip` then `u16` port (IPv6 flowinfo and scope id are not stored) |
+| `[u8; N]` | raw |
+| `opt<T>` | presence bit in `flags`; the value follows only when the bit is set, in field order |
 
-In interactive ANSI mode, this displays as:
-`[RELOAD]   Whitelist reloaded: 12 rules from '/etc/eyelid/whitelist.txt' (3ms)`.
+Decoding is total: every read is bounds-checked and returns an error instead of panicking, and bytes left over after the last field are an error.
 
-### Out-of-Band Notice Record
+### Payloads
 
-Operator-visible warnings from the daemon (the exe helper was lost, events lost to a full eBPF ring buffer, pinned taps discarded) are emitted as an unnested record. `eyelid-top` turns the header red and shows the message until restart.
+Field order is normative. Optional fields are written in brackets.
 
-```json
-{"event_type": "notice", "level": "warning", "message": "exe helper lost: falling back to path-based hashing; relative and fd-based execs are now unresolved"}
-```
+| Kind | Fields | `flags` bits |
+|---|---|---|
+| `ProcessExec` | `pid u32, ppid u32, uid u32, gid u32, flags u8, comm str, filename str, [exe_hash [u8;32]], [exe_path str]` | 0 exe_hash, 1 exe_path (only when it differs from `filename`), 2 snapshot |
+| `ProcessExit` | `pid u32, exit_code i32, flags u8, [duration_ms u64]` | 0 duration_ms |
+| `SocketState` | `pid u32, protocol u8, family u8, old_state u8, new_state u8, saddr ip, sport u16, daddr ip, dport u16, flags u8, [remote_domain str]` | 0 remote_domain |
+| `DnsQuery` | `client sockaddr, server sockaddr, flags u8, [client_pid u32], [client_comm str], domain str, qtype u16, action u8, [rcode u8], latency_us u64, answer_count u16, answers ip x count` | 0 client_pid, 1 client_comm, 2 rcode (absent when no response arrived within `response_timeout_ms`), 3 truncated, 4 unsolicited |
+| `EncryptedDns` | `pid u32, kind u8, protocol u8, daddr ip, dport u16, basis u8, flags u8, [comm str], [remote_domain str]` | 0 comm, 1 remote_domain |
+| `Boot` | `daemon_pid u32, version str, flags u8, [boot_id [u8;16]], [boot_time_ns u64], [seal_info]` | 0 bpf, 1 observe, 2 boot_id, 3 boot_time_ns, 4 seal_info |
+| `Shutdown` | `flags u8, [boot_id [u8;16]], seal_trailer` | 0 boot_id |
+| `Heartbeat` | `beat u64, seal_trailer` | none |
+| `Notice` | `level u8, message str` | level 1 = warning, others rejected |
+| `Reload` | `target str, rules u32, elapsed_ms u32 (saturating), path str` | none |
+| `LogTamper` | `pid u32, ops u8, flags u8, [comm str], path str` | 0 comm |
+| `SegmentStart` | `segment u64, flags u8, [prev_segment u64, prev_link [u8;16], prev_seq u64]` | 0 prev, 1 prev_truncated, 2 prev_unreadable |
+| `SegmentEnd` | `next_segment u64, seal_trailer` | none |
+| `Retire` | `segment u64, bytes u64, last_ts u64, reason u8` | reason 0 = retain_bytes, 1 = retain_age |
 
-In ANSI mode this prints as `[WARN]     <message>`, and the daemon also writes `Warning: <message>` to stderr.
+Enumerations: `DnsQuery.action` 0 = observed, 1 = malformed; `EncryptedDns.kind` 0 = dot, 1 = doq, 2 = doh; `EncryptedDns.basis` 0 = port, 1 = known_address, 2 = known_hostname. `answer_count` is `u16` because a 4 KiB EDNS response can exceed 255 A records. `client_pid`/`client_comm` come from the eBPF taps and are absent without them (`--no-bpf`) or when the socket was not seen. A `ProcessExec` with the snapshot bit is synthesized at daemon start for a process that was already running; its timestamp is the process start time.
 
-### Out-of-Band Boot and Shutdown Records
+`seal_info` (in `Boot`) = `run u64, prev_segment u64, epoch_len_s u32, epoch_start_ns u64, fingerprint [u8;16]`. `prev_segment` is the last segment index the seal state recorded before this run (0 when none). `seal_trailer` (only on `Heartbeat`, `Shutdown`, `SegmentEnd`; always the last field) = `sealed u8 (0|1), [epoch u64, mac [u8;32]]`.
 
-`eyelidd` brackets each run in the NDJSON stream. Both lines are unnested like `notice` and `reload`, and `eyelid-top` ignores them (they are not counted as skipped).
+`LogTamper.ops` is a non-zero bit mask:
 
-```json
-{"event_type":"boot","timestamp_ns":1795107000123456789,"boot_id":"0f1e2d3c-aaaa-bbbb-cccc-1234567890ab","boot_time_ns":1794000000000000000,"daemon_pid":4242,"version":"0.1.0","bpf":true,"observe":true}
-{"event_type":"shutdown","timestamp_ns":1795107999000000000,"boot_id":"0f1e2d3c-aaaa-bbbb-cccc-1234567890ab"}
-```
+| Bit | Op | Event |
+|---|---|---|
+| 0 | `close_write` | a file in the log directory was closed after writing |
+| 1 | `attrib` | attributes changed, including `chattr` |
+| 2 | `create` | a directory entry was created |
+| 3 | `delete` | a directory entry was deleted |
+| 4 | `moved_from` | an entry was renamed out of the directory |
+| 5 | `moved_to` | an entry was renamed into the directory |
+| 6 | `dir_gone` | the directory itself was moved or deleted |
+| 7 | `overflow` | the kernel event queue overflowed |
 
-- `boot` is the first stream line, written at the start of `Coordinator::run` after the privilege drop and before any tap or observer thread emits. `boot_time_ns` is the epoch time of system boot (`CLOCK_REALTIME - CLOCK_BOOTTIME`, `eyelid_bpf::realtime_boot_offset_ns`); `boot_id` is `/proc/sys/kernel/random/boot_id`, trimmed. Each of the two fields is omitted, not an error, when it cannot be read. `bpf` / `observe` say which collectors this run has.
-- `shutdown` is the last line of a clean stop (`SIGINT`/`SIGTERM`), written after the observer and tap threads have drained. It is absent after a crash, a `SIGKILL` or a tap-thread failure, so a `boot` with no `shutdown` before the next `boot` marks an unclean end.
-- `boot` is written once per daemon start. Rotation restarts the daemon (`init/logrotate/eyelidd`, section 10.4 control 3), so each rotated file normally ends with `shutdown` and the next starts with `boot`, the snapshot, and the events the pinned taps recorded while the daemon was restarting (timestamped before the `boot` line). A file that was truncated or edited, or one rotated with an older `copytruncate` configuration, may lack a `boot` line; `eyelid-log` then falls back to its pid-drop boot heuristic, and reading the rotated files in order (`zcat … | eyelid-log … -`) keeps the markers.
+### Reload Frame
+
+`SIGHUP` emits a `Reload` frame (`target "whitelist"`, rule count, elapsed milliseconds, path). In ANSI mode this displays as `[RELOAD]   Whitelist reloaded: 12 rules from '/etc/eyelid/whitelist.txt' (3ms)`.
+
+### Notice Frame
+
+Operator-visible warnings from the daemon (the exe helper was lost, events lost to a full eBPF ring buffer, pinned taps discarded, sealing disabled, keeper messages) are `Notice` frames. `eyelid-top` turns the header red and shows the message until restart. In ANSI mode this prints as `[WARN]     <message>`, and the daemon also writes `Warning: <message>` to stderr.
+
+### Boot and Shutdown Frames
+
+`eyelidd` brackets each run. A run starts in a fresh segment: `SegmentStart` (with the previous run's tail link), `Boot`, one `Retire` frame per segment retired during the open, then startup notices, then the boot snapshot and live events.
+
+- `Boot` is written at the start of `Coordinator::run` after the privilege drop and before any tap or observer thread emits. `boot_time_ns` is the epoch time of system boot (`CLOCK_REALTIME - CLOCK_BOOTTIME`, `eyelid_bpf::realtime_boot_offset_ns`); `boot_id` is `/proc/sys/kernel/random/boot_id` as 16 bytes, omitted (like `boot_time_ns`) when it cannot be read or parsed. `bpf` / `observe` say which collectors this run has. With sealing on, `seal_info` carries the run counter from the seal state, so `verify` with the seed detects a deleted run.
+- `Shutdown` is the last frame of a clean stop (`SIGINT`/`SIGTERM`), written after the observer and tap threads have drained, and sealed. It is absent after a crash, a `SIGKILL` or a tap-thread failure, so a `Boot` with no `Shutdown` before the next `Boot` marks an unclean end.
+- Rotation does not restart the daemon: a long run spans several segments, each ending in `SegmentEnd` and the next starting with `SegmentStart`. Events the pinned taps recorded while the daemon was down are drained after `Boot` with their original timestamps (before the `Boot` timestamp).
 - In ANSI mode they print as `[BOOT]` / `[SHUTDOWN]` one-liners.
 
-### Out-of-Band Heartbeat Record
+### Heartbeat Frame
 
-In NDJSON mode `eyelidd` writes a liveness line every `[daemon] heartbeat_secs` seconds (default 60; `0` disables). It is unnested like `boot` and `shutdown`; `eyelid-top` ignores it and ANSI mode prints nothing for it.
+In binary mode `eyelidd` writes a liveness frame every `[daemon] heartbeat_secs` seconds (default 60; `0` disables). With a seal key present, `0` is a startup error: sealing needs heartbeats. ANSI mode prints nothing for it.
 
-```json
-{"event_type":"heartbeat","timestamp_ns":1795107060123456789,"boot_id":"0f1e2d3c-aaaa-bbbb-cccc-1234567890ab","seq":1}
-```
+- `beat` starts at 1 for each run and increases by exactly 1. The first heartbeat is written one interval after `Boot`.
+- The heartbeat carries the seal. `eyelid-log` also uses it to find holes: heartbeats more than 2.5 intervals apart inside one run are a coverage gap, a `beat` that is not previous+1 is a jump (missing heartbeats) or a reset. See section 10.4.
 
-- `seq` starts at 1 for each daemon run (each `boot` line) and increases by exactly 1 per heartbeat. The first heartbeat is written one interval after the `boot` line, not at start. `boot_id` is omitted when it cannot be read.
-- `eyelid-log` uses the line to find where the log has holes: heartbeats more than 2.5 intervals apart inside one run are a coverage gap, a `seq` that is not previous+1 is a jump (missing heartbeats) or a reset (file truncated or replaced, or a restart without a `boot` line). See section 10.4.
+**Boot-time snapshot.** Only with BPF taps enabled, right after `Boot` and before live events, the daemon scans `/proc` once and emits one `ProcessExec` per already-running user-space process, in ascending pid order, with the snapshot flag. Fields come from `/proc/<pid>/stat` (`comm`, `ppid`, start time) and `status` (`uid`, `gid`); `filename` is the `/proc/<pid>/exe` link target, or, when that is unreadable after the privilege drop, a bracketed placeholder `[comm]` with `/` replaced by `_` (`comm` is process-controlled, so the fallback must never look like a path the processor would hash or whitelist). The frame timestamp is the process start time (`starttime` ticks / `CLK_TCK` + `boot_time_ns`), or the `Boot` timestamp when that cannot be computed or lies in the future. Kernel threads and zombies are skipped; a process that vanishes mid-scan is skipped silently. The scan runs in the tap thread before it starts polling, and the DNS observer waits for it to finish, so no live event precedes the snapshot. Snapshot records pass through the `TapProcessor` exactly like live execs, so the exe helper adds `exe_hash` / `exe_path` and whitelist suppression applies. A process that execs between tap attachment and the scan can appear both as a snapshot and as a live exec. `eyelid-top` adds snapshot execs to its process table but not to its exec counter, event rate or feed.
 
-**Boot-time snapshot.** Only with BPF taps enabled, right after the `boot` line and before live events, the daemon scans `/proc` once and emits one `process_exec` per already-running user-space process, in ascending pid order, with `"snapshot":true`. Fields come from `/proc/<pid>/stat` (`comm`, `ppid`, start time) and `status` (`uid`, `gid`); `filename` is the `/proc/<pid>/exe` link target, or, when that is unreadable after the privilege drop, a bracketed placeholder `[comm]` with `/` replaced by `_` (`comm` is process-controlled, so the fallback must never look like a path the processor would hash or whitelist). `timestamp_ns` is the process start time (`starttime` ticks / `CLK_TCK` + `boot_time_ns`), or the `boot` line's timestamp when that cannot be computed or lies in the future. Kernel threads and zombies are skipped; a process that vanishes mid-scan is skipped silently. The scan runs in the tap thread before it starts polling, and the DNS observer waits for it to finish, so no live event precedes the snapshot. Snapshot records pass through the `TapProcessor` exactly like live execs, so the exe helper adds `exe_hash` / `exe_path` and whitelist suppression applies. The count is not in the `boot` line (count the records). A process that execs between tap attachment and the scan can appear both as a snapshot and as a live exec. `eyelid-top` adds snapshot execs to its process table but not to its exec counter, event rate or feed.
+### Segment Frames
 
-### Out-of-Band Log Tamper Record
+- `SegmentStart` anchors the segment: `prev_segment`, `prev_link` and `prev_seq` name the last whole frame of the previous segment (read by the keeper for a new run, taken from the encoder for a rotation). `prev_truncated` means the previous segment ended in a torn frame; `prev_unreadable` means it has no valid frame and the chain restarts from zeros, which `verify` reports.
+- `SegmentEnd` is the last, sealed frame of a rotated segment; a reader finds the next file as `eyelidd-<next_segment:010>.elog`.
+- `Retire` is written right after `SegmentStart` (and after `Boot` in a new run; startup notices follow the `Retire` frames), one per segment the keeper deleted during this open, so a seal covers the deletion and `verify` can tell retention from tampering. A `Retire` frame only explains segments older than the oldest segment present; a missing segment inside the retained range stays an anomaly even if a `Retire` names it.
 
-In NDJSON mode the `log-tap` thread writes one line per reported tamper event (section 10.4, control 6). It is unnested like `boot` and `heartbeat`. `eyelid-top` turns its header red with `log tamper: <ops joined by ,> by pid <pid> (<comm or ?>)`; ANSI mode prints `[TAMPER] pid <n> <comm>: <ops>` (control characters in `comm` replaced by `?`) and the daemon also writes `Warning: log tamper: ...` to stderr.
+### LogTamper Frame
 
-```json
-{"event_type":"log_tamper","timestamp_ns":1795107300123456789,"pid":812,"comm":"chattr","ops":["attrib"],"path":"/var/log/eyelid/eyelidd.ndjson"}
-{"event_type":"log_tamper","timestamp_ns":1795107300223456789,"pid":0,"ops":["overflow"],"path":"/var/log/eyelid/eyelidd.ndjson"}
-```
+The `log-tap` thread writes one `LogTamper` frame per reported event (section 10.4, control 6). `eyelid-top` turns its header red with `log tamper: <ops joined by ,> by pid <pid> (<comm or ?>)`; ANSI mode prints `[TAMPER] pid <n> <comm>: <ops>` (control characters in `comm` replaced by `?`) and the daemon also writes `Warning: log tamper: ...` to stderr.
 
-- `ops` is a non-empty array of the operations that applied to one `fanotify` event (one event may carry several mask bits): `close_write` (a process other than the daemon closed the log after writing to it), `attrib` (attributes changed, e.g. `chattr`), `move_self` (renamed) and `delete_self` (unlinked), always in that order. `overflow` stands alone: the kernel event queue overflowed, `pid` is 0, `comm` is omitted and events were lost.
-- `comm` comes from `/proc/<pid>/comm`; it is omitted when unreadable or the process already exited. It is process-controlled: it is capped at 64 bytes, decoded lossily and written as an escaped JSON string, so a hostile name cannot break the line.
-- `path` is the configured `[daemon] log_path`.
-- Legitimate rotation produces these too (`logrotate` renames the file and runs `chattr`, `comm` `logrotate` / `chattr`); the reader shows `comm` and pid so a human can tell.
+- `ops` are the operations that applied to one `fanotify` event (one event may carry several mask bits). `overflow` stands alone: the kernel event queue overflowed, `pid` is 0, `comm` is omitted and events were lost.
+- `comm` comes from `/proc/<pid>/comm`; it is omitted when unreadable or the process already exited. It is process-controlled: capped at 64 bytes and decoded lossily, so a hostile name cannot break the frame.
+- `path` is the log directory joined with the entry name, or the directory itself.
+- The daemon's and the keeper's own pids are skipped; their work is already recorded as `SegmentStart` and `Retire` frames. Any other create, delete, rename, `chattr` or close-after-write is reported, including an operator's.
 
 ## 7. Configuration
 
@@ -341,13 +324,20 @@ Configurations are loaded from `/etc/eyelid/eyelid.toml` and can be overridden b
 
 | Section | Key | Type | Default | CLI Flag | Description |
 |---|---|---|---|---|---|
-| `[daemon]` | `format` | string | `"ndjson"` (or auto TTY) | `--format <ansi\|ndjson>` | Telemetry output format |
+| `[daemon]` | `format` | string | `"binary"` (or auto: TTY `ansi`, else `binary`) | `--format <ansi\|binary>` | Telemetry output format |
 | `[daemon]` | `pidfile` | string | `None` | `-p, --pidfile <PATH>` | Path to acquire process lock file |
 | `[daemon]` | `user` | string | `None` (`"eyelid"` in service) | `--user <NAME\|UID>` | Unprivileged user for privilege dropping (a name wins; a number is used as a UID only if no such name exists) |
 | `[daemon]` | `group` | string | `None` (`"eyelid"` in service) | `--group <NAME\|GID>` | Unprivileged group for privilege dropping (same rule as `user`) |
 | `[daemon]` | `foreground` | bool | `true` | `-f, --foreground` | Keep daemon running in foreground |
-| `[daemon]` | `heartbeat_secs` | integer (u64) | `60` | N/A | Seconds between `heartbeat` stream lines; `0` disables them (NDJSON only); at most `86400` (larger values are rejected) |
-| `[daemon]` | `log_path` | string | `None` (`"/var/log/eyelid/eyelidd.ndjson"` in the template) | N/A | Where stdout is expected to be logged. Used to detect that fd 1 no longer refers to the file at this path (orphaned-output check, section 10.4) and as the inode the log tamper tap marks with `fanotify` (control 6, resolved by `fanotify_mark` at startup); the daemon never opens it for reading or writing. Without it the tap is disabled |
+| `[daemon]` | `heartbeat_secs` | integer (u64) | `60` | N/A | Seconds between `Heartbeat` frames; `0` disables them (binary only). `0` with a seal key present is a startup error. With sealing on it must not exceed the seal epoch; at most `86400` (larger values are rejected) |
+| `[daemon]` | `seal_key` | string | `"/var/lib/eyelid/seal.key"` | `--seal-key <PATH>` | Forward-secure seal state, created by `eyelid-log setup-keys` (control 8). Opened as root at startup; when missing or unusable the run is unsealed and a notice says why |
+| `[log]` | `dir` | string | `"/var/log/eyelid"` | `--log-dir <PATH>` | Segment directory; `""` writes binary to stdout (no rotation, no keeper, never sealed). A custom directory must exist and be `eyelid:eyelid` `0750`; only the default is created by the init script |
+| `[log]` | `segment_max_bytes` | size | `64 MiB` | N/A | Rotate when the current segment reaches this size; 1 MiB - 1 GiB |
+| `[log]` | `segment_max_age` | duration | `1d` | N/A | Rotate when the current segment is older; 1 min - 30 days |
+| `[log]` | `retain_bytes` | size | `2 GiB` | N/A | Total size budget for all segments; at least 2 x `segment_max_bytes` |
+| `[log]` | `retain_age` | duration | `0` (off) | N/A | Also retire segments whose last frame is older than this; when set it must be at least `retain_min_age` |
+| `[log]` | `retain_min_age` | duration | `7d` | N/A | Never retire a segment younger than this, even over budget (a notice is written instead); at most 365d |
+| `[log]` | `append_only` | bool | `true` | N/A | Set `+a` on segments (by the keeper) |
 | `[dns]` | `observe` | bool | `true` | `--no-observe` (sets to `false`) | Passively observe plaintext DNS (needs `CAP_NET_RAW` or root) |
 | `[dns]` | `response_timeout_ms` | integer (u64) | `5000` | N/A | How long a query waits for its response before it is logged unanswered (> 0) |
 | `[telemetry]` | `hash_cache_capacity` | integer (usize) | `4096` | N/A | Max entries in BLAKE3 `(dev, inode, mtime)` cache |
@@ -375,17 +365,19 @@ The system installer (`scripts/install.sh`) installs and configures the followin
 | `/etc/conf.d/eyelidd` | `0644` | `root:root` | OpenRC daemon environment configuration |
 | `/etc/eyelid/eyelid.toml` | `0644` | `root:root` | Production daemon configuration file |
 | `/etc/eyelid/whitelist.txt` | `0644` | `root:root` | Initial trusted binary checksum whitelist |
-| `/etc/logrotate.d/eyelidd` | `0644` | `root:root` | Log rotation: NDJSON log rotated by daemon restart with `chattr -a`/`+a` around it; `eyelidd.err` by `copytruncate` |
+| `/var/lib/eyelid/` | `0700` | `root:root` | Seal state directory (created by the installer and `start_pre`) |
+| `/var/lib/eyelid/seal.key` | `0600` | `root:root` | Forward-secure seal state, created by `eyelid-log setup-keys`; never created by the installer |
 | `/var/log/eyelid/` | `0750` | `eyelid:eyelid` | Telemetry log directory |
-| `/var/log/eyelid/eyelidd.ndjson` | `0640` | `eyelid:eyelid` | Streaming NDJSON telemetry output; append-only (`chattr +a`, set by the init script unless `EYELID_APPEND_ONLY=no`) |
-| `/var/log/eyelid/eyelidd.err` | `0640` | `eyelid:eyelid` | Daemon standard error and diagnostic log |
+| `/var/log/eyelid/eyelidd-<index>.elog` | `0640` | `eyelid:eyelid` | Binary log segments, created by the log keeper; append-only (`chattr +a`) unless `[log] append_only = false` |
+| `/var/log/eyelid/current.elog` | symlink | `eyelid:eyelid` | Points to the newest segment |
 | `/run/eyelidd/` | `0755` | `eyelid:eyelid` | Runtime PID file directory |
 
 System user and group:
 - Group: `eyelid` (system group).
 - User: `eyelid` (system account, primary group `eyelid`, shell `/sbin/nologin`, home `/var/empty`).
-- Viewers: Users granted access to read `/var/log/eyelid/eyelidd.ndjson` via `eyelid-top` are added to the `eyelid` group.
+- Viewers: Users granted access to read the log in `/var/log/eyelid` via `eyelid-top` are added to the `eyelid` group.
 
+The daemon's stderr goes to syslog (`logger -t eyelidd -p daemon.err`); no error file is kept. `eyelid-log setup-keys` is run by an operator and is not part of the installer, because the seed must be shown to a human. `scripts/install.sh` removes an `/etc/logrotate.d/eyelidd` left by an older install and, with `--purge-legacy`, the old `eyelidd.ndjson*` and `eyelidd.err*` files.
 ## 9. Design Constraints
 
 1. **Custom Hand-Rolled ELF64/BTF Loader:**
@@ -395,7 +387,7 @@ System user and group:
    To guarantee minimal memory footprint, zero runtime initialization latency, and deterministic execution, Eyelid contains no async runtime (no `tokio` or `async-std`). Sockets are operated in synchronous blocking or polled mode using standard library threads and POSIX `libc::poll`.
 
 3. **Minimal Dependencies:**
-   The workspace relies exclusively on four external crates: `libc` (POSIX bindings), `serde` and `serde_json` (event serialization), and `blake3` (cryptographic hashing). All DNS wire parsing and response formatting conform strictly to RFC 1035 without third-party DNS crates.
+   The workspace relies exclusively on two external crates: `libc` (POSIX bindings) and `blake3` (cryptographic hashing, also the log chain and seals). Serialization of the log is hand-written in `eyelid-logfmt`. All DNS wire parsing and response formatting conform strictly to RFC 1035 without third-party DNS crates.
 
 4. **Bounded In-Memory Tables:**
    To operate reliably on constrained or long-running systems without risk of memory leaks or resource exhaustion, all data structures are strictly bounded:
@@ -404,20 +396,21 @@ System user and group:
    - Domain cache: bounded at 16,384 entries.
    - Live process tracker: bounded at 65,536 entries.
    - Whitelist trusted PIDs: bounded at 16,384 entries.
-   - TUI line buffer: capped at 1 MiB (`MAX_LINE_BYTES`), with table rows bounded per view.
+   - TUI frame buffer: bounded by `MAX_FRAME` (the decoder rejects any frame longer than 65,576 bytes at its header), with table rows bounded per view.
 5. **Offline Tools Are Not Bounded:**
-   The bounds above describe the daemon. `eyelid-log` is an offline, single-pass reader: it streams the log line by line, but `report` keeps a compact index entry per process lifetime (about 590k entries, tens of MB, for a 415 MB log), and `summary` keeps counters whose size follows the number of distinct keys. Memory grows with the log, not with a configured cap.
+   The bounds above describe the daemon. `eyelid-log` is an offline, single-pass reader: it streams the log frame by frame, but `report` keeps a compact index entry per process lifetime (about 590k entries, tens of MB, for a 415 MB log (measured on the former NDJSON log)), and `summary` keeps counters whose size follows the number of distinct keys. Memory grows with the log, not with a configured cap.
 
 ## 10. Log Integrity and Threat Model
 
-Status: controls 1, 2, 3, 4 and 6 are implemented; 5 (rendering safety) remains a proposal. Nothing here has been verified against a real root run of the installed service (append-only flag, logrotate restart, fanotify tap).
+Status: controls 1, 2, 3, 4, 6, 7 and 8 are implemented; 5 (rendering safety) remains a proposal. The root-only behaviour (append-only segments, keeper rotation and retention, fanotify tap, seal state, capability sets, re-keying, `verify` on a real four-run history) is exercised by the `daemon` stage of `scripts/docker-test.sh` in a privileged container. The `install` stage covers `install.sh` (fresh install, re-install, refused installs, NDJSON upgrade) and `uninstall.sh` under OpenRC in a container; it does not check that `error_logger` reaches a syslog daemon (none runs there), and the service has not been run on a real OpenRC host.
 
 ### 10.1 Assets and trust boundaries
 
-- **Asset:** the NDJSON log is the only durable record of what ran and who connected where. `eyelid-top` and `eyelid-log` treat it as ground truth.
-- **Writer path (as built):** `eyelidd` writes records to stdout. `supervise-daemon` opens `/var/log/eyelid/eyelidd.ndjson` (`output_log` in `init/openrc/eyelidd.initd`) as root and hands the descriptor to the daemon. The daemon, running as `eyelid` after the privilege drop, never opens the path; it learns it only from the optional `[daemon] log_path`, which it uses to compare identities (control 1).
+- **Asset:** the binary log is the only durable record of what ran and who connected where. `eyelid-top` and `eyelid-log` treat it as ground truth.
+- **Writer path (as built):** the daemon writes frames itself. The log keeper, a separate process with only `CAP_LINUX_IMMUTABLE`, creates each segment and hands the descriptor over; the daemon never creates, renames or reopens a segment and never holds the capability. Writes go out as one `write(2)` per frame under a lock, so file order is chain order.
 - **Readers:** members of group `eyelid` (mode `0640`, directory `0750`). Readers are trusted not to write: they cannot, but nothing detects it if root does.
-- **Rotation:** by daemon restart, not `copytruncate`. `logrotate` runs as root with `create`, clears `chattr -a` before, restarts `eyelidd` and sets `chattr +a` on the rotated file after (control 3), so each file is a sequence of complete daemon runs. `eyelidd.err` still uses `copytruncate`.
+- **Rotation:** by the daemon through the keeper, without a restart (section 3, phase 4). A run may span several segments; each starts with `SegmentStart` and a rotated one ends with a sealed `SegmentEnd`.
+- **Seal state:** `/var/lib/eyelid/seal.key`, readable by root only. The daemon opens it while still root and keeps the descriptor after the drop; the `eyelid` user cannot open it by path. The seed from which every key derives is printed once by `setup-keys` and must live off-host.
 
 ### 10.2 Observed incident
 
@@ -425,35 +418,51 @@ On 2026-11-19 the live log ends at 19:10:04Z with a `vim` exec by uid 0, and the
 
 ### 10.3 Threats
 
-| Threat | Actor | Effect | Currently detected |
+| Threat | Actor | Effect | Detected |
 |---|---|---|---|
-| Replace or rename the log file | root, or an operator editing it | Daemon keeps writing to an unlinked inode; records lost silently | Yes: orphaned-output notice (control 1); heartbeat `seq` reset or gap in the reader (controls 2, 4) |
-| Truncate or edit records in place | root | History rewritten | Partly: truncation shows as a `seq` reset or coverage gap (controls 2, 4); in-place edits that keep the line count and `seq` are not detected |
-| Delete the file | root | Same as replace | Yes: orphaned-output notice (control 1) |
-| Close after writing, `chattr`, rename or unlink the log | root, or an operator | Edit or replace the file; under `+a` only after clearing the flag | Yes, when the event reaches the inode: `log_tamper` names pid and `comm` (control 6). Failed attempts under `+a` are not seen |
-| Stop or kill the daemon | root | Coverage gap | Partly: a `boot` without a preceding `shutdown` marks an unclean end; missing heartbeats show the gap (control 2, 4). Process and socket events of the downtime are still recorded by the pinned taps and drained at the next start (section 3.1); DNS observation has no such buffer. Removing the pins as well detaches the taps; the next start then loads a new set (nothing pinned is indistinguishable from a first start) |
-| Compromised daemon | the `eyelid` user (daemon running as `eyelid`, owns the log file) | Can rewrite its own log, or stop heartbeating and resume | No. Out of scope for local controls: the process that writes the log is the one being trusted |
+| In-place edit that keeps the line count and seq | root | History rewritten | Any reader: a `ChainBreak` at the edited frame. With the seed: the seal covering it fails, even if root recomputed the chain |
+| Delete or insert frames | root | History rewritten | A `SeqGap` and a `ChainBreak` at the exact offset |
+| Delete a whole run (`Boot` to `Shutdown`) | root | History rewritten | With the seed: a gap in the `run` counter that `Boot` carries from the seal state |
+| Backdate forged frames after compromise | root | Fabricated history | With the seed: a seal epoch later than the epoch of the frame timestamps is reported as "sealed late" |
+| Root at time t rewrites history | root | History rewritten | Frames covered by a seal from an epoch before t cannot be forged without the seed, which lives off-host |
+| Truncate the unsealed tail | root | Last events lost | Unchanged: `Boot` without `Shutdown`; at most one heartbeat interval is exposed |
+| Delete the seal key | root | Later runs unsealed | `verify` reports the runs as `unsealed` |
+| Delete, replace or rename a log file | root, or an operator | Evidence lost or swapped | Segments are never renamed or reopened. Any create, delete, rename, `chattr` or close-after-write in the directory not done by the daemon or keeper is a `LogTamper` frame (control 6). A missing segment with no `Retire` frame for it is a `verify` anomaly. With the seed, a reused or lower segment index is caught as well |
+| Flood the log so retention deletes history | compromised daemon | Old segments retired | Needs write access to the stream, i.e. a compromised daemon, which is out of scope. Even then, retention never deletes a segment younger than `retain_min_age` (default 7 days) |
+| Stop or kill the daemon | root | Coverage gap | Partly: a `Boot` without a preceding `Shutdown` marks an unclean end; missing heartbeats show the gap (controls 2, 4). Process and socket events of the downtime are still recorded by the pinned taps and drained at the next start (section 3.1); DNS observation has no such buffer. Removing the pins as well detaches the taps; the next start then loads a new set (nothing pinned is indistinguishable from a first start) |
+| Compromised daemon | the `eyelid` user | Can write arbitrary frames, or stop heartbeating and resume | No. Out of scope for local controls: the process that writes the log is the one being trusted. It cannot clear `+a` or read the seal key |
 | Poison fields (`comm`, future exec args) | any local process | Terminal escape injection, misleading joins, log bloat | Partly: `comm` is length-bounded by the kernel; rendering is not escaped |
 
-Out of scope: an attacker who controls root and wants to hide completely. They can stop the daemon, and local controls cannot prove otherwise. The goal here is tamper-evidence and loud failure for accidents and casual tampering, not prevention. Prevention needs shipping the stream off-host.
+Out of scope: an attacker who controls root and wants to hide completely. They can stop the daemon, and local controls cannot prove otherwise. Sealing narrows what root can rewrite after the fact to the frames of the current epoch and later, and only while the seed stays off-host. The goal is tamper-evidence and loud failure for accidents and casual tampering, not prevention. Prevention needs shipping the stream off-host.
 
 ### 10.4 Controls
 
-1. **Orphaned-output check (implemented, `eyelid-daemon/src/log_guard.rs`):** the main tick runs it once after the `boot` line and then every 5 seconds, and only when fd 1 is a regular file (it is skipped for a tty or pipe). It reports a problem when `fstat(1)` shows `st_nlink == 0` or `/proc/self/fd/1` reads with a ` (deleted)` suffix, or, when `[daemon] log_path` is configured, when `stat(log_path)` fails with `ENOENT` or its `(dev, ino)` differs from `fstat(1)`. Other `stat` errors (for example permission denied) give no verdict. The unprivileged daemon needs no new capabilities, and it never opens `log_path`; it only compares. On the healthy-to-broken transition it emits one `notice` (stderr `Warning: ...` plus a stream line, so `eyelid-top` turns red) naming the failed check and saying that records go to a file that is no longer the log. When `log_path` matches fd 1 again it emits one notice that the output recovered. No notice repeats while the state is unchanged. After the file was unlinked or replaced the notice itself lands in the orphaned file, so the stderr line is what a supervisor log shows.
-2. **Heartbeat records (implemented):** `eyelidd` writes a `heartbeat` out-of-band line every `[daemon] heartbeat_secs` seconds (default 60, `0` disables, NDJSON only) with a `seq` that starts at 1 for each daemon run and grows by exactly 1, and the `boot_id`. Scheduling uses the monotonic clock, and the first heartbeat comes one interval after the `boot` line. A reader treats missing heartbeats while a `boot` is open as a coverage gap, and a `seq` jump or reset inside one daemon run as deletion or truncation (control 4). Cost: one small line per interval (about 1,440 a day at the default).
-3. **Append-only flag (implemented, `init/openrc/eyelidd.initd`, `init/logrotate/eyelidd`):** `start_pre` runs `chattr +a` on `/var/log/eyelid/eyelidd.ndjson` (knob `EYELID_APPEND_ONLY` in `/etc/conf.d/eyelidd`, default `yes`; `no` clears the flag again). `supervise-daemon` opens the log with `O_APPEND`, which an append-only file requires. Rotation is by daemon restart: `logrotate` runs as root with `create`, `prerotate` runs `chattr -a` on the live file and the previous rotation, `postrotate` runs `rc-service eyelidd restart` and then `chattr +a` on the rotated file. Every log file therefore ends with the old run's `shutdown` and starts with `boot` and the snapshot lines of the new run. `copytruncate` is kept only for `eyelidd.err`, which is not append-only. Root can still clear the flag, so this turns a silent accident into a deliberate step and the tap (control 6) names who did it. At startup the daemon also checks fd 1: if the file has the append-only flag (`FS_IOC_GETFLAGS`) but the descriptor lacks `O_APPEND` (`fcntl(F_GETFL)`), it prints `eyelidd: error: log is append-only but stdout was not opened with O_APPEND; writes will fail` to stderr. It cannot fix that and does not exit. Status: [INFERENCE] the scripts and the flag handling have not been exercised against a real root-run install with logrotate.
-4. **Reader-side gap report (implemented):** `eyelid-log summary` has a *Coverage gaps* section and `report` notes a log coverage gap at T. Within one daemon run (a `boot` line to the next `boot`/`shutdown`), heartbeats are expected about one interval apart. The interval is the median delta of the run's heartbeats when there are at least 3, else 60 s. A delta (or boot-to-first-heartbeat delta) greater than 2.5x the interval is a coverage gap. A `seq` that is not previous+1 is a *seq jump* (`seq > prev+1`: heartbeats, and so possibly records, are missing) or a *seq reset* (`seq <= prev`: the file was truncated or replaced, or the daemon restarted without a `boot` line). Heartbeats before any `boot` line form an implicit run. `report` already notes `daemon not running at T`; this extends it to gaps where the daemon was up but the log was not.
+1. **Orphaned-output check (implemented, `eyelid-daemon/src/log_guard.rs`):** the main tick runs it once after the `Boot` frame and then every 5 seconds, and only in directory mode. It compares the writer's current segment descriptor with `dir/eyelidd-<segment>.elog`: it reports a problem when `fstat` shows `st_nlink == 0` or `/proc/self/fd/<fd>` reads with a ` (deleted)` suffix, or when `stat` of that path fails with `ENOENT` or its `(dev, ino)` differs from the descriptor's. Other `stat` errors (for example permission denied) give no verdict. The unprivileged daemon needs no new capabilities and never reopens the path; it only compares. On the healthy-to-broken transition it emits one `Notice` (stderr `Warning: ...` plus a frame, so `eyelid-top` turns red) naming the failed check and saying that records go to a file that is no longer the log. When the path matches again it emits one notice that the output recovered. No notice repeats while the state is unchanged. After the segment was unlinked or replaced the notice itself lands in the orphaned file, so the stderr line (syslog) is what a supervisor shows.
+2. **Heartbeat frames (implemented):** `eyelidd` writes a `Heartbeat` every `[daemon] heartbeat_secs` seconds (default 60, `0` disables, binary only) with a `beat` that starts at 1 for each daemon run and grows by exactly 1. Scheduling uses the monotonic clock, and the first heartbeat comes one interval after the `Boot` frame. A reader treats missing heartbeats while a `Boot` is open as a coverage gap, and a `beat` jump or reset inside one daemon run as deletion or truncation (control 4). The heartbeat also carries the seal (control 8). Cost: one small frame per interval (about 1,440 a day at the default).
+3. **Append-only flag (implemented, `eyelid-daemon/src/log_keeper.rs`):** the log keeper opens each segment with `O_APPEND` and sets `FS_APPEND_FL` right after creation (`[log] append_only`, default `true`). The kernel then refuses truncate, rename, delete and in-place writes, even for root, until `chattr -a`. Only the keeper holds `CAP_LINUX_IMMUTABLE`, and it clears the flag only to delete a segment retired by the retention policy, so a compromised daemon cannot clear it. Neither the init script nor logrotate touches the flag any more. If setting it fails (unsupported filesystem), a `Notice` is written and the segment is used without it. Root can still clear the flag, so this turns a silent accident into a deliberate step and the tap (control 6) names who did it. Status: [INFERENCE] the keeper has not been exercised against a real root-run install.
+4. **Reader-side gap report (implemented):** `eyelid-log summary` has a *Coverage gaps* section and `report` notes a log coverage gap at T. Within one daemon run (a `Boot` to the next `Boot`/`Shutdown`), heartbeats are expected about one interval apart. The interval is the median delta of the run's heartbeats when there are at least 3, else 60 s. A delta (or boot-to-first-heartbeat delta) greater than 2.5x the interval is a coverage gap. A `beat` that is not previous+1 is a *beat jump* (`beat > prev+1`: heartbeats, and so possibly records, are missing) or a *beat reset* (`beat <= prev`: the file was replaced, or the daemon restarted without a `Boot` frame). Heartbeats before any `Boot` frame form an implicit run. `report` already notes `daemon not running at T`; this extends it to gaps where the daemon was up but the log was not. `summary` also lists frame-level anomalies (control 7) in an Integrity section.
 5. **Rendering safety:** escape control characters in `format_plain`/`format_ansi` so process-controlled strings cannot inject escape sequences into a terminal. Prerequisite for logging exec arguments.
-6. **Log tamper tap (implemented, `eyelid-daemon/src/log_tap.rs`):** `Coordinator::new` opens a `fanotify` group (class `NOTIF`, `FAN_REPORT_FID`, close-on-exec, non-blocking) and marks the inode of `[daemon] log_path` for `FAN_CLOSE_WRITE | FAN_ATTRIB | FAN_MOVE_SELF | FAN_DELETE_SELF`. This happens while still root (`fanotify_init` is documented to need `CAP_SYS_ADMIN`) and the descriptor survives the privilege drop like the BPF and packet descriptors; a `log-tap` thread reads it after the drop and stops on the shared shutdown flag. `FAN_MODIFY` is deliberately not subscribed: the daemon's own writes would fire on every record. For each event the daemon's own pid is skipped; the rest become a `log_tamper` stream line (section 6) with the acting pid, its `comm` from `/proc/<pid>/comm` (best effort, capped at 64 bytes, kept as an escaped JSON string) and the operation names, plus a stderr `Warning: log tamper: ...`. A queue overflow becomes `ops:["overflow"]` with pid 0: events were lost. The same `(pid, ops)` within 1 s is reported once, and at most 20 lines are written per second; the excess is dropped and counted in a stderr line at shutdown. The tap is best-effort: with `log_path` unset, an unprivileged start where the kernel refuses, a log that does not exist yet, or a kernel or filesystem without support, the daemon starts anyway and prints one `eyelidd: log tap disabled: <reason>` line. Legitimate rotation also fires it (`logrotate` renames the file and runs `chattr`), so the reader shows `comm` and pid and a human decides. What it cannot see: attempts that fail under `chattr +a` (a refused write, rename or unlink never reaches the inode), writes made through a descriptor that stays open (`close_write` comes only when it closes), and anything root does after clearing the flag and killing the daemon (the tap dies with it). Status: unit-tested for the parser, mask mapping, coalescing and line format; an integration test against a real `fanotify` group passed as a non-root user on one kernel (6.18) but nothing has been verified end to end under a real root start with `chattr +a` and `logrotate`. [INFERENCE] The behavior of a long-running tap across a real rotation (the rotated file's inode keeps its mark, the new file after the restart gets a new one) follows from how inode marks work and is not observed.
+6. **Log tamper tap (implemented, `eyelid-daemon/src/log_tap.rs`):** `Coordinator::new` opens a `fanotify` group (class `NOTIF`, `FAN_REPORT_DFID_NAME`, close-on-exec, non-blocking; Linux 5.9 or later) and marks the log directory, not one inode, for `FAN_CLOSE_WRITE | FAN_ATTRIB | FAN_CREATE | FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO | FAN_DELETE_SELF | FAN_MOVE_SELF | FAN_EVENT_ON_CHILD`. One mark covers present and future segments without re-marking after the privilege drop. This happens while still root (`fanotify_init` is documented to need `CAP_SYS_ADMIN`) and the descriptor survives the privilege drop like the BPF and packet descriptors; a `log-tap` thread reads it after the drop and stops on the shared shutdown flag. `FAN_MODIFY` is deliberately not subscribed: the daemon's own writes would fire on every frame. For each event the pids of the daemon and the keeper are skipped; the rest become a `LogTamper` frame (section 6) with the acting pid, its `comm` from `/proc/<pid>/comm` (best effort, capped at 64 bytes), the operation mask, and the entry name taken from the event's name record (bounded to 255 bytes and validated). Plus a stderr `Warning: log tamper: ...`. A queue overflow becomes the `overflow` op with pid 0: events were lost. The same `(pid, ops, name)` within 1 s is reported once, and at most 20 frames are written per second; the excess is dropped and counted in a stderr line at shutdown. The tap is best-effort: with `[log] dir = ""`, an unprivileged start where the kernel refuses, a directory that does not exist yet, or a kernel or filesystem without support, the daemon starts anyway and prints one `eyelidd: log tap disabled: <reason>` line. The daemon is the writer, so its own writes are never reported, and rotation by the keeper is not either. It cannot see failed attempts under `+a` and cannot see root clearing the flag and then killing the daemon without leaving a trace; what it can show is who touched the directory. Status: [INFERENCE] the exact event mask and the `FAN_REPORT_DFID_NAME` record parsing have been checked against fanotify(7) only, not against a real root run.
+7. **Hash chain (implemented, `eyelid-logfmt`):** every frame ends with a 16-byte link `s_n = BLAKE3 derive_key("eyelid-logfmt v1 chain")(s_(n-1) ‖ header_n ‖ payload_n)[..16]`. The first state of a segment is `SegmentStart.prev_link` (zeros without one), so the chain runs unbroken across segments and runs. It is unkeyed: any reader can check it with no secret. A link mismatch with a decodable payload is a `ChainBreak` at that offset; the reader re-adopts the stored link and continues, so one edited frame produces one anomaly. Undecodable frames resync to the next magic (`Corrupt`), a frame whose link matches but whose payload does not decode is `Undecodable`, and a seq that is not previous+1 is a `SeqGap`. Across segments, `HistoryVerifier` checks index order, that each `SegmentStart` names the previous file and its last frame, and that every missing index older than the oldest present segment has a `Retire` frame (a gap inside the retained range is always an anomaly). The chain alone does not stop root from recomputing it after an edit; control 8 does.
+8. **Forward-secure seals (implemented, `eyelid-logfmt`, `eyelid-daemon/src/seal_store.rs`):** `eyelid-log setup-keys` (root) generates a 32-byte seed and writes the first key to `/var/lib/eyelid/seal.key` (`0600`). The seed is printed once and never stored on the host. Keys ratchet by a one-way function every epoch (default 15 minutes): `K_(e+1) = derive_key("eyelid-logfmt v1 seal ratchet", K_e)`. `Heartbeat`, `Shutdown` and `SegmentEnd` carry `mac = keyed_hash(K_e, s_(n-1) ‖ header ‖ payload[..len-32])`, so a seal authenticates every frame before it as far back as the chain is unbroken. After sealing at an epoch boundary the daemon ratchets and overwrites the old key in the state file (the 8192-byte state file holds two 128-byte slots, at offsets 0 and 4096 in separate blocks, written alternately with `fdatasync`, so a crash or torn write leaves one valid slot). Root who reads the file at time t gets only the current key and cannot forge frames sealed in earlier epochs. A verifier holding the seed derives every key, checks each seal, reports seals made later than their frames' epoch as `SealLate` (frames forged after compromise and backdated), and checks the `run` counter and segment index rollback recorded in the state. Without a key the daemon runs unsealed (chain only) and `verify` reports `unsealed`; `eyelid-log verify` takes the seed from `--key-file PATH|-`, never argv; the option is repeatable for histories that were re-keyed (a new `setup-keys` starts a new key lineage), and a seed that matches none of a run's fingerprints is an error, not a silent pass. [INFERENCE] On journaling filesystems and SSDs the overwritten key may survive physically; journald FSS has the same limitation. Sealing requires `heartbeat_secs` between 1 and the epoch length.
 
 ### 10.5 Open questions
 
-- Should the daemon open the log itself (so it knows the path and can reopen after rotation) instead of relying on `supervise-daemon` redirection? That would remove the restart-per-rotation scheme and the dependence on how the supervisor opens the file (the append-mode check at startup exists because the daemon cannot verify that), but it needs the file opened before the privilege drop and a reopen signal. Still open.
-- Heartbeat interval versus log growth: at 30 s that is about 2,900 small lines a day.
-- Is tamper-evidence enough, or is off-host shipping (syslog, a network sink) in scope for the project?
+- Resolved: the daemon opens the log itself. It writes segments through the keeper and rotates them without a restart; no supervisor redirection or logrotate is involved.
+- Heartbeat interval versus log growth: at 30 s that is about 2,900 small frames a day.
+- Tamper-evidence with an off-host seed is implemented. Is shipping the stream off-host (syslog, a network sink) in scope for the project? Still open.
 
 ## 11. Known Limitations
 
 - **Linear eviction scans.** Bounded caches (`Blake3Hasher` inode cache, 4,096 entries; `DomainCache`, 16,384; the `eyelid-top` model) find the oldest entry with a `min_by_key` scan once at capacity. Accepted: the hasher scan runs only on a miss that already hashes a file. Revisit with a measurement if a cap is raised substantially (an LRU queue, or batch-evicting the oldest quarter as `TapProcessor` does).
 - **`SocketTable` keys by port alone.** `by_endpoint` is `HashMap<(protocol, port), SocketEntry>`, so an IPv4 and an IPv6 socket of the same protocol on the same port overwrite each other and one loses attribution. Rare with ephemeral ports; the fix is keying by address family too.
+- **Verifier-clock epoch cap.** Seals more than 2 epochs past `epoch_at(verifier now)` are `Invalid` without derivation. With 1-minute epochs a host clock about 3 minutes ahead of the verifying machine, or a live scan lasting minutes (the clock is read once), fails recent seals. The per-seed budget already bounds the cost, so the cap could go or the clock be re-read per file.
+- **Segments vanishing during `verify`.** `note_vanished` treats any listed segment that is gone when opened as retired, so deleting a middle segment just before the verifier reaches it yields only a warning on that pass (the next `verify` reports `MissingSegment`). Fix: accept a vanished index only when every lower listed index is gone too.
+- **Clock steps and suspend.** A backward wall-clock step of more than 60 s (NTP correction, RTC in local time) produces `Backdated` errors; in unsealed runs the `Boot` timestamp stays the floor for the whole run, so a clock that was fast at start keeps failing until it catches up. A step of more than 2 epochs, or a crash within one heartbeat after a long suspend, gives `Invalid` seals or an "unsealed tail" error. Fix: a heartbeat on every detected realtime/monotonic jump, or downgrading these findings when an unclean stop follows.
+- **Keeper start timeout.** A timed-out `open(Start)` is fatal, and any segments the keeper deleted by then have no `Retire` frame (`UnaccountedStart` until the next retention). The keeper's directory fsyncs count against the 5 s reply timeout, so a slow disk can turn into a respawn loop that leaves an empty segment per attempt (reported as an unclean stop).
+- **Seal key copies on the stack.** `SealKey` is moved by value (`begin_run` result, `FrameEncoder::new`), leaving unwiped copies in the daemon's stack; buffers holding slot bytes are wiped.
+- **Unprivileged tamper tap.** In an unprivileged dev run the kernel reports pid 0 for fanotify events, so the keeper's own creates and renames are not filtered and show up as `log_tamper` frames from `pid 0 ?`. Root runs report real pids and skip the daemon and keeper.
+- **Tamper actor name is best-effort.** The tap reads `/proc/<pid>/comm` when the event arrives; an actor that has already exited (`touch`, `rm`) is logged as `pid N ?`. Fix: resolve the comm through the exe helper or a BPF hook on the event, or keep a short pid-to-comm history from exec records.
+- **A run killed before its first heartbeat** has no sealed trailer and is reported `sealed no` (a warning) although its `Boot` carried seal info; it is distinguishable from a stripped run only by the unclean stop that follows.
+- **`eyelid-top --replay-mb 0`** can count one spurious anomaly when it opens while a frame spanning a page boundary is half written (display only).
 - **Short-lived DNS clients.** A client such as `dig` can exit, and its `ProcessExit` remove the `SocketTable` entry, before a parked DNS event's attribution retry runs, so the exchange is logged without a PID. The 250 ms grace covers a socket learned late, not one removed early; a fix would keep removed UDP entries for a short tombstone period.

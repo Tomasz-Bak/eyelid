@@ -51,7 +51,7 @@ impl ReportBuilder {
             ppid: target.ppid,
             comm: target.comm.clone(),
             exe: target.exe.clone(),
-            exe_hash: target.exe_hash.clone(),
+            exe_hash: target.exe_hash,
             start_ns: target.start_ns,
             end_ns: target.end_ns,
             exit_code: target.exit_code,
@@ -281,12 +281,12 @@ impl ReportBuilder {
                 (
                     Some(first.comm.clone()),
                     Some(first.exe.clone()),
-                    first.exe_hash.clone(),
+                    first.exe_hash,
                     t.steps[1..].to_vec(),
                     t.dropped,
                 )
             }
-            _ => (l.comm.clone(), l.exe.clone(), l.exe_hash.clone(), Vec::new(), 0),
+            _ => (l.comm.clone(), l.exe.clone(), l.exe_hash, Vec::new(), 0),
         };
         ExecHop {
             pid: l.pid,

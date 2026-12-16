@@ -5,13 +5,12 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Parser, filter, summary and process timeline for eyelidd NDJSON logs"
+description = "Reader, filter, summary, process timeline, integrity verification and key setup for binary eyelidd logs"
 
 [dependencies]
 eyelid-common = { path = "../eyelid-common" }
+eyelid-logfmt = { path = "../eyelid-logfmt" }
 libc = "0.2"
-serde = { workspace = true }
-serde_json = { workspace = true }
 
 [[bin]]
 name = "eyelid-log"

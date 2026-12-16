@@ -1,8 +1,9 @@
 # Eyelid Daemon Configuration File (/etc/eyelid/eyelid.toml)
 
 [daemon]
-# Output format: "ndjson" (default for background services) or "ansi" (interactive)
-format = "ndjson"
+# Output format: "binary" (default for background services; sealed binary log) or "ansi" (interactive or
+# piped runs only; under OpenRC stdout is /dev/null, so ansi output is discarded)
+format = "binary"
 
 # Path to write daemon PID file (acquired via flock; optional, omit if running under supervise-daemon)
 # pidfile = "/run/eyelidd/eyelidd.pid"
@@ -11,14 +12,41 @@ format = "ndjson"
 user = "eyelid"
 group = "eyelid"
 
-# Where stdout is expected to be logged (the supervisor redirects it to this file). The daemon never
-# opens it; every few seconds it only compares this path with the file it is actually writing to and
-# emits a notice when the log was deleted, renamed or replaced (records would go to an orphaned file).
-log_path = "/var/log/eyelid/eyelidd.ndjson"
+# Forward-secure seal state, created by `eyelid-log setup-keys` (root:root, mode 0600, directory 0700).
+# When the file is missing the daemon runs unsealed and says so in a notice; frames are still chained.
+seal_key = "/var/lib/eyelid/seal.key"
 
-# Seconds between "heartbeat" lines in the NDJSON stream (0 disables). `eyelid-log summary` uses them
-# to report coverage gaps and truncated or replaced logs.
+# Seconds between heartbeat frames in the log (0 disables). `eyelid-log summary` uses them to report
+# coverage gaps; they also carry the seals. 0 with a seal key present is a startup error; with sealing on,
+# it must be non-zero and no longer than the seal epoch.
 heartbeat_secs = 60
+
+[log]
+# Every key is optional; the values below are the defaults. Sizes take bytes or "<n>KiB|MiB|GiB"; ages take seconds or "<n>s|m|h|d".
+# Segment directory; segments are eyelidd-<index>.elog and current.elog points to the newest.
+# A directory other than the default must exist and be eyelid:eyelid 0750 (the init script only creates
+# /var/log/eyelid).
+# "" writes the binary log to stdout instead (no rotation, no log keeper, never sealed); for interactive
+# or piped runs only: under OpenRC stdout is /dev/null, so the log would be discarded.
+dir = "/var/log/eyelid"
+
+# Rotate when the current segment reaches this size (1 MiB - 1 GiB)
+segment_max_bytes = "64MiB"
+
+# Rotate when the current segment is older than this (1 min - 30 days)
+segment_max_age = "1d"
+
+# Total size budget for all segments (at least 2 x segment_max_bytes); oldest are retired first
+retain_bytes = "2GiB"
+
+# Also retire segments whose last frame is older than this (0 = off; when set it must be at least retain_min_age)
+retain_age = 0
+
+# Never retire a segment younger than this, even over budget (a notice is written instead); at most 365d
+retain_min_age = "7d"
+
+# Set the append-only flag (chattr +a) on segments, via the log keeper
+append_only = true
 
 [dns]
 # Passively observe plaintext DNS (UDP port 53) on every interface: each query is paired with its

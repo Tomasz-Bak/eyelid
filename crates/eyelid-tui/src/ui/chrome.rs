@@ -30,7 +30,7 @@ pub fn render_header(frame: &Frame, notice: Option<&str>) -> String {
 pub fn render_counters(model: &Model, cols: usize) -> String {
     fit(
         &format!(
-            "exec {} exit {} sock {} dns {} enc-dns {} procs {} conns {} reloads {} skipped {}",
+            "exec {} exit {} sock {} dns {} enc-dns {} procs {} conns {} reloads {} anomalies {}",
             model.counters.exec,
             model.counters.exit,
             model.counters.socket,
@@ -39,7 +39,7 @@ pub fn render_counters(model: &Model, cols: usize) -> String {
             model.procs.len(),
             model.conns.len(),
             model.counters.reloads,
-            model.counters.skipped
+            model.counters.anomalies
         ),
         cols,
     )

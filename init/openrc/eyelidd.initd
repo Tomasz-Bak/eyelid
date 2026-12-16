@@ -8,10 +8,10 @@ description_checkconfig="Verify daemon capabilities and configuration validity"
 
 supervisor="supervise-daemon"
 command="/usr/local/bin/eyelidd"
-command_args="${EYELID_OPTS:---config /etc/eyelid/eyelid.toml --format ndjson} --user ${EYELID_USER:-eyelid} --group ${EYELID_GROUP:-eyelid}"
+command_args="${EYELID_OPTS:---config /etc/eyelid/eyelid.toml --format binary} --user ${EYELID_USER:-eyelid} --group ${EYELID_GROUP:-eyelid}"
 pidfile="/run/eyelidd/eyelidd.pid"
-output_log="/var/log/eyelid/eyelidd.ndjson"
-error_log="/var/log/eyelid/eyelidd.err"
+# The daemon writes its own log segments (stdout goes to /dev/null); stderr goes to syslog.
+error_logger="logger -t eyelidd -p daemon.err"
 
 respawn_delay=3
 respawn_max=5
@@ -28,18 +28,7 @@ depend() {
 start_pre() {
     checkpath --directory --owner "${EYELID_USER:-eyelid}:${EYELID_GROUP:-eyelid}" --mode 0755 /run/eyelidd
     checkpath --directory --owner "${EYELID_USER:-eyelid}:${EYELID_GROUP:-eyelid}" --mode 0750 /var/log/eyelid
-    checkpath --file --owner "${EYELID_USER:-eyelid}:${EYELID_GROUP:-eyelid}" --mode 0640 /var/log/eyelid/eyelidd.ndjson /var/log/eyelid/eyelidd.err
-    # Append-only log: the kernel then refuses truncate, rename, delete and in-place writes
-    # (even for root) until `chattr -a`. supervise-daemon opens output_log with O_APPEND, which
-    # appends still need. Rotation (init/logrotate/eyelidd) clears the flag around the rename
-    # and the daemon restart sets it again here. EYELID_APPEND_ONLY=no clears it (rollback).
-    if [ "${EYELID_APPEND_ONLY:-yes}" = "yes" ]; then
-        if ! chattr +a /var/log/eyelid/eyelidd.ndjson 2>/dev/null; then
-            ewarn "could not set the append-only flag on /var/log/eyelid/eyelidd.ndjson (unsupported filesystem?)"
-        fi
-    else
-        chattr -a /var/log/eyelid/eyelidd.ndjson 2>/dev/null
-    fi
+    checkpath --directory --owner root:root --mode 0700 /var/lib/eyelid
     if [ -n "${EYELID_CONFIG}" ] && [ ! -f "${EYELID_CONFIG}" ]; then
         eerror "Configuration file ${EYELID_CONFIG} does not exist!"
         return 1

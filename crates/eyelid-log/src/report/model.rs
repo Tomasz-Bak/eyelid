@@ -1,27 +1,25 @@
 use std::net::SocketAddr;
 
 use eyelid_common::TelemetryRecord;
-use serde::Serialize;
 
 use crate::coverage::CoverageGap;
 
 /// One image of a process that exec'd in place.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ExecStep {
     pub timestamp_ns: u64,
     pub comm: String,
     pub exe: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exe_hash: Option<String>,
+    pub exe_hash: Option<[u8; 32]>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct TargetInfo {
     pub pid: u32,
     pub ppid: Option<u32>,
     pub comm: Option<String>,
     pub exe: Option<String>,
-    pub exe_hash: Option<String>,
+    pub exe_hash: Option<[u8; 32]>,
     pub start_ns: Option<u64>,
     pub end_ns: Option<u64>,
     pub exit_code: Option<i32>,
@@ -31,51 +29,35 @@ pub struct TargetInfo {
     pub age_at_t_ms: Option<u64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct AncestorInfo {
     pub pid: u32,
     /// No exec/exit record for this parent exists in the log.
     pub unknown: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub ppid: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub comm: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub exe: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub start_ns: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub end_ns: Option<u64>,
 }
 
 /// One hop of the exec chain (root-most known ancestor first, target last): the lifetime's
 /// first image, then the images it exec'd into in place.
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct ExecHop {
     pub pid: u32,
     /// No exec/exit record for this parent exists in the log.
     pub unknown: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub comm: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub exe: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exe_hash: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exe_hash: Option<[u8; 32]>,
     pub start_ns: Option<u64>,
     /// The process predates the daemon; its start is the real process start time.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub snapshot: bool,
     /// Later images of this process (exec in place with a different comm or exe).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub execs: Vec<ExecStep>,
     /// Middle steps dropped from `execs` (per-lifetime cap).
-    #[serde(skip_serializing_if = "is_zero")]
     pub execs_dropped: u64,
-}
-
-fn is_zero<T: Default + PartialEq>(v: &T) -> bool {
-    *v == T::default()
 }
 
 impl ExecHop {
@@ -95,8 +77,7 @@ impl ExecHop {
 }
 
 /// How the target's first exec came to be in the log.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetOrigin {
     /// Seen by the daemon's start-up `/proc` scan: the process predates that daemon start.
     Snapshot,
@@ -105,7 +86,7 @@ pub enum TargetOrigin {
 }
 
 /// A period with no daemon running (between a shutdown or unclean end and the next boot marker).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct DaemonGap {
     pub from_ns: u64,
     /// `None`: the daemon was still down at the end of the log.
@@ -121,7 +102,7 @@ impl DaemonGap {
 }
 
 /// The system boot and daemon coverage around the target; present when the log has boot markers.
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct BootInfo {
     /// `None`: the target predates the first boot marker.
     pub system_boot_ns: Option<u64>,
@@ -138,7 +119,7 @@ pub struct BootInfo {
 }
 
 /// A child or sibling process.
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct ProcRef {
     pub pid: u32,
     pub comm: Option<String>,
@@ -147,7 +128,7 @@ pub struct ProcRef {
     pub exit_code: Option<i32>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct OpenSocket {
     pub protocol: String,
     pub local: SocketAddr,
@@ -158,7 +139,7 @@ pub struct OpenSocket {
     pub since_ns: u64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct Report {
     pub pid: u32,
     pub at_ns: u64,
@@ -170,13 +151,10 @@ pub struct Report {
     pub boot: Option<BootInfo>,
     /// Heartbeat coverage gaps containing T (the log cannot vouch for activity around T).
     /// Omitted from the JSON when empty, like the other coverage fields.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub coverage_gaps_at_t: Vec<CoverageGap>,
     /// Coverage gaps that contain T or overlap the target's lifetime.
-    #[serde(skip_serializing_if = "is_zero")]
     pub coverage_gaps_total: usize,
     /// The first `MAX_GAPS` of those.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub coverage_gaps: Vec<CoverageGap>,
     /// Parent first, then upward, at most `ancestry_depth` entries.
     pub ancestry: Vec<AncestorInfo>,

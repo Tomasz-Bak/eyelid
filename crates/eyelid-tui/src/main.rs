@@ -15,8 +15,8 @@ const BYTES_PER_MIB: u64 = 1024 * 1024;
 const IDLE_POLL_MS: i32 = 200;
 const USAGE: &str = "\
 Usage: eyelid-top [--replay-mb N] [PATH|-]
-  PATH            NDJSON log to follow (default /var/log/eyelid/eyelidd.ndjson)
-  -               read NDJSON from stdin
+  PATH            binary eyelid log to follow (default /var/log/eyelid/current.elog)
+  -               read a binary eyelid log from stdin
   --replay-mb N   replay at most N MiB of existing log at startup (default 16, 0 = start at end)
   -h, --help      show this help
   -V, --version   show version";
@@ -55,7 +55,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, UsageError
         }
     }
 
-    let path = path_arg.unwrap_or_else(|| source::DEFAULT_LOG_PATH.to_string());
+    let path = path_arg.unwrap_or_else(|| source::default_log_path());
     Ok(Cli::Run { path, replay_mb })
 }
 
@@ -74,7 +74,7 @@ fn die_in_ui(term: term::Terminal, msg: impl std::fmt::Display) -> ! {
 fn open_source(path: &str, replay_mb: u64) -> source::LogSource {
     if path == "-" {
         if unsafe { libc::isatty(0) } == 1 {
-            eprintln!("eyelid-top: stdin is a terminal; pipe NDJSON into it or pass a log path");
+            eprintln!("eyelid-top: stdin is a terminal; pipe a binary eyelid log into it or pass a log path");
             std::process::exit(2);
         }
         return source::LogSource::stdin().unwrap_or_else(|err| die(format_args!("stdin: {err}")));
@@ -164,7 +164,7 @@ fn main() {
 
     let mut model = model::Model::new();
     loop {
-        let n = match source.read_lines(source::READ_CHUNK_MAX, &mut |l| model.ingest_line(l)) {
+        let n = match source.read_items(source::READ_CHUNK_MAX, &mut |item| model.ingest(item)) {
             Ok(n) => n,
             Err(err) => die(format_args!("{path}: {err}")),
         };
@@ -215,7 +215,7 @@ fn main() {
 
         // 4. Ingest lines if not paused
         let last_read_was_max = if !view.paused {
-            let n = match source.read_lines(source::READ_CHUNK_MAX, &mut |l| model.ingest_line(l)) {
+            let n = match source.read_items(source::READ_CHUNK_MAX, &mut |item| model.ingest(item)) {
                 Ok(n) => n,
                 Err(err) => die_in_ui(term, format_args!("read error: {err}")),
             };

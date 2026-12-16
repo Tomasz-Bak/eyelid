@@ -1,18 +1,18 @@
-//! Aggregate statistics over a stream of log lines, with a text and a JSON rendering.
+//! Aggregate statistics over a stream of decoded log frames, with a text rendering.
 
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 
 use eyelid_common::{DnsAction, EventType, TelemetryRecord, proto};
-use serde::Serialize;
+use eyelid_logfmt::body::{Body, Boot, Heartbeat, LogTamper, Shutdown};
+use eyelid_logfmt::decoder::Anomaly;
 
 use crate::coverage::{CoverageGap, CoverageTracker};
 use crate::filter::{ProcIndex, record_pid};
-use crate::reader::{BootMarker, HeartbeatMarker, Line, LogTamperMarker, ShutdownMarker};
 use crate::text::short_id;
 use crate::time::format_utc;
 
-/// Event types in the fixed order used by `by_type` and `malformed_by_type`.
+/// Event types in the fixed order used by `by_type`.
 const ALL_TYPES: [EventType; 5] = [
     EventType::ProcessExec,
     EventType::ProcessExit,
@@ -21,10 +21,10 @@ const ALL_TYPES: [EventType; 5] = [
     EventType::EncryptedDns,
 ];
 
-/// How many example locations are kept for unparsed and malformed lines.
+/// How many example locations are kept for integrity anomalies.
 const MAX_EXAMPLES: usize = 5;
 
-/// Coverage gap rows printed in the text rendering; the JSON carries every kept gap.
+/// Coverage gap rows printed in the text rendering.
 const MAX_GAP_ROWS: usize = 20;
 
 /// Log tamper events kept (and printed) by the summary; the total is always exact.
@@ -40,28 +40,13 @@ fn type_index(t: EventType) -> usize {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Count {
     pub key: String,
     pub count: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct UnparsedExample {
-    pub source: String,
-    pub line: u64,
-    pub error: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct MalformedExample {
-    pub source: String,
-    pub line: u64,
-    pub event_type: String,
-    pub error: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Latency {
     pub p50: u64,
     pub p95: u64,
@@ -70,8 +55,7 @@ pub struct Latency {
 }
 
 /// How a daemon start relates to the run before it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartKind {
     /// No earlier boot or shutdown marker in the input.
     First,
@@ -81,7 +65,7 @@ pub enum StartKind {
     Unclean,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonStart {
     pub timestamp_ns: u64,
     pub boot_id: Option<String>,
@@ -89,28 +73,61 @@ pub struct DaemonStart {
     pub previous: StartKind,
 }
 
-/// One `log_tamper` marker: another process touched the log file itself. `comm` is the raw
-/// string from the log (the text rendering escapes control characters; the JSON does not).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// One `log_tamper` marker: another process touched the log directory. `comm` is the raw
+/// string from the log (the text rendering escapes control characters).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TamperEvent {
     pub timestamp_ns: u64,
     pub pid: u32,
     pub comm: Option<String>,
     pub ops: Vec<String>,
-    pub path: Option<String>,
+    pub path: String,
 }
 
-#[derive(Debug, Serialize)]
+/// Anomaly names in the fixed order the Integrity section lists them
+/// (see `eyelid_logfmt::decoder::Anomaly::name`).
+const ANOMALY_NAMES: [&str; 6] =
+    ["corrupt", "chain-break", "undecodable", "seq-gap", "bad-seq", "truncated-tail"];
+
+/// Where a stream anomaly was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntegrityExample {
+    pub source: String,
+    pub offset: u64,
+    pub reason: String,
+}
+
+/// Stream anomalies reported by the decoder, over all inputs.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Integrity {
+    /// Every anomaly name in fixed order, including zero counts.
+    pub by_name: Vec<Count>,
+    pub total: u64,
+    /// The first few anomalies in input order.
+    pub examples: Vec<IntegrityExample>,
+}
+
+/// Segment bookkeeping frames seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SegmentStats {
+    /// `segment_start` frames.
+    pub segments: u64,
+    /// `segment_end` frames (rotations).
+    pub rotations: u64,
+    /// `retire` frames.
+    pub retired: u64,
+    /// Bytes the retired segments held.
+    pub retired_bytes: u64,
+}
+
+#[derive(Debug)]
 pub struct Summary {
     pub first_ns: Option<u64>,
     pub last_ns: Option<u64>,
     pub records: u64,
     pub by_type: Vec<Count>,
-    pub malformed: u64,
-    pub malformed_by_type: Vec<Count>,
-    pub malformed_examples: Vec<MalformedExample>,
-    pub unparsed: u64,
-    pub unparsed_examples: Vec<UnparsedExample>,
+    pub integrity: Integrity,
+    pub segments: SegmentStats,
     pub notices: Vec<String>,
     pub reloads: u64,
     /// Daemon start markers, in log order.
@@ -139,8 +156,7 @@ pub struct Summary {
     pub top_domains: Vec<Count>,
     pub top_dns_clients: Vec<Count>,
     pub rcodes: Vec<Count>,
-    /// Decoded records whose `action` is `malformed` (a bad DNS datagram); unrelated to
-    /// [`Summary::malformed`], which counts log lines that failed the schema.
+    /// Decoded records whose `action` is `malformed` (a bad DNS datagram).
     pub dns_malformed: u64,
     pub dns_unsolicited: u64,
     pub dns_truncated: u64,
@@ -185,10 +201,9 @@ pub struct SummaryBuilder {
     last_ns: Option<u64>,
     records: u64,
     by_type: [u64; 5],
-    malformed_by_type: [u64; 5],
-    malformed_examples: Vec<MalformedExample>,
-    unparsed: u64,
-    unparsed_examples: Vec<UnparsedExample>,
+    anomalies: [u64; 6],
+    anomaly_examples: Vec<IntegrityExample>,
+    segments: SegmentStats,
     notices: Vec<String>,
     daemon_starts: Vec<DaemonStart>,
     shutdowns: u64,
@@ -224,10 +239,9 @@ impl SummaryBuilder {
             last_ns: None,
             records: 0,
             by_type: [0; 5],
-            malformed_by_type: [0; 5],
-            malformed_examples: Vec::new(),
-            unparsed: 0,
-            unparsed_examples: Vec::new(),
+            anomalies: [0; 6],
+            anomaly_examples: Vec::new(),
+            segments: SegmentStats::default(),
             notices: Vec::new(),
             daemon_starts: Vec::new(),
             shutdowns: 0,
@@ -255,27 +269,44 @@ impl SummaryBuilder {
         }
     }
 
-    /// Counts notices, reloads, malformed and unparsed lines and feeds the boot, shutdown and
-    /// heartbeat markers to the coverage analysis. A `Line::Record` only advances the coverage
-    /// clock (every record counts, whatever the filter): records need the process index and
-    /// the caller's filter, so they are tallied through [`SummaryBuilder::add_record`].
-    pub fn add_line(&mut self, line: &Line) {
-        match line {
-            Line::Record(r) => self.coverage.observe(r.timestamp_ns()),
-            Line::Notice { message, .. } => self.notices.push(message.clone()),
-            Line::Reload => self.reloads += 1,
-            Line::Boot(b) => self.add_boot(b),
-            Line::Shutdown(s) => self.add_shutdown(s),
-            Line::Heartbeat(h) => self.add_heartbeat(h),
-            Line::LogTamper(t) => self.add_log_tamper(t),
-            Line::Malformed { event_type, .. } => {
-                self.malformed_by_type[type_index(*event_type)] += 1;
+    /// Takes every decoded frame body, before any filtering. Records only advance the coverage
+    /// clock (every record counts, whatever the filter): they need the process index and the
+    /// caller's filter, so they are tallied through [`SummaryBuilder::add_record`]. Markers
+    /// feed the boot, shutdown, heartbeat, notice, reload, tamper and segment statistics.
+    pub fn add_body(&mut self, body: &Body) {
+        match body {
+            Body::Record(r) => self.coverage.observe(r.timestamp_ns()),
+            Body::Boot(b) => self.add_boot(b),
+            Body::Shutdown(s) => self.add_shutdown(s),
+            Body::Heartbeat(h) => self.add_heartbeat(h),
+            Body::Notice(n) => self.notices.push(n.message.clone()),
+            Body::Reload(_) => self.reloads += 1,
+            Body::LogTamper(t) => self.add_log_tamper(t),
+            Body::SegmentStart(_) => self.segments.segments += 1,
+            Body::SegmentEnd(_) => self.segments.rotations += 1,
+            Body::Retire(r) => {
+                self.segments.retired += 1;
+                self.segments.retired_bytes = self.segments.retired_bytes.saturating_add(r.bytes);
             }
-            Line::Unparsed { .. } => self.unparsed += 1,
         }
     }
 
-    fn add_boot(&mut self, b: &BootMarker) {
+    /// Counts a stream anomaly of `source`; only the first few locations are kept.
+    pub fn add_anomaly(&mut self, source: &str, anomaly: &Anomaly) {
+        let name = anomaly.name();
+        if let Some(i) = ANOMALY_NAMES.iter().position(|n| *n == name) {
+            self.anomalies[i] += 1;
+        }
+        if self.anomaly_examples.len() < MAX_EXAMPLES {
+            self.anomaly_examples.push(IntegrityExample {
+                source: source.to_owned(),
+                offset: anomaly.offset(),
+                reason: anomaly.to_string(),
+            });
+        }
+    }
+
+    fn add_boot(&mut self, b: &Boot) {
         let previous = match self.last_marker_boot {
             None => StartKind::First,
             Some(false) => StartKind::AfterShutdown,
@@ -291,21 +322,19 @@ impl SummaryBuilder {
         });
     }
 
-    fn add_shutdown(&mut self, s: &ShutdownMarker) {
+    fn add_shutdown(&mut self, s: &Shutdown) {
         self.last_marker_boot = Some(false);
         self.shutdowns += 1;
         self.coverage.shutdown(s.timestamp_ns);
     }
 
-    /// Feeds the coverage analysis; also reached through [`SummaryBuilder::add_line`].
-    pub fn add_heartbeat(&mut self, h: &HeartbeatMarker) {
+    fn add_heartbeat(&mut self, h: &Heartbeat) {
         self.coverage.heartbeat(h);
     }
 
-    /// Counts a `log_tamper` marker; also reached through [`SummaryBuilder::add_line`]. The
-    /// kept list stays sorted by timestamp (stable for ties), so multi-file input cannot push
-    /// a later event ahead of an earlier one.
-    pub fn add_log_tamper(&mut self, t: &LogTamperMarker) {
+    /// Counts a `log_tamper` marker. The kept list stays sorted by timestamp (stable for
+    /// ties), so multi-file input cannot push a later event ahead of an earlier one.
+    fn add_log_tamper(&mut self, t: &LogTamper) {
         self.log_tamper_total += 1;
         let at = self.log_tamper.partition_point(|e| e.timestamp_ns <= t.timestamp_ns);
         if at >= MAX_TAMPER_KEPT {
@@ -317,40 +346,11 @@ impl SummaryBuilder {
                 timestamp_ns: t.timestamp_ns,
                 pid: t.pid,
                 comm: t.comm.clone(),
-                ops: t.ops.clone(),
+                ops: t.ops.names().map(str::to_owned).collect(),
                 path: t.path.clone(),
             },
         );
         self.log_tamper.truncate(MAX_TAMPER_KEPT);
-    }
-
-    /// Remembers where an unparsed line was seen; only the first few are kept.
-    pub fn add_unparsed_location(&mut self, source: &str, line_no: u64, error: &str) {
-        if self.unparsed_examples.len() < MAX_EXAMPLES {
-            self.unparsed_examples.push(UnparsedExample {
-                source: source.to_owned(),
-                line: line_no,
-                error: error.to_owned(),
-            });
-        }
-    }
-
-    /// Remembers where a malformed line was seen; only the first few are kept.
-    pub fn add_malformed_location(
-        &mut self,
-        source: &str,
-        line_no: u64,
-        event_type: EventType,
-        error: &str,
-    ) {
-        if self.malformed_examples.len() < MAX_EXAMPLES {
-            self.malformed_examples.push(MalformedExample {
-                source: source.to_owned(),
-                line: line_no,
-                event_type: event_type.as_str().to_owned(),
-                error: error.to_owned(),
-            });
-        }
     }
 
     /// The caller has already applied its filter; `procs` must have observed `rec`.
@@ -422,7 +422,7 @@ impl SummaryBuilder {
                     e.comm.as_deref().unwrap_or("?"),
                     e.daddr,
                     e.dport,
-                    e.basis
+                    e.basis.as_str()
                 );
                 self.encrypted_dns.add(&key);
             }
@@ -448,11 +448,16 @@ impl SummaryBuilder {
             last_ns: self.last_ns,
             records: self.records,
             by_type: counts(self.by_type),
-            malformed: self.malformed_by_type.iter().sum(),
-            malformed_by_type: counts(self.malformed_by_type),
-            malformed_examples: self.malformed_examples,
-            unparsed: self.unparsed,
-            unparsed_examples: self.unparsed_examples,
+            integrity: Integrity {
+                by_name: ANOMALY_NAMES
+                    .iter()
+                    .zip(self.anomalies)
+                    .map(|(n, count)| Count { key: (*n).to_owned(), count })
+                    .collect(),
+                total: self.anomalies.iter().sum(),
+                examples: self.anomaly_examples,
+            },
+            segments: self.segments,
             notices: self.notices,
             reloads: self.reloads,
             unclean_starts: self
@@ -542,27 +547,27 @@ impl fmt::Display for Summary {
 
         section(f, "Records", &self.by_type)?;
 
-        writeln!(f, "\nMalformed records")?;
-        if self.malformed == 0 {
+        writeln!(f, "\nIntegrity")?;
+        if self.integrity.total == 0 {
             writeln!(f, "  (none)")?;
         } else {
-            for r in self.malformed_by_type.iter().filter(|r| r.count > 0) {
+            for r in self.integrity.by_name.iter().filter(|r| r.count > 0) {
                 count_row(f, r.count, &r.key)?;
             }
-            for e in &self.malformed_examples {
-                writeln!(f, "  {}:{}  {}: {}", e.source, e.line, e.event_type, e.error)?;
+            for e in &self.integrity.examples {
+                writeln!(f, "  {}:{}  {}", e.source, e.offset, e.reason)?;
             }
         }
 
-        writeln!(f, "\nUnparsed lines")?;
-        if self.unparsed == 0 {
-            writeln!(f, "  (none)")?;
-        } else {
-            count_row(f, self.unparsed, "lines")?;
-            for e in &self.unparsed_examples {
-                writeln!(f, "  {}:{}  {}", e.source, e.line, e.error)?;
-            }
-        }
+        writeln!(f, "\nSegments")?;
+        writeln!(
+            f,
+            "  {} segments, {} rotations, {} retired ({} bytes)",
+            self.segments.segments,
+            self.segments.rotations,
+            self.segments.retired,
+            self.segments.retired_bytes
+        )?;
 
         writeln!(f, "\nNotices")?;
         if self.notices.is_empty() {
@@ -685,5 +690,115 @@ impl fmt::Display for Summary {
         count_row(f, self.unattributed_sockets, "pid 0")?;
 
         section(f, "Encrypted DNS", &self.encrypted_dns)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eyelid_logfmt::body::{Reload, Retire, RetireReason, SegmentEnd, SegmentStart, TamperOps};
+    use eyelid_logfmt::kind::FrameKind;
+
+    fn corrupt(offset: u64) -> Anomaly {
+        Anomaly::Corrupt { offset, skipped: 3, reason: "bad crc".into() }
+    }
+
+    #[test]
+    fn clean_input_has_no_integrity_findings() {
+        let s = SummaryBuilder::new(5).finish();
+        assert_eq!(s.integrity.total, 0);
+        assert!(s.to_string().contains("\nIntegrity\n  (none)\n"));
+    }
+
+    #[test]
+    fn anomalies_are_counted_per_name_with_five_examples() {
+        let mut b = SummaryBuilder::new(5);
+        for i in 0..4 {
+            b.add_anomaly("a.log", &corrupt(i * 10));
+        }
+        b.add_anomaly("b.log", &Anomaly::ChainBreak { offset: 7, seq: 9 });
+        b.add_anomaly("b.log", &Anomaly::TruncatedTail { offset: 99, have: 4 });
+        b.add_anomaly(
+            "b.log",
+            &Anomaly::Undecodable { offset: 1, kind: FrameKind::Boot, reason: "x".into() },
+        );
+        let s = b.finish();
+        let counts: Vec<(&str, u64)> =
+            s.integrity.by_name.iter().map(|c| (c.key.as_str(), c.count)).collect();
+        assert_eq!(
+            counts,
+            [
+                ("corrupt", 4),
+                ("chain-break", 1),
+                ("undecodable", 1),
+                ("seq-gap", 0),
+                ("bad-seq", 0),
+                ("truncated-tail", 1),
+            ]
+        );
+        assert_eq!(s.integrity.total, 7);
+        assert_eq!(s.integrity.examples.len(), 5);
+        assert_eq!(s.integrity.examples[4].source, "b.log");
+        assert_eq!(s.integrity.examples[4].offset, 7);
+        let text = s.to_string();
+        assert!(text.contains("  a.log:30  corrupt data at 30"));
+        assert!(!text.contains("b.log:99"));
+    }
+
+    #[test]
+    fn segment_markers_are_counted() {
+        let mut b = SummaryBuilder::new(5);
+        b.add_body(&Body::SegmentStart(SegmentStart {
+            timestamp_ns: 1,
+            segment: 1,
+            prev: None,
+            prev_unreadable: false,
+        }));
+        b.add_body(&Body::SegmentEnd(SegmentEnd { timestamp_ns: 2, next_segment: 2 }));
+        b.add_body(&Body::SegmentStart(SegmentStart {
+            timestamp_ns: 3,
+            segment: 2,
+            prev: None,
+            prev_unreadable: false,
+        }));
+        for (segment, bytes) in [(1, 100), (0, 50)] {
+            b.add_body(&Body::Retire(Retire {
+                timestamp_ns: 4,
+                segment,
+                bytes,
+                last_ts: 2,
+                reason: RetireReason::RetainBytes,
+            }));
+        }
+        let s = b.finish();
+        assert_eq!(
+            s.segments,
+            SegmentStats { segments: 2, rotations: 1, retired: 2, retired_bytes: 150 }
+        );
+        assert!(s.to_string().contains("2 segments, 1 rotations, 2 retired (150 bytes)"));
+    }
+
+    #[test]
+    fn markers_feed_reloads_and_tamper() {
+        let mut b = SummaryBuilder::new(5);
+        b.add_body(&Body::Reload(Reload {
+            timestamp_ns: 1,
+            target: "rules".into(),
+            rules: 1,
+            elapsed_ms: 1,
+            path: "/x".into(),
+        }));
+        b.add_body(&Body::LogTamper(LogTamper {
+            timestamp_ns: 5,
+            pid: 42,
+            ops: TamperOps::CLOSE_WRITE | TamperOps::DELETE,
+            comm: Some("evil".into()),
+            path: "/var/log/eyelid".into(),
+        }));
+        let s = b.finish();
+        assert_eq!(s.reloads, 1);
+        assert_eq!(s.log_tamper_total, 1);
+        assert_eq!(s.log_tamper[0].ops, ["close_write", "delete"]);
+        assert!(s.to_string().contains("pid 42 evil  close_write,delete"));
     }
 }

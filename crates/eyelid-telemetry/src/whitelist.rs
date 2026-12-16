@@ -105,11 +105,6 @@ impl Whitelist {
         expected == Some(hash)
     }
 
-    /// Checks if a given path and hex-encoded BLAKE3 hash match an entry in the whitelist.
-    pub fn is_trusted_hex(&self, path: &str, hash_hex: &str) -> bool {
-        eyelid_common::util::hex_decode_32(hash_hex).is_some_and(|hash| self.is_trusted(path, &hash))
-    }
-
     /// Clears all whitelist entries.
     pub fn clear(&self) {
         let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());

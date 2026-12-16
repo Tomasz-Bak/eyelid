@@ -8,12 +8,9 @@ EYELID_GROUP="eyelid"
 # Path to primary configuration file
 EYELID_CONFIG="/etc/eyelid/eyelid.toml"
 
-# Telemetry streaming output format: "ndjson" (recommended for daemons) or "ansi"
-EYELID_FORMAT="ndjson"
+# Telemetry streaming output format: "binary" (the service default; sealed binary log). "ansi" is for
+# interactive or piped runs only: under OpenRC stdout is /dev/null, so ansi output would be discarded.
+EYELID_FORMAT="binary"
 
 # Command line options passed directly to eyelidd
 EYELID_OPTS="--config ${EYELID_CONFIG} --format ${EYELID_FORMAT}"
-
-# Make the NDJSON log append-only (chattr +a) while the daemon runs: "yes" (default) or "no".
-# "no" also clears the flag at the next start, for rollback.
-EYELID_APPEND_ONLY="yes"

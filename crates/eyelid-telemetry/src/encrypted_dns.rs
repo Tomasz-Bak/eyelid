@@ -9,16 +9,12 @@
 
 use std::net::IpAddr;
 
-use eyelid_common::{proto, EncryptedDnsKind};
+use eyelid_common::{proto, EncryptedDnsBasis, EncryptedDnsKind};
 
 /// Port used by DNS over TLS (TCP) and DNS over QUIC (UDP), RFC 7858 / RFC 9250.
 pub const ENCRYPTED_DNS_PORT: u16 = 853;
 
 const HTTPS_PORT: u16 = 443;
-
-pub const BASIS_PORT: &str = "port";
-pub const BASIS_KNOWN_ADDRESS: &str = "known_address";
-pub const BASIS_KNOWN_HOSTNAME: &str = "known_hostname";
 
 /// Public DoH resolver addresses (Cloudflare, Google, Quad9, OpenDNS, AdGuard).
 const DOH_ADDRS_V4: [[u8; 4]; 10] = [
@@ -78,15 +74,15 @@ pub fn classify(
     daddr: IpAddr,
     dport: u16,
     remote_domain: Option<&str>,
-) -> Option<(EncryptedDnsKind, &'static str)> {
+) -> Option<(EncryptedDnsKind, EncryptedDnsBasis)> {
     match (protocol, dport) {
-        (proto::IPPROTO_TCP, ENCRYPTED_DNS_PORT) => Some((EncryptedDnsKind::Dot, BASIS_PORT)),
-        (proto::IPPROTO_UDP, ENCRYPTED_DNS_PORT) => Some((EncryptedDnsKind::Doq, BASIS_PORT)),
+        (proto::IPPROTO_TCP, ENCRYPTED_DNS_PORT) => Some((EncryptedDnsKind::Dot, EncryptedDnsBasis::Port)),
+        (proto::IPPROTO_UDP, ENCRYPTED_DNS_PORT) => Some((EncryptedDnsKind::Doq, EncryptedDnsBasis::Port)),
         (proto::IPPROTO_TCP, HTTPS_PORT) => {
             if is_known_addr(daddr) {
-                Some((EncryptedDnsKind::Doh, BASIS_KNOWN_ADDRESS))
+                Some((EncryptedDnsKind::Doh, EncryptedDnsBasis::KnownAddress))
             } else if remote_domain.is_some_and(is_known_domain) {
-                Some((EncryptedDnsKind::Doh, BASIS_KNOWN_HOSTNAME))
+                Some((EncryptedDnsKind::Doh, EncryptedDnsBasis::KnownHostname))
             } else {
                 None
             }

@@ -2,13 +2,13 @@
 
 use std::collections::HashMap;
 
-use eyelid_common::{EventType, TelemetryRecord};
+use eyelid_common::{EventType, TelemetryRecord, util};
 
 /// What is known about a process from its most recent exec.
 #[derive(Debug, Clone, Default)]
 pub struct ProcInfo {
     pub comm: String,
-    pub exe_hash: Option<String>,
+    pub exe_hash: Option<[u8; 32]>,
     pub filename: String,
 }
 
@@ -26,7 +26,7 @@ impl ProcIndex {
                 p.pid,
                 ProcInfo {
                     comm: p.comm.clone(),
-                    exe_hash: p.exe_hash.clone(),
+                    exe_hash: p.exe_hash,
                     filename: p.exe_path.clone().unwrap_or_else(|| p.filename.clone()),
                 },
             );
@@ -92,10 +92,6 @@ fn domain_matches(domain: &str, wanted: &str) -> bool {
     domain[split..].eq_ignore_ascii_case(wanted) && (split == 0 || domain[split - 1] == b'.')
 }
 
-fn starts_with_ignore_case(s: &str, prefix: &str) -> bool {
-    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-}
-
 impl Filter {
     /// Callers must have called `procs.observe(rec)` first.
     pub fn matches(&self, rec: &TelemetryRecord, procs: &ProcIndex) -> bool {
@@ -122,11 +118,11 @@ impl Filter {
         }
         if let Some(want) = &self.exe_hash {
             let own = match rec {
-                TelemetryRecord::ProcessExec(p) => p.exe_hash.as_deref(),
+                TelemetryRecord::ProcessExec(p) => p.exe_hash,
                 _ => None,
             };
-            let hash = own.or(info.and_then(|i| i.exe_hash.as_deref()));
-            if !hash.is_some_and(|h| starts_with_ignore_case(h, want)) {
+            let hash = own.or(info.and_then(|i| i.exe_hash));
+            if !hash.is_some_and(|h| util::hex_prefix_matches(&h, want)) {
                 return false;
             }
         }

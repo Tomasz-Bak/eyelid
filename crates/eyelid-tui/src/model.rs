@@ -2,6 +2,8 @@ use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use eyelid_common::proto::{TCP_CLOSE, TCP_ESTABLISHED};
 use eyelid_common::{DnsEvent, TelemetryRecord};
+use eyelid_logfmt::body::Body;
+use eyelid_logfmt::reader::Item;
 
 pub const MAX_PROCS: usize = 32_768;
 pub const MAX_CONNS: usize = 16_384;
@@ -16,7 +18,7 @@ pub struct Proc {
     pub uid: u32,
     pub comm: String,
     pub filename: String,
-    pub exe_hash: Option<String>,
+    pub exe_hash: Option<[u8; 32]>,
     pub exe_path: Option<String>,
     pub started_ns: u64,
 }
@@ -53,7 +55,7 @@ pub struct Counters {
     pub dns: u64,
     pub encrypted_dns: u64,
     pub reloads: u64,
-    pub skipped: u64,
+    pub anomalies: u64,
 }
 
 #[derive(Debug, Default)]
@@ -84,65 +86,6 @@ fn evict_oldest<K: Clone + Eq + std::hash::Hash, V>(
     }
     let oldest_key = map.iter().min_by_key(|(_, v)| age(v)).map(|(k, _)| k.clone())?;
     map.remove(&oldest_key)
-}
-
-/// Cheap pre-filter: does `line` textually carry `"event_type":"<kind>"` (with or without the
-/// space after the colon)? Callers still parse the JSON where the exact shape matters.
-fn is_tagged(line: &str, kind: &str) -> bool {
-    const KEY: &str = "\"event_type\":";
-    line.match_indices(KEY).any(|(at, _)| {
-        let rest = &line[at + KEY.len()..];
-        let rest = rest.strip_prefix(' ').unwrap_or(rest);
-        rest.strip_prefix('"')
-            .and_then(|r| r.strip_prefix(kind))
-            .is_some_and(|r| r.starts_with('"'))
-    })
-}
-
-/// Extracts the message of a daemon `{"event_type":"notice"}` line, if `line` is one.
-fn parse_notice(line: &str) -> Option<String> {
-    if !is_tagged(line, "notice") {
-        return None;
-    }
-    let value: serde_json::Value = serde_json::from_str(line).ok()?;
-    value.get("message")?.as_str().map(str::to_owned)
-}
-
-/// Header message for a daemon `{"event_type":"log_tamper"}` line, if `line` is one with the
-/// expected shape: `log tamper: <ops joined by ,> by pid <pid> (<comm or ?>)`. A line missing
-/// `pid`, with an empty or non-string-array `ops`, or with a non-string `comm` is malformed.
-fn parse_log_tamper(line: &str) -> Option<String> {
-    if !line.contains("log_tamper") {
-        return None;
-    }
-    let value: serde_json::Value = serde_json::from_str(line).ok()?;
-    if value.get("event_type")?.as_str()? != "log_tamper" {
-        return None;
-    }
-    let pid = value.get("pid")?.as_u64()?;
-    let ops = value.get("ops")?.as_array()?;
-    if ops.is_empty() {
-        return None;
-    }
-    let ops = ops.iter().map(|op| op.as_str()).collect::<Option<Vec<_>>>()?;
-    let comm = match value.get("comm") {
-        None => "?",
-        Some(c) => c.as_str()?,
-    };
-    Some(format!("log tamper: {} by pid {pid} ({comm})", ops.join(",")))
-}
-
-/// True for the daemon's `{"event_type":"boot"}` / `"shutdown"` / `"heartbeat"` lifecycle
-/// markers. They carry nothing the dashboard shows, so they are ignored (not counted as skipped).
-fn is_lifecycle_line(line: &str) -> bool {
-    const KINDS: [&str; 3] = ["boot", "shutdown", "heartbeat"];
-    if !KINDS.iter().any(|k| is_tagged(line, k)) {
-        return false;
-    }
-    serde_json::from_str::<serde_json::Value>(line)
-        .ok()
-        .and_then(|v| v.get("event_type").and_then(|t| t.as_str()).map(|t| KINDS.contains(&t)))
-        .unwrap_or(false)
 }
 
 impl Model {
@@ -200,7 +143,7 @@ impl Model {
                 uid: e.uid,
                 comm: e.comm.clone(),
                 filename: e.filename.clone(),
-                exe_hash: e.exe_hash.clone(),
+                exe_hash: e.exe_hash,
                 exe_path: e.exe_path.clone(),
                 started_ns: e.timestamp_ns,
             },
@@ -215,24 +158,30 @@ impl Model {
             + self.counters.encrypted_dns
     }
 
-    pub fn ingest_line(&mut self, line: &str) {
-        let trimmed_end = line.trim_end_matches(|c: char| c == '\r' || c.is_whitespace());
-        if trimmed_end.trim().is_empty() {
-            return;
-        }
-        match serde_json::from_str::<TelemetryRecord>(trimmed_end) {
-            Ok(rec) => self.apply(rec),
-            Err(_) => {
-                if is_tagged(trimmed_end, "reload") {
-                    self.counters.reloads += 1;
-                } else if is_lifecycle_line(trimmed_end) {
-                    // Daemon boot/shutdown/heartbeat markers: nothing to show, and not a parse error.
-                } else if let Some(message) = parse_notice(trimmed_end).or_else(|| parse_log_tamper(trimmed_end)) {
-                    self.notice = Some(message);
-                } else {
-                    self.counters.skipped += 1;
+    /// Folds one decoded log item into the dashboard state.
+    pub fn ingest(&mut self, item: Item) {
+        match item {
+            Item::Frame(frame) => match frame.body {
+                Body::Record(rec) => self.apply(rec),
+                Body::Reload(_) => self.counters.reloads += 1,
+                Body::Notice(n) => self.notice = Some(n.message),
+                Body::LogTamper(t) => {
+                    let ops = t.ops.names().collect::<Vec<_>>().join(",");
+                    self.notice = Some(format!(
+                        "log tamper: {ops} by pid {} ({})",
+                        t.pid,
+                        t.comm.as_deref().unwrap_or("?")
+                    ));
                 }
-            }
+                // Nothing the dashboard shows.
+                Body::Boot(_)
+                | Body::Shutdown(_)
+                | Body::Heartbeat(_)
+                | Body::SegmentStart(_)
+                | Body::SegmentEnd(_)
+                | Body::Retire(_) => {}
+            },
+            Item::Anomaly(_) => self.counters.anomalies += 1,
         }
     }
 
@@ -300,5 +249,58 @@ impl Model {
         if self.events.len() > MAX_EVENTS {
             self.events.pop_front();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eyelid_logfmt::body::{LogTamper, TamperOps};
+    use eyelid_logfmt::decoder::{Anomaly, Frame, SealCheck};
+
+    fn frame(body: Body) -> Item {
+        Item::Frame(Frame {
+            offset: 0,
+            seq: 1,
+            body,
+            link: [0; 16],
+            seal: SealCheck::NotApplicable,
+        })
+    }
+
+    fn tamper(comm: Option<&str>) -> Item {
+        frame(Body::LogTamper(LogTamper {
+            timestamp_ns: 1,
+            pid: 4242,
+            ops: TamperOps::DELETE | TamperOps::ATTRIB,
+            comm: comm.map(str::to_string),
+            path: "/var/log/eyelid/x".to_string(),
+        }))
+    }
+
+    #[test]
+    fn log_tamper_sets_notice() {
+        let mut m = Model::new();
+        m.ingest(tamper(Some("rm")));
+        assert_eq!(m.notice.as_deref(), Some("log tamper: attrib,delete by pid 4242 (rm)"));
+        m.ingest(tamper(None));
+        assert_eq!(m.notice.as_deref(), Some("log tamper: attrib,delete by pid 4242 (?)"));
+        assert_eq!(m.counters, Counters::default());
+    }
+
+    #[test]
+    fn anomaly_counts_and_markers_do_not() {
+        let mut m = Model::new();
+        m.ingest(Item::Anomaly(Anomaly::TruncatedTail { offset: 9, have: 3 }));
+        assert_eq!(m.counters.anomalies, 1);
+        m.ingest(frame(Body::Reload(eyelid_logfmt::body::Reload {
+            timestamp_ns: 1,
+            target: "t".into(),
+            rules: 1,
+            elapsed_ms: 1,
+            path: "p".into(),
+        })));
+        assert_eq!(m.counters.reloads, 1);
+        assert_eq!(m.counters.anomalies, 1);
     }
 }

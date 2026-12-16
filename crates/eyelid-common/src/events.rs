@@ -1,4 +1,3 @@
-use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
@@ -6,8 +5,7 @@ use crate::proto;
 use crate::util;
 
 /// Primary event classification tag.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventType {
     ProcessExec,
     ProcessExit,
@@ -36,12 +34,9 @@ impl fmt::Display for EventType {
 }
 
 /// What the observer concluded about a DNS query it saw.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DnsAction {
-    /// Seen and recorded. Logs written before blocklist tagging was removed may say `listed`;
-    /// those read as observed.
-    #[serde(alias = "listed")]
+    /// Seen and recorded.
     Observed,
     /// The datagram could not be parsed as a DNS query.
     Malformed,
@@ -64,7 +59,7 @@ impl fmt::Display for DnsAction {
 }
 
 /// Process execution event emitted when a binary is executed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessEvent {
     pub pid: u32,
     pub ppid: u32,
@@ -72,34 +67,29 @@ pub struct ProcessEvent {
     pub gid: u32,
     pub comm: String,
     pub filename: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exe_hash: Option<String>, // Hex-encoded BLAKE3 digest
+    pub exe_hash: Option<[u8; 32]>, // BLAKE3 digest
     /// Absolute path of the executable that actually ran, as resolved by the privileged
     /// helper. Present only when it adds information beyond `filename` (the literal execve
     /// argument, which may be relative or a `/proc/self/*` pseudo-path).
-    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub exe_path: Option<String>,
     /// True for records synthesized from a `/proc` scan at daemon start (processes that were
     /// already running), not observed live. `timestamp_ns` is then the process start time.
-    /// Absent from the JSON when false, so live execs serialize exactly as before.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub snapshot: bool,
     pub timestamp_ns: u64,
 }
 
 impl ProcessEvent {
-    /// Sets the hex-encoded BLAKE3 hash from a 32-byte array.
-    pub fn set_exe_hash_from_bytes(&mut self, hash: &[u8; 32]) {
-        self.exe_hash = Some(util::hex_encode_32(hash));
+    /// Returns the BLAKE3 hash as 64 lowercase hex characters, if known.
+    pub fn exe_hash_hex(&self) -> Option<String> {
+        self.exe_hash.as_ref().map(util::hex_encode_32)
     }
 }
 
 /// Process exit event emitted when a process terminates.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessExitEvent {
     pub pid: u32,
     pub exit_code: i32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     pub timestamp_ns: u64,
 }
@@ -117,7 +107,7 @@ impl ProcessExitEvent {
 }
 
 /// Socket state transition event emitted when TCP/UDP states change.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SocketEvent {
     pub pid: u32,
     pub protocol: u8, // IPPROTO_TCP (6), IPPROTO_UDP (17)
@@ -130,7 +120,6 @@ pub struct SocketEvent {
     pub new_state: u8,
     pub timestamp_ns: u64,
     /// Domain the remote address was resolved from, attached by eyelidd's DNS answer cache.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_domain: Option<String>,
 }
 
@@ -162,32 +151,26 @@ impl SocketEvent {
 
 /// A DNS query seen on the wire, paired with its response when one was observed. Nothing is
 /// enforced; `action` only records what the observer concluded about the query.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsEvent {
     pub client_addr: SocketAddr,
     /// Resolver the query was sent to.
     pub server_addr: SocketAddr,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub client_pid: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub client_comm: Option<String>,
     pub domain: String,
     pub qtype: u16,
     pub action: DnsAction,
     /// DNS response code, or `None` if no response was seen before the timeout.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rcode: Option<u8>,
     /// Microseconds between query and response; 0 when no response was seen.
     pub latency_us: u64,
     pub timestamp_ns: u64,
     /// A/AAAA addresses returned in the response.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<IpAddr>,
     /// The response's TC flag was set: the answer is incomplete and the client likely retried over TCP (not observed).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
     /// A response whose query was never seen (capture started late, query lost, or a forged answer). Latency is unknown.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unsolicited: bool,
 }
 
@@ -224,8 +207,7 @@ impl DnsEvent {
 }
 
 /// Kind of encrypted DNS transport.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EncryptedDnsKind {
     /// DNS over TLS (TCP port 853).
     Dot,
@@ -245,13 +227,40 @@ impl EncryptedDnsKind {
     }
 }
 
+/// Why a connection was classified as encrypted DNS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EncryptedDnsBasis {
+    /// The well-known port (853).
+    Port,
+    /// A known DoH resolver address on 443.
+    KnownAddress,
+    /// An address resolved from a known DoH hostname, on 443.
+    KnownHostname,
+}
+
+impl EncryptedDnsBasis {
+    /// Returns the string identifier for the basis.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Port => "port",
+            Self::KnownAddress => "known_address",
+            Self::KnownHostname => "known_hostname",
+        }
+    }
+}
+
+impl fmt::Display for EncryptedDnsBasis {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A connection that looks like encrypted DNS. The payload cannot be read, so only the
 /// endpoint, the process and the evidence for the classification are known.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncryptedDnsEvent {
     /// Process that opened the connection (0 if unknown).
     pub pid: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comm: Option<String>,
     pub kind: EncryptedDnsKind,
     pub protocol: u8,
@@ -259,16 +268,14 @@ pub struct EncryptedDnsEvent {
     pub dport: u16,
     /// Why the connection was classified: `port` (853), `known_address` or `known_hostname`
     /// (a DoH resolver on 443; a heuristic, since 443 also carries ordinary HTTPS).
-    pub basis: String,
+    pub basis: EncryptedDnsBasis,
     /// Domain the address was resolved from, when the DNS answer cache knows it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_domain: Option<String>,
     pub timestamp_ns: u64,
 }
 
 /// Root telemetry container for unified stream output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "event_type", content = "data", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TelemetryRecord {
     ProcessExec(ProcessEvent),
     ProcessExit(ProcessExitEvent),
@@ -315,11 +322,8 @@ impl TelemetryRecord {
         match self {
             Self::ProcessExec(p) => {
                 let badge = badge(ansi, "1;36", "[EXEC]", "     ");
-                let hash_str = match &p.exe_hash {
-                    Some(h) if h.len() >= 8 && h.is_char_boundary(8) => {
-                        format!(" [blake3:{}...]", &h[..8])
-                    }
-                    Some(h) => format!(" [blake3:{}]", h),
+                let hash_str = match p.exe_hash_hex() {
+                    Some(h) => format!(" [blake3:{}...]", &h[..8]),
                     None => String::new(),
                 };
                 let snapshot_str = if p.snapshot { " [snapshot]" } else { "" };
@@ -388,7 +392,7 @@ impl TelemetryRecord {
                     proto::protocol_name(e.protocol),
                     SocketAddr::new(e.daddr, e.dport),
                     domain_str,
-                    e.basis
+                    e.basis.as_str()
                 )
             }
         }

@@ -3,8 +3,7 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 
-use eyelid_common::{ProcessEvent, ProcessExitEvent, TelemetryRecord};
-use serde::Serialize;
+use eyelid_common::{ProcessEvent, ProcessExitEvent, TelemetryRecord, util};
 
 use crate::filter::{record_pid, Filter, ProcIndex};
 use crate::text::{end_or_running, opt, or_q, ts_or_q};
@@ -41,9 +40,7 @@ impl Selector {
             return false;
         }
         if let Some(want) = &self.exe_hash {
-            let hit = p.exe_hash.as_deref().is_some_and(|h| {
-                h.len() >= want.len() && h.as_bytes()[..want.len()].eq_ignore_ascii_case(want.as_bytes())
-            });
+            let hit = p.exe_hash.as_ref().is_some_and(|h| util::hex_prefix_matches(h, want));
             if !hit {
                 return false;
             }
@@ -75,7 +72,7 @@ fn own_comm(rec: &TelemetryRecord) -> Option<&str> {
 }
 
 /// One process lifetime (exec .. exit) and the records attributed to it.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default)]
 pub struct ProcessInstance {
     pub pid: u32,
     pub ppid: Option<u32>,

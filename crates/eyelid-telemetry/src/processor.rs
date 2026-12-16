@@ -126,7 +126,7 @@ impl TapProcessor {
             protocol: s.protocol,
             daddr: s.daddr,
             dport: s.dport,
-            basis: basis.to_string(),
+            basis,
             remote_domain,
             timestamp_ns: s.timestamp_ns,
         }));
@@ -154,7 +154,7 @@ impl TapProcessor {
         if let Some(helper) = &mut self.helper {
             match helper.resolve(e.pid, &e.comm) {
                 Resolution::Resolved(r) => {
-                    e.set_exe_hash_from_bytes(&r.hash);
+                    e.exe_hash = Some(r.hash);
                     hash_bytes = Some(r.hash);
                     resolved_path = Some(r.path);
                 }
@@ -170,7 +170,7 @@ impl TapProcessor {
         let hashable = is_hashable_path(&e.filename);
         if hash_bytes.is_none() && hashable {
             if let Ok(h) = self.hasher.hash_file(&e.filename) {
-                e.set_exe_hash_from_bytes(&h);
+                e.exe_hash = Some(h);
                 hash_bytes = Some(h);
             }
         }
@@ -180,8 +180,6 @@ impl TapProcessor {
             // canonicalized against the daemon's cwd) and the helper's resolved path.
             (hashable && self.whitelist.is_trusted(&e.filename, h))
                 || resolved_path.as_deref().is_some_and(|p| self.whitelist.is_trusted(p, h))
-        } else if let Some(hash_hex) = &e.exe_hash {
-            self.whitelist.is_trusted_hex(&e.filename, hash_hex)
         } else {
             false
         };

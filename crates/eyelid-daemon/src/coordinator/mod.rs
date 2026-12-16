@@ -4,6 +4,8 @@
 pub(crate) mod stream;
 
 use std::io;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -12,6 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eyelid_common::events::{DnsEvent, TelemetryRecord};
+use eyelid_logfmt::body::{Retire, SealInfo};
 use eyelid_dns::{Observer, PacketSocket, ATTRIBUTION_GRACE_MS};
 use eyelid_telemetry::helper::HelperClient;
 use eyelid_telemetry::{DomainCache, SocketTable, TapProcessor, Whitelist, DEFAULT_DOMAIN_CACHE_CAPACITY};
@@ -19,14 +22,13 @@ use eyelid_telemetry::{DomainCache, SocketTable, TapProcessor, Whitelist, DEFAUL
 use crate::config::{DaemonConfig, OutputFormat};
 use crate::exe_helper::{self, HelperProcess};
 use crate::log_guard;
-use crate::log_tap::LogTap;
+use crate::log_keeper::{self, KeeperClient, KeeperError, KeeperProcess, OpenReason};
+use crate::log_tap::{self, LogTap};
 use crate::privileges;
+use crate::seal_store::SealStore;
 use crate::signals;
 use crate::snapshot;
-use stream::{
-    boot_line, check_log_output, emit_line, emit_notice, emit_record, heartbeat_line, reload_line,
-    shutdown_line, BootInfo, Heartbeat,
-};
+use stream::{BootInfo, Heartbeat, Stream};
 
 /// Interval between periodic orphaned-output checks.
 const LOG_GUARD_INTERVAL: Duration = Duration::from_secs(5);
@@ -55,10 +57,18 @@ pub struct Coordinator {
     pub taps: Option<eyelid_bpf::Taps>,
     /// Exe helper connection and process (forked while root; moved into the tap processor by `run`).
     pub exe_helper: Option<(HelperClient, HelperProcess)>,
-    /// Tamper tap on the log inode (opened while root; moved into its thread by `run`).
+    /// Tamper tap on the log directory (opened while root; moved into its thread by `run`).
     pub log_tap: Option<LogTap>,
-    /// Operator notices raised during setup, emitted right after the boot line.
+    /// Log keeper (forked while root; rotates and retires segments for `run`).
+    pub keeper: Option<(KeeperClient, KeeperProcess)>,
+    /// Forward-secure seal state (opened while root; moved into the stream by `run`).
+    pub seal_store: Option<SealStore>,
+    /// Operator notices raised during setup, emitted right after the boot frame.
     pub startup_notices: Vec<String>,
+    /// Seal parameters of this run, set by `open_stream` for the boot frame.
+    seal_info: Option<SealInfo>,
+    /// Retirements and notices the keeper returned with the run's first segment.
+    keeper_events: Option<(Vec<Retire>, Vec<String>)>,
     /// Interval between periodic stale socket cleanups (default `SOCKET_CLEANUP_INTERVAL`).
     pub cleanup_interval: Duration,
 }
@@ -80,15 +90,7 @@ impl Coordinator {
         } else {
             (None, None)
         };
-        // Best-effort: fanotify_init needs CAP_SYS_ADMIN, so this runs while still root. It
-        // never prevents startup; open() prints why the tap is disabled.
-        let log_tap = match LogTap::open(config.log_path.as_deref()) {
-            Ok(tap) => tap,
-            Err(err) => {
-                eprintln!("eyelidd: log tap disabled: {err}");
-                None
-            }
-        };
+        let (keeper, log_tap, seal_store) = open_log_services(&config, &mut startup_notices)?;
 
         Ok(Self {
             config,
@@ -99,7 +101,11 @@ impl Coordinator {
             taps,
             exe_helper,
             log_tap,
+            keeper,
+            seal_store,
             startup_notices,
+            seal_info: None,
+            keeper_events: None,
             cleanup_interval: SOCKET_CLEANUP_INTERVAL,
         })
     }
@@ -118,23 +124,24 @@ impl Coordinator {
         let format = self.config.format;
         let shutdown = Arc::new(AtomicBool::new(false));
 
-        // Diagnose a misconfigured append-only log before the first write: with the flag set and
-        // stdout opened without O_APPEND the boot line itself would fail and abort the daemon.
-        if log_guard::stdout_append_mismatch() {
-            eprintln!("{}", log_guard::APPEND_MODE_ERROR);
-        }
-        // The boot line is the first thing on the stream: nothing below emits before it.
+        let (stream, keeper_proc) = self.open_stream()?;
+        let stream = Arc::new(stream);
+        // The boot frame follows the segment start: nothing below emits before it.
         let boot = BootInfo::capture(self.config.bpf, self.config.observe);
-        emit_line(&boot_line(format, &boot));
-        for message in self.startup_notices.drain(..) {
-            emit_notice(format, &message);
-        }
-        let mut heartbeat = (format == OutputFormat::Ndjson)
+        let (retired, keeper_notices) = self.keeper_events.take().unwrap_or_default();
+        stream.startup(
+            &boot,
+            self.seal_info.take(),
+            retired,
+            keeper_notices,
+            std::mem::take(&mut self.startup_notices),
+        );
+        let mut heartbeat = (format == OutputFormat::Binary)
             .then(|| Heartbeat::new(Duration::from_secs(self.config.heartbeat_secs), Instant::now()))
             .flatten();
         let mut log_guard = log_guard::LogGuard::new();
         let mut last_guard_check = Instant::now();
-        check_log_output(&mut log_guard, self.config.log_path.as_deref(), format);
+        stream.check_log_output(&mut log_guard);
 
         // The boot-time snapshot (BPF taps only) is emitted by the tap thread before it polls.
         // The DNS observer waits on this channel until the snapshot is out (the tap thread drops
@@ -145,18 +152,27 @@ impl Coordinator {
         let observer_handle = self
             .capture
             .take()
-            .map(|socket| self.spawn_observer(socket, snapshot_gate, &shutdown));
-        let (tap_handle, mut helper_proc) =
-            self.spawn_tap_thread(snapshot_done_tx, (boot.boot_time_ns, boot.timestamp_ns), &shutdown);
-        let log_tap_handle = self.spawn_log_tap(&shutdown);
+            .map(|socket| self.spawn_observer(socket, snapshot_gate, &shutdown, &stream));
+        let (tap_handle, mut helper_proc) = self.spawn_tap_thread(
+            snapshot_done_tx,
+            (boot.boot_time_ns, boot.timestamp_ns),
+            &shutdown,
+            &stream,
+        );
+        let skip_pids: Vec<u32> = std::iter::once(std::process::id())
+            .chain(keeper_proc.as_ref().map(KeeperProcess::pid))
+            .collect();
+        let log_tap_handle = self.spawn_log_tap(&shutdown, &stream, skip_pids);
 
         let mut last_cleanup = Instant::now();
         while !signals::is_shutdown_requested() {
             thread::sleep(MAIN_TICK);
 
             if signals::check_and_clear_reload_requested() {
-                self.reload();
+                self.reload(&stream);
             }
+
+            stream.check_rotation_age();
 
             if last_cleanup.elapsed() >= self.cleanup_interval {
                 last_cleanup = Instant::now();
@@ -166,19 +182,12 @@ impl Coordinator {
             // Periodic orphaned-output check (stdout is a file that was unlinked/rotated away)
             if last_guard_check.elapsed() >= LOG_GUARD_INTERVAL {
                 last_guard_check = Instant::now();
-                check_log_output(&mut log_guard, self.config.log_path.as_deref(), format);
+                stream.check_log_output(&mut log_guard);
             }
 
-            // Heartbeat: proves the daemon was alive; a gap or seq jump in the log shows loss.
-            if let Some(seq) = heartbeat.as_mut().and_then(|hb| hb.poll(Instant::now())) {
-                if let Some(line) = heartbeat_line(
-                    format,
-                    boot.boot_id.as_deref(),
-                    seq,
-                    eyelid_common::util::now_epoch_ns(),
-                ) {
-                    emit_line(&line);
-                }
+            // Heartbeat: proves the daemon was alive; a gap or beat jump in the log shows loss.
+            if let Some(beat) = heartbeat.as_mut().and_then(|hb| hb.poll(Instant::now())) {
+                stream.heartbeat(beat, eyelid_common::util::now_epoch_ns());
             }
         }
 
@@ -203,13 +212,49 @@ impl Coordinator {
             }
         }
 
-        // Last line of a clean shutdown; a tap failure returned above without it.
-        emit_line(&shutdown_line(
-            format,
-            eyelid_common::util::now_epoch_ns(),
-            boot.boot_id.as_deref(),
-        ));
+        // Last frame of a clean shutdown; a tap failure returned above without it.
+        stream.shutdown(eyelid_common::util::now_epoch_ns(), boot.boot_id.as_deref());
+        // Every other holder of the stream is joined, so dropping it closes the keeper's socket
+        // and lets the keeper exit.
+        drop(stream);
+        if let Some(proc) = keeper_proc {
+            proc.reap();
+        }
         Ok(())
+    }
+
+    /// Builds the output stream: ANSI lines, binary to stdout, or binary into log segments (the
+    /// run's first segment is opened through the keeper). Also returns the keeper process.
+    fn open_stream(&mut self) -> io::Result<(Stream, Option<KeeperProcess>)> {
+        if self.config.format == OutputFormat::Ansi {
+            return Ok((Stream::Ansi, None));
+        }
+        let store = self.seal_store.take();
+        let Some((mut client, proc)) = self.keeper.take() else {
+            // Binary to stdout is never sealed: no seal state is touched.
+            return Ok((Stream::binary_stdout(), None));
+        };
+        let dir = self
+            .config
+            .log
+            .dir
+            .clone()
+            .ok_or_else(|| io::Error::other("log keeper running without a log directory"))?;
+        let opened = client.open(OpenReason::Start).map_err(|err| keeper_error(&dir, err))?;
+        // The segment's start frame is written before the run is recorded in the seal state; a
+        // seal state that cannot be saved turns sealing off for this run instead of stopping it.
+        let started = Stream::binary_segments(
+            store,
+            eyelid_common::util::now_epoch_ns(),
+            opened,
+            Box::new(client),
+            dir,
+            self.config.log.segment_max_bytes,
+            self.config.log.segment_max_age,
+        );
+        self.seal_info = started.seal;
+        self.keeper_events = Some((started.retired, started.notices));
+        Ok((started.stream, Some(proc)))
     }
 
     /// Drops root (via `--user`/`--group`) or, when started unprivileged, any file/ambient
@@ -240,8 +285,9 @@ impl Coordinator {
         socket: PacketSocket,
         snapshot_gate: Option<mpsc::Receiver<()>>,
         shutdown: &Arc<AtomicBool>,
+        stream: &Arc<Stream>,
     ) -> JoinHandle<()> {
-        let format = self.config.format;
+        let stream = Arc::clone(stream);
         let record_domains = self.taps.is_some();
         // Attribution needs the tap thread's socket table, filled by the optional fib probes;
         // without them nothing could ever resolve, so events are never held back waiting for it.
@@ -266,14 +312,14 @@ impl Coordinator {
                 &socket,
                 &mut observer,
                 &shutdown,
-                |event: DnsEvent| emit_record(format, &TelemetryRecord::DnsQuery(event)),
+                |event: DnsEvent| stream.record(&TelemetryRecord::DnsQuery(event)),
                 // Only answers of exchanges whose query was seen reach the cache.
                 |domain, answers, timestamp_ns| {
                     if record_domains {
                         domain_cache.record(domain, answers, timestamp_ns);
                     }
                 },
-                |message| emit_notice(format, &message),
+                |message| stream.notice(&message),
             );
             if let Err(e) = result {
                 eprintln!("Error: DNS capture failed: {e}");
@@ -289,6 +335,7 @@ impl Coordinator {
         snapshot_done: mpsc::Sender<()>,
         snapshot_clock: (Option<u64>, u64),
         shutdown: &Arc<AtomicBool>,
+        stream: &Arc<Stream>,
     ) -> (Option<JoinHandle<io::Result<()>>>, Option<HelperProcess>) {
         let (helper_client, helper_proc) = match self.exe_helper.take() {
             Some((client, proc)) => (Some(client), Some(proc)),
@@ -306,21 +353,21 @@ impl Coordinator {
         if let Some(client) = helper_client {
             processor = processor.with_exe_helper(client);
         }
-        let format = self.config.format;
+        let stream = Arc::clone(stream);
         let shutdown = Arc::clone(shutdown);
         let handle = thread::spawn(move || {
             // Processes that predate the taps (their exec is not in the ring buffer): same path
             // as live execs. With adopted taps the backlog that follows covers the rest.
             let clock = snapshot::ScanClock::system(snapshot_clock.0, snapshot_clock.1, taps.attached_at_boot_ns());
             for rec in snapshot::scan(Path::new("/proc"), &clock) {
-                handle_tap_record(&mut processor, format, rec);
+                handle_tap_record(&mut processor, &stream, rec);
             }
             drop(snapshot_done);
             let mut last_drop_check: Option<Instant> = None;
             let mut drops_readable = true;
             while !shutdown.load(Ordering::Relaxed) {
                 if let Err(e) = taps.poll(TAP_POLL_TIMEOUT_MS, |rec| {
-                    handle_tap_record(&mut processor, format, rec)
+                    handle_tap_record(&mut processor, &stream, rec)
                 }) {
                     eprintln!("Error: eBPF tap poller failed: {e}");
                     signals::set_shutdown_requested(true);
@@ -329,12 +376,12 @@ impl Coordinator {
                 // First check right after the backlog: losses from before the daemon started.
                 if drops_readable && last_drop_check.is_none_or(|t| t.elapsed() >= DROP_CHECK_INTERVAL) {
                     last_drop_check = Some(Instant::now());
-                    drops_readable = report_drops(&mut taps, format);
+                    drops_readable = report_drops(&mut taps, &stream);
                 }
             }
-            let _ = taps.poll(0, |rec| handle_tap_record(&mut processor, format, rec));
+            let _ = taps.poll(0, |rec| handle_tap_record(&mut processor, &stream, rec));
             if drops_readable {
-                report_drops(&mut taps, format);
+                report_drops(&mut taps, &stream);
             }
             Ok(())
         });
@@ -343,15 +390,19 @@ impl Coordinator {
 
     /// Starts the log tamper tap after the privilege drop with the descriptor opened while still
     /// root; stopped by the same shutdown flag. Failing to spawn only loses the tap.
-    fn spawn_log_tap(&mut self, shutdown: &Arc<AtomicBool>) -> Option<JoinHandle<()>> {
+    fn spawn_log_tap(
+        &mut self,
+        shutdown: &Arc<AtomicBool>,
+        stream: &Arc<Stream>,
+        skip_pids: Vec<u32>,
+    ) -> Option<JoinHandle<()>> {
         let tap = self.log_tap.take()?;
         let shutdown = Arc::clone(shutdown);
-        let own_pid = std::process::id();
-        let format = self.config.format;
+        let stream = Arc::clone(stream);
         thread::Builder::new()
             .name("log-tap".into())
             .spawn(move || {
-                tap.run(&shutdown, own_pid, format, emit_line);
+                tap.run(&shutdown, &skip_pids, |ts, t| stream.tamper(ts, t));
             })
             .map_err(|err| eprintln!("eyelidd: log tap disabled: cannot start thread: {err}"))
             .ok()
@@ -359,8 +410,7 @@ impl Coordinator {
 
     /// `SIGHUP` handler body: re-reads the whitelist file, keeping the previous rules when it
     /// cannot be read.
-    fn reload(&self) {
-        let format = self.config.format;
+    fn reload(&self, stream: &Stream) {
         let start = Instant::now();
         if self.config.whitelist_path.is_none() {
             eprintln!("Warning: Reload requested via SIGHUP, but no whitelist path configured.");
@@ -369,7 +419,7 @@ impl Coordinator {
             match self.whitelist.load_from_file(path) {
                 Ok(count) => {
                     let elapsed_ms = start.elapsed().as_millis();
-                    emit_line(&reload_line(format, "whitelist", "Whitelist", count, path, elapsed_ms));
+                    stream.reload("whitelist", "Whitelist", count, path, elapsed_ms);
                 }
                 Err(err) => eprintln!(
                     "Warning: Reload failed: unable to read whitelist file '{}': {}. Previous rules retained.",
@@ -390,6 +440,112 @@ impl Coordinator {
         if now_ns > timeout_ns {
             self.socket_table.cleanup_stale(now_ns - timeout_ns);
         }
+    }
+}
+
+/// Startup failure for a keeper that could not open the run's first segment.
+fn keeper_error(dir: &Path, err: KeeperError) -> io::Error {
+    let why = match err {
+        KeeperError::Refused(reason) => format!("refused: {reason}"),
+        KeeperError::Failed(err) => err.to_string(),
+        KeeperError::Timeout => "timed out".to_owned(),
+        KeeperError::Lost => "log keeper lost".to_owned(),
+    };
+    io::Error::other(format!("cannot open a log segment in '{}': {why}", dir.display()))
+}
+
+/// Log directory, keeper, tamper tap and seal state, all opened while still root. Only for the
+/// binary format: ANSI output has no log files. A log directory that cannot be opened and an
+/// unusable sealing configuration stop startup; a missing or unusable seal key and a missing
+/// tamper tap only degrade (sealing off, no tap) and are reported. Binary to stdout is never
+/// sealed.
+///
+/// Order matters: the keeper is forked before the seal key is read, so no key material exists
+/// in the parent when a helper is forked (the exe helper is forked even earlier).
+fn open_log_services(
+    config: &DaemonConfig,
+    notices: &mut Vec<String>,
+) -> io::Result<(Option<(KeeperClient, KeeperProcess)>, Option<LogTap>, Option<SealStore>)> {
+    if config.format != OutputFormat::Binary {
+        return Ok((None, None, None));
+    }
+    let Some(dir) = config.log.dir.as_deref() else {
+        notices.push("log sealing disabled: stdout mode".to_owned());
+        return Ok((None, None, None));
+    };
+    let dir_file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(|err| {
+            io::Error::new(err.kind(), format!("cannot open the log directory '{}': {err}", dir.display()))
+        })?;
+    // A duplicate of the keeper's directory descriptor: the tap marks the very inode the keeper
+    // works in.
+    let tap_dir = dir_file.try_clone()?;
+    let keeper = log_keeper::spawn(
+        OwnedFd::from(dir_file),
+        dir,
+        config.log.policy(),
+        config.user.as_deref(),
+        config.group.as_deref(),
+    )?;
+    // Best-effort: fanotify_init needs CAP_SYS_ADMIN, so this runs while still root. It never
+    // prevents startup.
+    let tap = match LogTap::open(dir, tap_dir.as_fd()) {
+        Ok(tap) => Some(tap),
+        Err(err) => {
+            match log_tap::unavailable_reason(&err, dir) {
+                Some(reason) => eprintln!("eyelidd: log tap disabled: {reason}"),
+                None => eprintln!("eyelidd: log tap disabled: {err}"),
+            }
+            None
+        }
+    };
+    drop(tap_dir);
+    // Only now does the seal key enter this process.
+    let store = open_seal_store(config, notices)?;
+    Ok((Some(keeper), tap, store))
+}
+
+/// Opens the seal state. A missing or unusable file only turns sealing off (a notice); a seal
+/// state the sealing configuration cannot work with is a startup error.
+fn open_seal_store(config: &DaemonConfig, notices: &mut Vec<String>) -> io::Result<Option<SealStore>> {
+    match SealStore::open(&config.seal_key) {
+        Ok(Some(store)) => {
+            config
+                .validate_sealing(store.epoch_len_s())
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+            Ok(Some(store))
+        }
+        Ok(None) => {
+            notices.push(format!(
+                "log sealing disabled: no seal key at {} (run eyelid-log setup-keys)",
+                config.seal_key.display()
+            ));
+            Ok(None)
+        }
+        Err(err) => {
+            notices.push(seal_open_notice(&config.seal_key, &err, privileges::is_root()));
+            Ok(None)
+        }
+    }
+}
+
+/// Notice for a seal state file that exists but cannot be used. Unprivileged, the file (root
+/// only, mode 0600) cannot be opened at all, which gets the plan's setup hint.
+fn seal_open_notice(path: &Path, err: &io::Error, root: bool) -> String {
+    if err.kind() == io::ErrorKind::WouldBlock {
+        // Another eyelidd holds the key's lock; the run goes on unsealed.
+        return format!("log sealing disabled: {err}");
+    }
+    if root {
+        format!("log sealing disabled: {err}")
+    } else {
+        format!(
+            "log sealing disabled: cannot open seal key at {}: {err} (run eyelid-log setup-keys)",
+            path.display()
+        )
     }
 }
 
@@ -428,10 +584,10 @@ fn load_whitelist(config: &DaemonConfig) -> Arc<Whitelist> {
 /// Emits a notice for events the kernel lost to a full ring buffer since the last check.
 /// Returns false (after warning once) when the counter cannot be read, e.g. a kernel older than
 /// 6.5 refusing map access after the privilege drop.
-fn report_drops(taps: &mut eyelid_bpf::Taps, format: OutputFormat) -> bool {
+fn report_drops(taps: &mut eyelid_bpf::Taps, stream: &Stream) -> bool {
     match taps.take_dropped() {
         Ok(0) => {}
-        Ok(n) => emit_notice(format, &format!("eBPF ring buffer was full: {n} events lost")),
+        Ok(n) => stream.notice(&format!("eBPF ring buffer was full: {n} events lost")),
         Err(err) => {
             eprintln!("Warning: cannot read the eBPF lost-event counter, lost events go unreported: {err}");
             return false;
@@ -489,14 +645,46 @@ fn load_taps(
 /// Runs one tap record through the processor and emits what comes out: the record itself unless
 /// suppressed, anything derived from it (such as an encrypted-DNS detection), and an operator
 /// notice if the processor raised one (e.g. the exe helper was lost).
-fn handle_tap_record(processor: &mut TapProcessor, format: OutputFormat, mut rec: TelemetryRecord) {
+fn handle_tap_record(processor: &mut TapProcessor, stream: &Stream, mut rec: TelemetryRecord) {
     if processor.process(&mut rec) {
-        emit_record(format, &rec);
+        stream.record(&rec);
     }
     for derived in processor.take_derived() {
-        emit_record(format, &derived);
+        stream.record(&derived);
     }
     if let Some(message) = processor.take_notice() {
-        emit_notice(format, &message);
+        stream.notice(&message);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seal_key_held_by_another_daemon_disables_sealing_with_a_fixed_notice() {
+        let dir = std::env::temp_dir().join(format!("eyelid-coord-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seal.key");
+        let seed = eyelid_logfmt::seal::Seed::from_hex(&"cd".repeat(32)).unwrap();
+        let _held = SealStore::create_for_test(&path, &seed, 900, 0);
+        let err = SealStore::open(&path).err().expect("the key is locked");
+        let want = "log sealing disabled: seal key in use by another eyelidd";
+        assert_eq!(seal_open_notice(&path, &err, true), want);
+        assert_eq!(seal_open_notice(&path, &err, false), want);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unprivileged_seal_open_failure_keeps_the_plan_wording() {
+        let err = io::Error::from_raw_os_error(libc::EACCES);
+        let path = Path::new("/var/lib/eyelid/seal.key");
+        assert_eq!(
+            seal_open_notice(path, &err, false),
+            format!(
+                "log sealing disabled: cannot open seal key at /var/lib/eyelid/seal.key: {err} (run eyelid-log setup-keys)"
+            )
+        );
+        assert_eq!(seal_open_notice(path, &err, true), format!("log sealing disabled: {err}"));
     }
 }

@@ -8,6 +8,6 @@ pub mod proto;
 pub mod util;
 
 pub use events::{
-    format_time, DnsAction, DnsEvent, EncryptedDnsEvent, EncryptedDnsKind, EventType, ProcessEvent, ProcessExitEvent, SocketEvent,
+    format_time, DnsAction, DnsEvent, EncryptedDnsBasis, EncryptedDnsEvent, EncryptedDnsKind, EventType, ProcessEvent, ProcessExitEvent, SocketEvent,
     TelemetryRecord,
 };

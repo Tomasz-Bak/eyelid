@@ -43,9 +43,9 @@ rm -f /usr/local/bin/eyelidd /usr/local/bin/eyelid-top /usr/local/bin/eyelid-log
 
 # 4. State handling
 if [ "$PURGE" -eq 1 ]; then
-    # The NDJSON log and its first archive may be append-only; clear the flag so rm can work.
+    # Log segments (and legacy NDJSON logs) may be append-only; clear the flag so rm can work.
     chattr -R -a /var/log/eyelid 2>/dev/null || true
-    rm -rf /etc/eyelid /var/log/eyelid /run/eyelidd
+    rm -rf /etc/eyelid /var/log/eyelid /var/lib/eyelid /run/eyelidd
     rm -f /etc/conf.d/eyelidd
     if getent passwd eyelid >/dev/null 2>&1; then
         userdel eyelid
@@ -54,5 +54,5 @@ if [ "$PURGE" -eq 1 ]; then
         groupdel eyelid
     fi
 else
-    echo "uninstall.sh: kept /etc/eyelid, /etc/conf.d/eyelidd, /var/log/eyelid and user eyelid (use --purge to remove)"
+    echo "uninstall.sh: kept /etc/eyelid, /etc/conf.d/eyelidd, /var/log/eyelid, /var/lib/eyelid and user eyelid (use --purge to remove)"
 fi

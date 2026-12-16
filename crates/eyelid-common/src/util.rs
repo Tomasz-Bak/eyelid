@@ -26,6 +26,22 @@ pub fn hex_encode_32(bytes: &[u8; 32]) -> String {
     out
 }
 
+/// Returns true when the lowercase hex form of `hash` starts with `prefix`
+/// (compared case-insensitively). An empty prefix matches; a prefix containing
+/// non-hex characters or longer than 64 characters never matches.
+pub fn hex_prefix_matches(hash: &[u8; 32], prefix: &str) -> bool {
+    const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
+    let p = prefix.as_bytes();
+    if p.len() > 64 {
+        return false;
+    }
+    p.iter().enumerate().all(|(i, &c)| {
+        let b = hash[i / 2];
+        let nibble = if i % 2 == 0 { b >> 4 } else { b & 0x0f };
+        HEX_CHARS[nibble as usize] == c.to_ascii_lowercase()
+    })
+}
+
 /// Decodes a 64-character hex string (case-insensitive) into a 32-byte array.
 pub fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
     let b = s.as_bytes();
@@ -45,4 +61,40 @@ pub fn hex_decode_32(s: &str) -> Option<[u8; 32]> {
         *out = (hex_val(pair[0])? << 4) | hex_val(pair[1])?;
     }
     Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> [u8; 32] {
+        let mut h = [0u8; 32];
+        h[0] = 0xab;
+        h[1] = 0xcd;
+        h[31] = 0x0f;
+        h
+    }
+
+    #[test]
+    fn prefix_matches_case_insensitive() {
+        let h = sample();
+        assert!(hex_prefix_matches(&h, ""));
+        assert!(hex_prefix_matches(&h, "a"));
+        assert!(hex_prefix_matches(&h, "ABCd"));
+        assert!(hex_prefix_matches(&h, "abc"));
+        assert!(!hex_prefix_matches(&h, "abd"));
+        assert!(!hex_prefix_matches(&h, "bcd"));
+    }
+
+    #[test]
+    fn prefix_full_and_invalid() {
+        let h = sample();
+        let full = hex_encode_32(&h);
+        assert!(hex_prefix_matches(&h, &full));
+        assert!(hex_prefix_matches(&h, &full.to_uppercase()));
+        assert!(!hex_prefix_matches(&h, &format!("{full}0")));
+        assert!(!hex_prefix_matches(&h, "xyz"));
+        assert!(!hex_prefix_matches(&h, "ab cd"));
+        assert!(!hex_prefix_matches(&h, "é"));
+    }
 }

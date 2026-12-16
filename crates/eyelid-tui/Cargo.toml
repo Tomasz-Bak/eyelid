@@ -9,8 +9,8 @@ description = "Terminal dashboard for eyelidd telemetry"
 
 [dependencies]
 eyelid-common = { path = "../eyelid-common" }
+eyelid-logfmt = { path = "../eyelid-logfmt" }
 libc = "0.2"
-serde_json = { workspace = true }
 
 [[bin]]
 name = "eyelid-top"

@@ -1,5 +1,7 @@
 use std::io::{self, Write};
 
+use eyelid_common::util;
+
 use super::{BootInfo, ProcRef, Report, TargetOrigin};
 use crate::text::{end_or_running, opt, or_q, short_id, ts_or_q};
 use crate::time::format_utc;
@@ -49,7 +51,7 @@ impl Report {
             or_q(&t.exe)
         )?;
         if let Some(h) = &t.exe_hash {
-            writeln!(out, "  hash {h}")?;
+            writeln!(out, "  hash {}", util::hex_encode_32(h))?;
         }
         writeln!(
             out,
@@ -162,13 +164,14 @@ impl Report {
                 writeln!(out, "  pid {}  ?  ?  ?  (no exec/exit record in log)", h.pid)?;
                 continue;
             }
+            let hash = h.exe_hash.as_ref().map(util::hex_encode_32);
             write!(
                 out,
                 "  pid {}  {}  {}  {}  {}",
                 h.pid,
                 or_q(&h.comm),
                 or_q(&h.exe),
-                short_id(h.exe_hash.as_deref()),
+                short_id(hash.as_deref()),
                 ts_or_q(h.start_ns),
             )?;
             if h.snapshot {

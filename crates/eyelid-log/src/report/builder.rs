@@ -5,7 +5,7 @@ use super::boot::same_boot;
 use super::{DEFAULT_DEPTH, ExecStep, MAX_DEPTH, MAX_EXEC_STEPS};
 use crate::coverage::CoverageTracker;
 use crate::filter::record_pid;
-use crate::reader::{BootMarker, HeartbeatMarker, ShutdownMarker};
+use eyelid_logfmt::body::{Boot, Heartbeat, Shutdown};
 
 /// One process lifetime: an exec chain ending at an exit, or implicitly at the next exec of
 /// the same pid.
@@ -16,7 +16,7 @@ pub(super) struct Life {
     pub(super) ppid: Option<u32>,
     pub(super) comm: Option<String>,
     pub(super) exe: Option<String>,
-    pub(super) exe_hash: Option<String>,
+    pub(super) exe_hash: Option<[u8; 32]>,
     /// `None`: started before the log began.
     pub(super) start_ns: Option<u64>,
     /// `None`: still running (no exit seen).
@@ -132,7 +132,7 @@ impl ReportBuilder {
 
     /// A daemon start. A previous run that has no shutdown marker is closed here, at the latest
     /// record seen so far.
-    pub fn add_boot(&mut self, b: &BootMarker) {
+    pub fn add_boot(&mut self, b: &Boot) {
         self.coverage.boot(b.timestamp_ns);
         if let Some(prev) = self.sessions.last_mut() {
             if prev.end_ns.is_none() {
@@ -150,7 +150,7 @@ impl ReportBuilder {
     }
 
     /// A clean daemon stop, closing the current run.
-    pub fn add_shutdown(&mut self, s: &ShutdownMarker) {
+    pub fn add_shutdown(&mut self, s: &Shutdown) {
         self.coverage.shutdown(s.timestamp_ns);
         if let Some(cur) = self.sessions.last_mut() {
             if cur.end_ns.is_none() {
@@ -161,7 +161,7 @@ impl ReportBuilder {
     }
 
     /// A daemon heartbeat; see [`crate::coverage`].
-    pub fn add_heartbeat(&mut self, h: &HeartbeatMarker) {
+    pub fn add_heartbeat(&mut self, h: &Heartbeat) {
         self.coverage.heartbeat(h);
     }
 
@@ -219,7 +219,7 @@ impl ReportBuilder {
                             timestamp_ns: life.start(),
                             comm: life.comm.clone().unwrap_or_default(),
                             exe: life.exe.clone().unwrap_or_default(),
-                            exe_hash: life.exe_hash.clone(),
+                            exe_hash: life.exe_hash,
                         }],
                         dropped: 0,
                     });
@@ -231,12 +231,12 @@ impl ReportBuilder {
                         timestamp_ns: p.timestamp_ns,
                         comm: p.comm.clone(),
                         exe: exe.clone(),
-                        exe_hash: p.exe_hash.clone(),
+                        exe_hash: p.exe_hash,
                     });
                 }
                 life.comm = Some(p.comm.clone());
                 life.exe = Some(exe);
-                life.exe_hash = p.exe_hash.clone();
+                life.exe_hash = p.exe_hash;
                 return;
             }
             // Same pid, different parent (or a newer process found by a scan), no exit seen:
@@ -249,7 +249,7 @@ impl ReportBuilder {
             ppid: Some(p.ppid),
             comm: Some(p.comm.clone()),
             exe: Some(exe_of(p)),
-            exe_hash: p.exe_hash.clone(),
+            exe_hash: p.exe_hash,
             start_ns: Some(p.timestamp_ns),
             end_ns: None,
             exit_code: None,

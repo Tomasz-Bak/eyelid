@@ -95,21 +95,22 @@ fn child_main(sock: OwnedFd, parent: libc::pid_t, uid: libc::uid_t, gid: libc::g
     redirect_stdio_to_null()?;
     close_fds_except(sock.as_raw_fd());
 
+    // The daemon may already have died between fork and prctl.
+    if !privileges::arm_parent_death(parent)? {
+        return Ok(());
+    }
     unsafe {
-        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // The daemon may already have died between fork and prctl.
-        if libc::getppid() != parent {
-            return Ok(());
-        }
         libc::signal(libc::SIGINT, libc::SIG_DFL);
         libc::signal(libc::SIGTERM, libc::SIG_DFL);
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
 
-    confine(uid, gid)?;
+    privileges::confine_with_caps(uid, gid, HELPER_CAPS)?;
+    // The credential change cleared the death signal.
+    if !privileges::arm_parent_death(parent)? {
+        return Ok(());
+    }
     serve::announce_ready(&sock)?;
     serve::serve(sock, cache)
 }
@@ -162,82 +163,3 @@ pub(crate) fn close_fds_except(keep: libc::c_int) {
     }
 }
 
-#[repr(C)]
-struct CapHeader {
-    version: u32,
-    pid: libc::c_int,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct CapData {
-    effective: u32,
-    permitted: u32,
-    inheritable: u32,
-}
-
-const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
-
-pub(crate) fn last_cap() -> u32 {
-    std::fs::read_to_string("/proc/sys/kernel/cap_last_cap")
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(40)
-}
-
-/// Sets the effective and permitted capability sets to exactly `mask` (inheritable empty).
-/// Raising bits that are not currently permitted fails with `EPERM`.
-pub(crate) fn set_effective_permitted(mask: u64) -> io::Result<()> {
-    let header = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
-    let lo = mask as u32;
-    let hi = (mask >> 32) as u32;
-    let data = [
-        CapData { effective: lo, permitted: lo, inheritable: 0 },
-        CapData { effective: hi, permitted: hi, inheritable: 0 },
-    ];
-    let rc = unsafe { libc::syscall(libc::SYS_capset, &header as *const CapHeader, data.as_ptr()) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-/// Drops to `uid`/`gid` keeping only [`HELPER_CAPS`], then verifies the outcome.
-fn confine(uid: libc::uid_t, gid: libc::gid_t) -> io::Result<()> {
-    let check = |rc: libc::c_long| if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
-    unsafe {
-        // Bounding set first: shrinking it needs CAP_SETPCAP, which setuid will remove.
-        for cap in 0..=last_cap() {
-            if HELPER_CAPS & (1u64 << cap) == 0 {
-                libc::prctl(libc::PR_CAPBSET_DROP, cap as libc::c_ulong, 0, 0, 0);
-            }
-        }
-        check(libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0) as libc::c_long)?;
-        check(libc::setgroups(1, &gid) as libc::c_long)?;
-        check(libc::setgid(gid) as libc::c_long)?;
-        check(libc::setuid(uid) as libc::c_long)?;
-
-        // setuid cleared the effective set; KEEPCAPS preserved permitted. Re-raise exactly ours.
-        set_effective_permitted(HELPER_CAPS)?;
-
-        check(libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong, 0, 0, 0) as libc::c_long)?;
-        check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) as libc::c_long)?;
-        check(libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) as libc::c_long)?;
-
-        if libc::geteuid() == 0 || libc::getegid() == 0 {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "helper still has uid or gid 0"));
-        }
-    }
-    let caps = privileges::check_capabilities();
-    if caps.eff != HELPER_CAPS || caps.prm != HELPER_CAPS || caps.inh != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "helper capabilities are CapEff={:#x} CapPrm={:#x} CapInh={:#x}, expected {:#x}",
-                caps.eff, caps.prm, caps.inh, HELPER_CAPS
-            ),
-        ));
-    }
-    Ok(())
-}

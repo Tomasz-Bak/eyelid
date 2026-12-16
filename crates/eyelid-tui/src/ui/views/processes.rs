@@ -30,9 +30,8 @@ pub fn render(
     for p in procs {
         let age = format_age(frame.now_ns.saturating_sub(p.started_ns));
         let hash_str = match &p.exe_hash {
-            Some(h) if h.len() >= 8 => &h[..8],
-            Some(h) => h.as_str(),
-            None => "-",
+            Some(h) => eyelid_common::util::hex_encode_32(h)[..8].to_string(),
+            None => "-".to_string(),
         };
         table.add_row(TableRow::new(vec![
             TableCell::plain(p.pid.to_string()),
@@ -40,7 +39,7 @@ pub fn render(
             TableCell::plain(p.uid.to_string()),
             TableCell::plain(age),
             TableCell::plain(&p.comm),
-            TableCell::plain(hash_str),
+            TableCell::plain(&hash_str),
             TableCell::plain(p.exe_path.as_deref().unwrap_or(&p.filename)),
         ]));
     }

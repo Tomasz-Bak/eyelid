@@ -6,6 +6,3 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Shared event schemas and common domain types for Eyelid"
-
-[dependencies]
-serde = { workspace = true }

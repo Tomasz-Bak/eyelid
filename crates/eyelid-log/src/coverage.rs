@@ -31,9 +31,8 @@
 //! far (refreshed on every delta for the first 8 and every 64 deltas after) and confirmed at the
 //! end of the run; pending findings beyond [`MAX_PENDING`] in one run are counted but not listed.
 
-use serde::Serialize;
 
-use crate::reader::HeartbeatMarker;
+use eyelid_logfmt::body::Heartbeat;
 
 const NS_PER_SEC: u64 = 1_000_000_000;
 
@@ -51,7 +50,7 @@ pub const KIND_SEQ_JUMP: &str = "seq_jump";
 pub const KIND_SEQ_RESET: &str = "seq_reset";
 
 /// A period over which the log cannot be proven complete.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoverageGap {
     /// `heartbeat_gap`, `seq_jump` or `seq_reset`.
     pub kind: String,
@@ -206,7 +205,7 @@ impl Run {
         }
     }
 
-    fn heartbeat(&mut self, hb: &HeartbeatMarker) {
+    fn heartbeat(&mut self, hb: &Heartbeat) {
         let ts = hb.timestamp_ns;
         if self.heartbeats == 0 {
             if let Some(boot) = self.start_ns.filter(|&boot| ts > boot) {
@@ -219,12 +218,12 @@ impl Run {
         } else {
             let prev = self.last_seq;
             let expected = prev.saturating_add(1);
-            if hb.seq == expected {
+            if hb.beat == expected {
                 if ts > self.last_hb_ns {
                     self.add_delta(self.last_hb_ns, ts);
                 }
-            } else if hb.seq > expected {
-                let missing = hb.seq - expected;
+            } else if hb.beat > expected {
+                let missing = hb.beat - expected;
                 self.add_event(CoverageGap {
                     kind: KIND_SEQ_JUMP.to_owned(),
                     start_ns: self.last_hb_ns,
@@ -232,7 +231,7 @@ impl Run {
                     detail: format!(
                         "{missing} heartbeat{} missing (seq {prev} -> {}); records may have been lost",
                         if missing == 1 { "" } else { "s" },
-                        hb.seq
+                        hb.beat
                     ),
                 });
             } else {
@@ -242,13 +241,13 @@ impl Run {
                     end_ns: ts.max(self.last_hb_ns),
                     detail: format!(
                         "seq went from {prev} to {}; file truncated/replaced or restart without boot line",
-                        hb.seq
+                        hb.beat
                     ),
                 });
             }
         }
         self.heartbeats += 1;
-        self.last_seq = hb.seq;
+        self.last_seq = hb.beat;
         self.last_hb_ns = ts;
     }
 }
@@ -288,7 +287,7 @@ impl CoverageTracker {
         self.observe(ts);
     }
 
-    pub fn heartbeat(&mut self, hb: &HeartbeatMarker) {
+    pub fn heartbeat(&mut self, hb: &Heartbeat) {
         self.observe(hb.timestamp_ns);
         self.heartbeats += 1;
         self.run.get_or_insert_with(|| Run::new(None)).heartbeat(hb);
@@ -329,5 +328,52 @@ fn silence(start: u64, end: u64, interval: u64) -> CoverageGap {
         start_ns: start,
         end_ns: end,
         detail: format!("no heartbeat for {} (expected every {})", fmt_dur(end - start), fmt_dur(interval)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SEC: u64 = 1_000_000_000;
+
+    fn hb(ts: u64, beat: u64) -> Heartbeat {
+        Heartbeat { timestamp_ns: ts, beat }
+    }
+
+    #[test]
+    fn consecutive_beats_have_no_gaps() {
+        let mut c = CoverageTracker::new();
+        c.boot(0);
+        for i in 1..=10 {
+            c.heartbeat(&hb(i * 10 * SEC, i));
+        }
+        c.shutdown(100 * SEC);
+        let cov = c.finish();
+        assert_eq!(cov.heartbeats, 10);
+        assert_eq!(cov.gaps_total, 0);
+    }
+
+    #[test]
+    fn skipped_beat_is_a_seq_jump() {
+        let mut c = CoverageTracker::new();
+        c.boot(0);
+        c.heartbeat(&hb(10 * SEC, 1));
+        c.heartbeat(&hb(20 * SEC, 2));
+        c.heartbeat(&hb(40 * SEC, 4));
+        c.shutdown(50 * SEC);
+        let cov = c.finish();
+        assert!(cov.gaps.iter().any(|g| g.kind == KIND_SEQ_JUMP), "{:?}", cov.gaps);
+    }
+
+    #[test]
+    fn backwards_beat_is_a_seq_reset() {
+        let mut c = CoverageTracker::new();
+        c.boot(0);
+        c.heartbeat(&hb(10 * SEC, 5));
+        c.heartbeat(&hb(20 * SEC, 1));
+        c.shutdown(30 * SEC);
+        let cov = c.finish();
+        assert!(cov.gaps.iter().any(|g| g.kind == KIND_SEQ_RESET), "{:?}", cov.gaps);
     }
 }

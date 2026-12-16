@@ -4,29 +4,32 @@ A lightweight, high-performance Linux system telemetry and DNS observation daemo
 
 ## Architecture
 
-Eyelid couples kernel-level process and socket tracing via eBPF with a passive DNS observer: plaintext DNS is read off the wire and paired into query/response records, and encrypted DNS (DoT, DoQ, known DoH) is detected from connections. Telemetry records are correlated with process identities and streamed as ANSI badges or NDJSON lines to log collectors and the `eyelid-top` dashboard. See [ARCHITECTURE.md](ARCHITECTURE.md).
+Eyelid couples kernel-level process and socket tracing via eBPF with a passive DNS observer: plaintext DNS is read off the wire and paired into query/response records, and encrypted DNS (DoT, DoQ, known DoH) is detected from connections. Telemetry records are correlated with process identities and streamed as ANSI badges or written to a hash-chained, forward-secure sealed binary log (`eyelid-logfmt`) read by `eyelid-log` and the `eyelid-top` dashboard. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Workspace Layout
 
 ```
 crates/
-├── eyelid-common     # Shared event types (ProcessEvent, SocketEvent, DnsEvent, EncryptedDnsEvent) & NDJSON formats
+├── eyelid-common     # Shared event types (ProcessEvent, SocketEvent, DnsEvent, EncryptedDnsEvent)
 ├── eyelid-dns        # Passive DNS observer: AF_PACKET capture, wire parser, query/response pairing
 ├── eyelid-bpf        # C eBPF kernel probes with build.rs compilation via Clang; pinning and adoption of the taps
 ├── eyelid-init       # Early-boot loader (eyelid-init): attaches and pins the taps as PID 1, then runs the real init
 ├── eyelid-telemetry  # BLAKE3 hasher with inode cache & concurrent SocketTable
+├── eyelid-logfmt     # Binary log format: frames, hash chain, forward-secure seals, segment history
 ├── eyelid-daemon     # Master coordinator engine, standalone eyelidd binary, signals & privilege dropping
 ├── eyelid-tui        # Terminal dashboard (eyelid-top)
-└── eyelid-log        # NDJSON log parser: filter, summary, per-process timeline and point-in-time report (eyelid-log)
+└── eyelid-log        # Log reader: filter, summary, per-process timeline, point-in-time report, verify, setup-keys (eyelid-log)
 init/
 ├── eyelid.toml       # Production configuration template
 ├── whitelist.txt     # Trusted executable hash whitelist template
-├── logrotate/
-│   └── eyelidd       # Logrotate configuration for daemon NDJSON logs
 └── openrc/
     ├── eyelidd.initd # OpenRC supervise-daemon service runscript
     └── eyelidd.confd # OpenRC environment configuration
+docker/
+├── Dockerfile        # Test image (toolchain, dnsmasq, dig, e2fsprogs)
+└── stages.sh         # Test stages run inside the container
 scripts/
+├── docker-test.sh    # Runs the test stages in containers (no root needed on the host)
 ├── install.sh        # System installation and service setup script
 └── uninstall.sh      # Service teardown and uninstallation script
 ```
@@ -46,6 +49,35 @@ cargo check --workspace
 # Build daemon, early-boot loader, TUI and log tool binaries in release mode
 cargo build --release -p eyelid-daemon -p eyelid-init -p eyelid-tui -p eyelid-log
 ```
+
+## Testing
+
+```bash
+cargo test --workspace          # unit tests, no privileges needed
+scripts/docker-test.sh          # all stages in containers: unit, daemon, install
+scripts/docker-test.sh e2e      # only the privileged stages (daemon, install)
+scripts/docker-test.sh install  # only install.sh / uninstall.sh under OpenRC
+```
+
+`scripts/docker-test.sh` needs a running Docker daemon (`rc-service docker start`, once, as root) and membership in group `docker`; nothing else runs as root on the host. The `unit` stage builds every target with `-D warnings` and runs the test suite as an unprivileged user. The `daemon` stage runs as root in a `--privileged --pid=host` container and checks what otherwise needs a root install:
+
+- `setup-keys` writes a root-only 0600 seal state and never stores the seed; it refuses to overwrite without `--force`, and `--force` replaces the file without disturbing a running daemon.
+- `eyelidd` with eBPF taps drops to uid 1000 with no capabilities; the exe helper keeps only `CAP_DAC_READ_SEARCH | CAP_SYS_PTRACE`, the log keeper only `CAP_LINUX_IMMUTABLE`, and only the daemon holds the seal key open.
+- Segments are append-only (root's in-place write and unlink are refused), rotate by age, are retired by `retain_age`, and the seal key ratchets with the old slot wiped.
+- The tamper tap names a process that creates and deletes a file in the log directory, and never the daemon or keeper; the helpers die with a `SIGKILL`ed daemon.
+- `eyelid-log verify` passes a four-run history spanning a re-key with both seeds, fails with `--strict` on the killed run, with only the new seed, after a one-byte edit and after a middle segment is deleted.
+
+The `install` stage runs `scripts/install.sh` and `scripts/uninstall.sh` as root in a privileged container with OpenRC (Debian's `openrc` package, a stub `localmount` service and `net` declared provided), on release binaries taken from `$CARGO_TARGET_DIR/release`:
+
+- A fresh install with `--viewer` creates the account and group membership, installs binaries, init script and templates, adds the runlevel entry, starts the service as user `eyelid` with an append-only segment, and hints at `setup-keys`; the viewer can read the log.
+- After `setup-keys` and `rc-service eyelidd restart` the service seals and its log verifies; `rc-service eyelidd reload` is recorded.
+- A re-install keeps the configs and restarts the service; installs refused for an `ansi` format or an invalid config leave configs, binaries and the running service untouched.
+- `uninstall.sh` stops the service and removes code but keeps configs, seal key, log and account (a later install picks them up); `--purge` removes everything, append-only segments included.
+- An upgrade from the NDJSON + logrotate install restores the legacy configs when validation fails, and otherwise migrates them, removes the logrotate policy and, with `--purge-legacy`, the old append-only NDJSON logs. The legacy files are kept as fixtures in `docker/fixtures/`.
+
+The log directory is a tmpfs (an ext4 loop image when tmpfs lacks the append-only flag), since the container's overlay root supports neither the flag nor fanotify name reporting. The taps are not pinned in the container (no BPF filesystem is mounted there), so nothing outlives the test on the host. The image build and `cargo fetch` use the host network (the bridge network may not reach a VPN or local resolver); the stages then run offline. The daemon stage takes about three minutes, mostly waiting for rotations and an epoch change. A failed check in either privileged stage copies the log, the daemon or script output and the configs to `$EYELID_E2E_OUT/e2e` (default `/tmp/eyelid-e2e/e2e`).
+
+`install.sh` reads the release binaries from `$CARGO_TARGET_DIR/release` when that variable is set, else from `target/release`.
 
 ## Early Boot Monitoring (`eyelid-init`)
 
@@ -67,7 +99,7 @@ Usage: eyelidd [OPTIONS]
 
 Options:
   -c, --config <PATH>           Path to TOML configuration file [default: /etc/eyelid/eyelid.toml]
-      --format <ansi|ndjson>    Telemetry output format [default: auto (ansi on TTY, ndjson on pipe)]
+      --format <ansi|binary>    Telemetry output format [default: auto (ansi on TTY, binary otherwise)]
   -f, --foreground              Run daemon in foreground [default: true in standalone]
   -w, --whitelist <PATH>        Path to trusted binary checksum whitelist
       --user <NAME|UID>         Target unprivileged user (name, or numeric UID if no such name) for privilege dropping if started as root
@@ -75,6 +107,8 @@ Options:
   -p, --pidfile <PATH>          Path to process lock and PID file
       --check-caps              Inspect and display process capabilities, then exit
       --hash <PATH>             Print '<blake3>  <PATH>' whitelist line(s) and exit (repeatable)
+      --seal-key <PATH>         Forward-secure seal state [default: /var/lib/eyelid/seal.key]
+      --log-dir <PATH>          Log segment directory [default: /var/log/eyelid]; "" writes the binary log to stdout
       --no-bpf                  Disable eBPF process/socket taps (DNS observer only; needs CAP_NET_RAW instead of root)
       --no-observe              Disable the passive DNS observer (taps only)
   -h, --help                    Print help information and exit
@@ -87,8 +121,14 @@ Options:
 # Interactive terminal execution with colored ANSI badges (needs root or CAP_NET_RAW):
 sudo eyelidd --no-bpf --format ansi
 
-# Piped line-delimited NDJSON streaming to log collectors or files:
-sudo eyelidd --no-bpf --format ndjson | jq .
+# Binary log into a segment directory (default /var/log/eyelid), read back with eyelid-log.
+# The directory must exist; without --user the daemon keeps running as root, so pass your own account
+# to make the segments readable by you (or read them with sudo). --seal-key points at a path that does not
+# exist so this test run never opens the production seal state (/var/lib/eyelid/seal.key) and cannot disturb
+# the service's run counter; a seal key already held by another eyelidd is refused (the run is unsealed):
+mkdir -p /tmp/eyelid-log
+sudo eyelidd --no-bpf --format binary --log-dir /tmp/eyelid-log --seal-key /nonexistent/seal.key --user "$USER" --group "$(id -gn)"
+eyelid-log summary /tmp/eyelid-log
 
 # Root startup with automated privilege dropping to unprivileged credentials:
 sudo eyelidd --user eyelid --group eyelid
@@ -103,7 +143,7 @@ Eyelid supports two execution models:
 
 1. **Root Startup with Automated Privilege Dropping (Default & Production):**
    Loading eBPF kernel probes requires root (EUID 0) at startup. When started as root with `--user` and `--group`, `eyelidd` opens the DNS capture socket, loads all BPF maps and probes, seeds pre-existing socket tables, and then permanently drops privileges via `setgroups`, `setgid`, `setuid`, and `PR_SET_NO_NEW_PRIVS` to the specified unprivileged account. Non-root startup without `--no-bpf` is rejected by `Coordinator::new`.
-   Before the drop, `eyelidd` forks a small **exe helper** process (a separate process, never a thread) that keeps only `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` under the same `--user`. It opens `/proc/<pid>/exe` for exec events and returns the BLAKE3 digest and absolute path of the binary that actually ran, so relative paths, `/proc/self/exe` re-execs and unreadable binaries are attributed correctly (`exe_path` in NDJSON, shown in `eyelid-top`). It needs those two capabilities in the host namespace (a default container lacks them: use `--cap-add SYS_PTRACE --cap-add DAC_READ_SEARCH` or `--privileged`); if it cannot acquire them, `eyelidd` refuses to start. If it dies later, the daemon warns once (`eyelid-top` header turns red) and falls back to hashing by absolute path.
+   Before the drop, `eyelidd` forks a small **exe helper** process (a separate process, never a thread) that keeps only `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` under the same `--user`. It opens `/proc/<pid>/exe` for exec events and returns the BLAKE3 digest and absolute path of the binary that actually ran, so relative paths, `/proc/self/exe` re-execs and unreadable binaries are attributed correctly (`exe_path` in the log, shown in `eyelid-top`). It needs those two capabilities in the host namespace (a default container lacks them: use `--cap-add SYS_PTRACE --cap-add DAC_READ_SEARCH` or `--privileged`); if it cannot acquire them, `eyelidd` refuses to start. If it dies later, the daemon warns once (`eyelid-top` header turns red) and falls back to hashing by absolute path.
 
 2. **Unprivileged Execution with File Capabilities (`--no-bpf` only):**
    With `--no-bpf`, kernel probes are disabled and `eyelidd` only observes DNS (no process attribution, no encrypted-DNS detection). That needs just `CAP_NET_RAW`, to open the capture socket:
@@ -148,7 +188,7 @@ Run the automated installation script as root after building:
 
 ```bash
 # Install binaries, init scripts, default configs, and create system user/group
-sudo ./scripts/install.sh [--viewer USER]
+sudo ./scripts/install.sh [--viewer USER] [--purge-legacy]
 
 # Complete uninstallation and cleanup
 sudo ./scripts/uninstall.sh [--purge]
@@ -173,6 +213,56 @@ rc-service eyelidd stop
 rc-update add eyelidd default
 ```
 
+### Log Format and Layout
+
+With `--format binary` (the service default) `eyelidd` writes the log itself; the supervisor's stdout goes to `/dev/null` and stderr to syslog (`logger -t eyelidd`). The log is a directory of segments:
+
+```
+/var/log/eyelid/
+├── eyelidd-0000000001.elog   # segments, index order; never renamed or reopened
+├── eyelidd-0000000002.elog
+└── current.elog -> eyelidd-0000000002.elog
+```
+
+Each segment starts with a `SegmentStart` frame and ends with `SegmentEnd` (rotation), `Shutdown` (clean stop) or nothing (crash). Every frame carries a BLAKE3 link to the previous one, across segments and runs, so any reader detects edited, deleted or inserted frames. Read it with `eyelid-log` (`filter`, `summary`, `timeline`, `verify`); `eyelid-top` follows `current.elog`. There is no JSON output.
+
+Rotation and retention are done by the daemon (through a small forked log keeper that holds only `CAP_LINUX_IMMUTABLE`), not by logrotate. Configure them in `[log]` of `/etc/eyelid/eyelid.toml` (`--log-dir` overrides `dir`):
+
+| key | default | meaning |
+|---|---|---|
+| `dir` | `/var/log/eyelid` | segment directory; `""` writes binary to stdout, without rotation |
+| `segment_max_bytes` | 64 MiB | rotate at this size (1 MiB - 1 GiB) |
+| `segment_max_age` | 1d | rotate at this age (1 min - 30 days) |
+| `retain_bytes` | 2 GiB | total budget; oldest segments retire first (at least 2 x `segment_max_bytes`) |
+| `retain_age` | 0 (off) | also retire segments whose last frame is older; when set it must be at least `retain_min_age` |
+| `retain_min_age` | 7d | never retire younger segments, even over budget (a notice is written); at most 365d |
+| `append_only` | true | `chattr +a` on segments |
+
+Segments are compact binary and are not compressed (a compressed file can be neither tailed nor append-only).
+
+A custom `[log] dir` must exist and be `eyelid:eyelid` `0750` (the init script only creates `/var/log/eyelid`). `dir = ""` (stdout) and `--format ansi` are for interactive or piped runs: under OpenRC stdout is `/dev/null`, and the stdout log is never sealed.
+
+**Upgrading from the NDJSON log.** `install.sh` migrates a kept `/etc/eyelid/eyelid.toml` and `/etc/conf.d/eyelidd` to `format = "binary"` (dropping `log_path` and `EYELID_APPEND_ONLY`) and validates them with the new binary before replacing anything; a failed validation restores the old files and leaves the running install alone. The old `eyelidd.ndjson*` files are not readable by the new `eyelid-log`: archive them first with the old binary, then remove them with `sudo ./scripts/install.sh --purge-legacy` (it stops the service, clears `chattr +a`, deletes the legacy files and starts the service again).
+
 ### Log Integrity
 
-The init script makes the NDJSON log append-only (`chattr +a`; set `EYELID_APPEND_ONLY="no"` in `/etc/conf.d/eyelidd` to disable) and the installed logrotate policy rotates it by restarting the daemon, so every log file starts with `boot` and the process snapshot lines and ends with `shutdown`. With `[daemon] log_path` set, `eyelidd` also watches the log inode with `fanotify` and writes a `log_tamper` line (pid, `comm` and operations: `close_write`, `attrib`, `move_self`, `delete_self`, or `overflow` when events were lost) whenever another process closes, `chattr`s, renames or deletes it; `eyelid-top` turns its header red. Rotation by `logrotate` triggers it too. The tap is best-effort (it is skipped with one `eyelidd: log tap disabled: <reason>` line when the kernel refuses) and cannot see failed attempts under `+a` or root clearing the flag and killing the daemon. See ARCHITECTURE.md section 10.
+- **Append-only.** The keeper sets `chattr +a` on every segment it creates (`[log] append_only`), so the kernel refuses truncate, rename, delete and in-place writes until root clears the flag. Where the filesystem does not support it, the daemon writes a notice and carries on. The keeper holds only `CAP_LINUX_IMMUTABLE`, plus `CAP_DAC_OVERRIDE | CAP_FOWNER` when the daemon runs as root without `--user`.
+- **Tamper tap.** `eyelidd` marks the log directory with `fanotify` (Linux 5.9+) and writes a `log_tamper` frame (pid, `comm`, operations) for every create, delete, rename, `chattr` or close-after-write not made by the daemon or keeper; `eyelid-top` turns its header red. The tap is best-effort: it is skipped with one `eyelidd: log tap disabled: <reason>` line when the kernel refuses, and it cannot see root clearing the flag and killing the daemon.
+- **Chain.** Always on, unkeyed: anyone can run `eyelid-log verify` and see a `ChainBreak`, sequence gap or missing segment at the exact offset.
+- **Seals.** Heartbeat, rotation and shutdown frames carry a forward-secure keyed MAC (modelled on journald FSS). The key ratchets every 15 minutes and the old key is overwritten, so root at time t cannot forge frames sealed before t. Without a seal key the daemon runs unsealed (chained only) and `verify` says so.
+
+```bash
+# Once, as root: create /var/lib/eyelid/seal.key (0600) and print the seed.
+sudo eyelid-log setup-keys [--path P] [--epoch 15m] [--force]
+# Store the printed 64-hex seed OFF the host (the seed is never written to disk), then:
+rc-service eyelidd restart
+
+# Verify the whole retained history (pass the directory); the seed is read from a file or stdin, never argv:
+eyelid-log verify --key-file seed.txt /var/log/eyelid
+eyelid-log verify --key-file - /var/log/eyelid < seed.txt
+eyelid-log verify --key-file old-seed.txt --key-file seed.txt /var/log/eyelid   # history re-keyed by setup-keys: one seed per key lineage
+eyelid-log verify /var/log/eyelid            # without a key: chain only, seals reported as "not checked"
+eyelid-log verify --strict /var/log/eyelid   # also fails on unclean stops, a torn tail in the newest segment, segments retired during the scan, and unsealed or not-checked runs
+```
+
+`verify` exits 0 when clean, 1 on any anomaly, invalid or late seal, or run-counter gap, and 2 on a usage error. A long unsealed tail is an error in an older run and only a warning in the newest run, even with `--strict`. `--key-file` is repeatable; a seed that does not match a run's key fingerprint is an error. Verifying a single segment file instead of the directory reports its predecessor as unaccounted for (the earlier segments are not part of the input), so verify the directory for a clean result. `Retire` frames only explain segments older than the oldest segment present. If the seed is kept on the host, an attacker with root gets it too; keep it off-host. The seal state file `/var/lib/eyelid/seal.key` is 8192 bytes: two 128-byte slots at offsets 0 and 4096. See ARCHITECTURE.md section 10.

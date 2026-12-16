@@ -1,0 +1,13 @@
+[package]
+name = "eyelid-logfmt"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Framed, hash-chained and forward-secure sealed log format for eyelidd"
+
+[dependencies]
+eyelid-common = { path = "../eyelid-common" }
+blake3 = { workspace = true, features = ["std"] }
+libc = "0.2"

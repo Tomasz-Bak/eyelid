@@ -2,14 +2,17 @@ mod cli;
 
 use std::io::{self, BufWriter, Write};
 
-use eyelid_common::EventType;
 use eyelid_log::filter::{Filter, ProcIndex};
-use eyelid_log::reader::{self, Line, LogReader};
-use eyelid_log::summary::SummaryBuilder;
+use eyelid_log::input::{self, Flow, Source};
+use eyelid_log::keys;
 use eyelid_log::report::ReportBuilder;
+use eyelid_log::summary::SummaryBuilder;
 use eyelid_log::timeline::{self, TimelineBuilder};
+use eyelid_log::verify;
+use eyelid_logfmt::body::Body;
+use eyelid_logfmt::reader::Item;
 
-use cli::{Cli, Command, Format, Run, USAGE, UsageError, parse_args};
+use cli::{Cli, Command, Run, USAGE, UsageError, parse_args};
 
 /// Why a run ended early.
 enum Fail {
@@ -20,114 +23,66 @@ enum Fail {
 
 impl From<io::Error> for Fail {
     fn from(err: io::Error) -> Self {
-        if err.kind() == io::ErrorKind::BrokenPipe {
-            Fail::BrokenPipe
-        } else {
-            Fail::Exit(1, format!("eyelid-log: {err}"))
+        match err.kind() {
+            io::ErrorKind::BrokenPipe => Fail::BrokenPipe,
+            // Usage-class problems: stdin is a terminal, a bad argument.
+            io::ErrorKind::InvalidInput => Fail::Exit(2, format!("eyelid-log: {err}")),
+            _ => Fail::Exit(1, format!("eyelid-log: {err}")),
         }
     }
 }
 
-impl From<serde_json::Error> for Fail {
-    fn from(err: serde_json::Error) -> Self {
-        Fail::from(io::Error::from(err))
-    }
-}
-
-enum Flow {
-    Continue,
-    Stop,
-}
-
-/// Counts and first locations of lines that could not become records.
+/// Count and first location of stream anomalies met while scanning.
 #[derive(Default)]
-struct Skips {
-    malformed: u64,
-    first_malformed: Option<(String, u64, EventType, String)>,
-    unparsed: u64,
-    first_unparsed: Option<(String, u64, String)>,
+struct Integrity {
+    count: u64,
+    first: Option<String>,
 }
 
-impl Skips {
-    fn report(&self) {
-        if let Some((path, line, event_type, error)) = &self.first_malformed {
-            eprintln!(
-                "eyelid-log: skipped {} malformed records (first at {path}:{line}: {event_type}: {error})",
-                self.malformed
-            );
-        }
-        if let Some((path, line, error)) = &self.first_unparsed {
-            eprintln!(
-                "eyelid-log: skipped {} unparseable lines (first at {path}:{line}: {error})",
-                self.unparsed
-            );
-        }
-    }
-}
-
-fn open_failure(path: &str, err: &io::Error) -> Fail {
-    let msg = match err.kind() {
-        io::ErrorKind::PermissionDenied => format!(
-            "eyelid-log: cannot read {path}: {err}\nhint: add your user to group 'eyelid' (as root: gpasswd -a <user> eyelid), then log in again or run: sg eyelid -c eyelid-log"
-        ),
-        io::ErrorKind::NotFound => format!("eyelid-log: {path} does not exist"),
-        _ => format!("eyelid-log: {path}: {err}"),
-    };
-    Fail::Exit(1, msg)
-}
-
-/// Reads every path in order. For each `Line::Record` the process index observes the record
-/// before `on_line` sees it. Malformed and unparsed lines are tallied in `skips` and then
-/// still handed to `on_line`.
-fn scan<F>(paths: &[String], skips: &mut Skips, mut on_line: F) -> Result<(), Fail>
-where
-    F: FnMut(&str, u64, &Line, &ProcIndex) -> Result<Flow, Fail>,
-{
-    let mut procs = ProcIndex::default();
-    for path in paths {
-        if path == "-" && unsafe { libc::isatty(0) } == 1 {
-            return Err(Fail::Exit(
-                2,
-                "eyelid-log: stdin is a terminal; pipe NDJSON into it or pass a log path"
-                    .to_string(),
+impl Integrity {
+    fn note(&mut self, source: &Source, anomaly: &eyelid_logfmt::decoder::Anomaly) {
+        self.count += 1;
+        if self.first.is_none() {
+            self.first = Some(format!(
+                "{}:{}: {anomaly}",
+                input::label(source),
+                anomaly.offset()
             ));
         }
-        let input = reader::open_input(path).map_err(|e| open_failure(path, &e))?;
-        for item in LogReader::new(input) {
-            let (line_no, line) =
-                item.map_err(|e| Fail::Exit(1, format!("eyelid-log: {path}: {e}")))?;
-            match &line {
-                Line::Record(rec) => procs.observe(rec),
-                Line::Malformed { event_type, error } => {
-                    skips.malformed += 1;
-                    if skips.first_malformed.is_none() {
-                        skips.first_malformed =
-                            Some((path.clone(), line_no, *event_type, error.clone()));
-                    }
-                }
-                Line::Unparsed { error } => {
-                    skips.unparsed += 1;
-                    if skips.first_unparsed.is_none() {
-                        skips.first_unparsed = Some((path.clone(), line_no, error.clone()));
-                    }
-                }
-                _ => {}
-            }
-            if let Flow::Stop = on_line(path, line_no, &line, &procs)? {
-                return Ok(());
-            }
+    }
+
+    fn report(&self) {
+        if let Some(first) = &self.first {
+            eprintln!(
+                "eyelid-log: {} integrity anomalies (first at {first}); run eyelid-log verify",
+                self.count
+            );
         }
     }
-    Ok(())
 }
 
-fn write_json_pretty(out: &mut impl Write, value: &impl serde::Serialize) -> Result<(), Fail> {
-    serde_json::to_writer_pretty(&mut *out, value)?;
-    out.write_all(b"\n")?;
-    Ok(())
+/// Reads every source in order. Records update the process index before `on` sees the item;
+/// anomalies are tallied in `integrity` and still handed to `on`.
+fn scan<F>(sources: &[Source], integrity: &mut Integrity, mut on: F) -> io::Result<()>
+where
+    F: FnMut(&Source, &Item, &ProcIndex) -> io::Result<Flow>,
+{
+    let mut procs = ProcIndex::default();
+    input::scan(sources, None, &mut |source, item| {
+        match item {
+            Item::Frame(f) => {
+                if let Body::Record(rec) = &f.body {
+                    procs.observe(rec);
+                }
+            }
+            Item::Anomaly(a) => integrity.note(source, a),
+        }
+        on(source, item, &procs)
+    })
 }
 
-fn run(run: Run) -> Result<(), Fail> {
+/// Runs the subcommand; the value is the process exit code.
+fn run(run: Run) -> Result<i32, Fail> {
     let Run {
         command,
         filter,
@@ -135,26 +90,47 @@ fn run(run: Run) -> Result<(), Fail> {
     } = run;
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    let mut skips = Skips::default();
+    let mut integrity = Integrity::default();
 
     match command {
-        Command::Filter { format, limit } => {
+        Command::SetupKeys { path, epoch_len_s, force } => {
+            keys::setup_keys(&path, epoch_len_s, force, &mut out)?;
+            out.flush()?;
+            return Ok(0);
+        }
+        Command::Verify { key_files, strict } => {
+            let seeds = key_files
+                .iter()
+                .map(|k| verify::read_seed(k))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| Fail::Exit(2, format!("eyelid-log: {e}")))?;
+            let sources = input::expand(&paths)?;
+            let code = verify::run(&sources, &seeds, strict, &mut out)?;
+            out.flush()?;
+            return Ok(code);
+        }
+        _ => {}
+    }
+
+    let sources = input::expand(&paths)?;
+    match command {
+        Command::Filter { color, limit } => {
             let mut printed = 0usize;
             if limit != Some(0) {
-                scan(&paths, &mut skips, |_, _, line, procs| {
-                    let Line::Record(rec) = line else {
+                scan(&sources, &mut integrity, |_, item, procs| {
+                    let Item::Frame(f) = item else {
+                        return Ok(Flow::Continue);
+                    };
+                    let Body::Record(rec) = &f.body else {
                         return Ok(Flow::Continue);
                     };
                     if !filter.matches(rec, procs) {
                         return Ok(Flow::Continue);
                     }
-                    match format {
-                        Format::Plain => writeln!(out, "{}", rec.format_plain())?,
-                        Format::Ansi => writeln!(out, "{}", rec.format_ansi())?,
-                        Format::Ndjson => {
-                            serde_json::to_writer(&mut out, rec)?;
-                            out.write_all(b"\n")?;
-                        }
+                    if color {
+                        writeln!(out, "{}", rec.format_ansi())?;
+                    } else {
+                        writeln!(out, "{}", rec.format_plain())?;
                     }
                     printed += 1;
                     Ok(if limit == Some(printed) {
@@ -165,66 +141,53 @@ fn run(run: Run) -> Result<(), Fail> {
                 })?;
             }
         }
-        Command::Summary { top, json } => {
+        Command::Summary { top } => {
             let mut builder = SummaryBuilder::new(top);
-            // Skip counts are part of the summary itself; the stderr report is not wanted here.
-            scan(&paths, &mut skips, |path, line_no, line, procs| {
-                builder.add_line(line);
-                match line {
-                    Line::Record(rec) => {
-                        if filter.matches(rec, procs) {
-                            builder.add_record(rec, procs);
+            scan(&sources, &mut integrity, |source, item, procs| {
+                match item {
+                    Item::Frame(f) => {
+                        builder.add_body(&f.body);
+                        if let Body::Record(rec) = &f.body {
+                            if filter.matches(rec, procs) {
+                                builder.add_record(rec, procs);
+                            }
                         }
                     }
-                    Line::Unparsed { error } => {
-                        builder.add_unparsed_location(path, line_no, error);
-                    }
-                    Line::Malformed { event_type, error } => {
-                        builder.add_malformed_location(path, line_no, *event_type, error);
-                    }
-                    // Boot/shutdown/heartbeat/log_tamper markers are counted by `add_line` above.
-                    _ => {}
+                    Item::Anomaly(a) => builder.add_anomaly(&input::label(source), a),
                 }
                 Ok(Flow::Continue)
             })?;
-            let summary = builder.finish();
-            if json {
-                write_json_pretty(&mut out, &summary)?;
-            } else {
-                let text = summary.to_string();
-                out.write_all(text.as_bytes())?;
-                if !text.ends_with('\n') {
-                    out.write_all(b"\n")?;
-                }
+            let text = builder.finish().to_string();
+            out.write_all(text.as_bytes())?;
+            if !text.ends_with('\n') {
+                out.write_all(b"\n")?;
             }
             out.flush()?;
-            return Ok(());
+            return Ok(0);
         }
-        Command::Report { pid, at_ns, window_ns, depth, json } => {
+        Command::Report { pid, at_ns, window_ns, depth } => {
             let mut builder = ReportBuilder::new(pid, at_ns, window_ns).with_depth(depth);
-            scan(&paths, &mut skips, |_, _, line, _| {
-                match line {
-                    Line::Record(rec) => builder.add(rec),
-                    Line::Boot(b) => builder.add_boot(b),
-                    Line::Shutdown(s) => builder.add_shutdown(s),
-                    Line::Heartbeat(h) => builder.add_heartbeat(h),
-                    _ => {}
+            scan(&sources, &mut integrity, |_, item, _| {
+                if let Item::Frame(f) = item {
+                    match &f.body {
+                        Body::Record(rec) => builder.add(rec),
+                        Body::Boot(b) => builder.add_boot(b),
+                        Body::Shutdown(s) => builder.add_shutdown(s),
+                        Body::Heartbeat(h) => builder.add_heartbeat(h),
+                        _ => {}
+                    }
                 }
                 Ok(Flow::Continue)
             })?;
             let report = builder.finish();
             if report.target.is_none() {
                 drop(out);
-                skips.report();
+                integrity.report();
                 return Err(Fail::Exit(1, format!("eyelid-log: no instance of pid {pid} found")));
             }
-            if json {
-                write_json_pretty(&mut out, &report)?;
-            } else {
-                report.render_text(&mut out)?;
-            }
+            report.render_text(&mut out)?;
         }
-        Command::Timeline { selector, json } => {
+        Command::Timeline { selector } => {
             let event_filter = Filter {
                 types: filter.types,
                 domain: filter.domain,
@@ -233,25 +196,24 @@ fn run(run: Run) -> Result<(), Fail> {
                 ..Filter::default()
             };
             let mut builder = TimelineBuilder::new(selector, event_filter);
-            scan(&paths, &mut skips, |_, _, line, _| {
-                if let Line::Record(rec) = line {
-                    builder.add(rec);
+            scan(&sources, &mut integrity, |_, item, _| {
+                if let Item::Frame(f) = item {
+                    if let Body::Record(rec) = &f.body {
+                        builder.add(rec);
+                    }
                 }
                 Ok(Flow::Continue)
             })?;
             let instances = builder.finish();
-            if json {
-                write_json_pretty(&mut out, &instances)?;
-            } else {
-                timeline::render_text(&instances, &mut out)?;
-            }
+            timeline::render_text(&instances, &mut out)?;
         }
+        Command::Verify { .. } | Command::SetupKeys { .. } => unreachable!("handled above"),
     }
 
     out.flush()?;
     drop(out);
-    skips.report();
-    Ok(())
+    integrity.report();
+    Ok(0)
 }
 
 fn main() {
@@ -277,7 +239,8 @@ fn main() {
     };
 
     match run(cli) {
-        Ok(()) | Err(Fail::BrokenPipe) => {}
+        Ok(0) | Err(Fail::BrokenPipe) => {}
+        Ok(code) => std::process::exit(code),
         Err(Fail::Exit(code, msg)) => {
             eprintln!("{msg}");
             std::process::exit(code);
