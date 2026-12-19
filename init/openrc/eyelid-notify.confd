@@ -1,0 +1,15 @@
+# /etc/conf.d/eyelid-notify
+# Configuration options for OpenRC /etc/init.d/eyelid-notify
+
+# Unprivileged account the notifier runs as (its group is always eyelid, to read the log)
+EYELID_NOTIFY_USER="eyelid-notify"
+
+# Command line options passed to eyelid-notify. Every notification is always written to stderr (syslog,
+# tag eyelid-notify); adapter programs (email, chat, ...) are configured in /etc/eyelid/notify.toml.
+#   --log PATH            log to follow (default /var/log/eyelid/current.elog)
+#   --config PATH         adapter configuration (default /etc/eyelid/notify.toml)
+#   --min-severity LEVEL  drop notifications below low|medium|high|critical for every output (default low)
+#   --from-start          also process the existing log (default: only new frames)
+# Example:
+#EYELID_NOTIFY_OPTS="--min-severity medium"
+EYELID_NOTIFY_OPTS=""

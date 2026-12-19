@@ -1,23 +1,28 @@
+//! Live log following: a `LogSource` reads frames from a growing segment file (rotating with
+//! the `current.elog` symlink) or from stdin, and yields decoded items.
+
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 
-use eyelid_logfmt::body::Body;
-use eyelid_logfmt::decoder::{Anomaly, Step, StreamDecoder};
-use eyelid_logfmt::reader::Item;
-use eyelid_logfmt::segment::{parse_segment_name, segment_name};
-use eyelid_logfmt::{CURRENT_LINK, DEFAULT_LOG_DIR};
+use crate::body::Body;
+use crate::decoder::{Anomaly, Step, StreamDecoder};
+use crate::reader::Item;
+use crate::segment::{parse_segment_name, segment_name};
+use crate::{CURRENT_LINK, DEFAULT_LOG_DIR};
 
 /// Default log to follow: the current-segment symlink of the daemon's log directory.
 pub fn default_log_path() -> String {
     format!("{DEFAULT_LOG_DIR}/{CURRENT_LINK}")
 }
 
+/// Upper bound on bytes consumed by one `read_items` call.
 pub const READ_CHUNK_MAX: usize = 4 << 20;
 const READ_BUF_BYTES: usize = 64 * 1024;
 
+/// A followed log: frames and anomalies decoded from a growing file or a pipe.
 pub struct LogSource {
     inner: SourceInner,
     label: String,
@@ -427,8 +432,8 @@ impl Drop for LogSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eyelid_logfmt::body::{Heartbeat, Notice, NoticeLevel, PrevSegment, SegmentEnd, SegmentStart};
-    use eyelid_logfmt::encoder::FrameEncoder;
+    use crate::body::{Heartbeat, Notice, NoticeLevel, PrevSegment, SegmentEnd, SegmentStart};
+    use crate::encoder::FrameEncoder;
 
     fn start(segment: u64, prev: Option<PrevSegment>) -> Body {
         Body::SegmentStart(SegmentStart {
@@ -463,7 +468,7 @@ mod tests {
     }
 
     fn tmp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("eyelid-tui-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("eyelid-follow-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir

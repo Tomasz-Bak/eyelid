@@ -1,0 +1,36 @@
+#!/sbin/openrc-run
+# /etc/init.d/eyelid-notify
+# OpenRC service script for the Eyelid notifier: follows the eyelidd log and forwards alerts
+
+description="Eyelid alert notifier (follows the eyelidd log, runs the adapters of /etc/eyelid/notify.toml)"
+description_checkconfig="Validate /etc/eyelid/notify.toml and list the adapters"
+
+supervisor="supervise-daemon"
+command="/usr/local/bin/eyelid-notify"
+command_args="${EYELID_NOTIFY_OPTS}"
+# Runs unprivileged; group eyelid grants read access to /var/log/eyelid.
+command_user="${EYELID_NOTIFY_USER:-eyelid-notify}:eyelid"
+pidfile="/run/eyelid-notify.pid"
+# Notifications and adapter failures go to stderr, which lands in syslog.
+error_logger="logger -t eyelid-notify -p daemon.warning"
+
+respawn_delay=3
+respawn_max=5
+no_new_privs="yes"
+
+extra_commands="checkconfig"
+
+depend() {
+    need localmount
+    after eyelidd logger
+}
+
+start_pre() {
+    ${command} ${EYELID_NOTIFY_OPTS} --check-config >/dev/null
+}
+
+checkconfig() {
+    ebegin "Checking Eyelid notifier adapters"
+    ${command} ${EYELID_NOTIFY_OPTS} --check-config
+    eend $?
+}

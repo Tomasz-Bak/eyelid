@@ -390,6 +390,80 @@ wait_service() {
     fail "$label: service did not come up as user eyelid with a log segment"
 }
 
+notify_up() { rc-service eyelid-notify status >/dev/null 2>&1; }
+notify_down() { ! notify_up && ! pgrep -x eyelid-notify >/dev/null; }
+
+# Waits until eyelid-notify runs as its own unprivileged user.
+wait_notify() {
+    local label="$1"
+    for _ in $(seq 1 100); do
+        if notify_up && pgrep -u eyelid-notify -x eyelid-notify >/dev/null; then
+            [ -z "$(pgrep -u root -x eyelid-notify || true)" ] || fail "$label: eyelid-notify runs as root"
+            return 0
+        fi
+        sleep 0.1
+    done
+    rc-service eyelid-notify status >&2 || true
+    fail "$label: eyelid-notify did not come up as user eyelid-notify"
+}
+
+# End to end: an exec of a binary whose digest differs from its manifest line reaches every
+# adapter of notify.toml whose severity floor it meets.
+check_hash_mismatch_hook() {
+    local probe hookdir=/run/eyelid-hook-test hook=/usr/local/libexec/eyelid-test-hook found=0
+    probe="$(mktemp /tmp/eyelid-probe.XXXXXX)"
+    cp /usr/bin/true "$probe"
+    chmod 0755 "$probe"
+    cp -p /etc/eyelid/manifest.b3 "$work/manifest.good"
+    cp -p /etc/eyelid/notify.toml "$work/notify.toml.good"
+
+    install -d -o eyelid-notify -g eyelid -m 0755 "$hookdir"
+    install -d -m 0755 "$(dirname "$hook")"
+    printf '#!/bin/sh\ncat >> %s/out\n' "$hookdir" >"$hook"
+    printf '#!/bin/sh\ncat >> %s/pager\n' "$hookdir" >"$hook-pager"
+    chmod 0755 "$hook" "$hook-pager"
+    printf '\n[adapter.test]\ncommand = "%s"\n\n[adapter.pager]\ncommand = "%s"\nmin_severity = "critical"\ntimeout_secs = 5\n' \
+        "$hook" "$hook-pager" >>/etc/eyelid/notify.toml
+    rc-service eyelid-notify checkconfig >"$work/notify-check.log" 2>&1 || { cat "$work/notify-check.log" >&2; fail "notify.toml with two adapters did not validate"; }
+    grep -q "2 adapter" "$work/notify-check.log" || { cat "$work/notify-check.log" >&2; fail "checkconfig did not list both adapters"; }
+    rc-service eyelid-notify restart >/dev/null
+    wait_notify adapters-configured
+
+    printf '%s  %s\n' "$(printf 'aa%.0s' $(seq 1 32))" "$probe" >>/etc/eyelid/manifest.b3
+    rc-service eyelidd reload >/dev/null || fail "rc-service eyelidd reload failed"
+    sleep 2
+    # Re-exec until the alert shows up (a reported path+digest is not reported again for a while).
+    for _ in $(seq 1 20); do
+        "$probe" || true
+        if grep -qF '"rule":"hash_mismatch"' "$hookdir/out" 2>/dev/null; then found=1; break; fi
+        sleep 1
+    done
+    if [ "$found" -ne 1 ]; then
+        cat "$hookdir/out" >&2 2>/dev/null || true
+        logread 2>/dev/null | tail -n 20 >&2 || true
+        fail "no hash_mismatch notification reached the hook"
+    fi
+    grep -F '"rule":"hash_mismatch"' "$hookdir/out" | head -n 1 >"$work/alert.json"
+    grep -qF '"type":"alert"' "$work/alert.json" && grep -qF '"severity":"critical"' "$work/alert.json" \
+        && grep -qF "\"path\":\"$probe\"" "$work/alert.json" || { cat "$work/alert.json" >&2; fail "hash_mismatch notification has the wrong shape"; }
+    grep -qF '"rule":"hash_mismatch"' "$hookdir/pager" 2>/dev/null || fail "the critical alert did not reach the second adapter"
+    if grep -qvF '"severity":"critical"' "$hookdir/pager"; then
+        cat "$hookdir/pager" >&2
+        fail "the critical-only adapter received a lower-severity notification"
+    fi
+
+    # A broken adapter list stops the service from starting instead of silently dropping alerts.
+    printf '[adapter.bad]\ncommand = "relative"\n' >/etc/eyelid/notify.toml
+    if rc-service eyelid-notify restart >/dev/null 2>&1; then fail "eyelid-notify started with an invalid notify.toml"; fi
+
+    cp -p "$work/manifest.good" /etc/eyelid/manifest.b3
+    cp -p "$work/notify.toml.good" /etc/eyelid/notify.toml
+    rc-service eyelidd reload >/dev/null
+    rc-service eyelid-notify restart >/dev/null
+    wait_notify adapters-removed
+    rm -rf "$hookdir" "$hook" "$hook-pager" "$probe"
+}
+
 # A legacy (NDJSON + logrotate) install: account, configs, logrotate policy and append-only logs.
 legacy_state() {
     groupadd --system eyelid
@@ -408,7 +482,9 @@ legacy_state() {
 }
 
 cleanup_install() {
+    rc-service eyelid-notify stop >/dev/null 2>&1 || true
     rc-service eyelidd stop >/dev/null 2>&1 || true
+    pkill -9 -x eyelid-notify 2>/dev/null || true
     pkill -9 -x eyelidd 2>/dev/null || true
     sleep 0.2
     chattr -R -a /var/log 2>/dev/null || true
@@ -423,7 +499,7 @@ stage_install() {
     [ -e /sys/kernel/tracing/events ] || mount -t tracefs tracefs /sys/kernel/tracing || fail "cannot mount tracefs (run with --privileged)"
     # install.sh takes its binaries from $CARGO_TARGET_DIR/release.
     runuser -u tester -- env CARGO_TARGET_DIR=/target RUSTFLAGS="-D warnings" \
-        cargo build --release --locked -q -p eyelid-daemon -p eyelid-tui -p eyelid-log
+        cargo build --release --locked -q -p eyelid-daemon -p eyelid-tui -p eyelid-log -p eyelid-notify
     BIN=/target/release
     local L="$BIN/eyelid-log"
 
@@ -439,8 +515,25 @@ stage_install() {
     grep -q "setup-keys" "$work/install-fresh.log" || { cat "$work/install-fresh.log" >&2; fail "no setup-keys hint without a seal key"; }
     getent passwd eyelid | grep -q ':/sbin/nologin$' || fail "user eyelid missing or has a login shell"
     id -nG tester | tr ' ' '\n' | grep -qx eyelid || fail "--viewer did not add tester to group eyelid"
-    for b in eyelidd eyelid-top eyelid-log; do assert_file "/usr/local/bin/$b" "root:root 755"; done
+    for b in eyelidd eyelid-top eyelid-log eyelid-notify; do assert_file "/usr/local/bin/$b" "root:root 755"; done
+    assert_file /usr/local/libexec/eyelid/notify-mako "root:root 755"
+    cmp -s /usr/local/libexec/eyelid/notify-mako /src/init/adapters/notify-mako || fail "notify-mako differs from the shipped adapter"
     assert_file /etc/init.d/eyelidd "root:root 755"
+    assert_file /etc/init.d/eyelid-notify "root:root 755"
+    getent passwd eyelid-notify | grep -q ':/sbin/nologin$' || fail "user eyelid-notify missing or has a login shell"
+    [ "$(id -gn eyelid-notify)" = eyelid ] || fail "eyelid-notify's group is not eyelid"
+    cmp -s /etc/conf.d/eyelid-notify /src/init/openrc/eyelid-notify.confd || fail "fresh notify conf.d differs from the template"
+    cmp -s /etc/eyelid/rules.toml /src/init/rules.toml || fail "fresh rules.toml differs from the template"
+    cmp -s /etc/eyelid/notify.toml /src/init/notify.toml || fail "fresh notify.toml differs from the template"
+    assert_file /etc/eyelid/notify.toml "root:eyelid 640"
+    assert_file /etc/eyelid/rules.toml "root:root 644"
+    assert_file /etc/eyelid/manifest.b3 "root:root 644"
+    grep -qE '^[0-9a-f]{64}  /usr/(local/)?bin/' /etc/eyelid/manifest.b3 || fail "manifest has no binary lines"
+    grep -qE "^[0-9a-f]{64}  /usr/bin/true\$" /etc/eyelid/manifest.b3 || fail "manifest lacks /usr/bin/true"
+    [ "$(grep -cvE '^[0-9a-f]{64}  /' /etc/eyelid/manifest.b3)" -eq 0 ] || fail "manifest has malformed lines"
+    grep -qE '^[[:space:]]*rules[[:space:]]*=' /etc/eyelid/eyelid.toml || fail "eyelid.toml does not reference rules.toml"
+    rc-update show default | grep -qw eyelid-notify || fail "eyelid-notify not in the default runlevel"
+    wait_notify fresh
     cmp -s /etc/eyelid/eyelid.toml /src/init/eyelid.toml || fail "fresh eyelid.toml differs from the template"
     cmp -s /etc/conf.d/eyelidd /src/init/openrc/eyelidd.confd || fail "fresh conf.d differs from the template"
     assert_file /var/lib/eyelid "root:root 700"
@@ -470,12 +563,18 @@ stage_install() {
     verify_expect "service log verifies with the seed" 0 "sealed yes" --key-file "$work/seed.hex" "$LOG"
     ok "setup-keys, restart, reload: the service seals and the log verifies"
 
+    # --- Detection: hash_mismatch alert reaches the notifier hook ----------------------------
+    check_hash_mismatch_hook
+    verify_expect "log with alert frames still verifies" 0 "sealed yes" --key-file "$work/seed.hex" "$LOG"
+    ok "hash_mismatch: exec of a binary with a wrong manifest digest raised an alert, delivered as JSON to the notify.toml adapters by severity; an invalid notify.toml blocks start"
+
     # --- Re-install over a running service ---------------------------------------------------
     run_script install-again 0 "$INSTALL"
     grep -q "keeping existing /etc/eyelid/eyelid.toml" "$work/install-again.log" || fail "re-install did not keep the config"
     grep -qx 'heartbeat_secs = 5' /etc/eyelid/eyelid.toml || fail "re-install changed the kept config"
     if grep -q "setup-keys" "$work/install-again.log"; then fail "setup-keys hint shown although a seal key exists"; fi
     wait_service reinstall
+    wait_notify reinstall
     ok "re-install keeps configs and restarts the service"
 
     # --- Refused installs leave the running install untouched --------------------------------
@@ -503,21 +602,29 @@ stage_install() {
     for _ in $(seq 1 50); do svc_down && break; sleep 0.1; done
     svc_down || fail "uninstall left eyelidd running"
     if rc-update show default 2>/dev/null | grep -qw eyelidd; then fail "uninstall left eyelidd in the runlevel"; fi
+    for _ in $(seq 1 50); do notify_down && break; sleep 0.1; done
+    notify_down || fail "uninstall left eyelid-notify running"
+    if rc-update show default 2>/dev/null | grep -qw eyelid-notify; then fail "uninstall left eyelid-notify in the runlevel"; fi
     assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-top /usr/local/bin/eyelid-log /etc/init.d/eyelidd
-    for p in /etc/eyelid/eyelid.toml /etc/conf.d/eyelidd /var/lib/eyelid/seal.key "$LOG/current.elog"; do
+    assert_gone /usr/local/bin/eyelid-notify /etc/init.d/eyelid-notify /usr/local/libexec/eyelid/notify-mako
+    for p in /etc/eyelid/eyelid.toml /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify /var/lib/eyelid/seal.key "$LOG/current.elog"; do
         [ -e "$p" ] || fail "uninstall without --purge removed $p"
     done
     getent passwd eyelid >/dev/null || fail "uninstall without --purge removed user eyelid"
+    getent passwd eyelid-notify >/dev/null || fail "uninstall without --purge removed user eyelid-notify"
     verify_expect "kept log verifies after uninstall" 0 "result ok" --key-file "$work/seed.hex" "$LOG"
     run_script install-after-uninstall 0 "$INSTALL"
     wait_service reinstall-after-uninstall
+    wait_notify reinstall-after-uninstall
     ok "uninstall keeps configs, key, log and account; a later install picks them up"
 
     # --- Uninstall --purge -------------------------------------------------------------------
     run_script uninstall-purge 0 "$UNINSTALL" --purge
     svc_down || fail "purge left eyelidd running"
-    assert_gone /usr/local/bin/eyelidd /etc/init.d/eyelidd /etc/eyelid /etc/conf.d/eyelidd "$LOG" /var/lib/eyelid /run/eyelidd
+    notify_down || fail "purge left eyelid-notify running"
+    assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-notify /etc/init.d/eyelidd /etc/init.d/eyelid-notify /etc/eyelid /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify "$LOG" /var/lib/eyelid /run/eyelidd
     if getent passwd eyelid >/dev/null || getent group eyelid >/dev/null; then fail "purge left user or group eyelid"; fi
+    if getent passwd eyelid-notify >/dev/null; then fail "purge left user eyelid-notify"; fi
     ok "uninstall --purge removes everything, append-only segments included"
 
     # --- Upgrade from the NDJSON + logrotate install -----------------------------------------
@@ -529,7 +636,7 @@ stage_install() {
     [ "$(md5 /etc/eyelid/eyelid.toml)" = "$toml_bad" ] || fail "failed upgrade did not restore the legacy config"
     [ "$(md5 /etc/conf.d/eyelidd)" = "$confd_legacy" ] || fail "failed upgrade did not restore the legacy conf.d"
     [ -e /etc/logrotate.d/eyelidd ] && [ -e "$LOG/eyelidd.ndjson" ] || fail "failed upgrade removed legacy files"
-    assert_gone /usr/local/bin/eyelidd
+    assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-notify /etc/init.d/eyelid-notify
     ok "a failed upgrade restores the legacy configs and changes nothing else"
 
     install -m 0644 "$FIXTURES/legacy-eyelid.toml" /etc/eyelid/eyelid.toml
@@ -540,6 +647,7 @@ stage_install() {
     if grep -qE 'EYELID_APPEND_ONLY|ndjson' /etc/conf.d/eyelidd; then fail "conf.d still mentions EYELID_APPEND_ONLY or ndjson"; fi
     assert_gone /etc/logrotate.d/eyelidd "$LOG/eyelidd.ndjson" "$LOG/eyelidd.ndjson.1" "$LOG/eyelidd.err"
     wait_service upgrade
+    wait_notify upgrade
     ok "upgrade migrates configs, drops logrotate and purges the legacy logs"
 
     run_script uninstall-final 0 "$UNINSTALL" --purge

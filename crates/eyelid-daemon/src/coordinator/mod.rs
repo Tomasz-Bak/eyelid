@@ -17,9 +17,11 @@ use eyelid_common::events::{DnsEvent, TelemetryRecord};
 use eyelid_logfmt::body::{Retire, SealInfo};
 use eyelid_dns::{Observer, PacketSocket, ATTRIBUTION_GRACE_MS};
 use eyelid_telemetry::helper::HelperClient;
-use eyelid_telemetry::{DomainCache, SocketTable, TapProcessor, Whitelist, DEFAULT_DOMAIN_CACHE_CAPACITY};
+use eyelid_telemetry::{
+    DomainCache, Manifest, Rules, Ruleset, SocketTable, TapProcessor, Whitelist, DEFAULT_DOMAIN_CACHE_CAPACITY,
+};
 
-use crate::config::{DaemonConfig, OutputFormat};
+use crate::config::{DaemonConfig, OutputFormat, RulesConfig};
 use crate::exe_helper::{self, HelperProcess};
 use crate::log_guard;
 use crate::log_keeper::{self, KeeperClient, KeeperError, KeeperProcess, OpenReason};
@@ -53,6 +55,8 @@ pub struct Coordinator {
     pub domain_cache: Arc<DomainCache>,
     /// Thread-safe in-memory trusted binary whitelist.
     pub whitelist: Arc<Whitelist>,
+    /// Active detection ruleset, shared with the tap processor and swapped on `SIGHUP`.
+    pub rules: Arc<Rules>,
     /// Active eBPF process and socket taps (if loaded).
     pub taps: Option<eyelid_bpf::Taps>,
     /// Exe helper connection and process (forked while root; moved into the tap processor by `run`).
@@ -84,6 +88,7 @@ impl Coordinator {
         let domain_cache = Arc::new(DomainCache::new(DEFAULT_DOMAIN_CACHE_CAPACITY));
         let whitelist = load_whitelist(&config);
         let mut startup_notices = Vec::new();
+        let rules = load_rules(&config, &mut startup_notices)?;
         let (taps, exe_helper) = if config.bpf {
             let (taps, helper) = load_taps(&config, &mut startup_notices)?;
             (Some(taps), Some(helper))
@@ -98,6 +103,7 @@ impl Coordinator {
             socket_table,
             domain_cache,
             whitelist,
+            rules,
             taps,
             exe_helper,
             log_tap,
@@ -349,7 +355,8 @@ impl Coordinator {
             Arc::clone(&self.domain_cache),
             Arc::clone(&self.whitelist),
             self.config.hash_cache_capacity,
-        );
+        )
+        .with_rules(Arc::clone(&self.rules));
         if let Some(client) = helper_client {
             processor = processor.with_exe_helper(client);
         }
@@ -408,8 +415,8 @@ impl Coordinator {
             .ok()
     }
 
-    /// `SIGHUP` handler body: re-reads the whitelist file, keeping the previous rules when it
-    /// cannot be read.
+    /// `SIGHUP` handler body: re-reads the whitelist file and the detection rules with their
+    /// manifest, keeping the previous ones when they cannot be read.
     fn reload(&self, stream: &Stream) {
         let start = Instant::now();
         if self.config.whitelist_path.is_none() {
@@ -427,6 +434,27 @@ impl Coordinator {
                     err
                 ),
             }
+        }
+        self.reload_rules(stream);
+    }
+
+    /// Re-reads `rules.toml` and its manifest. Any failure keeps the previous ruleset and is
+    /// reported as a notice: a silently dropped rule would be an unmonitored gap.
+    fn reload_rules(&self, stream: &Stream) {
+        let Some(path) = &self.config.rules_path else { return };
+        let start = Instant::now();
+        let loaded = read_rules_config(path).and_then(|cfg| build_ruleset(&cfg));
+        match loaded {
+            Ok(built) => {
+                let enabled = built.ruleset.enabled_count();
+                self.rules.replace(built.ruleset);
+                let elapsed_ms = start.elapsed().as_millis();
+                stream.reload("rules", "Rules", enabled, path, elapsed_ms);
+                if let Some((manifest_path, entries)) = built.manifest {
+                    stream.reload("manifest", "Manifest", entries, &manifest_path, elapsed_ms);
+                }
+            }
+            Err(err) => stream.notice(&format!("rules reload failed: {err}; previous rules retained")),
         }
     }
 
@@ -581,6 +609,71 @@ fn load_whitelist(config: &DaemonConfig) -> Arc<Whitelist> {
     whitelist
 }
 
+/// A ruleset built from `rules.toml`, with the manifest it loaded (path and entry count).
+#[derive(Debug)]
+struct BuiltRules {
+    ruleset: Ruleset,
+    manifest: Option<(std::path::PathBuf, usize)>,
+}
+
+/// Reads and parses the rules file; the error is an operator-readable message.
+fn read_rules_config(path: &Path) -> Result<RulesConfig, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| format!("cannot read rules file '{}': {err}", path.display()))?;
+    RulesConfig::parse(&text).map_err(|err| format!("invalid rules file '{}': {err}", path.display()))
+}
+
+/// Builds the active ruleset from a parsed rules file, loading the manifests of enabled rules.
+/// An unreadable or empty manifest is an error: the rule could not detect anything.
+fn build_ruleset(cfg: &RulesConfig) -> Result<BuiltRules, String> {
+    let mut built = BuiltRules { ruleset: Ruleset::default(), manifest: None };
+    let Some(rule) = &cfg.hash_mismatch else { return Ok(built) };
+    built.ruleset.hash_mismatch.severity = rule.severity;
+    if !rule.enabled {
+        return Ok(built);
+    }
+    let manifest = Manifest::load_from_file(&rule.manifest)
+        .map_err(|err| format!("cannot read manifest '{}': {err}", rule.manifest.display()))?;
+    if manifest.is_empty() {
+        return Err(format!(
+            "manifest '{}' has no '<blake3-hash>  <path>' lines",
+            rule.manifest.display()
+        ));
+    }
+    built.manifest = Some((rule.manifest.clone(), manifest.len()));
+    built.ruleset.hash_mismatch.enabled = true;
+    built.ruleset.hash_mismatch.manifest = manifest;
+    Ok(built)
+}
+
+/// Loads the detection rules at startup. A missing or invalid rules file is a startup error
+/// (security configuration must not fail open silently); an unusable manifest only disables
+/// the rule that needs it, with a notice in the log.
+fn load_rules(config: &DaemonConfig, notices: &mut Vec<String>) -> io::Result<Arc<Rules>> {
+    let Some(path) = &config.rules_path else {
+        eprintln!("eyelidd: no [telemetry] rules configured; detection rules are disabled");
+        return Ok(Arc::new(Rules::default()));
+    };
+    let cfg = read_rules_config(path).map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
+    let built = match build_ruleset(&cfg) {
+        Ok(built) => built,
+        Err(err) => {
+            notices.push(format!("hash_mismatch rule disabled: {err}"));
+            let mut built = BuiltRules { ruleset: Ruleset::default(), manifest: None };
+            if let Some(rule) = &cfg.hash_mismatch {
+                built.ruleset.hash_mismatch.severity = rule.severity;
+            }
+            built
+        }
+    };
+    eprintln!(
+        "eyelidd: loaded {} detection rule(s) from '{}'",
+        built.ruleset.enabled_count(),
+        path.display()
+    );
+    Ok(Arc::new(Rules::new(built.ruleset)))
+}
+
 /// Emits a notice for events the kernel lost to a full ring buffer since the last check.
 /// Returns false (after warning once) when the counter cannot be read, e.g. a kernel older than
 /// 6.5 refusing map access after the privilege drop.
@@ -643,7 +736,7 @@ fn load_taps(
 }
 
 /// Runs one tap record through the processor and emits what comes out: the record itself unless
-/// suppressed, anything derived from it (such as an encrypted-DNS detection), and an operator
+/// suppressed, anything derived from it (such as an encrypted-DNS detection), detection alerts, and an operator
 /// notice if the processor raised one (e.g. the exe helper was lost).
 fn handle_tap_record(processor: &mut TapProcessor, stream: &Stream, mut rec: TelemetryRecord) {
     if processor.process(&mut rec) {
@@ -651,6 +744,9 @@ fn handle_tap_record(processor: &mut TapProcessor, stream: &Stream, mut rec: Tel
     }
     for derived in processor.take_derived() {
         stream.record(&derived);
+    }
+    for alert in processor.take_alerts() {
+        stream.alert(&alert);
     }
     if let Some(message) = processor.take_notice() {
         stream.notice(&message);
@@ -660,6 +756,26 @@ fn handle_tap_record(processor: &mut TapProcessor, stream: &Stream, mut rec: Tel
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_ruleset_needs_a_usable_manifest_only_when_enabled() {
+        let dir = std::env::temp_dir().join(format!("eyelid-coord-rules-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("manifest.b3");
+        let cfg = RulesConfig::parse(&format!("[hash_mismatch]\nseverity = \"high\"\nmanifest = \"{}\"\n", manifest.display()))
+            .unwrap();
+        assert!(build_ruleset(&cfg).unwrap_err().contains("cannot read manifest"));
+        std::fs::write(&manifest, "# nothing\n").unwrap();
+        assert!(build_ruleset(&cfg).unwrap_err().contains("no '<blake3-hash>"));
+        std::fs::write(&manifest, format!("{}  /bin/sh\n", "ab".repeat(32))).unwrap();
+        let built = build_ruleset(&cfg).unwrap();
+        assert_eq!(built.ruleset.enabled_count(), 1);
+        assert_eq!(built.ruleset.hash_mismatch.severity, eyelid_common::Severity::High);
+        assert_eq!(built.manifest, Some((manifest.clone(), 1)));
+        let off = RulesConfig::parse("[hash_mismatch]\nenabled = false\nmanifest = \"/nonexistent\"\n").unwrap();
+        assert_eq!(build_ruleset(&off).unwrap().ruleset.enabled_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn seal_key_held_by_another_daemon_disables_sealing_with_a_fixed_notice() {

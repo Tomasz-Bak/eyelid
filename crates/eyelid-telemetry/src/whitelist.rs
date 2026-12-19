@@ -10,6 +10,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
+use crate::checksum::parse_checksum_lines;
+
 #[derive(Debug, Default)]
 struct WhitelistInner {
     /// Literal and canonicalized rule paths -> expected BLAKE3 digest.
@@ -46,37 +48,7 @@ impl Whitelist {
         let mut count = 0;
         let mut new_inner = WhitelistInner::default();
 
-        for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            // Strip any trailing inline comments (preceded by ASCII whitespace)
-            let bytes = line.as_bytes();
-            let effective_line = if let Some(i) = (1..bytes.len())
-                .find(|&i| bytes[i] == b'#' && bytes[i - 1].is_ascii_whitespace())
-            {
-                line[..i].trim()
-            } else {
-                line
-            };
-
-            let mut parts = effective_line.split_whitespace();
-            let Some(hash_str) = parts.next() else {
-                continue;
-            };
-            let Some(hash) = eyelid_common::util::hex_decode_32(hash_str) else {
-                continue;
-            };
-
-            // Path is the remainder of the line after the hash
-            let rest = effective_line[hash_str.len()..].trim_start();
-            let path_str = rest.strip_prefix('*').map_or(rest, str::trim_start);
-            if path_str.is_empty() {
-                continue;
-            }
-
-            let path_buf = PathBuf::from(path_str);
+        for (hash, path_buf) in parse_checksum_lines(content) {
             if let Ok(canonical) = fs::canonicalize(&path_buf) {
                 if canonical != path_buf {
                     new_inner.by_path.insert(canonical, hash);

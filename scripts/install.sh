@@ -42,21 +42,26 @@ fi
 
 # 3. Pre-flight checks (no system changes yet)
 if [ ! -f "$RELEASE/eyelidd" ]; then
-    echo "install.sh: missing $RELEASE/eyelidd; build first: cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log" >&2
+    echo "install.sh: missing $RELEASE/eyelidd; build first: cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log -p eyelid-notify" >&2
     exit 1
 fi
 
 if [ ! -f "$RELEASE/eyelid-top" ]; then
-    echo "install.sh: missing $RELEASE/eyelid-top; build first: cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log" >&2
+    echo "install.sh: missing $RELEASE/eyelid-top; build first: cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log -p eyelid-notify" >&2
     exit 1
 fi
 
 if [ ! -f "$RELEASE/eyelid-log" ]; then
-    echo "install.sh: missing $RELEASE/eyelid-log; build first: cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log" >&2
+    echo "install.sh: missing $RELEASE/eyelid-log; build first: cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log -p eyelid-notify" >&2
     exit 1
 fi
 
-REQUIRED_CMDS="rc-service rc-update useradd groupadd getent install awk sed grep cp mktemp"
+if [ ! -f "$RELEASE/eyelid-notify" ]; then
+    echo "install.sh: missing $RELEASE/eyelid-notify; build first: cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log -p eyelid-notify" >&2
+    exit 1
+fi
+
+REQUIRED_CMDS="rc-service rc-update useradd groupadd getent install awk sed grep cp mktemp find mv readlink sort"
 if [ "$PURGE_LEGACY" -eq 1 ]; then
     REQUIRED_CMDS="$REQUIRED_CMDS chattr"
 fi
@@ -89,6 +94,10 @@ if ! getent passwd eyelid >/dev/null 2>&1; then
     useradd --system --gid eyelid --home-dir /var/empty --shell /sbin/nologin --comment "Eyelid daemon" eyelid
 fi
 
+if ! getent passwd eyelid-notify >/dev/null 2>&1; then
+    useradd --system --gid eyelid --home-dir /var/empty --shell /sbin/nologin --comment "Eyelid notifier" eyelid-notify
+fi
+
 if [ -n "$VIEWER" ]; then
     if ! id -nG "$VIEWER" | tr ' ' '\n' | grep -qx eyelid; then
         gpasswd -a "$VIEWER" eyelid >/dev/null
@@ -102,14 +111,14 @@ install -d -m 0755 /etc/eyelid
 
 BACKUP="$(mktemp -d)"
 trap 'rm -rf "$BACKUP"' EXIT
-for f in /etc/conf.d/eyelidd /etc/eyelid/eyelid.toml; do
+for f in /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify /etc/eyelid/eyelid.toml; do
     if [ -e "$f" ]; then
         cp -p "$f" "$BACKUP/$(basename "$f")"
     fi
 done
 
 restore_configs() {
-    for f in /etc/conf.d/eyelidd /etc/eyelid/eyelid.toml; do
+    for f in /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify /etc/eyelid/eyelid.toml; do
         if [ -e "$BACKUP/$(basename "$f")" ]; then
             cp -p "$BACKUP/$(basename "$f")" "$f"
         fi
@@ -124,6 +133,19 @@ else
     echo "install.sh: keeping existing /etc/conf.d/eyelidd"
 fi
 
+if [ ! -e /etc/conf.d/eyelid-notify ]; then
+    install -D -m 0644 "$REPO/init/openrc/eyelid-notify.confd" /etc/conf.d/eyelid-notify
+else
+    echo "install.sh: keeping existing /etc/conf.d/eyelid-notify"
+fi
+
+# Adapter list: readable by the notifier (group eyelid), writable by root only
+if [ ! -e /etc/eyelid/notify.toml ]; then
+    install -D -m 0640 -o root -g eyelid "$REPO/init/notify.toml" /etc/eyelid/notify.toml
+else
+    echo "install.sh: keeping existing /etc/eyelid/notify.toml"
+fi
+
 if [ ! -e /etc/eyelid/eyelid.toml ]; then
     install -D -m 0644 "$REPO/init/eyelid.toml" /etc/eyelid/eyelid.toml
 else
@@ -134,6 +156,12 @@ if [ ! -e /etc/eyelid/whitelist.txt ]; then
     install -D -m 0644 "$REPO/init/whitelist.txt" /etc/eyelid/whitelist.txt
 else
     echo "install.sh: keeping existing /etc/eyelid/whitelist.txt"
+fi
+
+if [ ! -e /etc/eyelid/rules.toml ]; then
+    install -D -m 0644 "$REPO/init/rules.toml" /etc/eyelid/rules.toml
+else
+    echo "install.sh: keeping existing /etc/eyelid/rules.toml"
 fi
 
 # 5b. Migrate configs kept from the NDJSON install to the binary log (idempotent)
@@ -180,6 +208,16 @@ if ! grep -qE '^[[:space:]]*whitelist[[:space:]]*=' /etc/eyelid/eyelid.toml; the
     echo "install.sh: added whitelist = \"/etc/eyelid/whitelist.txt\" to /etc/eyelid/eyelid.toml"
 fi
 
+# 6c. Ensure the detection ruleset is wired into existing configs (idempotent)
+if ! grep -qE '^[[:space:]]*rules[[:space:]]*=' /etc/eyelid/eyelid.toml; then
+    if grep -qE '^\[telemetry\][[:space:]]*$' /etc/eyelid/eyelid.toml; then
+        sed -i -E '/^\[telemetry\][[:space:]]*$/a rules = "/etc/eyelid/rules.toml"' /etc/eyelid/eyelid.toml
+    else
+        printf '\n[telemetry]\nrules = "/etc/eyelid/rules.toml"\n' >> /etc/eyelid/eyelid.toml
+    fi
+    echo "install.sh: added rules = \"/etc/eyelid/rules.toml\" to /etc/eyelid/eyelid.toml"
+fi
+
 # 7. Config validation with the new binary and the same options the service will use (conf.d + user/group)
 # The service sends stdout to /dev/null, so an effective ansi format would record nothing: refuse it.
 EFFECTIVE_FORMAT="$(
@@ -220,13 +258,50 @@ trap - ERR
 install -D -m 0755 -o root -g root "$RELEASE/eyelidd" /usr/local/bin/eyelidd
 install -D -m 0755 -o root -g root "$RELEASE/eyelid-top" /usr/local/bin/eyelid-top
 install -D -m 0755 -o root -g root "$RELEASE/eyelid-log" /usr/local/bin/eyelid-log
+install -D -m 0755 -o root -g root "$RELEASE/eyelid-notify" /usr/local/bin/eyelid-notify
+# Shipped notification adapters (code-owned; operators add their own next to them)
+install -D -m 0755 -o root -g root "$REPO/init/adapters/notify-mako" /usr/local/libexec/eyelid/notify-mako
 install -D -m 0755 "$REPO/init/openrc/eyelidd.initd" /etc/init.d/eyelidd
+install -D -m 0755 "$REPO/init/openrc/eyelid-notify.initd" /etc/init.d/eyelid-notify
 
 # The daemon rotates its own log; drop the logrotate policy of older installs
 rm -f /etc/logrotate.d/eyelidd
 
 # Seal state directory (root only); the seal key itself is created by `eyelid-log setup-keys`
 install -d -m 0700 -o root -g root /var/lib/eyelid
+
+# 8b. Integrity manifest for the hash_mismatch rule (only when absent: regenerating it would bless
+# whatever is on disk now). Regular files of the system binary directories; a directory that is a
+# symlink to one already listed (merged /usr) is skipped, symlinked and special files are not hashed.
+if [ ! -e /etc/eyelid/manifest.b3 ]; then
+    MANIFEST_DIRS=()
+    SEEN_DIRS=""
+    for d in /usr/bin /usr/sbin /bin /sbin /usr/local/bin; do
+        [ -d "$d" ] && [ ! -L "$d" ] || continue
+        real="$(readlink -f "$d")"
+        case "$SEEN_DIRS" in *"|$real|"*) continue ;; esac
+        SEEN_DIRS="$SEEN_DIRS|$real|"
+        MANIFEST_DIRS+=("$d")
+    done
+    HASH_ARGS=()
+    if [ "${#MANIFEST_DIRS[@]}" -gt 0 ]; then
+        while IFS= read -r -d '' f; do
+            HASH_ARGS+=(--hash "$f")
+        done < <(find "${MANIFEST_DIRS[@]}" -maxdepth 1 -type f -print0 | sort -z)
+    fi
+    MANIFEST_TMP="$(mktemp /etc/eyelid/.manifest.XXXXXX)"
+    # Files that vanish or cannot be read are reported on stderr and left out
+    # (eyelidd without arguments would start the daemon, so never call it with an empty list)
+    if [ "${#HASH_ARGS[@]}" -gt 0 ]; then
+        /usr/local/bin/eyelidd "${HASH_ARGS[@]}" >"$MANIFEST_TMP" || echo "install.sh: some binaries could not be hashed (see above); they are not in the manifest" >&2
+    fi
+    chmod 0644 "$MANIFEST_TMP"
+    chown root:root "$MANIFEST_TMP"
+    mv "$MANIFEST_TMP" /etc/eyelid/manifest.b3
+    echo "install.sh: generated /etc/eyelid/manifest.b3 ($(wc -l </etc/eyelid/manifest.b3) binaries)"
+else
+    echo "install.sh: keeping existing /etc/eyelid/manifest.b3"
+fi
 
 # 9. Legacy NDJSON logs (only on request; the flag may be set on them). The service is stopped first so
 # the old daemon no longer holds them; it is started again below.
@@ -270,9 +345,30 @@ if ! rc-service eyelidd status >/dev/null 2>&1; then
     exit 1
 fi
 
+# 10b. Notifier (runs after the daemon so its log exists; it waits for the log anyway)
+if ! rc-update show default 2>/dev/null | grep -qw eyelid-notify; then
+    rc-update add eyelid-notify default
+fi
+
+if rc-service eyelid-notify status >/dev/null 2>&1; then
+    rc-service eyelid-notify restart
+else
+    rc-service eyelid-notify start
+fi
+
+sleep 1
+
+if ! rc-service eyelid-notify status >/dev/null 2>&1; then
+    echo "install.sh: eyelid-notify failed to start; service status:" >&2
+    rc-service eyelid-notify status >&2 || true
+    echo "install.sh: its errors go to syslog (tag eyelid-notify, daemon.warning)" >&2
+    exit 1
+fi
+
 # 11. Summary
 echo "install.sh: service status:"
 rc-service eyelidd status
+rc-service eyelid-notify status
 
 # Seal state path: [daemon] seal_key of the installed config, else the default
 SEAL_KEY="$(awk '
@@ -317,4 +413,7 @@ fi
 echo "install.sh: log directory: /var/log/eyelid (segments eyelidd-*.elog, current.elog)"
 echo "install.sh: dashboard: eyelid-top (requires membership in group eyelid)"
 echo "install.sh: reload whitelist without restart: rc-service eyelidd reload"
+echo "install.sh: detection rules: /etc/eyelid/rules.toml (reload: rc-service eyelidd reload)"
+echo "install.sh: integrity manifest: /etc/eyelid/manifest.b3; after package upgrades regenerate it with eyelidd --hash <paths> and run: rc-service eyelidd reload"
+echo "install.sh: alerts are logged to syslog by eyelid-notify; add adapter programs (email, chat, ...) in /etc/eyelid/notify.toml, then: rc-service eyelid-notify restart"
 echo "install.sh: uninstall: $REPO/scripts/uninstall.sh"

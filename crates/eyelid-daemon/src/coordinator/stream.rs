@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use eyelid_common::events::TelemetryRecord;
+use eyelid_common::Alert;
 use eyelid_common::util::now_epoch_ns;
 use eyelid_logfmt::body::{
     Body, Boot, Heartbeat as HeartbeatBody, LogTamper, Notice, NoticeLevel, PrevSegment, Reload,
@@ -508,6 +509,15 @@ impl Stream {
         match self {
             Stream::Ansi => print_line(&rec.format_ansi()),
             Stream::Binary(sink) => Self::sink(sink).write(&Body::Record(rec.clone())),
+        }
+    }
+
+    /// Detection alert: an `alert` frame in the binary log, a colored line in ANSI mode.
+    /// Alerts go to the log only; stderr stays reserved for warnings.
+    pub(crate) fn alert(&self, alert: &Alert) {
+        match self {
+            Stream::Ansi => print_line(&alert.format_line(true)),
+            Stream::Binary(sink) => Self::sink(sink).write(&Body::Alert(alert.clone())),
         }
     }
 
@@ -1049,6 +1059,32 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, vec!["start", "retire", "shutdown"]);
+    }
+
+    #[test]
+    fn alert_round_trips_as_an_alert_frame() {
+        let rig = rig("alert", vec![], u64::MAX);
+        let alert = Alert {
+            timestamp_ns: 77,
+            rule: "hash_mismatch".into(),
+            severity: eyelid_common::Severity::Critical,
+            pid: Some(4242),
+            comm: Some("sh".into()),
+            summary: "binary /bin/sh does not match the manifest".into(),
+            details: vec![("path".into(), "/bin/sh".into()), ("uid".into(), "0".into())],
+        };
+        rig.stream.alert(&alert);
+        let (files, anomalies, report) = read_all(&rig);
+        assert!(anomalies.is_empty(), "{anomalies:?}");
+        assert!(report.anomalies.is_empty(), "{:?}", report.anomalies);
+        let found: Vec<&Alert> = files[0]
+            .iter()
+            .filter_map(|f| match &f.body {
+                Body::Alert(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(found, vec![&alert]);
     }
 
     #[test]

@@ -173,6 +173,16 @@ impl Model {
                         t.comm.as_deref().unwrap_or("?")
                     ));
                 }
+                Body::Alert(a) => {
+                    let pid = a.pid.map_or_else(|| "-".to_string(), |p| p.to_string());
+                    self.notice = Some(format!(
+                        "alert {} {}: {} (pid {pid}, {})",
+                        a.severity.as_str().to_ascii_uppercase(),
+                        a.rule,
+                        a.summary,
+                        a.comm.as_deref().unwrap_or("?")
+                    ));
+                }
                 // Nothing the dashboard shows.
                 Body::Boot(_)
                 | Body::Shutdown(_)
@@ -285,6 +295,25 @@ mod tests {
         assert_eq!(m.notice.as_deref(), Some("log tamper: attrib,delete by pid 4242 (rm)"));
         m.ingest(tamper(None));
         assert_eq!(m.notice.as_deref(), Some("log tamper: attrib,delete by pid 4242 (?)"));
+        assert_eq!(m.counters, Counters::default());
+    }
+
+    #[test]
+    fn alert_sets_notice() {
+        let mut m = Model::new();
+        m.ingest(frame(Body::Alert(eyelid_common::Alert {
+            timestamp_ns: 1,
+            rule: "hash_mismatch".into(),
+            severity: eyelid_common::Severity::Critical,
+            pid: Some(7),
+            comm: Some("ls".into()),
+            summary: "binary /usr/bin/ls does not match the manifest".into(),
+            details: Vec::new(),
+        })));
+        assert_eq!(
+            m.notice.as_deref(),
+            Some("alert CRITICAL hash_mismatch: binary /usr/bin/ls does not match the manifest (pid 7, ls)")
+        );
         assert_eq!(m.counters, Counters::default());
     }
 

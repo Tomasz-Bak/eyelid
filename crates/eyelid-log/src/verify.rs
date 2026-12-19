@@ -11,7 +11,7 @@ use eyelid_logfmt::seal::Seed;
 use eyelid_logfmt::segment::list_segments;
 
 use crate::input::{self, Event, Flow, Source};
-use crate::time::format_utc;
+use eyelid_common::util::format_utc;
 
 /// Reads a seed from `path` (`-` = stdin): 64 hex characters, whitespace trimmed.
 pub fn read_seed(path: &str) -> Result<Seed, String> {

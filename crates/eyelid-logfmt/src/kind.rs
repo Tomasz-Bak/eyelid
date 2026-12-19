@@ -20,11 +20,12 @@ pub enum FrameKind {
     SegmentStart = 11,
     SegmentEnd = 12,
     Retire = 13,
+    Alert = 14,
 }
 
 impl FrameKind {
     /// Every kind, in discriminant order.
-    pub const ALL: [FrameKind; 14] = [
+    pub const ALL: [FrameKind; 15] = [
         Self::ProcessExec,
         Self::ProcessExit,
         Self::SocketState,
@@ -39,6 +40,7 @@ impl FrameKind {
         Self::SegmentStart,
         Self::SegmentEnd,
         Self::Retire,
+        Self::Alert,
     ];
 
     /// Returns the snake_case name of the kind.
@@ -58,6 +60,7 @@ impl FrameKind {
             Self::SegmentStart => "segment_start",
             Self::SegmentEnd => "segment_end",
             Self::Retire => "retire",
+            Self::Alert => "alert",
         }
     }
 
@@ -137,7 +140,7 @@ mod tests {
             assert_eq!(*k as u8 as usize, i);
             assert_eq!(FrameKind::try_from(i as u8), Ok(*k));
         }
-        assert_eq!(FrameKind::try_from(14), Err(14));
+        assert_eq!(FrameKind::try_from(15), Err(15));
         assert_eq!(FrameKind::try_from(255), Err(255));
     }
 

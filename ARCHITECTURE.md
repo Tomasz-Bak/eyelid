@@ -25,21 +25,24 @@ graph TD
     tui --> logfmt
     log[eyelid-log] --> common
     log --> logfmt
+    notify[eyelid-notify] --> common
+    notify --> logfmt
 ```
 
 ### Workspace Crates
 
 | Crate | Responsibility | Key Public Types / Functions | External Dependencies |
 |---|---|---|---|
-| `eyelid-common` | Shared event schemas, protocol constants, time, and hex encoding helpers | `ProcessEvent`, `ProcessExitEvent`, `SocketEvent`, `DnsEvent`, `EncryptedDnsEvent`, `TelemetryRecord`, `EventType`, `DnsAction`, `proto::*`, `util::*` | none |
+| `eyelid-common` | Shared event schemas, detection alerts, protocol constants, time (incl. RFC 3339 UTC formatting), and hex encoding helpers | `ProcessEvent`, `ProcessExitEvent`, `SocketEvent`, `DnsEvent`, `EncryptedDnsEvent`, `TelemetryRecord`, `EventType`, `DnsAction`, `Alert`, `Severity`, `proto::*`, `util::*` | none |
 | `eyelid-dns` | Passive DNS observer: `AF_PACKET` capture with a locked kernel filter, IP/UDP and RFC 1035 decoding, query/response pairing, and query PID resolver hooks | `PacketSocket`, `Observer`, `observer::run`, `PidResolver`, `packet::*`, `wire::*`, `DEFAULT_RESPONSE_TIMEOUT_MS` | `libc` |
 | `eyelid-bpf` | Custom ELF64/BTF loader, tracepoint attachment through BPF links, pinning and adoption of the taps in the BPF filesystem, kernel ringbuf consumer, lost-event counter, and event decoder | `Taps` (`open`, `pin_detached`, `unpin`, `poll`, `take_dropped`), `Origin`, `PinOutcome`, `PIN_DIR`, `decode_event` | `libc` |
 | `eyelid-init` | Early-boot loader (`eyelid-init`): as PID 1 mounts the pseudo filesystems it needs, attaches and pins the taps from a child, then execs the real init; `--load`/`--unload` outside PID 1 | binary only | `libc` |
-| `eyelid-telemetry` | Process binary BLAKE3 hashing with inode cache, concurrent socket tracking table, domain cache, whitelist filtering, and event processor | `Blake3Hasher`, `DEFAULT_HASH_CACHE_CAPACITY`, `SocketTable`, `DomainCache`, `DEFAULT_DOMAIN_CACHE_CAPACITY`, `Whitelist`, `TapProcessor` | `libc`, `blake3` |
+| `eyelid-telemetry` | Process binary BLAKE3 hashing with inode cache, concurrent socket tracking table, domain cache, whitelist filtering, detection rules (integrity manifest), and event processor | `Blake3Hasher`, `DEFAULT_HASH_CACHE_CAPACITY`, `SocketTable`, `DomainCache`, `DEFAULT_DOMAIN_CACHE_CAPACITY`, `Whitelist`, `Manifest`, `Rules`, `Ruleset`, `TapProcessor` | `libc`, `blake3` |
 | `eyelid-daemon` | Central coordinator daemon runtime, OpenRC lifecycle management, CLI and TOML configuration, Linux privilege dropping, signal handling, the log keeper process, and output (`eyelidd`) | `Coordinator`, `DaemonConfig`, `OutputFormat` (`ansi`, `binary`), `Stream`, `SealStore`, `log_keeper`, `ConfigError`, `privileges::drop_privileges`, `privileges::drop_capabilities` | `libc` (plus workspace crates `eyelid-common`, `eyelid-logfmt`) |
-| `eyelid-tui` | Terminal user interface dashboard (`eyelid-top`) for real-time telemetry monitoring | `LogSource`, `Model`, `Term`, `View`, `Tab` | `libc` (plus workspace crates `eyelid-common`, `eyelid-logfmt`) |
-| `eyelid-logfmt` | Binary log format (version 1): frame encoder and total, sans-IO stream decoder, BLAKE3 hash chain, forward-secure seals, segment listing and cross-segment history verification | `FrameEncoder`, `StreamDecoder`, `FrameReader`, `FrameKind`, `KindMask`, `Anomaly`, `HistoryVerifier`, `SealKey`, `segment_name`, `list_segments`, `tail_link`, `DEFAULT_LOG_DIR`, `DEFAULT_SEAL_KEY_PATH` | `libc`, `blake3` (plus workspace crate `eyelid-common`) |
+| `eyelid-tui` | Terminal user interface dashboard (`eyelid-top`) for real-time telemetry monitoring | `Model`, `Term`, `View`, `Tab` | `libc` (plus workspace crates `eyelid-common`, `eyelid-logfmt`) |
+| `eyelid-logfmt` | Binary log format (version 1): frame encoder and total, sans-IO stream decoder, BLAKE3 hash chain, forward-secure seals, segment listing, cross-segment history verification, and a live follower of `current.elog` across rotations | `FrameEncoder`, `StreamDecoder`, `FrameReader`, `FrameKind`, `KindMask`, `Anomaly`, `HistoryVerifier`, `SealKey`, `follow::LogSource`, `segment_name`, `list_segments`, `tail_link`, `DEFAULT_LOG_DIR`, `DEFAULT_SEAL_KEY_PATH` | `libc`, `blake3` (plus workspace crate `eyelid-common`) |
 | `eyelid-log` | Log reader library and `eyelid-log` CLI: filter, summary, process timeline, point-in-time report, `verify` (chain, seals, segment history), `setup-keys` (create the seal state) | `filter::Filter`, `summary::SummaryBuilder`, `timeline::TimelineBuilder`, `report::ReportBuilder` | `libc` (plus workspace crates `eyelid-common`, `eyelid-logfmt`) |
+| `eyelid-notify` | Notifier (`eyelid-notify`): follows the log, turns `Alert`, `LogTamper` and `Notice` frames and decoder anomalies into notifications, writes them to stderr (syslog) and fans them out as JSON on stdin to the adapter programs of `notify.toml` | binary only | `libc` (plus workspace crates `eyelid-common`, `eyelid-logfmt`) |
 
 Across the entire workspace, external dependencies are strictly confined to two trusted crates: `libc` and `blake3`.
 
@@ -85,7 +88,7 @@ The `eyelidd` daemon is managed under OpenRC using `supervise-daemon`. Its execu
    - When the daemon is not root (development runs) the keeper runs as the same user without the capability; segments are then created without `+a` and a notice says so. When the daemon runs as root without `--user`, the keeper keeps `CAP_DAC_OVERRIDE | CAP_FOWNER` as well (it must still manage files owned by other accounts); with a `--user` drop it keeps only `CAP_LINUX_IMMUTABLE`. If the keeper dies, rotation stops for the run and a notice is written: keeping the evidence wins over disk space.
 
 5. **Thread Architecture:**
-   - **Main Coordinator Tick:** Periodically checks shutdown signals (`SIGINT`, `SIGTERM`), processes hot-reloads on `SIGHUP` (reloading the whitelist), evicts expired socket entries from `SocketTable` every 5 seconds, checks every 5 seconds that the writer's segment is still the file at its path (`log_guard`, section 10.4), rotates the segment when `segment_max_age` has passed, and writes a sealed `heartbeat` frame every `heartbeat_secs` seconds.
+   - **Main Coordinator Tick:** Periodically checks shutdown signals (`SIGINT`, `SIGTERM`), processes hot-reloads on `SIGHUP` (reloading the whitelist, the detection rules and their manifest), evicts expired socket entries from `SocketTable` every 5 seconds, checks every 5 seconds that the writer's segment is still the file at its path (`log_guard`, section 10.4), rotates the segment when `segment_max_age` has passed, and writes a sealed `heartbeat` frame every `heartbeat_secs` seconds.
    - **DNS Observer (`dns-observer` thread):** `eyelid_dns::observer::run` reads the `AF_PACKET` capture socket (kernel-filtered to UDP port 53, filter locked), decodes each datagram (`packet::decode_udp`, `wire::*`), pairs responses with queries by `(client, server, transaction id)` and emits one `DnsEvent` per exchange. Unanswered queries are reported after `response_timeout_ms` (and at shutdown); the pending table is bounded (4096) and evicts oldest first. The `SocketTable` attributes the client port, and kernel packet drops are polled every 5 s and reported as a `notice`. The observer never sends a packet.
    - **BPF Tap Poller Thread (`taps-poller`):** Continuously drains events from the 8 MiB kernel ring buffer using `libc::poll` and `RingBuf::drain`, passes raw events through `decode_event`, and feeds them into `TapProcessor` for binary hashing, whitelist suppression, and socket table maintenance.
    - **Boot Snapshot (`taps-poller`, before its poll loop):** with BPF taps enabled, the tap thread first scans `/proc` and emits one `snapshot` `process_exec` per running user-space process that started before the taps attached (all of them for a freshly loaded set; section 3.1) through `TapProcessor`, then starts draining the ring buffer. The DNS observer thread blocks on a channel until the snapshot is out, so no live event precedes it. The `Boot` frame is written earlier, from the main thread, right after the privilege drop. A clean stop ends with a sealed `Shutdown` frame after both threads have joined. See "Boot and Shutdown Frames".
@@ -154,6 +157,8 @@ flowchart LR
     STDOUT <-->|open / rotate / retire<br/>segment fd via SCM_RIGHTS| Keeper
     Keeper -->|create, chattr +a,<br/>current.elog, retention| LOGFILE
     Tap -->|log_tamper| STDOUT
+    Proc -->|alert: rules + manifest| STDOUT
+    LOGFILE -->|Follow current.elog| NOTIFY[eyelid-notify<br/>stderr/syslog + adapters]
     LOGFILE -.->|close_write, attrib, create,<br/>delete, moved, dir gone| Tap
     LOGFILE -->|Tail current.elog| TUI
     LOGFILE -->|Read / report| LOGCLI
@@ -222,6 +227,7 @@ The overhead is 40 bytes per frame. `timestamp_ns` lives only in the header; pay
 | 11 | `SegmentStart` | First frame of every segment |
 | 12 | `SegmentEnd` | Last frame of a rotated segment, sealed |
 | 13 | `Retire` | A segment was deleted by retention |
+| 14 | `Alert` | A detection rule matched (see "Alert Frame") |
 
 Kinds 0-4 are the telemetry records; the others are out-of-band. `eyelid-top` ignores `Boot`, `Shutdown` and `Heartbeat`. An unknown kind byte makes the header invalid.
 
@@ -259,6 +265,7 @@ Field order is normative. Optional fields are written in brackets.
 | `SegmentStart` | `segment u64, flags u8, [prev_segment u64, prev_link [u8;16], prev_seq u64]` | 0 prev, 1 prev_truncated, 2 prev_unreadable |
 | `SegmentEnd` | `next_segment u64, seal_trailer` | none |
 | `Retire` | `segment u64, bytes u64, last_ts u64, reason u8` | reason 0 = retain_bytes, 1 = retain_age |
+| `Alert` | `rule str(<=64), severity u8, flags u8, [pid u32], [comm str(<=4096)], summary str(<=4096), detail_count u8 (<=8), (key str(<=64), value str(<=4096)) x count` | 0 pid, 1 comm; severity 1 = low, 2 = medium, 3 = high, 4 = critical, others rejected |
 
 Enumerations: `DnsQuery.action` 0 = observed, 1 = malformed; `EncryptedDns.kind` 0 = dot, 1 = doq, 2 = doh; `EncryptedDns.basis` 0 = port, 1 = known_address, 2 = known_hostname. `answer_count` is `u16` because a 4 KiB EDNS response can exceed 255 A records. `client_pid`/`client_comm` come from the eBPF taps and are absent without them (`--no-bpf`) or when the socket was not seen. A `ProcessExec` with the snapshot bit is synthesized at daemon start for a process that was already running; its timestamp is the process start time.
 
@@ -279,7 +286,15 @@ Enumerations: `DnsQuery.action` 0 = observed, 1 = malformed; `EncryptedDns.kind`
 
 ### Reload Frame
 
-`SIGHUP` emits a `Reload` frame (`target "whitelist"`, rule count, elapsed milliseconds, path). In ANSI mode this displays as `[RELOAD]   Whitelist reloaded: 12 rules from '/etc/eyelid/whitelist.txt' (3ms)`.
+`SIGHUP` emits a `Reload` frame per reloaded file: `target "whitelist"`, `"rules"` (enabled-rule count, rules path) and `"manifest"` (entry count, manifest path, only when a manifest is loaded), each with the elapsed milliseconds. In ANSI mode this displays as `[RELOAD]   Whitelist reloaded: 12 rules from '/etc/eyelid/whitelist.txt' (3ms)`. A rules or manifest reload that fails keeps the previous ruleset and writes a `Notice` (`rules reload failed: <why>; previous rules retained`).
+
+### Alert Frame
+
+A detection rule matched. The rules live in `/etc/eyelid/rules.toml` (`[telemetry] rules`, `--rules`) and are evaluated by `TapProcessor` on every exec, including boot-time snapshot execs. An alert follows the record that raised it. Alerts are not sealed themselves; the next heartbeat seal covers them like any other frame. In ANSI mode one prints as `[ALERT]    CRITICAL hash_mismatch PID: <pid> COMM: <comm> <summary>`. They are never written to stderr. `eyelid-log summary` lists them under **Alerts**, `eyelid-top` turns its header red with `alert <SEVERITY> <rule>: <summary> (pid <pid>, <comm>)`, and `eyelid-notify` forwards them.
+
+- Every string has a hard bound (table above), so the worst case stays below `MAX_PAYLOAD`; the encoder truncates at a char boundary and drops details past 8, while the decoder rejects longer fields, an empty rule and an unknown severity.
+- `hash_mismatch` (the only rule so far): the exec'd binary is listed in the integrity manifest (`b3sum` format, same parser as the whitelist) and its digest differs. Lookup tries the helper-resolved path, then the literal `execve` path; only without a helper-resolved path is the literal path canonicalized. Unlisted or unhashable binaries never fire. The same `(path, actual digest)` is reported at most once per 10 minutes (table of 4,096 entries, cleared when full). Details, in order: `path`, `expected`, `actual`, `filename` (only when it differs from `path`), `uid`, `ppid`, `snapshot` (`true` only for snapshot execs, whose alert timestamp is the scan time rather than the process start).
+- The ruleset is swapped atomically on `SIGHUP` (`Rules`, an `RwLock` read by the tap thread per exec). At startup an unreadable or invalid rules file is fatal; an unreadable or empty manifest only disables `hash_mismatch` with a startup notice. On reload both are failures that keep the previous ruleset.
 
 ### Notice Frame
 
@@ -343,14 +358,34 @@ Configurations are loaded from `/etc/eyelid/eyelid.toml` and can be overridden b
 | `[telemetry]` | `hash_cache_capacity` | integer (usize) | `4096` | N/A | Max entries in BLAKE3 `(dev, inode, mtime)` cache |
 | `[telemetry]` | `stale_socket_timeout_secs` | integer (u64) | `120` | N/A | Stale socket tracking eviction threshold |
 | `[telemetry]` | `whitelist` | string | `None` | `-w, --whitelist <PATH>` | Trusted executable hash whitelist path |
+| `[telemetry]` | `rules` | string | `None` (`"/etc/eyelid/rules.toml"` in the template) | `--rules <PATH>` | Detection ruleset; without it no rules run. Unreadable or invalid is a startup error |
 | `[telemetry]` | `bpf` | bool | `true` | `--no-bpf` (sets to `false`) | Load eBPF kernel probes (requires root) |
 
 Additional CLI flags:
 - `--check-caps`: Inspects and prints process capabilities, then exits.
-- `--hash <PATH>`: Computes and prints BLAKE3 hashes for specified paths formatted for `whitelist.txt`, then exits.
+- `--hash <PATH>`: Computes and prints BLAKE3 hashes for specified paths formatted for `whitelist.txt` and `manifest.b3`, then exits.
 - `-c, --config <PATH>`: Path to configuration file.
 - `-h, --help`: Displays CLI usage and exits.
 - `-V, --version`: Displays version information and exits.
+
+`rules.toml` has one table per rule. Unknown sections or keys, keys outside a section and malformed lines are errors.
+
+| Section | Key | Type | Default | Description |
+|---|---|---|---|---|
+| `[hash_mismatch]` | `enabled` | bool | `true` when the section is present (an absent section disables the rule) | Evaluate the rule |
+| `[hash_mismatch]` | `severity` | string | `"critical"` | `low`, `medium`, `high` or `critical` |
+| `[hash_mismatch]` | `manifest` | string | `"/etc/eyelid/manifest.b3"` | Expected digests, `<blake3>  <path>` per line |
+
+`eyelid-notify` flags (set through `EYELID_NOTIFY_OPTS` in `/etc/conf.d/eyelid-notify`): `--log PATH` (default `/var/log/eyelid/current.elog`), `--config PATH` (default `/etc/eyelid/notify.toml`, which may be absent), `--check-config`, `--min-severity LEVEL` (default `low`, applies to every output), `--from-start`.
+
+`notify.toml` lists the adapters: external programs that each receive every notification at or above their severity as one JSON line on stdin. One `[adapter.<name>]` table per adapter (name of letters, digits, `_`, `-`; unique). Unknown sections or keys, keys outside a table and bad values are errors, and the service does not start (`start_pre` runs `--check-config`).
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `command` | string | required | Absolute path; executed directly (no shell, no arguments) with `PATH=/usr/bin:/bin`, `EYELID_TYPE`, `EYELID_RULE`, `EYELID_SEVERITY`, `EYELID_HOST`, `EYELID_PID`, `EYELID_COMM`, `EYELID_SUMMARY` (control characters escaped) and the JSON line on stdin |
+| `pass_env` | string | `""` | Space-separated variable names copied from eyelid-notify's environment when set there (e.g. `DBUS_SESSION_BUS_ADDRESS` for a desktop adapter); upper-case names only, never `PATH` or `EYELID_*` |
+| `min_severity` | string | `"low"` | `low`, `medium`, `high` or `critical` |
+| `timeout_secs` | integer | `10` | 1..3600; the program is killed (SIGKILL) and reaped when it runs longer |
 
 ## 8. Installed Artifacts
 
@@ -361,6 +396,13 @@ The system installer (`scripts/install.sh`) installs and configures the followin
 | `/usr/local/bin/eyelidd` | `0755` | `root:root` | Main daemon binary |
 | `/usr/local/bin/eyelid-top` | `0755` | `root:root` | Terminal dashboard binary |
 | `/usr/local/bin/eyelid-log` | `0755` | `root:root` | Log parser CLI |
+| `/usr/local/bin/eyelid-notify` | `0755` | `root:root` | Notifier binary |
+| `/etc/init.d/eyelid-notify` | `0755` | `root:root` | Notifier OpenRC runscript (runs as `eyelid-notify:eyelid`) |
+| `/etc/conf.d/eyelid-notify` | `0644` | `root:root` | Notifier options (`EYELID_NOTIFY_USER`, `EYELID_NOTIFY_OPTS`); kept on reinstall |
+| `/etc/eyelid/rules.toml` | `0644` | `root:root` | Detection ruleset; installed when absent |
+| `/etc/eyelid/notify.toml` | `0640` | `root:eyelid` | Notification adapters for `eyelid-notify`; installed when absent (template lists none) |
+| `/usr/local/libexec/eyelid/notify-mako` | `0755` | `root:root` | Shipped desktop notification adapter (`notify-send` to mako); for a per-user `eyelid-notify` in the desktop session. The directory is kept on uninstall when it holds other adapters |
+| `/etc/eyelid/manifest.b3` | `0644` | `root:root` | Integrity manifest for `hash_mismatch`; generated by the installer from `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin`, `/usr/local/bin` when absent, never regenerated |
 | `/etc/init.d/eyelidd` | `0755` | `root:root` | OpenRC service runscript (`supervise-daemon`) |
 | `/etc/conf.d/eyelidd` | `0644` | `root:root` | OpenRC daemon environment configuration |
 | `/etc/eyelid/eyelid.toml` | `0644` | `root:root` | Production daemon configuration file |
@@ -375,9 +417,10 @@ The system installer (`scripts/install.sh`) installs and configures the followin
 System user and group:
 - Group: `eyelid` (system group).
 - User: `eyelid` (system account, primary group `eyelid`, shell `/sbin/nologin`, home `/var/empty`).
+- User: `eyelid-notify` (system account, primary group `eyelid` to read the log, shell `/sbin/nologin`, home `/var/empty`). It runs the notifier and its adapters; it cannot write the log or read the seal key.
 - Viewers: Users granted access to read the log in `/var/log/eyelid` via `eyelid-top` are added to the `eyelid` group.
 
-The daemon's stderr goes to syslog (`logger -t eyelidd -p daemon.err`); no error file is kept. `eyelid-log setup-keys` is run by an operator and is not part of the installer, because the seed must be shown to a human. `scripts/install.sh` removes an `/etc/logrotate.d/eyelidd` left by an older install and, with `--purge-legacy`, the old `eyelidd.ndjson*` and `eyelidd.err*` files.
+The daemon's stderr goes to syslog (`logger -t eyelidd -p daemon.err`); no error file is kept. The notifier's stderr (one line per notification) goes to syslog as `logger -t eyelid-notify -p daemon.warning`. `eyelid-log setup-keys` is run by an operator and is not part of the installer, because the seed must be shown to a human. `scripts/install.sh` removes an `/etc/logrotate.d/eyelidd` left by an older install and, with `--purge-legacy`, the old `eyelidd.ndjson*` and `eyelidd.err*` files.
 ## 9. Design Constraints
 
 1. **Custom Hand-Rolled ELF64/BTF Loader:**
@@ -431,6 +474,7 @@ On 2026-11-19 the live log ends at 19:10:04Z with a `vim` exec by uid 0, and the
 | Flood the log so retention deletes history | compromised daemon | Old segments retired | Needs write access to the stream, i.e. a compromised daemon, which is out of scope. Even then, retention never deletes a segment younger than `retain_min_age` (default 7 days) |
 | Stop or kill the daemon | root | Coverage gap | Partly: a `Boot` without a preceding `Shutdown` marks an unclean end; missing heartbeats show the gap (controls 2, 4). Process and socket events of the downtime are still recorded by the pinned taps and drained at the next start (section 3.1); DNS observation has no such buffer. Removing the pins as well detaches the taps; the next start then loads a new set (nothing pinned is indistinguishable from a first start) |
 | Compromised daemon | the `eyelid` user | Can write arbitrary frames, or stop heartbeating and resume | No. Out of scope for local controls: the process that writes the log is the one being trusted. It cannot clear `+a` or read the seal key |
+| Replace or patch a system binary | root, or a package compromise | Trojaned program runs | When the binary is listed in the integrity manifest: a `hash_mismatch` `Alert` on its next exec (and at daemon start if it is already running), forwarded off the log by `eyelid-notify`. Not detected if the manifest is regenerated from the trojaned file, or if the binary is never executed |
 | Poison fields (`comm`, future exec args) | any local process | Terminal escape injection, misleading joins, log bloat | Partly: `comm` is length-bounded by the kernel; rendering is not escaped |
 
 Out of scope: an attacker who controls root and wants to hide completely. They can stop the daemon, and local controls cannot prove otherwise. Sealing narrows what root can rewrite after the fact to the frames of the current epoch and later, and only while the seed stays off-host. The goal is tamper-evidence and loud failure for accidents and casual tampering, not prevention. Prevention needs shipping the stream off-host.

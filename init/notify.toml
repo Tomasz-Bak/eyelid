@@ -1,0 +1,36 @@
+# Eyelid notification adapters (/etc/eyelid/notify.toml), read by eyelid-notify at start
+# (rc-service eyelid-notify restart after editing; check with: eyelid-notify --check-config).
+#
+# eyelid-notify writes every notification to syslog (tag eyelid-notify). Each adapter below is an
+# external program (email, chat, pager, ticketing, ...) that additionally receives every
+# notification at or above its min_severity:
+#   - run directly: no shell, no arguments, as user eyelid-notify, one notification at a time
+#   - stdin: one JSON object and a newline
+#       {"type":"alert|log_tamper|notice|anomaly","rule":...,"severity":"low|medium|high|critical",
+#        "time":"YYYY-MM-DDTHH:MM:SS.mmmZ","timestamp_ns":...,"host":...,"pid":N|null,
+#        "comm":...|null,"summary":...,"details":{"key":"value",...}}
+#   - environment: only PATH=/usr/bin:/bin, EYELID_TYPE, EYELID_RULE, EYELID_SEVERITY, EYELID_HOST,
+#     EYELID_PID (empty when unknown), EYELID_COMM, EYELID_SUMMARY (control characters escaped),
+#     and the variables named in pass_env, copied from eyelid-notify's own environment
+#   - killed after timeout_secs; a failure is logged and the other adapters still run
+# Text from the monitored system (comm, paths, summary) is untrusted: escape it before putting it
+# into mail headers, shell commands or markup. Adapters keep their own settings (recipients,
+# tokens) in their own files.
+#
+# Unknown sections or keys and bad values stop eyelid-notify at startup.
+#
+# [adapter.<name>]              name: letters, digits, _ or -
+# command = "/absolute/path"    required
+# min_severity = "low"          optional: low (default), medium, high, critical
+# timeout_secs = 10             optional: 1..3600, default 10
+# pass_env = "NAME OTHER"       optional: upper-case variable names (not PATH or EYELID_*)
+#
+# Shipped adapter: /usr/local/libexec/eyelid/notify-mako shows desktop notifications (notify-send
+# to mako). It needs the desktop user's session bus, so use it from a per-user eyelid-notify
+# started in the session, not from this system service (see README "Desktop notifications").
+#
+# Example: mail critical events through the local MTA with a small script of your own.
+#[adapter.email]
+#command = "/usr/local/libexec/eyelid/notify-email"
+#min_severity = "high"
+#timeout_secs = 30

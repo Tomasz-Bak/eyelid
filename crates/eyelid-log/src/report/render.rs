@@ -4,7 +4,7 @@ use eyelid_common::util;
 
 use super::{BootInfo, ProcRef, Report, TargetOrigin};
 use crate::text::{end_or_running, opt, or_q, short_id, ts_or_q};
-use crate::time::format_utc;
+use eyelid_common::util::format_utc;
 
 fn write_proc_refs(out: &mut dyn Write, total: usize, list: &[ProcRef]) -> io::Result<()> {
     if list.is_empty() {

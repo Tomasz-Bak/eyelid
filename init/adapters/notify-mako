@@ -1,0 +1,66 @@
+#!/bin/sh
+# eyelid-notify adapter: shows each notification as a desktop notification through the session's
+# notification daemon (mako, or any other org.freedesktop.Notifications server) with notify-send.
+#
+# It must run as the desktop user, since only that user can reach their session bus. Start a
+# per-user eyelid-notify from the compositor (e.g. sway: exec eyelid-notify --config
+# ~/.config/eyelid/notify.toml) so it inherits the session environment, with:
+#   [adapter.desktop]
+#   command = "/usr/local/libexec/eyelid/notify-mako"
+#   pass_env = "DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR"
+#
+# Input: the EYELID_* environment set by eyelid-notify (the JSON on stdin is not needed).
+# Mako criteria: app-name=eyelid, category=eyelid.<type>, urgency from the severity
+#   low -> low, medium -> normal, high and critical -> critical.
+set -u
+
+# EYELID_NOTIFY_SEND only matters when the script is run by hand or by tests: eyelid-notify clears it.
+NOTIFY_SEND="${EYELID_NOTIFY_SEND:-notify-send}"
+
+# Drain stdin so eyelid-notify's writer never blocks on a full pipe.
+cat >/dev/null
+
+if ! command -v "$NOTIFY_SEND" >/dev/null 2>&1; then
+    echo "notify-mako: $NOTIFY_SEND not found (install libnotify)" >&2
+    exit 127
+fi
+
+# eyelid-notify clears the environment: the bus address comes through pass_env, else the
+# per-user socket of a logind/elogind session is tried.
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    bus="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus"
+    if [ ! -S "$bus" ]; then
+        echo "notify-mako: no session bus: add pass_env = \"DBUS_SESSION_BUS_ADDRESS\" to the adapter and run eyelid-notify as the logged-in desktop user" >&2
+        exit 1
+    fi
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$bus"
+    export DBUS_SESSION_BUS_ADDRESS
+fi
+
+case "${EYELID_SEVERITY:-}" in
+    low) urgency=low ;;
+    medium) urgency=normal ;;
+    *) urgency=critical ;;
+esac
+
+# mako renders Pango markup: text from the monitored system must not be able to inject any.
+escape() {
+    printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+severity=$(printf '%s' "${EYELID_SEVERITY:-unknown}" | tr '[:lower:]' '[:upper:]')
+title="eyelid: $severity ${EYELID_RULE:-notification}"
+body=$(escape "${EYELID_SUMMARY:-}")
+if [ -n "${EYELID_PID:-}" ]; then
+    body="$body
+pid ${EYELID_PID} $(escape "${EYELID_COMM:-?}")"
+fi
+body="$body
+host $(escape "${EYELID_HOST:-?}")"
+
+exec "$NOTIFY_SEND" \
+    --app-name=eyelid \
+    --urgency="$urgency" \
+    --category="eyelid.${EYELID_TYPE:-alert}" \
+    --icon=dialog-warning \
+    -- "$(escape "$title")" "$body"

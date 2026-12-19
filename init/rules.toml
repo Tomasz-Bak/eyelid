@@ -1,0 +1,28 @@
+# Eyelid detection rules (/etc/eyelid/rules.toml), referenced by [telemetry] rules in eyelid.toml.
+#
+# Findings are written to the log as alert frames (view with `eyelid-log` / `eyelid-top`; delivered
+# by eyelid-notify). Unknown sections or keys, bad values and unreadable files are errors: a typo
+# in security configuration must fail loudly rather than disable a rule. Reload with
+# `rc-service eyelidd reload` (SIGHUP); a failed reload keeps the previous rules and logs a notice.
+
+# hash_mismatch: an executed binary whose BLAKE3 digest differs from the one the manifest lists for
+# its path (a modified or replaced system binary). Binaries not in the manifest are never reported.
+# The same path and digest is reported at most once per 10 minutes. Processes already running when
+# eyelidd starts are checked too (their alerts carry snapshot = true).
+[hash_mismatch]
+# Set to false to turn the rule off.
+enabled = true
+
+# Alert severity: "low", "medium", "high" or "critical".
+severity = "critical"
+
+# Manifest of expected digests, in b3sum format: "<64 hex digits>  <absolute path>" per line, '#'
+# comments allowed (same format as the whitelist). If it is missing or empty at startup the rule is
+# disabled and a notice says why.
+#
+# Generate or regenerate it from binaries you trust, then reload:
+#   eyelidd --hash /usr/bin/* /usr/sbin/* /bin/* /sbin/* > /etc/eyelid/manifest.b3
+#   rc-service eyelidd reload
+# Package upgrades change digests: regenerate the manifest after upgrading, or every updated
+# binary is reported as a mismatch.
+manifest = "/etc/eyelid/manifest.b3"

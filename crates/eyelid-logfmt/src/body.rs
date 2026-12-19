@@ -6,9 +6,12 @@
 
 use std::net::IpAddr;
 
+use eyelid_common::alert::{
+    ALERT_MAX_DETAILS, ALERT_MAX_KEY, ALERT_MAX_RULE, ALERT_MAX_TEXT,
+};
 use eyelid_common::{
-    DnsAction, DnsEvent, EncryptedDnsBasis, EncryptedDnsEvent, EncryptedDnsKind, ProcessEvent,
-    ProcessExitEvent, SocketEvent, TelemetryRecord,
+    Alert, DnsAction, DnsEvent, EncryptedDnsBasis, EncryptedDnsEvent, EncryptedDnsKind, ProcessEvent,
+    ProcessExitEvent, Severity, SocketEvent, TelemetryRecord,
 };
 
 use crate::codec::{Dec, DecodeError, Enc};
@@ -32,6 +35,7 @@ pub enum Body {
     SegmentStart(SegmentStart),
     SegmentEnd(SegmentEnd),
     Retire(Retire),
+    Alert(Alert),
 }
 
 impl Body {
@@ -48,6 +52,7 @@ impl Body {
             Self::SegmentStart(_) => FrameKind::SegmentStart,
             Self::SegmentEnd(_) => FrameKind::SegmentEnd,
             Self::Retire(_) => FrameKind::Retire,
+            Self::Alert(_) => FrameKind::Alert,
         }
     }
 
@@ -64,6 +69,7 @@ impl Body {
             Self::SegmentStart(b) => b.timestamp_ns,
             Self::SegmentEnd(b) => b.timestamp_ns,
             Self::Retire(b) => b.timestamp_ns,
+            Self::Alert(b) => b.timestamp_ns,
         }
     }
 }
@@ -321,6 +327,10 @@ const SHUTDOWN_BOOT_ID: u8 = 1 << 0;
 
 const TAMPER_COMM: u8 = 1 << 0;
 
+const ALERT_PID: u8 = 1 << 0;
+const ALERT_COMM: u8 = 1 << 1;
+const ALERT_FLAGS: u8 = ALERT_PID | ALERT_COMM;
+
 const SEG_PREV: u8 = 1 << 0;
 const SEG_PREV_TRUNCATED: u8 = 1 << 1;
 const SEG_PREV_UNREADABLE: u8 = 1 << 2;
@@ -340,6 +350,15 @@ fn check_flags(flags: u8, defined: u8) -> Result<(), DecodeError> {
     } else {
         Ok(())
     }
+}
+
+/// Reads a string of at most `max` bytes.
+fn get_str_max(d: &mut Dec<'_>, max: usize, what: &'static str) -> Result<String, DecodeError> {
+    let s = d.get_str()?;
+    if s.len() > max {
+        return Err(DecodeError::Invalid(what));
+    }
+    Ok(s)
 }
 
 /// Reads a string when `flags` has `bit`.
@@ -476,6 +495,24 @@ pub fn encode_payload(body: &Body, out: &mut Vec<u8>) {
             e.put_u64(r.bytes);
             e.put_u64(r.last_ts);
             e.put_u8(r.reason as u8);
+        }
+        Body::Alert(a) => {
+            e.put_str_max(&a.rule, ALERT_MAX_RULE);
+            e.put_u8(a.severity as u8);
+            e.put_u8(flag(a.pid.is_some(), ALERT_PID) | flag(a.comm.is_some(), ALERT_COMM));
+            if let Some(pid) = a.pid {
+                e.put_u32(pid);
+            }
+            if let Some(c) = &a.comm {
+                e.put_str_max(c, ALERT_MAX_TEXT);
+            }
+            e.put_str_max(&a.summary, ALERT_MAX_TEXT);
+            let details = &a.details[..a.details.len().min(ALERT_MAX_DETAILS)];
+            e.put_u8(details.len() as u8);
+            for (k, v) in details {
+                e.put_str_max(k, ALERT_MAX_KEY);
+                e.put_str_max(v, ALERT_MAX_TEXT);
+            }
         }
     }
 }
@@ -749,6 +786,47 @@ pub fn decode_payload(
                 bytes,
                 last_ts,
                 reason,
+            })
+        }
+        FrameKind::Alert => {
+            let rule = get_str_max(&mut d, ALERT_MAX_RULE, "alert rule")?;
+            if rule.is_empty() {
+                return Err(DecodeError::Invalid("alert rule"));
+            }
+            let severity = Severity::from_u8(d.get_u8()?).ok_or(DecodeError::BadEnum {
+                field: "alert severity",
+            })?;
+            let flags = d.get_u8()?;
+            check_flags(flags, ALERT_FLAGS)?;
+            let pid = if flags & ALERT_PID != 0 {
+                Some(d.get_u32()?)
+            } else {
+                None
+            };
+            let comm = if flags & ALERT_COMM != 0 {
+                Some(get_str_max(&mut d, ALERT_MAX_TEXT, "alert comm")?)
+            } else {
+                None
+            };
+            let summary = get_str_max(&mut d, ALERT_MAX_TEXT, "alert summary")?;
+            let count = d.get_u8()? as usize;
+            if count > ALERT_MAX_DETAILS {
+                return Err(DecodeError::Invalid("alert detail count"));
+            }
+            let mut details = Vec::with_capacity(count);
+            for _ in 0..count {
+                let k = get_str_max(&mut d, ALERT_MAX_KEY, "alert detail key")?;
+                let v = get_str_max(&mut d, ALERT_MAX_TEXT, "alert detail value")?;
+                details.push((k, v));
+            }
+            Body::Alert(Alert {
+                timestamp_ns: ts,
+                rule,
+                severity,
+                pid,
+                comm,
+                summary,
+                details,
             })
         }
     };
@@ -1179,6 +1257,26 @@ mod tests {
                 }));
             }
         }
+        for severity in Severity::ALL {
+            let full = severity >= Severity::High;
+            v.push(Body::Alert(Alert {
+                timestamp_ns: TS,
+                rule: "hash_mismatch".into(),
+                severity,
+                pid: full.then_some(4242),
+                comm: full.then(|| "ls".to_string()),
+                summary: "binary /usr/bin/ls does not match the manifest".into(),
+                details: if full {
+                    vec![
+                        ("path".into(), "/usr/bin/ls".into()),
+                        ("expected".into(), "ab".repeat(32)),
+                        ("actual".into(), "cd".repeat(32)),
+                    ]
+                } else {
+                    Vec::new()
+                },
+            }));
+        }
         v
     }
 
@@ -1436,6 +1534,57 @@ mod tests {
             Err(DecodeError::BadEnum {
                 field: "dns action"
             })
+        );
+    }
+
+    #[test]
+    fn alert_fields_are_bounded_and_worst_case_fits() {
+        let long = "x".repeat(MAX_STR);
+        let body = Body::Alert(Alert {
+            timestamp_ns: TS,
+            rule: long.clone(),
+            severity: Severity::Critical,
+            pid: Some(1),
+            comm: Some(long.clone()),
+            summary: long.clone(),
+            details: (0..ALERT_MAX_DETAILS + 3).map(|_| (long.clone(), long.clone())).collect(),
+        });
+        let p = wire(&body, SealTrailer::Unsealed);
+        assert!(p.len() <= MAX_PAYLOAD, "{} bytes", p.len());
+        let (got, _) = decode_payload(FrameKind::Alert, TS, &p).unwrap();
+        let Body::Alert(a) = got else { panic!("not an alert") };
+        assert_eq!(a.rule.len(), ALERT_MAX_RULE);
+        assert_eq!(a.summary.len(), ALERT_MAX_TEXT);
+        assert_eq!(a.details.len(), ALERT_MAX_DETAILS);
+        assert!(a.details.iter().all(|(k, v)| k.len() == ALERT_MAX_KEY && v.len() == ALERT_MAX_TEXT));
+
+        // Hand-built payloads the encoder never writes are rejected.
+        let mut p = Vec::new();
+        let mut e = Enc::new(&mut p);
+        e.put_str("r");
+        e.put_u8(5);
+        assert_eq!(
+            decode_payload(FrameKind::Alert, TS, &p),
+            Err(DecodeError::BadEnum { field: "alert severity" })
+        );
+        let mut p = Vec::new();
+        let mut e = Enc::new(&mut p);
+        e.put_str(&"r".repeat(ALERT_MAX_RULE + 1));
+        e.put_u8(1);
+        e.put_u8(0);
+        e.put_str("s");
+        e.put_u8(0);
+        assert_eq!(decode_payload(FrameKind::Alert, TS, &p), Err(DecodeError::Invalid("alert rule")));
+        let mut p = Vec::new();
+        let mut e = Enc::new(&mut p);
+        e.put_str("r");
+        e.put_u8(1);
+        e.put_u8(0);
+        e.put_str("s");
+        e.put_u8(ALERT_MAX_DETAILS as u8 + 1);
+        assert_eq!(
+            decode_payload(FrameKind::Alert, TS, &p),
+            Err(DecodeError::Invalid("alert detail count"))
         );
     }
 

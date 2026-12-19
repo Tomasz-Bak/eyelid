@@ -111,6 +111,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "eyelid-notify"
+version = "0.1.0"
+dependencies = [
+ "eyelid-common",
+ "eyelid-logfmt",
+ "libc",
+]
+
+[[package]]
 name = "eyelid-telemetry"
 version = "0.1.0"
 dependencies = [

@@ -1,10 +1,10 @@
 mod keys;
 mod model;
-mod source;
 mod term;
 mod ui;
 
 use std::io;
+use eyelid_logfmt::follow;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -55,7 +55,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, UsageError
         }
     }
 
-    let path = path_arg.unwrap_or_else(|| source::default_log_path());
+    let path = path_arg.unwrap_or_else(|| follow::default_log_path());
     Ok(Cli::Run { path, replay_mb })
 }
 
@@ -71,16 +71,16 @@ fn die_in_ui(term: term::Terminal, msg: impl std::fmt::Display) -> ! {
     die(msg)
 }
 
-fn open_source(path: &str, replay_mb: u64) -> source::LogSource {
+fn open_source(path: &str, replay_mb: u64) -> follow::LogSource {
     if path == "-" {
         if unsafe { libc::isatty(0) } == 1 {
             eprintln!("eyelid-top: stdin is a terminal; pipe a binary eyelid log into it or pass a log path");
             std::process::exit(2);
         }
-        return source::LogSource::stdin().unwrap_or_else(|err| die(format_args!("stdin: {err}")));
+        return follow::LogSource::stdin().unwrap_or_else(|err| die(format_args!("stdin: {err}")));
     }
     let replay_bytes = replay_mb.saturating_mul(BYTES_PER_MIB);
-    source::LogSource::open_file(Path::new(path), replay_bytes).unwrap_or_else(|err| match err.kind() {
+    follow::LogSource::open_file(Path::new(path), replay_bytes).unwrap_or_else(|err| match err.kind() {
         io::ErrorKind::PermissionDenied => die(format_args!(
             "cannot read {path}: {err}\nhint: add your user to group 'eyelid' (as root: gpasswd -a <user> eyelid), then log in again or run: sg eyelid -c eyelid-top"
         )),
@@ -164,11 +164,11 @@ fn main() {
 
     let mut model = model::Model::new();
     loop {
-        let n = match source.read_items(source::READ_CHUNK_MAX, &mut |item| model.ingest(item)) {
+        let n = match source.read_items(follow::READ_CHUNK_MAX, &mut |item| model.ingest(item)) {
             Ok(n) => n,
             Err(err) => die(format_args!("{path}: {err}")),
         };
-        if n < source::READ_CHUNK_MAX {
+        if n < follow::READ_CHUNK_MAX {
             break;
         }
     }
@@ -215,14 +215,14 @@ fn main() {
 
         // 4. Ingest lines if not paused
         let last_read_was_max = if !view.paused {
-            let n = match source.read_items(source::READ_CHUNK_MAX, &mut |item| model.ingest(item)) {
+            let n = match source.read_items(follow::READ_CHUNK_MAX, &mut |item| model.ingest(item)) {
                 Ok(n) => n,
                 Err(err) => die_in_ui(term, format_args!("read error: {err}")),
             };
             if n > 0 {
                 dirty = true;
             }
-            n == source::READ_CHUNK_MAX
+            n == follow::READ_CHUNK_MAX
         } else {
             false
         };

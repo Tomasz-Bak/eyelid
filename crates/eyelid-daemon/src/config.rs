@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
+use eyelid_common::conf::{strip_inline_comment, unquote};
+use eyelid_common::Severity;
+
 /// Telemetry and log output formatting style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
@@ -100,6 +103,8 @@ pub struct DaemonConfig {
     pub format: OutputFormat,
     /// Optional path to trusted binary checksum whitelist.
     pub whitelist_path: Option<PathBuf>,
+    /// Optional path to the detection ruleset (`[telemetry] rules`, `--rules`).
+    pub rules_path: Option<PathBuf>,
     /// Target unprivileged user for privilege dropping if started as root.
     pub user: Option<String>,
     /// Target unprivileged group for privilege dropping if started as root.
@@ -296,6 +301,7 @@ impl Default for DaemonConfig {
         Self {
             format: OutputFormat::detect(),
             whitelist_path: None,
+            rules_path: None,
             user: None,
             group: None,
             pidfile: None,
@@ -322,6 +328,7 @@ struct RawCli {
     format: Option<OutputFormat>,
     foreground: Option<bool>,
     whitelist_path: Option<PathBuf>,
+    rules_path: Option<PathBuf>,
     user: Option<String>,
     group: Option<String>,
     pidfile: Option<PathBuf>,
@@ -365,6 +372,7 @@ impl RawCli {
                 "-w" | "--whitelist" => {
                     cli.whitelist_path = Some(take_value(&flag, inline, &mut args)?.into());
                 }
+                "--rules" => cli.rules_path = Some(take_value(&flag, inline, &mut args)?.into()),
                 "--format" => cli.format = Some(take_value(&flag, inline, &mut args)?.parse()?),
                 "--seal-key" => cli.seal_key = Some(take_value(&flag, inline, &mut args)?.into()),
                 "--log-dir" => {
@@ -392,6 +400,9 @@ impl RawCli {
         }
         if self.whitelist_path.is_some() {
             config.whitelist_path = self.whitelist_path;
+        }
+        if self.rules_path.is_some() {
+            config.rules_path = self.rules_path;
         }
         if self.user.is_some() {
             config.user = self.user;
@@ -536,6 +547,7 @@ impl DaemonConfig {
                             parse_num("telemetry.stale_socket_timeout_secs", val)?;
                     }
                     ("telemetry", "whitelist") => self.whitelist_path = Some(PathBuf::from(val)),
+                    ("telemetry", "rules") => self.rules_path = Some(PathBuf::from(val)),
                     ("telemetry", "bpf") => self.bpf = parse_bool("telemetry.bpf", val)?,
                     // Forward-compatible: ignore unrecognized keys
                     _ => {}
@@ -581,6 +593,7 @@ impl DaemonConfig {
             "      --log-dir <PATH>          Binary log segment directory; \"\" writes to stdout [default: /var/log/eyelid]\n",
             "  -f, --foreground              Run daemon in foreground [default: true in standalone]\n",
             "  -w, --whitelist <PATH>        Path to trusted binary checksum whitelist\n",
+            "      --rules <PATH>            Path to the detection ruleset (rules.toml) [default: none]\n",
             "      --user <NAME|UID>         Target unprivileged user (name, or numeric UID if no such name) for privilege dropping if started as root\n",
             "      --group <NAME|GID>        Target unprivileged group (name, or numeric GID if no such name) for privilege dropping if started as root\n",
             "  -p, --pidfile <PATH>          Path to process lock and PID file\n",
@@ -591,6 +604,100 @@ impl DaemonConfig {
             "  -h, --help                    Print help information and exit\n",
             "  -V, --version                 Print version information and exit\n"
         )
+    }
+}
+
+/// Settings of the `[hash_mismatch]` section of `rules.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HashMismatchConfig {
+    /// Whether the rule is evaluated (default: true once the section exists).
+    pub enabled: bool,
+    /// Severity of its alerts (default: critical).
+    pub severity: Severity,
+    /// Manifest of expected digests (default: `/etc/eyelid/manifest.b3`).
+    pub manifest: PathBuf,
+}
+
+impl Default for HashMismatchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            severity: Severity::Critical,
+            manifest: PathBuf::from(DEFAULT_MANIFEST_PATH),
+        }
+    }
+}
+
+/// Default manifest location for the `hash_mismatch` rule.
+pub const DEFAULT_MANIFEST_PATH: &str = "/etc/eyelid/manifest.b3";
+
+/// Parsed `rules.toml`. A rule whose section is absent is not configured (disabled).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RulesConfig {
+    /// The `[hash_mismatch]` section, if present.
+    pub hash_mismatch: Option<HashMismatchConfig>,
+}
+
+impl RulesConfig {
+    /// Parses `rules.toml`. Security configuration: unknown sections and keys, malformed
+    /// lines and bad values are errors rather than being ignored.
+    pub fn parse(content: &str) -> Result<Self, ConfigError> {
+        let mut rules = RulesConfig::default();
+        let mut section: Option<&str> = None;
+        for (line_idx, line) in content.lines().enumerate() {
+            let lineno = line_idx + 1;
+            let trimmed = strip_inline_comment(line).trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                let name = trimmed[1..trimmed.len() - 1].trim();
+                match name {
+                    "hash_mismatch" => {
+                        rules.hash_mismatch.get_or_insert_with(HashMismatchConfig::default);
+                    }
+                    other => {
+                        return Err(ConfigError::Parse(format!("line {lineno}: unknown section [{other}]")));
+                    }
+                }
+                section = Some(name);
+                continue;
+            }
+            let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+                return Err(ConfigError::Parse(format!("syntax error on line {lineno}: '{line}'")));
+            };
+            let key = raw_key.trim();
+            let val = unquote(raw_val.trim());
+            match (section, rules.hash_mismatch.as_mut()) {
+                (Some("hash_mismatch"), Some(rule)) => match key {
+                    "enabled" => rule.enabled = parse_bool("hash_mismatch.enabled", val)?,
+                    "severity" => {
+                        rule.severity = val.parse().map_err(|_| ConfigError::InvalidValue {
+                            key: "hash_mismatch.severity".to_string(),
+                            message: format!("unknown severity '{val}', expected low, medium, high or critical"),
+                        })?;
+                    }
+                    "manifest" => {
+                        if val.is_empty() {
+                            return Err(ConfigError::InvalidValue {
+                                key: "hash_mismatch.manifest".to_string(),
+                                message: "must not be empty".to_string(),
+                            });
+                        }
+                        rule.manifest = PathBuf::from(val);
+                    }
+                    other => {
+                        return Err(ConfigError::Parse(format!(
+                            "line {lineno}: unknown key '{other}' in [hash_mismatch]"
+                        )));
+                    }
+                },
+                _ => {
+                    return Err(ConfigError::Parse(format!("line {lineno}: key '{key}' outside any section")));
+                }
+            }
+        }
+        Ok(rules)
     }
 }
 
@@ -630,34 +737,6 @@ fn parse_bool(key: &str, val: &str) -> Result<bool, ConfigError> {
         key: key.to_string(),
         message: format!("invalid boolean '{val}': {e}"),
     })
-}
-
-fn strip_inline_comment(s: &str) -> &str {
-    let mut in_quote = false;
-    let mut quote_char = ' ';
-    for (i, c) in s.char_indices() {
-        if c == '"' || c == '\'' {
-            if !in_quote {
-                in_quote = true;
-                quote_char = c;
-            } else if c == quote_char {
-                in_quote = false;
-            }
-        } else if c == '#' && !in_quote {
-            return &s[..i];
-        }
-    }
-    s
-}
-
-fn unquote(s: &str) -> &str {
-    let s = s.trim();
-    if ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-        && s.len() >= 2
-    {
-        return &s[1..s.len() - 1];
-    }
-    s
 }
 
 #[cfg(test)]
@@ -834,6 +913,57 @@ mod tests {
     fn retain_min_age_bound() {
         assert!(toml("[log]\nretain_min_age = \"365d\"\n").is_ok());
         assert_eq!(invalid_key(toml("[log]\nretain_min_age = \"366d\"\n")), "log.retain_min_age");
+    }
+
+    #[test]
+    fn rules_key_and_flag() {
+        assert_eq!(DaemonConfig::default().rules_path, None);
+        let mut config = toml("[telemetry]\nrules = \"/etc/eyelid/rules.toml\"\n").unwrap();
+        assert_eq!(config.rules_path, Some(PathBuf::from("/etc/eyelid/rules.toml")));
+        let raw = RawCli::parse(args(&["--rules=/tmp/r.toml"]).into_iter().peekable()).unwrap();
+        raw.apply_to(&mut config);
+        assert_eq!(config.rules_path, Some(PathBuf::from("/tmp/r.toml")));
+        assert!(DaemonConfig::help_text().contains("--rules <PATH>"));
+    }
+
+    #[test]
+    fn rules_file_parses_the_contract() {
+        let rules = RulesConfig::parse(
+            "# comment\n[hash_mismatch]\nenabled = false # off\nseverity = \"high\"\nmanifest = \"/tmp/m.b3\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            rules.hash_mismatch,
+            Some(HashMismatchConfig {
+                enabled: false,
+                severity: Severity::High,
+                manifest: PathBuf::from("/tmp/m.b3"),
+            })
+        );
+        assert_eq!(RulesConfig::parse("").unwrap(), RulesConfig::default());
+        let bare = RulesConfig::parse("[hash_mismatch]\n").unwrap().hash_mismatch.unwrap();
+        assert_eq!(bare, HashMismatchConfig::default());
+        assert!(bare.enabled);
+        assert_eq!(bare.severity, Severity::Critical);
+    }
+
+    #[test]
+    fn rules_file_rejects_typos_and_bad_values() {
+        let parse_err = |body: &str| match RulesConfig::parse(body) {
+            Err(ConfigError::Parse(msg)) => msg,
+            other => panic!("expected Parse error for {body:?}, got {other:?}"),
+        };
+        assert!(parse_err("[hash_mismach]\n").contains("unknown section [hash_mismach]"));
+        assert!(parse_err("[hash_mismatch]\nsevarity = \"low\"\n").contains("unknown key 'sevarity'"));
+        assert!(parse_err("enabled = true\n").contains("outside any section"));
+        assert!(parse_err("[hash_mismatch]\njunk\n").contains("line 2"));
+        for body in [
+            "[hash_mismatch]\nseverity = \"urgent\"\n",
+            "[hash_mismatch]\nenabled = maybe\n",
+            "[hash_mismatch]\nmanifest = \"\"\n",
+        ] {
+            assert!(matches!(RulesConfig::parse(body), Err(ConfigError::InvalidValue { .. })), "{body}");
+        }
     }
 
     #[test]

@@ -3,14 +3,14 @@
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 
-use eyelid_common::{DnsAction, EventType, TelemetryRecord, proto};
+use eyelid_common::{Alert, DnsAction, EventType, TelemetryRecord, proto};
 use eyelid_logfmt::body::{Body, Boot, Heartbeat, LogTamper, Shutdown};
 use eyelid_logfmt::decoder::Anomaly;
 
 use crate::coverage::{CoverageGap, CoverageTracker};
 use crate::filter::{ProcIndex, record_pid};
 use crate::text::short_id;
-use crate::time::format_utc;
+use eyelid_common::util::format_utc;
 
 /// Event types in the fixed order used by `by_type`.
 const ALL_TYPES: [EventType; 5] = [
@@ -29,6 +29,9 @@ const MAX_GAP_ROWS: usize = 20;
 
 /// Log tamper events kept (and printed) by the summary; the total is always exact.
 const MAX_TAMPER_KEPT: usize = 50;
+
+/// Detection alerts kept (and printed) by the summary; the total is always exact.
+const MAX_ALERTS_KEPT: usize = 50;
 
 fn type_index(t: EventType) -> usize {
     match t {
@@ -146,6 +149,10 @@ pub struct Summary {
     pub log_tamper: Vec<TamperEvent>,
     /// All `log_tamper` markers seen, including those beyond the kept list.
     pub log_tamper_total: u64,
+    /// Detection alerts: the first [`MAX_ALERTS_KEPT`] chronologically.
+    pub alerts: Vec<Alert>,
+    /// All `alert` frames seen, including those beyond the kept list.
+    pub alerts_total: u64,
     /// `process_exec` records synthesized from the `/proc` scan at daemon start. Counted in
     /// `by_type` but excluded from `top_exec_paths` / `top_exec_comms`.
     pub snapshot_execs: u64,
@@ -210,6 +217,8 @@ pub struct SummaryBuilder {
     coverage: CoverageTracker,
     log_tamper: Vec<TamperEvent>,
     log_tamper_total: u64,
+    alerts: Vec<Alert>,
+    alerts_total: u64,
     snapshot_execs: u64,
     /// Whether the most recent marker was a boot (`true`) or a shutdown (`false`).
     last_marker_boot: Option<bool>,
@@ -248,6 +257,8 @@ impl SummaryBuilder {
             coverage: CoverageTracker::new(),
             log_tamper: Vec::new(),
             log_tamper_total: 0,
+            alerts: Vec::new(),
+            alerts_total: 0,
             snapshot_execs: 0,
             last_marker_boot: None,
             reloads: 0,
@@ -282,6 +293,7 @@ impl SummaryBuilder {
             Body::Notice(n) => self.notices.push(n.message.clone()),
             Body::Reload(_) => self.reloads += 1,
             Body::LogTamper(t) => self.add_log_tamper(t),
+            Body::Alert(a) => self.add_alert(a),
             Body::SegmentStart(_) => self.segments.segments += 1,
             Body::SegmentEnd(_) => self.segments.rotations += 1,
             Body::Retire(r) => {
@@ -351,6 +363,17 @@ impl SummaryBuilder {
             },
         );
         self.log_tamper.truncate(MAX_TAMPER_KEPT);
+    }
+
+    /// Counts an `alert` frame; the kept list is ordered like the tamper list.
+    fn add_alert(&mut self, a: &Alert) {
+        self.alerts_total += 1;
+        let at = self.alerts.partition_point(|e| e.timestamp_ns <= a.timestamp_ns);
+        if at >= MAX_ALERTS_KEPT {
+            return;
+        }
+        self.alerts.insert(at, a.clone());
+        self.alerts.truncate(MAX_ALERTS_KEPT);
     }
 
     /// The caller has already applied its filter; `procs` must have observed `rec`.
@@ -472,6 +495,8 @@ impl SummaryBuilder {
             coverage_gaps_total: coverage.gaps_total,
             log_tamper: self.log_tamper,
             log_tamper_total: self.log_tamper_total,
+            alerts: self.alerts,
+            alerts_total: self.alerts_total,
             snapshot_execs: self.snapshot_execs,
             top_exec_paths: self.exec_paths.into_sorted(top),
             top_exec_comms: self.exec_comms.into_sorted(top),
@@ -655,6 +680,30 @@ impl fmt::Display for Summary {
             }
         }
 
+        writeln!(f, "\nAlerts")?;
+        if self.alerts_total == 0 {
+            writeln!(f, "  (none)")?;
+        } else {
+            for a in &self.alerts {
+                write!(f, "  {}  {}  ", format_utc(a.timestamp_ns), a.severity.as_str().to_ascii_uppercase())?;
+                write_escaped(f, &a.rule)?;
+                match a.pid {
+                    Some(pid) => write!(f, "  pid {pid} ")?,
+                    None => f.write_str("  ")?,
+                }
+                if let Some(comm) = &a.comm {
+                    write_escaped(f, comm)?;
+                    f.write_str("  ")?;
+                }
+                write_escaped(f, &a.summary)?;
+                writeln!(f)?;
+            }
+            let more = self.alerts_total.saturating_sub(self.alerts.len() as u64);
+            if more > 0 {
+                writeln!(f, "  ... and {more} more")?;
+            }
+        }
+
         writeln!(f, "\nSnapshot execs")?;
         count_row(
             f,
@@ -800,5 +849,27 @@ mod tests {
         assert_eq!(s.log_tamper_total, 1);
         assert_eq!(s.log_tamper[0].ops, ["close_write", "delete"]);
         assert!(s.to_string().contains("pid 42 evil  close_write,delete"));
+    }
+
+    #[test]
+    fn alerts_are_listed_in_time_order_and_escaped() {
+        let mut b = SummaryBuilder::new(5);
+        let alert = |ts: u64, comm: &str| Alert {
+            timestamp_ns: ts,
+            rule: "hash_mismatch".into(),
+            severity: eyelid_common::Severity::Critical,
+            pid: Some(7),
+            comm: Some(comm.into()),
+            summary: "binary /usr/bin/ls does not match the manifest".into(),
+            details: Vec::new(),
+        };
+        b.add_body(&Body::Alert(alert(9, "late")));
+        b.add_body(&Body::Alert(alert(3, "ev\x1bil")));
+        let s = b.finish();
+        assert_eq!(s.alerts_total, 2);
+        assert_eq!(s.alerts[0].timestamp_ns, 3);
+        let text = s.to_string();
+        assert!(text.contains("CRITICAL  hash_mismatch  pid 7 ev\\x1bil  binary /usr/bin/ls"), "{text}");
+        assert!(!text.contains('\x1b'));
     }
 }

@@ -1,6 +1,6 @@
 //! Placeholder-aware formatting shared by the text renderings.
 
-use crate::time::format_utc;
+use eyelid_common::util::format_utc;
 
 pub(crate) fn opt<T: ToString>(v: Option<T>) -> String {
     v.map_or_else(|| "?".to_owned(), |v| v.to_string())

@@ -6,7 +6,10 @@
 //! - [`DomainCache`]: Bounded IP-to-domain mapping cache populated from DNS responses.
 //! - [`Whitelist`]: Cryptographic trusted binary whitelist for suppressing high-frequency trusted utilities.
 
+mod checksum;
 pub mod hasher;
+pub mod manifest;
+pub mod rules;
 pub mod domain_cache;
 pub mod encrypted_dns;
 pub mod processor;
@@ -18,6 +21,8 @@ pub use hasher::{Blake3Hasher, DEFAULT_HASH_CACHE_CAPACITY};
 pub use domain_cache::{DomainCache, DEFAULT_DOMAIN_CACHE_CAPACITY};
 pub use processor::TapProcessor;
 pub use socket_table::{SocketEntry, SocketTable};
+pub use manifest::Manifest;
+pub use rules::{HashMismatchRule, Rules, Ruleset, RULE_HASH_MISMATCH};
 pub use whitelist::Whitelist;
 
 /// Reads and trims the process comm name from `/proc/{pid}/comm`, returning `None` if absent or empty.

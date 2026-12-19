@@ -200,8 +200,8 @@ mod tests {
         b[2] = 2;
         assert_eq!(parse_header(&b), Err(HeaderError::BadVersion(2)));
         let mut b = good.clone();
-        b[3] = 14;
-        assert_eq!(parse_header(&b), Err(HeaderError::BadKind(14)));
+        b[3] = 15;
+        assert_eq!(parse_header(&b), Err(HeaderError::BadKind(15)));
 
         for bad_len in [0u32, MAX_PAYLOAD as u32 + 1, u32::MAX] {
             let mut h = sample();

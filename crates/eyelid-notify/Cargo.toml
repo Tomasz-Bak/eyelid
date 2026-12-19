@@ -1,0 +1,17 @@
+[package]
+name = "eyelid-notify"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Follows the eyelidd log and forwards alerts and tamper events to stderr and an optional hook"
+
+[dependencies]
+eyelid-common = { path = "../eyelid-common" }
+eyelid-logfmt = { path = "../eyelid-logfmt" }
+libc = "0.2"
+
+[[bin]]
+name = "eyelid-notify"
+path = "src/main.rs"

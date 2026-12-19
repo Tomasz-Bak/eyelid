@@ -3,7 +3,7 @@
 # OpenRC service script for Eyelid Modular Telemetry & DNS Observer Daemon
 
 description="Eyelid Modular System Monitor and DNS Observer Daemon"
-description_reload="Reload the trusted binary whitelist"
+description_reload="Reload the trusted binary whitelist, detection rules and manifest"
 description_checkconfig="Verify daemon capabilities and configuration validity"
 
 supervisor="supervise-daemon"
@@ -36,7 +36,7 @@ start_pre() {
 }
 
 reload() {
-    ebegin "Reloading Eyelid whitelist"
+    ebegin "Reloading Eyelid whitelist and detection rules"
     supervise-daemon "${RC_SVCNAME}" --signal HUP
     eend $?
 }

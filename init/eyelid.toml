@@ -68,5 +68,9 @@ stale_socket_timeout_secs = 120
 # Path to trusted binary checksum whitelist (suppresses high-frequency background utilities)
 whitelist = "/etc/eyelid/whitelist.txt"
 
+# Path to the detection ruleset (see rules.toml). Optional; without it no detection rules run.
+# An unreadable or invalid rules file is a startup error. SIGHUP (rc-service eyelidd reload) re-reads it.
+rules = "/etc/eyelid/rules.toml"
+
 # Load eBPF process/socket taps (requires starting as root; privileges drop to [daemon] user/group after loading)
 bpf = true

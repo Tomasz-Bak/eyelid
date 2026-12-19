@@ -80,7 +80,12 @@ impl<'a> Enc<'a> {
 
     /// Appends a string as `u16` length plus UTF-8, truncated at a char boundary to `MAX_STR`.
     pub fn put_str(&mut self, s: &str) {
-        let mut n = s.len().min(MAX_STR);
+        self.put_str_max(s, MAX_STR);
+    }
+
+    /// Like [`Enc::put_str`], truncated to `max` bytes (`max <= MAX_STR`).
+    pub fn put_str_max(&mut self, s: &str, max: usize) {
+        let mut n = s.len().min(max).min(MAX_STR);
         while !s.is_char_boundary(n) {
             n -= 1;
         }
