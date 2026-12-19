@@ -2,11 +2,15 @@
 
 A lightweight, high-performance Linux system telemetry and DNS observation daemon.
 
-## Architecture
+<details>
+<summary><h2>Architecture</h2></summary>
 
 Eyelid couples kernel-level process and socket tracing via eBPF with a passive DNS observer: plaintext DNS is read off the wire and paired into query/response records, and encrypted DNS (DoT, DoQ, known DoH) is detected from connections. Telemetry records are correlated with process identities and streamed as ANSI badges or written to a hash-chained, forward-secure sealed binary log (`eyelid-logfmt`) read by `eyelid-log` and the `eyelid-top` dashboard. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## Workspace Layout
+</details>
+
+<details>
+<summary><h2>Workspace Layout</h2></summary>
 
 ```
 crates/
@@ -34,13 +38,19 @@ scripts/
 └── uninstall.sh      # Service teardown and uninstallation script
 ```
 
-## Prerequisites
+</details>
+
+<details>
+<summary><h2>Prerequisites</h2></summary>
 
 - Linux kernel 5.8+ (for `BPF_MAP_TYPE_RINGBUF` and CO-RE); 5.15+ for pinned taps (BPF links on tracepoints), 6.5+ for the lost-event counter after the privilege drop
 - Clang 16+ (Clang 22 tested) with BPF target support (`clang -target bpf`)
 - Rust 1.75+ (Edition 2021)
 
-## Building
+</details>
+
+<details>
+<summary><h2>Building</h2></summary>
 
 ```bash
 # Check all workspace crates
@@ -50,7 +60,10 @@ cargo check --workspace
 cargo build --release -p eyelid-daemon -p eyelid-init -p eyelid-tui -p eyelid-log
 ```
 
-## Testing
+</details>
+
+<details>
+<summary><h2>Testing</h2></summary>
 
 ```bash
 cargo test --workspace          # unit tests, no privileges needed
@@ -79,7 +92,10 @@ The log directory is a tmpfs (an ext4 loop image when tmpfs lacks the append-onl
 
 `install.sh` reads the release binaries from `$CARGO_TARGET_DIR/release` when that variable is set, else from `target/release`.
 
-## Early Boot Monitoring (`eyelid-init`)
+</details>
+
+<details>
+<summary><h2>Early Boot Monitoring (<code>eyelid-init</code>)</h2></summary>
 
 The eBPF taps are pinned in the BPF filesystem (`/sys/fs/bpf/eyelid`), so they keep recording into the kernel ring buffer while no daemon runs. `eyelidd` adopts a pinned set at start and drains what it recorded in the meantime; without one it loads and pins a new set. Daemon restarts (log rotation, crashes, upgrades) therefore no longer lose process and socket events.
 
@@ -90,7 +106,10 @@ The eBPF taps are pinned in the BPF filesystem (`/sys/fs/bpf/eyelid`), so they k
 - Pinned taps are tied to the build that loaded them: a daemon from a different build discards them, loads its own and says so in a `notice`, as it does when the set is incomplete (for example after someone removed a pin).
 - `eyelid-init --load` attaches and pins the taps on a running system; `eyelid-init --unload` removes the pins (a running `eyelidd` keeps its own until it exits). Pins otherwise last until reboot.
 
-## Standalone Execution (`eyelidd`)
+</details>
+
+<details>
+<summary><h2>Standalone Execution (<code>eyelidd</code>)</h2></summary>
 
 The `eyelidd` binary can be run directly from the command line in standalone mode.
 
@@ -137,7 +156,10 @@ sudo eyelidd --user eyelid --group eyelid
 sudo eyelidd --no-observe --user eyelid --group eyelid
 ```
 
-## Linux Capabilities & Privilege Management
+</details>
+
+<details>
+<summary><h2>Linux Capabilities &amp; Privilege Management</h2></summary>
 
 Eyelid supports two execution models:
 
@@ -152,7 +174,10 @@ Eyelid supports two execution models:
    ```
    `eyelidd` drops every capability as soon as the socket is open. Process capabilities can be inspected with `eyelidd --check-caps`.
 
-## DNS Observation
+</details>
+
+<details>
+<summary><h2>DNS Observation</h2></summary>
 
 `eyelidd` is not in the DNS path. It reads a copy of the plaintext DNS traffic from the wire (an `AF_PACKET` socket on every interface, with a kernel filter for UDP port 53 that is locked with `SO_LOCK_FILTER`), pairs each query with its response and logs one `dns_query` record per exchange: the client, the resolver it went to (`server_addr`), the name, the type, the response code (`rcode`), the latency, the answers and the process that sent it. Because it only watches, stopping or crashing `eyelidd` can never interrupt name resolution, and no resolver setting (`/etc/resolv.conf` or otherwise) is changed.
 
@@ -173,14 +198,20 @@ Encrypted DNS cannot be read, but connections that look like it are logged as `e
 
 `doh` is a heuristic: those hosts also serve ordinary HTTPS. DoH to a resolver that is not on the built-in list, and DoH over HTTP/3 (UDP 443), are not detected. The same process reaching the same endpoint again within 30 seconds is reported once.
 
-## POSIX Signals & Dynamic Reload
+</details>
+
+<details>
+<summary><h2>POSIX Signals &amp; Dynamic Reload</h2></summary>
 
 - **Graceful Shutdown (`SIGINT` / `SIGTERM`):**
   Signals a clean shutdown, reports queries still waiting for a response, flushes telemetry, and empties the PID file (it is left in place on purpose: the `flock` lives on its inode, and unlinking it would let two daemons lock different inodes).
 - **Dynamic Whitelist Reload (`SIGHUP`):**
   Re-reads the trusted binary whitelist from disk without restarting. Observation continues uninterrupted; if the file cannot be read, the previous entries are kept.
 
-## OpenRC Service Integration
+</details>
+
+<details>
+<summary><h2>OpenRC Service Integration</h2></summary>
 
 For Gentoo, Alpine, and other OpenRC-based distributions, Eyelid provides first-class `supervise-daemon` service scripts.
 
@@ -266,3 +297,41 @@ eyelid-log verify --strict /var/log/eyelid   # also fails on unclean stops, a to
 ```
 
 `verify` exits 0 when clean, 1 on any anomaly, invalid or late seal, or run-counter gap, and 2 on a usage error. A long unsealed tail is an error in an older run and only a warning in the newest run, even with `--strict`. `--key-file` is repeatable; a seed that does not match a run's key fingerprint is an error. Verifying a single segment file instead of the directory reports its predecessor as unaccounted for (the earlier segments are not part of the input), so verify the directory for a clean result. `Retire` frames only explain segments older than the oldest segment present. If the seed is kept on the host, an attacker with root gets it too; keep it off-host. The seal state file `/var/lib/eyelid/seal.key` is 8192 bytes: two 128-byte slots at offsets 0 and 4096. See ARCHITECTURE.md section 10.
+
+</details>
+
+<details>
+<summary><h2>Seal Key Security: Standard Operating Procedure</h2></summary>
+
+The seal key is symmetric. Whoever holds the **seed** can verify seals and also forge them for any epoch. Whoever holds the on-host state (`/var/lib/eyelid/seal.key`) can forge seals from its current epoch onward. Sealing protects history only while the seed stays off-host and old epoch keys are really gone. The baseline below keeps both true.
+
+1. **Generate on the monitored host.**
+   - Run `sudo eyelid-log setup-keys` on the host itself, once, after install.
+   - Choose `--epoch` deliberately (1m to 1d, default 15m). Root can rewrite at most the current epoch, so a shorter epoch narrows that window. Both clocks still need to agree to within 2 epochs.
+   - Restart the daemon (`rc-service eyelidd restart`) and confirm the next `Boot` carries seal info: `eyelid-log verify` should no longer report the run as unsealed.
+2. **Keep the seed off-host and redundant.**
+   - Store the seed in at least two independent places, for example a password manager entry and a sealed paper copy.
+   - Record the hostname, the creation date and the printed fingerprint with each copy. The fingerprint is public (it is in every `Boot` frame), and you use it to pick the right seed for a log.
+   - Never put the seed on the monitored host or in its backups, its configuration management, a repository or a ticket.
+3. **Verify somewhere else.**
+   - Copy the segment directory to a trusted machine and run `verify` there.
+   - Supply the seed on stdin (`--key-file -`) or from a file on tmpfs, and delete that file afterwards. Never pass the seed as a command-line argument.
+   - Verify on a schedule and with `--strict` for audits. Investigate every unsealed or "not checked" run, invalid or late seal, and run-counter gap.
+4. **Keep old epoch keys from surviving.**
+   - `seal.key` must stay `0600 root:root` inside a `0700` directory. The daemon refuses anything looser and then runs unsealed.
+   - Exclude `/var/lib/eyelid/` from backups, VM and filesystem snapshots, and image templates. A copy of an old slot holds an old epoch key that can forge seals from that epoch onward.
+   - Prefer a non-copy-on-write filesystem without snapshots for `/var/lib/eyelid` (ext4 or XFS rather than btrfs or ZFS snapshots). Overwritten slots can persist on copy-on-write filesystems and, at the physical level, on SSDs.
+   - Disable swap or encrypt it. Key memory is not locked, so it can be swapped out. Keep core dumps disabled; the daemon already marks itself non-dumpable.
+5. **Watch for seal health.**
+   - Alert on daemon notices about the seal key, such as "seal key could not be saved" or the key being missing or unusable at startup, and on `log_tamper` frames.
+   - A failed key save weakens forward security until the next successful save. A missing or unusable key at startup means the run is unsealed.
+   - Run only one `eyelidd` per seal state. A second daemon is refused the key and runs unsealed.
+6. **Re-key on events, keep old seeds for retention.**
+   - Run `setup-keys --force` and restart the daemon after a suspected root compromise (once the host is rebuilt), a suspected seed leak, or a change of the people who hold the seed.
+   - Keep each retired seed as long as segments it sealed are retained. `verify` takes one `--key-file` per key lineage.
+7. **Respond to a compromise.**
+   - If root was compromised at time *t*, trust only frames covered by seals from epochs before *t*. Everything later may be forged.
+   - Copy the log off-host immediately, then re-key.
+   - Sealing provides tamper-evidence, not prevention. For prevention, ship the stream off-host.
+
+</details>
