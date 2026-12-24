@@ -227,7 +227,8 @@ as a log
 .IR PATH .
 .TP
 .B \-\-strict
-Also fail on unsealed runs, unclean stops, a torn tail in the newest segment, segments retired during the scan, and runs whose seals were not checked.
+Also fail on unsealed runs, unclean stops, a torn tail in the newest segment and segments retired during the scan.
+Runs whose seals were not checked stay warnings.
 .SS setup\-keys
 .TP
 .BI \-\-path " PATH"

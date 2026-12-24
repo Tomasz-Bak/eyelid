@@ -21,7 +21,7 @@ sudo ./scripts/install.sh --viewer "$USER"
 
 The installer also installs the manual pages: `man eyelidd`, `man eyelid-log`, `man eyelid-notify`.
 
-**3. Seal the log.** Without a seal key the log is hash-chained but not sealed. Create the key, store the printed seed **off this host** (see "Seal Key Security"), then restart the daemon:
+**3. Seal the log.** Without a seal key the log is hash-chained but not sealed. Create the key, store the printed seed **off this host** (see "Seal Key Security"), then restart the daemon (see "Log Integrity"):
 
 ```bash
 sudo eyelid-log setup-keys
@@ -32,7 +32,7 @@ sudo eyelid-log setup-keys
 | Task | OpenRC | systemd |
 |---|---|---|
 | Restart (e.g. after `setup-keys`) | `sudo rc-service eyelidd restart` | `sudo systemctl restart eyelidd` |
-| Status | `rc-service eyelidd status` | `systemctl status eyelidd eyelid-notify` |
+| Status | `rc-service eyelidd status; rc-service eyelid-notify status` | `systemctl status eyelidd eyelid-notify` |
 | Reload whitelist, rules, manifest | `sudo rc-service eyelidd reload` | `sudo systemctl reload eyelidd` |
 | Daemon and notifier messages | syslog, tags `eyelidd` and `eyelid-notify` | `journalctl -u eyelidd -u eyelid-notify` |
 | Start at boot | enabled by `install.sh` (`default` runlevel) | enabled by `install.sh` |
@@ -46,7 +46,7 @@ eyelid-log filter --type dns_query /var/log/eyelid        # records of one type
 eyelid-log verify --key-file seed.txt /var/log/eyelid     # chain and seals; best run off-host
 ```
 
-**Next:** detection rules and alert adapters (email, chat, desktop) are in "Detection Rules & Notifications". The init-specific details are in "OpenRC Service Integration" and "systemd Service Integration". To uninstall, run `sudo ./scripts/uninstall.sh`; add `--purge` to also remove the configs, the seal key, the log and the accounts.
+**Next:** detection rules and alert adapters (email, chat, desktop) are in "Detection Rules & Notifications". Installer details are in "Installation"; the init-specific details are in "OpenRC Service Integration" and "systemd Service Integration"; the log layout and how it is verified are in "Log Format and Layout" and "Log Integrity". To uninstall, run `sudo ./scripts/uninstall.sh`; add `--purge` to also remove the configs, the seal key, the log and the accounts.
 
 </details>
 
@@ -58,61 +58,11 @@ Eyelid couples kernel-level process and socket tracing via eBPF with a passive D
 </details>
 
 <details>
-<summary><h2>Workspace Layout</h2></summary>
-
-```
-crates/
-├── eyelid-common     # Shared event types (ProcessEvent, SocketEvent, DnsEvent, EncryptedDnsEvent)
-├── eyelid-dns        # Passive DNS observer: AF_PACKET capture, wire parser, query/response pairing
-├── eyelid-bpf        # C eBPF kernel probes with build.rs compilation via Clang; pinning and adoption of the taps
-├── eyelid-init       # Early-boot loader (eyelid-init): attaches and pins the taps as PID 1, then runs the real init
-├── eyelid-telemetry  # BLAKE3 hasher with inode cache, concurrent SocketTable, whitelist, detection rules
-├── eyelid-logfmt     # Binary log format: frames, hash chain, forward-secure seals, segment history
-├── eyelid-daemon     # Master coordinator engine, standalone eyelidd binary, signals & privilege dropping
-├── eyelid-tui        # Terminal dashboard (eyelid-top)
-├── eyelid-log        # Log reader: filter, summary, per-process timeline, point-in-time report, verify, setup-keys (eyelid-log)
-└── eyelid-notify     # Notifier: follows the log, forwards alerts and tamper events to syslog and adapter programs (eyelid-notify)
-init/
-├── eyelid.toml       # Production configuration template
-├── rules.toml        # Detection ruleset template
-├── blocklist.txt     # DNS blocklist template (comments only)
-├── notify.toml       # Notification adapter list template
-├── adapters/
-│   └── notify-mako   # Desktop notification adapter (notify-send to mako)
-├── whitelist.txt     # Trusted executable hash whitelist template
-├── hooks/
-│   └── manifest-refresh  # apt/portage hook: refreshes package-verified manifest digests
-├── openrc/
-│   ├── eyelidd.initd        # OpenRC supervise-daemon service runscript
-│   ├── eyelidd.confd        # OpenRC environment configuration
-│   ├── eyelid-notify.initd  # Notifier service runscript
-│   └── eyelid-notify.confd  # Notifier options (config path, minimum severity)
-└── systemd/
-    ├── eyelidd.service                # Daemon unit (Type=notify, watchdog, sandbox)
-    ├── eyelid-notify.service          # Notifier unit
-    ├── eyelid-notify-desktop.service  # Per-user desktop notifier (systemd --user)
-    └── eyelid.tmpfiles                # Log and seal state directories
-man/
-├── eyelidd.8         # Daemon manual page (section 8)
-├── eyelid-log.1      # Log reader manual page
-└── eyelid-notify.1   # Notifier manual page
-docker/
-├── Dockerfile        # Test image (toolchain, dnsmasq, dig, e2fsprogs, OpenRC)
-├── Dockerfile.systemd # Test image booting systemd as PID 1 for the systemd stage
-└── stages.sh         # Test stages run inside the container
-scripts/
-├── docker-test.sh    # Runs the test stages in containers (no root needed on the host)
-├── install.sh        # System installation and service setup script
-└── uninstall.sh      # Service teardown and uninstallation script
-```
-
-</details>
-
-<details>
 <summary><h2>Prerequisites</h2></summary>
 
 - Linux kernel 5.8+ (for `BPF_MAP_TYPE_RINGBUF` and CO-RE); 5.15+ for pinned taps (BPF links on tracepoints), 6.5+ for the lost-event counter after the privilege drop
-- Clang 16+ (Clang 22 tested) with BPF target support (`clang -target bpf`)
+- Kernel BTF (`CONFIG_DEBUG_INFO_BTF`, readable as `/sys/kernel/btf/vmlinux`) for the CO-RE field offsets
+- Clang 16+ with BPF target support (`clang -target bpf`; set `CLANG=/path/to/clang` to pick one)
 - Rust 1.88+ (Edition 2021; declared as `rust-version` in `Cargo.toml`)
 
 </details>
@@ -124,57 +74,105 @@ scripts/
 # Check all workspace crates
 cargo check --workspace
 
-# Build daemon, early-boot loader, TUI and log tool binaries in release mode
+# Build daemon, early-boot loader, TUI, log tool and notifier binaries in release mode
 cargo build --release -p eyelid-daemon -p eyelid-init -p eyelid-tui -p eyelid-log -p eyelid-notify
 ```
 
 </details>
 
 <details>
-<summary><h2>Testing</h2></summary>
+<summary><h2>Installation</h2></summary>
+
+`scripts/install.sh` and `scripts/uninstall.sh` handle both init systems. Run them as root after building (see "Building"). `install.sh` reads the release binaries from `$CARGO_TARGET_DIR/release` when that variable is set, else from `target/release`.
 
 ```bash
-cargo test --workspace          # unit tests, no privileges needed
-scripts/docker-test.sh          # all stages in containers: unit, daemon, install, systemd
-scripts/docker-test.sh e2e      # only the privileged stages (daemon, install, systemd)
-scripts/docker-test.sh install  # only install.sh / uninstall.sh under OpenRC
-scripts/docker-test.sh systemd  # only install.sh / uninstall.sh under systemd (booted as PID 1)
+# Install binaries, init scripts and default configs, create the eyelid and eyelid-notify users, enable and start both services
+sudo ./scripts/install.sh [--init openrc|systemd] [--viewer USER] [--purge-legacy]
+
+# Complete uninstallation and cleanup
+sudo ./scripts/uninstall.sh [--init openrc|systemd] [--purge]
 ```
 
-`scripts/docker-test.sh` needs a running Docker daemon (`rc-service docker start`, once, as root) and membership in group `docker`; nothing else runs as root on the host. The `unit` stage builds every target with `-D warnings` and runs the test suite as an unprivileged user. The `daemon` stage runs as root in a `--privileged --pid=host` container and checks what otherwise needs a root install:
+- **Init detection.** systemd when `/run/systemd/system` exists, otherwise OpenRC. `--init openrc|systemd` overrides the detection, for both scripts.
+- **`--viewer USER`** adds that user to group `eyelid`, so they can read the log (log out and back in for the group to apply).
+- **Installed and enabled.** The `eyelid` and `eyelid-notify` accounts, the binaries, the notifier and its mako adapter, the manual pages, the init scripts or units, and default configs (`eyelid.toml`, `rules.toml`, `notify.toml`, `whitelist.txt`, a comments-only `blocklist.txt`). It enables and starts `eyelidd` and `eyelid-notify`. `eyelid-init` is not installed. The integrity manifest `/etc/eyelid/manifest.b3` is generated only when it is absent (see "Integrity Manifest Management").
+- **Re-installing** keeps existing configs and restarts the services.
+- **Uninstalling** stops both services and removes the code but keeps configs, rules, manifest, seal key, log and accounts (a later install picks them up); `--purge` removes everything, append-only segments included.
 
-- `setup-keys` writes a root-only 0600 seal state and never stores the seed; it refuses to overwrite without `--force`, and `--force` replaces the file without disturbing a running daemon.
-- `eyelidd` with eBPF taps drops to uid 1000 with no capabilities; the exe helper keeps only `CAP_DAC_READ_SEARCH | CAP_SYS_PTRACE`, the log keeper only `CAP_LINUX_IMMUTABLE`, and only the daemon holds the seal key open.
-- Segments are append-only (root's in-place write and unlink are refused), rotate by age, are retired by `retain_age`, and the seal key ratchets with the old slot wiped.
-- The tamper tap names a process that creates and deletes a file in the log directory, and never the daemon or keeper; the helpers die with a `SIGKILL`ed daemon.
-- `eyelid-log verify` passes a four-run history spanning a re-key with both seeds, fails with `--strict` on the killed run, with only the new seed, after a one-byte edit and after a middle segment is deleted.
-
-The `install` stage runs `scripts/install.sh` and `scripts/uninstall.sh` as root in a privileged container with OpenRC (Debian's `openrc` package, a stub `localmount` service and `net` declared provided), on release binaries taken from `$CARGO_TARGET_DIR/release`:
-
-- A fresh install with `--viewer` creates the account and group membership, installs binaries, init script and templates, adds the runlevel entry, starts the service as user `eyelid` with an append-only segment, and hints at `setup-keys`; the viewer can read the log.
-- After `setup-keys` and `rc-service eyelidd restart` the service seals and its log verifies; `rc-service eyelidd reload` is recorded.
-- A re-install keeps the configs and restarts the service; installs refused for an `ansi` format or an invalid config leave configs, binaries and the running service untouched.
-- The notifier service runs as user `eyelid-notify`. A binary whose manifest digest was changed raises a `hash_mismatch` alert when it runs, and that alert reaches each notify.toml adapter whose severity floor it meets (and no other), as JSON; an invalid notify.toml keeps the notifier from starting. The log still verifies afterwards.
-- `uninstall.sh` stops both services and removes code but keeps configs, rules, manifest, seal key, log and accounts (a later install picks them up); `--purge` removes everything, append-only segments included.
-- An upgrade from the NDJSON + logrotate install restores the legacy configs when validation fails, and otherwise migrates them, removes the logrotate policy and, with `--purge-legacy`, the old append-only NDJSON logs. The legacy files are kept as fixtures in `docker/fixtures/`.
-
-The log directory is a tmpfs (an ext4 loop image when tmpfs lacks the append-only flag), since the container's overlay root supports neither the flag nor fanotify name reporting. The taps are not pinned in the container (no BPF filesystem is mounted there), so nothing outlives the test on the host. The image build and `cargo fetch` use the host network (the bridge network may not reach a VPN or local resolver); the stages then run offline. The daemon stage takes about three minutes, mostly waiting for rotations and an epoch change. A failed check in either privileged stage copies the log, the daemon or script output and the configs to `$EYELID_E2E_OUT/e2e` (default `/tmp/eyelid-e2e/e2e`).
-
-`install.sh` reads the release binaries from `$CARGO_TARGET_DIR/release` when that variable is set, else from `target/release`.
+**Upgrading from the NDJSON log.** `install.sh` migrates a kept `/etc/eyelid/eyelid.toml` (and, under OpenRC, `/etc/conf.d/eyelidd`) to `format = "binary"` (dropping `log_path` and `EYELID_APPEND_ONLY`) and validates them with the new binary before replacing anything; a failed validation restores the old files and leaves the running install alone. The old `eyelidd.ndjson*` files are not readable by the new `eyelid-log`: archive them first with the old binary, then remove them with `sudo ./scripts/install.sh --purge-legacy` (it stops the service, clears `chattr +a`, deletes the legacy `eyelidd.ndjson*` and `eyelidd.err*` files and starts the service again).
 
 </details>
 
 <details>
-<summary><h2>Early Boot Monitoring (<code>eyelid-init</code>)</h2></summary>
+<summary><h2>OpenRC Service Integration</h2></summary>
 
-The eBPF taps are pinned in the BPF filesystem (`/sys/fs/bpf/eyelid`), so they keep recording into the kernel ring buffer while no daemon runs. `eyelidd` adopts a pinned set at start and drains what it recorded in the meantime; without one it loads and pins a new set. Daemon restarts (log rotation, crashes, upgrades) therefore no longer lose process and socket events.
+For Gentoo, Alpine, and other OpenRC-based distributions, Eyelid provides first-class `supervise-daemon` service scripts (`eyelidd` and `eyelid-notify`). Installation is described in "Installation"; for systemd hosts see "systemd Service Integration".
 
-`eyelid-init` attaches the taps before the rest of the system starts. Boot with the kernel parameter `init=/usr/local/sbin/eyelid-init` (with an initramfs this is the init it runs after switching to the real root): as PID 1 it mounts `/proc`, `/sys`, tracefs and the BPF filesystem if they are missing, attaches and pins the taps from a child process, and execs `/sbin/init` (or `eyelid_real_init=<path>`) with the same arguments, about 15 ms later. Everything after that — udev and the processes it runs for each device, module loading, mounts, network setup — is in the log once `eyelidd` starts. Loading is fail-open: an error, a crash of the loader child or a load hanging past 10 s is logged to the kernel log and the boot continues without early monitoring.
+Configuration lives in `/etc/eyelid/eyelid.toml`, plus the environment files `/etc/conf.d/eyelidd` (daemon) and `/etc/conf.d/eyelid-notify` (notifier, where `EYELID_NOTIFY_OPTS` holds its options; see "Notifier (`eyelid-notify`)").
 
-- The process snapshot written at daemon start then only contains processes older than the taps (kernel-started ones and init); everything later comes from the ring buffer backlog, with its original timestamps, after the `boot` line.
-- The ring buffer holds 8 MiB (roughly 25,000 process events). When it fills before the daemon drains it, the kernel counts what it drops and the daemon reports it as a `notice` ("eBPF ring buffer was full: N events lost"); the count survives daemon restarts, so each loss is reported once.
-- Pinned taps are tied to the build that loaded them: a daemon from a different build discards them, loads its own and says so in a `notice`, as it does when the set is incomplete (for example after someone removed a pin).
-- `eyelid-init --load` attaches and pins the taps on a running system; `eyelid-init --unload` removes the pins (a running `eyelidd` keeps its own until it exits). Pins otherwise last until reboot.
+Under OpenRC the supervisor's stdout goes to `/dev/null` and stderr to syslog (`logger -t eyelidd`; the notifier uses the tag `eyelid-notify`). With the binary log the daemon writes the log itself, so nothing meaningful is lost on stdout.
+
+### Service Management
+
+```bash
+# Verify process capabilities and configuration
+rc-service eyelidd checkconfig
+
+# Start service
+rc-service eyelidd start
+
+# Hot-reload whitelist, rules and manifest without restarting daemon
+rc-service eyelidd reload
+
+# Notifier service (installed and enabled alongside eyelidd)
+rc-service eyelid-notify restart
+
+# Validate the notifier's adapter configuration
+rc-service eyelid-notify checkconfig
+
+# Stop service
+rc-service eyelidd stop
+
+# Enable service at system startup (only needed if you disabled it; install.sh enables it)
+rc-update add eyelidd default
+```
+
+</details>
+
+<details>
+<summary><h2>systemd Service Integration</h2></summary>
+
+On systemd hosts `install.sh` installs code-owned units under `/usr/local/lib/systemd/` and a tmpfiles entry for the log and seal state directories, then enables and starts both services. No `/etc/conf.d` files are used: the daemon's settings live in `/etc/eyelid/eyelid.toml`, and anything else is changed with a drop-in, which survives reinstalls (a drop-in that changes `ExecStart=` must clear it first with an empty `ExecStart=`).
+
+```bash
+sudo ./scripts/install.sh --init systemd     # --init is optional when systemd is running (see "Installation")
+
+systemctl status eyelidd eyelid-notify
+systemctl reload eyelidd                      # whitelist, rules and manifest (SIGHUP)
+journalctl -u eyelidd -u eyelid-notify       # diagnostics and notifications
+journalctl -u eyelidd -p warning             # warnings and errors only
+systemctl edit eyelidd                        # drop-in in /etc/systemd/system/eyelidd.service.d/
+```
+
+### Readiness, reload and watchdog
+
+`eyelidd.service` is `Type=notify`: `systemctl start` returns only once the daemon has written its boot frames and its taps and DNS observer are running, and fails if start-up fails. `systemctl reload` sends `SIGHUP`; the daemon reports `RELOADING` and then `READY`, so the reload shows in `systemctl status`. `WatchdogSec=30s`: the daemon pings systemd from its main loop, and only while the BPF tap and DNS observer threads are making progress. If the main loop, the log writer or one of those threads hangs (the log tamper tap is not part of the check), systemd kills the service and `Restart=on-failure` starts it again (at most 5 times in 60 s). `KillMode=mixed` sends `SIGTERM` to the daemon alone, so it can write and seal its `Shutdown` frame before its helper processes are stopped.
+
+### Journal priorities
+
+Under systemd, stdout and stderr of both services go to the journal. Their diagnostic lines carry a priority (`<2>` critical to `<6>` info), so `journalctl -p` filters them: daemon errors and warnings, and notifier lines by notification severity (`critical` → crit, `high` → err, `medium` → warning, `low` → info). Under OpenRC the same lines go to `logger` unchanged.
+
+### Sandbox
+
+The daemon must start as root (eBPF, `AF_PACKET`, `fanotify`) and must see the whole host, so its sandbox restricts what it can change rather than what it can observe:
+
+- `CapabilityBoundingSet` is limited to the capabilities the root phase, the privilege drop and the two helper processes use; the unit file names the reason for each.
+- `ProtectSystem=strict` with write access only to `/var/log/eyelid`, `/var/lib/eyelid` and `/sys/fs/bpf`; `ProtectHome=read-only`; `NoNewPrivileges`, `PrivateTmp`, restricted address families and namespaces, `MemoryDenyWriteExecute`, `LockPersonality`.
+- Deliberately not used, because each would blind the monitor: `ProtectProc` and `PrivatePIDs` (every process must be visible), `PrivateDevices` (perf and tracing need `/dev`), `PrivateNetwork` (DNS capture), `ProtectKernelTunables`/`Modules`/`Logs` and `ProtectControlGroups` (bpffs and tracefs), and `SystemCallFilter` (`bpf`, `perf_event_open`, `fanotify_*`).
+
+`eyelid-notify.service` runs as `eyelid-notify:eyelid` with no capabilities and a read-only system. Adapters run inside the same sandbox; one that must write somewhere needs a drop-in, for example `ReadWritePaths=/var/spool/my-adapter`.
+
+The desktop notifier for mako is a user unit, `eyelid-notify-desktop.service` (see "Desktop notifications (mako)").
 
 </details>
 
@@ -206,6 +204,8 @@ Options:
   -V, --version                 Print version information and exit
 ```
 
+Each `--hash` takes one file; repeat the flag for more files. A glob or several paths after one `--hash` are rejected.
+
 ### Usage Examples
 
 ```bash
@@ -231,27 +231,38 @@ sudo eyelidd --no-observe --user eyelid --group eyelid
 </details>
 
 <details>
+<summary><h2>POSIX Signals &amp; Dynamic Reload</h2></summary>
+
+- **Graceful Shutdown (`SIGINT` / `SIGTERM`):**
+  Signals a clean shutdown, reports queries still waiting for a response, flushes telemetry, and empties the PID file (it is left in place on purpose: the `flock` lives on its inode, and unlinking it would let two daemons lock different inodes).
+- **Dynamic Reload (`SIGHUP`):**
+  Re-reads the trusted binary whitelist and the detection rules with their manifest and DNS blocklist, without restarting. Observation continues uninterrupted. One `reload` record is written per reloaded file, and each manifest entry that was added, changed or removed since the last load raises a `manifest_change` alert (the same alert fires if the new rules no longer load the manifest). If the whitelist cannot be read, the previous entries are kept and a warning goes to stderr. If the rules, manifest or blocklist cannot be read or are invalid, the whole previous ruleset is kept and a `notice` is logged.
+
+</details>
+
+<details>
 <summary><h2>Linux Capabilities &amp; Privilege Management</h2></summary>
 
 Eyelid supports two execution models:
 
 1. **Root Startup with Automated Privilege Dropping (Default & Production):**
-   Loading eBPF kernel probes requires root (EUID 0) at startup. When started as root with `--user` and `--group`, `eyelidd` opens the DNS capture socket, loads all BPF maps and probes, seeds pre-existing socket tables, and then permanently drops privileges via `setgroups`, `setgid`, `setuid`, and `PR_SET_NO_NEW_PRIVS` to the specified unprivileged account. Non-root startup without `--no-bpf` is rejected by `Coordinator::new`.
+   Loading eBPF kernel probes requires root (EUID 0) at startup. When started as root with `--user` (and optionally `--group`, which defaults to the user's name), `eyelidd` opens the DNS capture socket, loads all BPF maps and probes, seeds pre-existing socket tables, and then permanently drops privileges via `setgroups`, `setgid`, `setuid`, and `PR_SET_NO_NEW_PRIVS` to the specified unprivileged account. Non-root startup without `--no-bpf` is rejected by `Coordinator::new`.
    Before the drop, `eyelidd` forks a small **exe helper** process (a separate process, never a thread) that keeps only `CAP_SYS_PTRACE` and `CAP_DAC_READ_SEARCH` under the same `--user`. It opens `/proc/<pid>/exe` for exec events and returns the BLAKE3 digest and absolute path of the binary that actually ran, so relative paths, `/proc/self/exe` re-execs and unreadable binaries are attributed correctly (`exe_path` in the log, shown in `eyelid-top`). It needs those two capabilities in the host namespace (a default container lacks them: use `--cap-add SYS_PTRACE --cap-add DAC_READ_SEARCH` or `--privileged`); if it cannot acquire them, `eyelidd` refuses to start. If it dies later, the daemon warns once (`eyelid-top` header turns red) and falls back to hashing by absolute path.
+   With the binary log format, a second forked **log keeper** keeps only `CAP_LINUX_IMMUTABLE` (to set the append-only flag on segments) under the same `--user`; see "Log Format and Layout". Both helpers are forked while the process is still root and single-threaded, the exe helper first.
 
 2. **Unprivileged Execution with File Capabilities (`--no-bpf` only):**
    With `--no-bpf`, kernel probes are disabled and `eyelidd` only observes DNS (no process attribution, no encrypted-DNS detection). That needs just `CAP_NET_RAW`, to open the capture socket:
    ```bash
    sudo setcap cap_net_raw=+ep /usr/local/bin/eyelidd
    ```
-   `eyelidd` drops every capability as soon as the socket is open. Process capabilities can be inspected with `eyelidd --check-caps`.
+   `eyelidd` drops every capability as soon as the socket is open. Process capabilities can be inspected with `eyelidd --check-caps` (exit 0 when `CAP_NET_RAW` is held or running as root, else 1 with remediation steps).
 
 </details>
 
 <details>
 <summary><h2>DNS Observation</h2></summary>
 
-`eyelidd` is not in the DNS path. It reads a copy of the plaintext DNS traffic from the wire (an `AF_PACKET` socket on every interface, with a kernel filter for UDP port 53 that is locked with `SO_LOCK_FILTER`), pairs each query with its response and logs one `dns_query` record per exchange: the client, the resolver it went to (`server_addr`), the name, the type, the response code (`rcode`), the latency, the answers and the process that sent it. Because it only watches, stopping or crashing `eyelidd` can never interrupt name resolution, and no resolver setting (`/etc/resolv.conf` or otherwise) is changed.
+`eyelidd` is not in the DNS path. It reads a copy of the plaintext DNS traffic from the wire (an `AF_PACKET` socket on every interface, with a kernel filter for UDP port 53 that is locked with `SO_LOCK_FILTER`), pairs each query with its response and logs one `dns_query` record per exchange: the client, the resolver it went to (`server_addr`), the name, the type, the response code (`rcode`), the latency, the answers and, with the eBPF taps, the process that sent it. Because it only watches, stopping or crashing `eyelidd` can never interrupt name resolution, and no resolver setting (`/etc/resolv.conf` or otherwise) is changed.
 
 - Queries to *any* server are seen, including ones that bypass the configured resolver. A query with no response within `response_timeout_ms` is logged without `rcode`.
 - Not seen: DNS over TCP, fragmented datagrams, and IPv6 packets with extension headers.
@@ -273,55 +284,23 @@ Encrypted DNS cannot be read, but connections that look like it are logged as `e
 </details>
 
 <details>
-<summary><h2>POSIX Signals &amp; Dynamic Reload</h2></summary>
+<summary><h2>Early Boot Monitoring (<code>eyelid-init</code>)</h2></summary>
 
-- **Graceful Shutdown (`SIGINT` / `SIGTERM`):**
-  Signals a clean shutdown, reports queries still waiting for a response, flushes telemetry, and empties the PID file (it is left in place on purpose: the `flock` lives on its inode, and unlinking it would let two daemons lock different inodes).
-- **Dynamic Reload (`SIGHUP`):**
-  Re-reads the trusted binary whitelist, the detection rules and their manifest from disk without restarting. Observation continues uninterrupted. If the whitelist cannot be read, the previous entries are kept and a warning goes to stderr. If the rules or manifest cannot be read or are invalid, the previous ruleset is kept and a notice is logged.
+The eBPF taps are pinned in the BPF filesystem (`/sys/fs/bpf/eyelid`), so they keep recording into the kernel ring buffer while no daemon runs. `eyelidd` adopts a pinned set at start and drains what it recorded in the meantime; without one it loads and pins a new set. Daemon restarts (log rotation, crashes, upgrades) therefore do not lose process and socket events.
+
+`eyelid-init` attaches the taps before the rest of the system starts. Boot with the kernel parameter `init=/usr/local/sbin/eyelid-init` (with an initramfs this is the init it runs after switching to the real root): as PID 1 it mounts `/proc`, `/sys`, tracefs and the BPF filesystem if they are missing, attaches and pins the taps from a child process, and execs the real init (`eyelid_real_init=<path>` if given, else `/sbin/init`, falling back to `/etc/init`, `/bin/init`, `/bin/sh`) with the same arguments, about 15 ms later. Everything after that — udev and the processes it runs for each device, module loading, mounts, network setup — is in the log once `eyelidd` starts. Loading is fail-open: an error, a crash of the loader child or a load hanging past 10 s is logged to the kernel log and the boot continues without early monitoring.
+
+- The process snapshot written at daemon start then only contains user-space processes that started before the taps attached (with `eyelid-init`, essentially init itself); everything later comes from the ring buffer backlog, with its original timestamps, after the `boot` line.
+- The ring buffer holds 8 MiB (roughly 25,000 process events). When it fills before the daemon drains it, the kernel counts what it drops and the daemon reports it as a `notice` ("eBPF ring buffer was full: N events lost"); the count survives daemon restarts, so each loss is reported once.
+- Pinned taps are tied to the build that loaded them: a daemon from a different build discards them, loads its own and says so in a `notice`, as it does when the set is incomplete (for example after someone removed a pin).
+- `eyelid-init --load` attaches and pins the taps on a running system; `eyelid-init --unload` removes the pins (a running `eyelidd` keeps its own until it exits). Pins otherwise last until reboot.
 
 </details>
 
 <details>
-<summary><h2>OpenRC Service Integration</h2></summary>
+<summary><h2>Log Format and Layout</h2></summary>
 
-For Gentoo, Alpine, and other OpenRC-based distributions, Eyelid provides first-class `supervise-daemon` service scripts. For systemd hosts see the next section; the same scripts handle both.
-
-Run the automated installation script as root after building. It detects the init system (systemd when `/run/systemd/system` exists, else OpenRC); `--init` overrides the detection:
-
-```bash
-# Install binaries, init scripts, default configs, and create system user/group
-sudo ./scripts/install.sh [--init openrc|systemd] [--viewer USER] [--purge-legacy]
-
-# Complete uninstallation and cleanup
-sudo ./scripts/uninstall.sh [--init openrc|systemd] [--purge]
-```
-
-### Service Management
-
-```bash
-# Verify process capabilities and configuration
-rc-service eyelidd checkconfig
-
-# Start service
-rc-service eyelidd start
-
-# Hot-reload whitelist, rules and manifest without restarting daemon
-rc-service eyelidd reload
-
-# Notifier service (installed and enabled alongside eyelidd)
-rc-service eyelid-notify restart
-
-# Stop service
-rc-service eyelidd stop
-
-# Enable service at system startup
-rc-update add eyelidd default
-```
-
-### Log Format and Layout
-
-With `--format binary` (the service default) `eyelidd` writes the log itself; the supervisor's stdout goes to `/dev/null` and stderr to syslog (`logger -t eyelidd`; under systemd, the journal). The log is a directory of segments:
+With `--format binary` (the service default) `eyelidd` writes the log itself, so nothing meaningful goes to stdout. Diagnostics on stderr go to syslog (`logger -t eyelidd`) under OpenRC and to the journal under systemd. The log is a directory of segments:
 
 ```
 /var/log/eyelid/
@@ -346,22 +325,24 @@ Rotation and retention are done by the daemon (through a small forked log keeper
 
 Segments are compact binary and are not compressed (a compressed file can be neither tailed nor append-only).
 
-A custom `[log] dir` must exist and be `eyelid:eyelid` `0750` (the init script only creates `/var/log/eyelid`). `dir = ""` (stdout) and `--format ansi` are for interactive or piped runs: under OpenRC stdout is `/dev/null`, and the stdout log is never sealed.
+A custom `[log] dir` must exist and be `eyelid:eyelid` `0750` (the services only create `/var/log/eyelid`). `dir = ""` (stdout) and `--format ansi` are for interactive or piped runs: under OpenRC stdout is `/dev/null` (the systemd unit always uses `--format binary`), and the stdout log is never sealed.
 
-**Upgrading from the NDJSON log.** `install.sh` migrates a kept `/etc/eyelid/eyelid.toml` and `/etc/conf.d/eyelidd` to `format = "binary"` (dropping `log_path` and `EYELID_APPEND_ONLY`) and validates them with the new binary before replacing anything; a failed validation restores the old files and leaves the running install alone. The old `eyelidd.ndjson*` files are not readable by the new `eyelid-log`: archive them first with the old binary, then remove them with `sudo ./scripts/install.sh --purge-legacy` (it stops the service, clears `chattr +a`, deletes the legacy files and starts the service again).
+</details>
 
-### Log Integrity
+<details>
+<summary><h2>Log Integrity</h2></summary>
 
 - **Append-only.** The keeper sets `chattr +a` on every segment it creates (`[log] append_only`), so the kernel refuses truncate, rename, delete and in-place writes until root clears the flag. Where the filesystem does not support it, the daemon writes a notice and carries on. The keeper holds only `CAP_LINUX_IMMUTABLE`, plus `CAP_DAC_OVERRIDE | CAP_FOWNER` when the daemon runs as root without `--user`.
 - **Tamper tap.** `eyelidd` marks the log directory with `fanotify` (Linux 5.9+) and writes a `log_tamper` frame (pid, `comm`, operations) for every create, delete, rename, `chattr` or close-after-write not made by the daemon or keeper; `eyelid-top` turns its header red. The tap is best-effort: it is skipped with one `eyelidd: log tap disabled: <reason>` line when the kernel refuses, and it cannot see root clearing the flag and killing the daemon.
 - **Chain.** Always on, unkeyed: anyone can run `eyelid-log verify` and see a `ChainBreak`, sequence gap or missing segment at the exact offset.
-- **Seals.** Heartbeat, rotation and shutdown frames carry a forward-secure keyed MAC (modelled on journald FSS). The key ratchets every 15 minutes and the old key is overwritten, so root at time t cannot forge frames sealed before t. Without a seal key the daemon runs unsealed (chained only) and `verify` says so.
+- **Seals.** Heartbeat, rotation and shutdown frames carry a forward-secure keyed MAC (modelled on journald FSS). The key ratchets once per epoch (15 minutes by default; `setup-keys --epoch` sets it, 1m to 1d) and the old key is overwritten, so root at time t cannot forge frames sealed before t. Without a seal key the daemon runs unsealed (chained only) and `verify` says so.
 
 ```bash
 # Once, as root: create /var/lib/eyelid/seal.key (0600) and print the seed.
 sudo eyelid-log setup-keys [--path P] [--epoch 15m] [--force]
-# Store the printed 64-hex seed OFF the host (the seed is never written to disk), then:
-rc-service eyelidd restart
+# Store the printed 64-hex seed OFF the host (the seed is never written to disk), then restart the daemon:
+rc-service eyelidd restart         # OpenRC
+systemctl restart eyelidd          # systemd
 
 # Verify the whole retained history (pass the directory); the seed is read from a file or stdin, never argv:
 eyelid-log verify --key-file seed.txt /var/log/eyelid
@@ -371,57 +352,21 @@ eyelid-log verify /var/log/eyelid            # without a key: chain only, seals 
 eyelid-log verify --strict /var/log/eyelid   # also fails on unclean stops, a torn tail in the newest segment, segments retired during the scan, and unsealed runs (runs whose seals were not checked, for lack of a key, stay warnings)
 ```
 
-`verify` exits 0 when clean, 1 on any anomaly, invalid or late seal, or run-counter gap, and 2 on a usage error. A long unsealed tail is an error in an older run and only a warning in the newest run, even with `--strict`. `--key-file` is repeatable; a seed that does not match a run's key fingerprint is an error. Verifying a single segment file instead of the directory reports its predecessor as unaccounted for (the earlier segments are not part of the input), so verify the directory for a clean result. `Retire` frames only explain segments older than the oldest segment present. If the seed is kept on the host, an attacker with root gets it too; keep it off-host. The seal state file `/var/lib/eyelid/seal.key` is 8192 bytes: two 128-byte slots at offsets 0 and 4096. See ARCHITECTURE.md section 10.
-
-</details>
-
-<details>
-<summary><h2>systemd Service Integration</h2></summary>
-
-On systemd hosts `install.sh` installs code-owned units under `/usr/local/lib/systemd/` and a tmpfiles entry for the log and seal state directories, then enables and starts both services. No `/etc/conf.d` files are used: the daemon's settings live in `/etc/eyelid/eyelid.toml`, and anything else is changed with a drop-in, which survives reinstalls.
-
-```bash
-sudo ./scripts/install.sh --init systemd     # --init is optional when systemd is running
-
-systemctl status eyelidd eyelid-notify
-systemctl reload eyelidd                      # whitelist, rules and manifest (SIGHUP)
-journalctl -u eyelidd -u eyelid-notify       # diagnostics and notifications
-journalctl -u eyelidd -p warning             # warnings and errors only
-systemctl edit eyelidd                        # drop-in in /etc/systemd/system/eyelidd.service.d/
-```
-
-### Readiness, reload and watchdog
-
-`eyelidd.service` is `Type=notify`: `systemctl start` returns only once the daemon has written its boot frames and its taps and DNS observer are running, and fails if start-up fails. `systemctl reload` sends `SIGHUP`; the daemon reports `RELOADING` and then `READY`, so the reload shows in `systemctl status`. `WatchdogSec=30s`: the daemon pings systemd from its main loop, and only while the BPF tap and DNS observer threads are making progress. If the main loop, the log writer or one of those threads hangs, systemd kills the service and `Restart=on-failure` starts it again (at most 5 times in 60 s). `KillMode=mixed` sends `SIGTERM` to the daemon alone, so it can write and seal its `Shutdown` frame before its helper processes are stopped.
-
-### Journal priorities
-
-Under systemd, stderr of both services is the journal. Their diagnostic lines carry a priority (`<2>` critical to `<6>` info), so `journalctl -p` filters them: daemon errors and warnings, and notifier lines by notification severity (`critical` → crit, `high` → err, `medium` → warning, `low` → info). Under OpenRC the same lines go to `logger` unchanged.
-
-### Sandbox
-
-The daemon must start as root (eBPF, `AF_PACKET`, `fanotify`) and must see the whole host, so its sandbox restricts what it can change rather than what it can observe:
-
-- `CapabilityBoundingSet` is limited to the capabilities the root phase, the privilege drop and the two helper processes use; the unit file names the reason for each.
-- `ProtectSystem=strict` with write access only to `/var/log/eyelid`, `/var/lib/eyelid` and `/sys/fs/bpf`; `ProtectHome=read-only`; `NoNewPrivileges`, `PrivateTmp`, restricted address families and namespaces, `MemoryDenyWriteExecute`, `LockPersonality`.
-- Deliberately not used, because each would blind the monitor: `ProtectProc` and `PrivatePIDs` (every process must be visible), `PrivateNetwork` (DNS capture), `ProtectKernelTunables`/`Modules`/`Logs` and `ProtectControlGroups` (bpffs and tracefs), and `SystemCallFilter` (`bpf`, `perf_event_open`, `fanotify_*`).
-
-`eyelid-notify.service` runs as `eyelid-notify:eyelid` with no capabilities and a read-only system. Adapters run inside the same sandbox; one that must write somewhere needs a drop-in, for example `ReadWritePaths=/var/spool/my-adapter`.
-
-The desktop notifier for mako is a user unit, `eyelid-notify-desktop.service` (see "Desktop notifications (mako)").
+`verify` exits 0 when clean, 1 on any anomaly, invalid or late seal, or run-counter gap, and 2 on a usage error. A long unsealed tail is an error in an older run and only a warning in the newest run, even with `--strict`. `--key-file` is repeatable; a seed that does not match a run's key fingerprint is an error. Verifying a single segment file instead of the directory reports its predecessor as unaccounted for (the earlier segments are not part of the input), so verify the directory for a clean result. `Retire` frames only explain segments older than the oldest segment present. If the seed is kept on the host, an attacker with root gets it too; keep it off-host. The seal state file `/var/lib/eyelid/seal.key` is 8192 bytes: two 128-byte slots at offsets 0 and 4096. See ARCHITECTURE.md section 10 (10.4, control 8).
 
 </details>
 
 <details>
 <summary><h2>Detection Rules &amp; Notifications</h2></summary>
 
-`eyelidd` checks telemetry against a ruleset and writes each match to the log as a separate `alert` frame. `eyelid-notify` follows the log and forwards alerts, log tamper events, daemon notices and log integrity anomalies. `eyelid-log summary` lists alerts in its **Alerts** section, and `eyelid-top` shows the latest one in its red header.
+`eyelidd` checks telemetry against a ruleset and writes each match to the log as a separate `alert` frame. `eyelid-notify` follows the log and forwards alerts, log tamper events, daemon notices and log integrity anomalies. `eyelid-log summary` lists alerts in its **Alerts** section, and `eyelid-top` shows the latest alert, notice or tamper message in its red header.
 
 ```mermaid
 flowchart LR
   exec[exec / boot snapshot<br/>TCP state, DNS] --> rules[rules.toml + manifest.b3<br/>+ blocklist.txt]
   rules -->|alert frame| log[(sealed log)]
   tap[log tamper tap] -->|log_tamper frame| log
+  daemon[daemon notices] -->|notice frame| log
   log --> notify[eyelid-notify]
   notify --> syslog[syslog: tag eyelid-notify]
   notify -->|JSON on stdin| adapters[adapter programs<br/>email, chat, pager, ...]
@@ -429,23 +374,19 @@ flowchart LR
 
 ### Rules
 
-The ruleset is `/etc/eyelid/rules.toml`, set by `[telemetry] rules` in `eyelid.toml` or by `--rules`. Without one, no rules run. The file is strict: an unknown section or key, an invalid value or an unreadable file stops the daemon at startup. `rc-service eyelidd reload` (`systemctl reload eyelidd` on systemd) re-reads the rules, the manifest and the DNS blocklist; a failed reload keeps the previous rules and logs a notice.
+The ruleset is `/etc/eyelid/rules.toml`, set by `[telemetry] rules` in `eyelid.toml` or by `--rules`. Without one, no rules run. The file is strict: an unknown section or key, an invalid value or an unreadable file stops the daemon at startup. `rc-service eyelidd reload` (`systemctl reload eyelidd` on systemd) re-reads the rules, the manifest and the DNS blocklist; a failed reload keeps the previous rules and logs a notice. A missing or empty manifest at startup disables `hash_mismatch` with a notice.
 
-| Rule | Fires when | Keys (defaults) |
-|---|---|---|
-| `hash_mismatch` | A binary listed in the manifest runs, and its BLAKE3 digest differs from the listed one. This covers processes already running when the daemon starts. Unlisted binaries and binaries that could not be hashed are never reported. The same path and digest is reported at most once every 10 minutes. | `enabled` (`true` when the section is present), `severity` (`critical`; one of `low`, `medium`, `high`, `critical`), `manifest` (`/etc/eyelid/manifest.b3`) |
+Inside a present section `enabled` defaults to `true`; a rule whose section is absent is off. Writing a section without `enabled` therefore turns the rule on, including `privilege_change` and `new_listener`, which the shipped `rules.toml` sets to `enabled = false`. All rules accept `severity` (`low`, `medium`, `high`, `critical`). Lists are one quoted string of space-separated items; comm names are kernel comm names (15 bytes at most). Each rule reports the same key at most once every 10 minutes. Exec rules also check processes already running at daemon start (alert detail `snapshot = true`).
 
-Every other rule is evaluated on the same records. Inside a present section `enabled` defaults to `true`; a rule whose section is absent is off. All rules accept `severity`. Lists are one quoted string of space-separated items. Each rule reports the same key at most once every 10 minutes. Exec rules also check processes already running at daemon start (alert detail `snapshot = true`).
-
-| Rule | Default | Severity | Fires when | Main keys |
+| Rule | Shipped default | Severity | Fires when | Main keys |
 |---|---|---|---|---|
-| `hash_mismatch` | on | critical | A listed binary's digest differs from the manifest | `manifest` |
+| `hash_mismatch` | on | critical | A binary listed in the manifest runs and its BLAKE3 digest differs from the listed one; this covers processes already running when the daemon starts. Unlisted binaries and binaries that could not be hashed are never reported. The same path and digest is reported at most once every 10 minutes. | `manifest` (`/etc/eyelid/manifest.b3`) |
 | `fileless_exec` | on | critical | A process runs from `/memfd:` or a deleted binary (`(deleted)`) | none |
 | `writable_dir_exec` | on | high | A binary runs from `dirs` (`/tmp /var/tmp /dev/shm`) | `dirs`, `allow_paths`, `allow_parents` |
-| `service_shell` | on | high | A network service (`services`) starts a shell or interpreter (`shells`) | `shells`, `services` |
+| `service_shell` | on | high | A network service (`services`) starts a shell, interpreter or network tool (`shells`) | `shells`, `services` |
 | `privilege_change` | off | high | A root process whose parent ran as a non-root user, unless the parent is in `allow_parents` | `allow_parents` |
 | `shell_connect` | on | high | A shell or network tool (`comms`) opens an outgoing TCP connection (reverse shell) | `comms`, `ports`, `ignore_loopback` |
-| `new_listener` | off | medium | A process starts listening on a TCP port outside `allow_ports`/`allow_comms` | `allow_ports`, `allow_comms`, `ignore_loopback` |
+| `new_listener` | off | medium | A process starts listening on a TCP port not in `allow_ports` by a program not in `allow_comms` | `allow_ports`, `allow_comms`, `ignore_loopback` |
 | `dns_blocklist` | on | high | A DNS query names a listed domain or a subdomain of one | `blocklist` (`/etc/eyelid/blocklist.txt`) |
 
 The shipped `rules.toml` lists every key with its default and notes how to allowlist. Typical false positives:
@@ -455,10 +396,10 @@ The shipped `rules.toml` lists every key with its default and notes how to allow
 - `service_shell`: services that spawn helpers through a shell (PHP mail, node or java tooling). Remove the shell or service from the lists.
 - `privilege_change`: setuid helpers and desktop session components. Add the parent to `allow_parents`. Off by default; enable it once the list fits the host.
 - `shell_connect`: administrators using `nc` or `telnet`, scripts using `/dev/tcp`. Narrow `comms` or `ports`.
-- `new_listener`: any new daemon or development server. Off by default; add expected ports and programs to the allow lists. Names are kernel comm names (15 bytes at most).
+- `new_listener`: any new daemon or development server. Off by default; add expected ports and programs to the allow lists.
 - `dns_blocklist`: a listed domain that is also used legitimately. Remove it from the file.
 
-`dns_blocklist` reads one domain per line from the blocklist file (`#` comments and blank lines allowed; invalid entries are skipped). An entry matches the name and every subdomain, case-insensitively. A missing or unreadable file at startup or reload disables the rule with a notice naming the file; an empty file is valid and matches nothing. The alert has the client process as `pid`/`comm` and carries `domain`, `listed`, `qtype` and `server`. `install.sh` installs a comments-only `blocklist.txt` when absent; `uninstall.sh` keeps it and `--purge` removes it. Reload with `rc-service eyelidd reload` or `systemctl reload eyelidd`.
+`dns_blocklist` reads one domain per line from the blocklist file (`#` comments and blank lines allowed; invalid entries are skipped). An entry matches the name and every subdomain, case-insensitively. A missing or unreadable file at startup disables the rule with a notice naming the file; at reload it makes the reload fail and the previous rules stay active. An empty file is valid and matches nothing. The alert has the client process as `pid`/`comm` and carries `domain`, `listed`, `qtype` and `server`. `install.sh` installs a comments-only `blocklist.txt` when absent; `uninstall.sh` keeps it and `--purge` removes it.
 
 Alert details by rule: `fileless_exec` `path`, `uid`, `ppid`; `writable_dir_exec` `path`, `uid`, `ppid`, `parent_comm`; `service_shell` `parent_comm`, `ppid`, `path`, `uid`; `privilege_change` `parent_comm`, `parent_uid`, `ppid`, `path`; `shell_connect` `remote`, `remote_domain` (when known), `local_port`; `new_listener` `address`, `port`.
 
@@ -480,7 +421,7 @@ Usage: eyelid-notify [OPTIONS]
   -V, --version         show version
 ```
 
-The service runs as user `eyelid-notify` (group `eyelid`, which can read the log). It never touches the daemon. Options go in `EYELID_NOTIFY_OPTS` in `/etc/conf.d/eyelid-notify`; `rc-service eyelid-notify checkconfig` validates the adapters, and an invalid `notify.toml` keeps the service from starting. It starts at the end of the log, so notifications for frames written while it was stopped are not sent; `eyelid-log summary` still lists them. A log that does not exist yet is retried every 3 s.
+The service runs as user `eyelid-notify` (group `eyelid`, which can read the log). It never touches the daemon. Options go in `EYELID_NOTIFY_OPTS` in `/etc/conf.d/eyelid-notify` (OpenRC) or a `systemctl edit eyelid-notify` drop-in that resets and replaces `ExecStart` (systemd). `rc-service eyelid-notify checkconfig` (OpenRC) or `eyelid-notify --check-config` validates the adapters; on both init systems an invalid `notify.toml` keeps the service from starting. It starts at the end of the log, so notifications for frames written while it was stopped are not sent; `eyelid-log summary` still lists them. A log that does not exist yet is retried every 3 s.
 
 | Source | `type` | `rule` | `severity` |
 |---|---|---|---|
@@ -511,7 +452,7 @@ min_severity = "critical"
 pass_env = "HTTPS_PROXY"                             # optional, space-separated variable names
 ```
 
-Adapters keep their own settings (recipients, tokens) in their own files. Unknown sections or keys and bad values are errors. Restart the service after editing: `rc-service eyelid-notify restart`.
+Adapters keep their own settings (recipients, tokens) in their own files. Unknown sections or keys and bad values are errors. Restart the service after editing: `rc-service eyelid-notify restart` (`systemctl restart eyelid-notify` on systemd).
 
 The input an adapter receives:
 
@@ -577,10 +518,10 @@ The integrity manifest, `/etc/eyelid/manifest.b3`, lists the expected BLAKE3 dig
 
 ### Initial setup
 
-`install.sh` generates the manifest once, when it does not exist, from `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin` and `/usr/local/bin`. Generate it only on a system you trust, ideally right after installation from known media; whatever is on disk at that moment becomes the reference. To build one by hand:
+`install.sh` generates the manifest once, when it does not exist, from `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin` and `/usr/local/bin`. Generate it only on a system you trust, ideally right after installation from known media; whatever is on disk at that moment becomes the reference. To build one by hand (`--hash` takes one file per use, hence one `eyelidd` per file):
 
 ```bash
-sudo sh -c 'eyelidd --hash /usr/bin/* /usr/sbin/* > /etc/eyelid/manifest.b3'
+sudo sh -c 'find /usr/bin /usr/sbin -maxdepth 1 -type f -print0 | sort -z | xargs -0 -n1 eyelidd --hash > /etc/eyelid/manifest.b3'
 sudo rc-service eyelidd reload       # or: sudo systemctl reload eyelidd
 ```
 
@@ -597,7 +538,8 @@ sudo eyelidd manifest add --reason "new tool" /usr/local/bin/mytool
 sudo eyelidd manifest remove --reason "package removed" /usr/bin/oldtool
 ```
 
-- `refresh`, `add` and `remove` need root and a `--reason` (no control, bidi or other invisible characters). They only write the configured manifest, which must be a root-owned regular file not writable by group or other. They write atomically under a lock, keep the previous file as `manifest.b3.prev`, and reload the daemon afterwards (`--no-reload` to skip).
+- `refresh`, `add` and `remove` need root and a `--reason` (1 to 200 characters; no control, bidi or other invisible characters). They only write the configured manifest, which must be a root-owned regular file not writable by group or other. They write atomically under a lock, keep the previous file as `manifest.b3.prev`, and reload the daemon afterwards (`--no-reload` to skip).
+- Paths must be absolute and contain no whitespace. `refresh` refuses a path that is not listed and `add` refuses one that already is; `--force` and `--verified-only` cannot be combined. When there is nothing to change the command exits 0 without writing or reloading. The reload runs `systemctl reload` or `rc-service eyelidd reload`; if it fails the manifest stays written and the command exits 1. Exit codes: 0 success, 1 refused or failed, 2 usage error.
 - **Verification.** Unless `--force` is given, each file must belong to a package and match the digest that package recorded (dpkg `*.md5sums`, portage `CONTENTS`, rpm file digests). The entry then carries the basis `dpkg:<package>`, `portage:<category>/<pf>` or `rpm:<name-version-release>`. Anything else is refused and nothing is written; `--verified-only` skips such paths with a note instead (the hooks use it).
 - **`--force`** skips verification and records the basis `forced`. It is meant for files no package owns, such as a local build in `/usr/local/bin`, after you have checked them yourself. It always raises a critical alert.
 - Every written entry gets an annotation line, `#@ changed=… by=… basis=… reason=…` (`by` comes from the login uid, so it names the admin even under sudo); a removal leaves `#@ removed path=… basis=manual …` at the end of the file. Older parsers read these lines as comments.
@@ -615,7 +557,7 @@ Entries the hook cannot verify are left alone and keep raising `hash_mismatch` w
 ### Procedure
 
 1. Upgrade as usual. The hook refreshes the entries the package database confirms.
-2. Run `sudo eyelidd manifest diff`. Every remaining `changed` line is a binary that differs from the manifest and that no package vouched for.
+2. Run `eyelidd manifest diff` (with `sudo` if some files are unreadable to you). Every remaining `changed` line is a binary that differs from the manifest and that no package vouched for.
 3. For each one, find out why before touching the manifest: a local build, a file no package owns, a package that failed to install cleanly, or tampering. `hash_mismatch` alerts for that path tell you when and by which process it was last run.
 4. Refresh it only once you are satisfied, with a specific `--reason` ("rebuilt mytool 2.1 from source"). Use `--force` only for files no package owns; expect the critical alert it raises.
 5. Check that the `manifest_change` alerts reached your off-host notification channel, and that their `by`, `basis` and `reason` match what you did. An alert you cannot account for is an incident.
@@ -627,10 +569,10 @@ On every reload the daemon compares the old and new manifest and writes one `man
 
 | Change | Severity |
 |---|---|
-| Refresh or add verified against the package database and re-verified by the daemon | medium |
+| Refresh or add verified against the package database (dpkg, portage, rpm) that the daemon re-verified, or could not re-verify (`unavailable`) | medium |
 | Removal with a new tombstone | high |
 | `hash_mismatch` disabled by a reload (the next enable diffs against the last loaded manifest) | high |
-| `--force`, an edit by hand, an annotation reused from an earlier change, a stale tombstone, a failed re-verification | critical |
+| `--force`, an edit by hand (digest changed without a new annotation), an annotation reused from an earlier change, a removal without a new tombstone, a failed re-verification | critical |
 | The manifest changed while the daemon was stopped (detected at the next start) | critical |
 
 The daemon also logs `manifest <path>: <N> entries, fingerprint <16 hex>` at every start, reload and log rotation; at startup it compares the current fingerprint with the last one in the newest log segment, which is how a change made while it was stopped is caught. `manifest_change` is part of `hash_mismatch` and has no settings of its own.
@@ -638,7 +580,7 @@ The daemon also logs `manifest <path>: <N> entries, fingerprint <16 hex>` at eve
 ### Limits
 
 - Package verification is a consistency check, not a security boundary. The package database is writable by root, so an attacker with root can edit it together with the binary and get a verified (medium) refresh. The check catches mistakes and unsophisticated tampering; the control that matters is that every change is sealed in the log and forwarded off-host, where root on this host cannot take it back.
-- rpm annotations and files the daemon cannot read are not re-verified (`reverified=unavailable`), because the unprivileged daemon does not run other programs.
+- rpm annotations and files the daemon cannot read are not re-verified (`reverified=unavailable`), because the running (unprivileged) daemon does not run other programs.
 - Like everything the log records, alerts written after an attacker gained root can be suppressed from then on; earlier sealed alerts cannot be removed without `eyelid-log verify` noticing (see "Seal Key Security").
 
 </details>
@@ -651,17 +593,17 @@ The seal key is symmetric. Whoever holds the **seed** can verify seals and also 
 1. **Generate on the monitored host.**
    - Run `sudo eyelid-log setup-keys` on the host itself, once, after install.
    - Choose `--epoch` deliberately (1m to 1d, default 15m). Root can rewrite at most the current epoch, so a shorter epoch narrows that window. Both clocks still need to agree to within 2 epochs.
-   - Restart the daemon (`rc-service eyelidd restart`) and confirm the next `Boot` carries seal info: `eyelid-log verify` should no longer report the run as unsealed.
+   - Restart the daemon (commands in "Log Integrity") and confirm the next `Boot` carries seal info: `eyelid-log verify` should no longer report the run as unsealed.
 2. **Keep the seed off-host and redundant.**
    - Store the seed in at least two independent places, for example a password manager entry and a sealed paper copy.
    - Record the hostname, the creation date and the printed fingerprint with each copy. The fingerprint is public (it is in every `Boot` frame), and you use it to pick the right seed for a log.
    - Never put the seed on the monitored host or in its backups, its configuration management, a repository or a ticket.
 3. **Verify somewhere else.**
    - Copy the segment directory to a trusted machine and run `verify` there.
-   - Supply the seed on stdin (`--key-file -`) or from a file on tmpfs, and delete that file afterwards. Never pass the seed as a command-line argument.
+   - Verification commands are in "Log Integrity". Supply the seed on stdin (`--key-file -`) or from a file on tmpfs, and delete that file afterwards. Never pass the seed as a command-line argument.
    - Verify on a schedule and with `--strict` for audits. Investigate every unsealed or "not checked" run, invalid or late seal, and run-counter gap.
 4. **Keep old epoch keys from surviving.**
-   - `seal.key` must stay `0600 root:root` inside a `0700` directory. The daemon refuses anything looser and then runs unsealed.
+   - `seal.key` must stay `0600` and root-owned: the daemon refuses a file owned by another user or accessible to group or others, and then runs unsealed. Keep `/var/lib/eyelid` `0700 root:root` (the installer sets it).
    - Exclude `/var/lib/eyelid/` from backups, VM and filesystem snapshots, and image templates. A copy of an old slot holds an old epoch key that can forge seals from that epoch onward.
    - Prefer a non-copy-on-write filesystem without snapshots for `/var/lib/eyelid` (ext4 or XFS rather than btrfs or ZFS snapshots). Overwritten slots can persist on copy-on-write filesystems and, at the physical level, on SSDs.
    - Disable swap or encrypt it. Key memory is not locked, so it can be swapped out. Keep core dumps disabled; the daemon already marks itself non-dumpable.
@@ -676,6 +618,105 @@ The seal key is symmetric. Whoever holds the **seed** can verify seals and also 
    - If root was compromised at time *t*, trust only frames covered by seals from epochs before *t*. Everything later may be forged.
    - Copy the log off-host immediately, then re-key.
    - Sealing provides tamper-evidence, not prevention. For prevention, ship the stream off-host.
+
+</details>
+
+<details>
+<summary><h2>Workspace Layout</h2></summary>
+
+```
+crates/
+├── eyelid-common     # Shared event types (ProcessEvent, SocketEvent, DnsEvent, EncryptedDnsEvent), alert, config, journal, protocol and utility modules
+├── eyelid-dns        # Passive DNS observer: AF_PACKET capture, wire parser, query/response pairing
+├── eyelid-bpf        # C eBPF kernel probes with build.rs compilation via Clang; pinning and adoption of the taps
+├── eyelid-init       # Early-boot loader (eyelid-init): attaches and pins the taps as PID 1, then runs the real init
+├── eyelid-telemetry  # BLAKE3 hasher with inode cache, concurrent SocketTable, whitelist, integrity manifest, DNS blocklist, exe-helper protocol, detection rules
+├── eyelid-logfmt     # Binary log format: frames, hash chain, forward-secure seals, segment history
+├── eyelid-daemon     # Master coordinator engine, standalone eyelidd binary, signals & privilege dropping
+├── eyelid-tui        # Terminal dashboard (eyelid-top)
+├── eyelid-log        # Log reader: filter, summary, per-process timeline, point-in-time report, verify, setup-keys (eyelid-log)
+└── eyelid-notify     # Notifier: follows the log, forwards alerts and tamper events to syslog and adapter programs (eyelid-notify)
+init/
+├── eyelid.toml       # Production configuration template
+├── rules.toml        # Detection ruleset template
+├── blocklist.txt     # DNS blocklist template (comments only)
+├── notify.toml       # Notification adapter list template
+├── adapters/
+│   └── notify-mako   # Desktop notification adapter (notify-send to mako)
+├── whitelist.txt     # Trusted executable hash whitelist template
+├── hooks/
+│   └── manifest-refresh  # apt/portage hook: refreshes package-verified manifest digests
+├── openrc/
+│   ├── eyelidd.initd        # OpenRC supervise-daemon service runscript
+│   ├── eyelidd.confd        # OpenRC environment configuration
+│   ├── eyelid-notify.initd  # Notifier service runscript
+│   └── eyelid-notify.confd  # Notifier options (config path, minimum severity)
+└── systemd/
+    ├── eyelidd.service                # Daemon unit (Type=notify, watchdog, sandbox)
+    ├── eyelid-notify.service          # Notifier unit
+    ├── eyelid-notify-desktop.service  # Per-user desktop notifier (systemd --user)
+    └── eyelid.tmpfiles                # Log and seal state directories
+man/
+├── eyelidd.8         # Daemon manual page (section 8)
+├── eyelid-log.1      # Log reader manual page
+└── eyelid-notify.1   # Notifier manual page
+docker/
+├── Dockerfile        # Test image (toolchain, dnsmasq, dig, e2fsprogs, OpenRC)
+├── Dockerfile.systemd # Test image booting systemd as PID 1 for the systemd stage
+├── fixtures/         # Legacy NDJSON/logrotate install fixtures for the upgrade test
+└── stages.sh         # Test stages run inside the container
+scripts/
+├── docker-test.sh    # Runs the test stages in containers (no root needed on the host)
+├── install.sh        # System installation and service setup script
+└── uninstall.sh      # Service teardown and uninstallation script
+```
+
+</details>
+
+<details>
+<summary><h2>Testing</h2></summary>
+
+```bash
+cargo test --workspace          # unit tests, no privileges needed
+scripts/docker-test.sh          # all stages in containers: unit, daemon, install, systemd
+scripts/docker-test.sh e2e      # only the privileged stages (daemon, install, systemd)
+scripts/docker-test.sh install  # only install.sh / uninstall.sh under OpenRC
+scripts/docker-test.sh systemd  # only install.sh / uninstall.sh under systemd (booted as PID 1)
+```
+
+`scripts/docker-test.sh` needs a running Docker daemon (`rc-service docker start`, once, as root) and membership in group `docker`; nothing else runs as root on the host. There are four stages: `unit`, `daemon`, `install` and `systemd`. The `unit` stage builds every target with `-D warnings` and runs the test suite as an unprivileged user. The `daemon` stage runs as root in a `--privileged --pid=host` container and checks what otherwise needs a root install:
+
+- `setup-keys` writes a root-only 0600 seal state and never stores the seed; it refuses to overwrite without `--force`, and `--force` replaces the file without disturbing a running daemon.
+- `eyelidd` with eBPF taps drops to uid 1000 with no capabilities; the exe helper keeps only `CAP_DAC_READ_SEARCH | CAP_SYS_PTRACE`, the log keeper only `CAP_LINUX_IMMUTABLE`, and only the daemon holds the seal key open.
+- Segments are append-only (root's in-place write and unlink are refused), rotate by age, are retired by `retain_age`, and the seal key ratchets with the old slot wiped.
+- The tamper tap names a process that creates and deletes a file in the log directory, and never the daemon or keeper; the helpers die with a `SIGKILL`ed daemon.
+- All seven detection rules (`fileless_exec`, `writable_dir_exec`, `service_shell`, `privilege_change`, `shell_connect`, `new_listener`, `dns_blocklist`) raise their alert, and an `allow_paths` exec stays silent; exec, DNS and TCP records reach the log. `--format ndjson` is rejected, eBPF taps require `--user`, and sealing needs non-zero heartbeats.
+- `eyelid-log verify` passes a four-run history spanning a re-key with both seeds, fails with `--strict` on the killed run, with only the new seed, after a one-byte edit and after a middle segment is deleted.
+
+The `install` stage runs `scripts/install.sh` and `scripts/uninstall.sh` as root in a privileged container with OpenRC (Debian's `openrc` package, a stub `localmount` service and `net` declared provided), on release binaries taken from `$CARGO_TARGET_DIR/release`:
+
+- A fresh install with `--viewer` creates the account and group membership, installs binaries, init script and templates, adds the runlevel entry, starts the service as user `eyelid` with an append-only segment, and hints at `setup-keys`; the viewer can read the log.
+- After `setup-keys` and `rc-service eyelidd restart` the service seals and its log verifies; `rc-service eyelidd reload` is recorded.
+- A re-install keeps the configs and restarts the service; installs refused for an `ansi` format or an invalid config leave configs, binaries and the running service untouched.
+- The notifier service runs as user `eyelid-notify`. A binary whose manifest digest was changed raises a `hash_mismatch` alert when it runs, and that alert reaches each notify.toml adapter whose severity floor it meets (and no other), as JSON; an invalid notify.toml keeps the notifier from starting. The log still verifies afterwards.
+- The audited manifest workflow runs against the live service: `eyelidd manifest diff/refresh/add/remove`, the `manifest-refresh dpkg` hook and the apt drop-in (and the portage `bashrc` block), with `manifest_change` alerts delivered to an adapter; a non-root write is refused.
+- `uninstall.sh` stops both services and removes code but keeps configs, rules, manifest, seal key, log and accounts (a later install picks them up); `--purge` removes everything, append-only segments included.
+- An upgrade from the NDJSON + logrotate install restores the legacy configs when validation fails, and otherwise migrates them, removes the logrotate policy and, with `--purge-legacy`, the old append-only NDJSON logs. The legacy files are kept as fixtures in `docker/fixtures/`.
+
+The `systemd` stage boots `docker/Dockerfile.systemd` (systemd as PID 1, privileged) and runs `install.sh --init systemd` and `uninstall.sh`. It checks:
+
+- the installed units, tmpfiles entry and desktop user unit match `init/systemd/`, and `systemd-analyze verify` is clean on all three units;
+- the service runs as `eyelid` with an append-only segment, and journal priorities are right (warnings under `-p warning`);
+- the capability sets of the daemon, keeper, exe helper and notifier, plus the unit's `CapabilityBoundingSet`;
+- `setup-keys` and `systemctl restart/reload`, with the log verifying afterwards;
+- the same manifest workflow as the `install` stage;
+- a `log_tamper` alert reaching the notify adapters (this stage cannot trigger `hash_mismatch`, because systemd must be PID 1 and so `--pid=host` is not possible);
+- a broken `eyelid.toml` failing the restart (readiness);
+- a SIGSTOPped daemon killed and restarted by a 3 s watchdog;
+- re-install and refused install;
+- uninstall and `--purge`.
+
+The log directory is a tmpfs (an ext4 loop image when tmpfs lacks the append-only flag), since the container's overlay root supports neither the flag nor fanotify name reporting. The taps are not pinned in the container (no BPF filesystem is mounted there), so nothing outlives the test on the host. The image build and `cargo fetch` use the host network (the bridge network may not reach a VPN or local resolver); the stages then run offline. The daemon stage takes about three minutes, mostly waiting for rotations and an epoch change. A failed check in any privileged stage copies the log, the daemon or script output and the configs to `$EYELID_E2E_OUT/e2e` (default `/tmp/eyelid-e2e/e2e`).
 
 </details>
 

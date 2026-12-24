@@ -9,8 +9,6 @@ eyelidd \- eBPF process, socket and DNS monitor with a sealed binary log
 .br
 .B eyelidd \-\-hash
 .I PATH
-.RB [ \-\-hash
-.IR PATH "]..."
 .br
 .B eyelidd manifest
 .RB { diff | refresh | add | remove }
@@ -135,7 +133,11 @@ The configuration file is read first, so an invalid file also exits 1.
 Print
 .RB \(lq "<blake3>  <PATH>" \(rq
 for the file and exit.
-May be repeated, or given once per path from a shell glob.
+Takes one file per option; repeat it for several files
+.RB ( "\-\-hash a \-\-hash b" ).
+Several paths or a glob after a single
+.B \-\-hash
+are rejected.
 The output has the format of the whitelist and of the
 .B hash_mismatch
 manifest.
@@ -481,8 +483,9 @@ matches
 but not
 .IR notevil.example ).
 Invalid entries are skipped.
-A missing or unreadable file at startup or reload disables the rule with a
-notice; an empty file is valid and matches nothing.
+A missing or unreadable file at startup disables the rule with a notice;
+at reload it makes the reload fail and the previous ruleset stays active.
+An empty file is valid and matches nothing.
 The alert carries the client process and the details
 .BR domain ,
 .BR listed ,
@@ -601,10 +604,9 @@ Each entry written by the command is preceded by a comment line
 .RE
 .PP
 .B by
-is
-.B $SUDO_USER
-is used only when the login uid is unavailable, and the invoking user after
-that; the basis is
+is the user that logged in (the login uid), else a valid
+.BR $SUDO_USER ,
+else the invoking user; the basis is
 .BR dpkg:\fIpackage\fR ,
 .BR rpm:\fIname\-version\-release\fR ,
 .BR portage:\fIcategory/pf\fR
@@ -653,13 +655,15 @@ or
 The daemon re\-checks the annotation against the package database at reload.
 Severity is
 .B medium
-when the entry has a verified basis that the daemon confirmed,
+when the entry has a verified basis that the daemon confirmed or could not
+re\-verify
+.RB ( unavailable ),
 .B high
 for a removal (never medium), and
 .B critical
 for anything the daemon cannot confirm: a forced change, an entry modified by
-hand, an annotation reused from an earlier change, a stale removal tombstone,
-or a failed re\-verification.
+hand, an annotation reused from an earlier change, a removal without a new
+tombstone, or a failed re\-verification.
 Disabling
 .B hash_mismatch
 raises a
@@ -1033,7 +1037,11 @@ Symlink to the newest segment.
 .I /var/lib/eyelid/seal.key
 Forward\-secure seal state, created by
 .BR "eyelid\-log setup\-keys" .
-Must be 0600 root:root in a 0700 directory.
+The daemon requires a root\-owned regular file with no group or other access
+(0600); otherwise the run is unsealed.
+The installer creates
+.I /var/lib/eyelid
+with mode 0700; the daemon does not check the directory.
 .TP
 .I /sys/fs/bpf/eyelid/
 Pinned eBPF taps.
@@ -1129,7 +1137,8 @@ manifest from trusted binaries and reload:
 .PP
 .RS
 .EX
-eyelidd \-\-hash /usr/bin/* /usr/sbin/* > /etc/eyelid/manifest.b3
+sudo sh \-c 'find /usr/bin /usr/sbin \-maxdepth 1 \-type f \-print0 | sort \-z |
+  xargs \-0 \-n1 eyelidd \-\-hash > /etc/eyelid/manifest.b3'
 rc\-service eyelidd reload      # or: systemctl reload eyelidd
 .EE
 .RE

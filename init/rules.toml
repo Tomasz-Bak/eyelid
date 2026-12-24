@@ -23,8 +23,8 @@ severity = "critical"
 # disabled and a notice says why.
 #
 # Generate it once from binaries you trust (install.sh does this when the file is absent):
-#   eyelidd --hash /usr/bin/* /usr/sbin/* /bin/* /sbin/* > /etc/eyelid/manifest.b3
-#   rc-service eyelidd reload
+#   sudo sh -c 'find /usr/bin /usr/sbin /bin /sbin -maxdepth 1 -type f -print0 | sort -z | xargs -0 -n1 eyelidd --hash > /etc/eyelid/manifest.b3'
+#   rc-service eyelidd reload   # or: systemctl reload eyelidd
 # Package upgrades change digests. Do NOT regenerate the whole file; refresh the changed entries as
 # root, which checks each file against the package database (dpkg, rpm, portage) and records who
 # changed it, when, why and on what basis (the apt and portage hooks installed by install.sh do this
@@ -38,7 +38,7 @@ severity = "critical"
 # is logged (details: path, old, new, basis, by, reason, changed, reverified). Severity is medium
 # for a change the daemon re-verified against the package database at reload, high for a removal,
 # and critical for anything it cannot confirm: a forced change, an entry edited by hand (no
-# annotation), a reused annotation, a stale removal tombstone or a failed re-verification.
+# annotation), a reused annotation, a removal without a new tombstone or a failed re-verification.
 # Disabling hash_mismatch raises a high alert; the next enable diffs against the last loaded
 # manifest. A manifest changed while the daemon was stopped raises a critical alert at the next
 # start. The log records "manifest <path>: <N> entries, fingerprint <16 hex>" at every start,
@@ -108,8 +108,9 @@ ignore_loopback = true
 
 # dns_blocklist: a DNS query for a domain (or any subdomain) listed in the blocklist file. The file
 # has one domain per line, '#' comments allowed (see /etc/eyelid/blocklist.txt). If it is missing or
-# unreadable at startup or reload the rule is disabled and a notice says why; an empty file is
-# valid and matches nothing. False positives: a listed domain that is also legitimately used;
+# unreadable at startup the rule is disabled and a notice says why; at reload it makes the reload
+# fail and the previous rules stay active. An empty file is valid and matches nothing. False
+# positives: a listed domain that is also legitimately used;
 # remove it from the file and reload.
 [dns_blocklist]
 enabled = true
