@@ -48,19 +48,27 @@ fn cli_defaults_and_options() {
 }
 
 #[test]
-fn missing_config_is_optional_only_at_the_default_path() {
+fn explicit_config_path_errors_when_missing_and_is_parsed_when_present() {
+    // The default-path half (missing /etc/eyelid/notify.toml -> Ok(empty)) cannot be tested:
+    // DEFAULT_CONFIG_PATH is a hard-coded absolute const that cannot be redirected to a temp
+    // dir without production changes, and the host's real /etc must not influence the test.
     let d = tmp("cfg");
+    let absent = d.join("absent.toml").display().to_string();
     let named = Config {
         log: String::new(),
-        config: Some(d.join("absent.toml").display().to_string()),
+        config: Some(absent.clone()),
         min_severity: Severity::Low,
         from_start: false,
     };
-    assert!(load_adapters(&named).unwrap_err().contains("cannot read"));
+    let err = load_adapters(&named).unwrap_err();
+    assert!(err.starts_with(&format!("cannot read {absent}: ")), "{err}");
     let good = d.join("notify.toml");
     std::fs::write(&good, "[adapter.a]\ncommand = \"/bin/true\"\n").unwrap();
     let named = Config { config: Some(good.display().to_string()), ..named };
-    assert_eq!(load_adapters(&named).unwrap().len(), 1);
+    let loaded = load_adapters(&named).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].name, "a");
+    assert_eq!(loaded[0].command, std::path::PathBuf::from("/bin/true"));
     let bad = d.join("bad.toml");
     std::fs::write(&bad, "[adapter.a]\n").unwrap();
     let named = Config { config: Some(bad.display().to_string()), ..named };
@@ -136,12 +144,15 @@ fn severity_filter_and_mapping() {
     assert!(notification_for(item(hb), "s", 0, Severity::Low).is_none());
     let low = alert(Severity::Low, "l");
     assert!(notification_for(item(low.clone()), "s", 0, Severity::Medium).is_none());
-    assert!(notification_for(item(low), "s", 0, Severity::Low).is_some());
+    let kept = notification_for(item(low), "s", 0, Severity::Low).unwrap();
+    assert_eq!((kept.kind, kept.severity, kept.summary.as_str()), (crate::notification::Kind::Alert, Severity::Low, "l"));
     let crit = alert(Severity::Critical, "c");
-    assert!(notification_for(item(crit), "s", 0, Severity::Critical).is_some());
+    let kept = notification_for(item(crit), "s", 0, Severity::Critical).unwrap();
+    assert_eq!((kept.severity, kept.summary.as_str()), (Severity::Critical, "c"));
     // Notices are medium: kept at medium, dropped at high.
     let note = Body::Notice(Notice { timestamp_ns: 1, level: NoticeLevel::Warning, message: "m".into() });
-    assert!(notification_for(item(note.clone()), "s", 0, Severity::Medium).is_some());
+    let kept = notification_for(item(note.clone()), "s", 0, Severity::Medium).unwrap();
+    assert_eq!((kept.kind, kept.severity, kept.summary.as_str()), (crate::notification::Kind::Notice, Severity::Medium, "m"));
     assert!(notification_for(item(note), "s", 0, Severity::High).is_none());
 }
 

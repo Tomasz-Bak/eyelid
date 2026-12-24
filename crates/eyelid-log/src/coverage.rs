@@ -352,6 +352,39 @@ mod tests {
         let cov = c.finish();
         assert_eq!(cov.heartbeats, 10);
         assert_eq!(cov.gaps_total, 0);
+        assert!(cov.gaps.is_empty(), "{:?}", cov.gaps);
+    }
+
+    #[test]
+    fn long_silence_between_beats_is_a_heartbeat_gap() {
+        let mut c = CoverageTracker::new();
+        c.boot(0);
+        for i in 1..=5 {
+            c.heartbeat(&hb(i * 10 * SEC, i));
+        }
+        c.heartbeat(&hb(100 * SEC, 6));
+        c.heartbeat(&hb(110 * SEC, 7));
+        c.shutdown(120 * SEC);
+        let cov = c.finish();
+        assert_eq!(cov.gaps_total, 1);
+        let g = &cov.gaps[0];
+        assert_eq!((g.kind.as_str(), g.start_ns, g.end_ns), (KIND_GAP, 50 * SEC, 100 * SEC));
+        assert_eq!(g.detail, "no heartbeat for 50s (expected every 10s)");
+    }
+
+    #[test]
+    fn silence_before_shutdown_is_a_heartbeat_gap() {
+        let mut c = CoverageTracker::new();
+        c.boot(0);
+        for i in 1..=3 {
+            c.heartbeat(&hb(i * 10 * SEC, i));
+        }
+        c.shutdown(100 * SEC);
+        let cov = c.finish();
+        assert_eq!(cov.gaps_total, 1);
+        let g = &cov.gaps[0];
+        assert_eq!((g.kind.as_str(), g.start_ns, g.end_ns), (KIND_GAP, 30 * SEC, 100 * SEC));
+        assert_eq!(g.detail, "no heartbeat for 1m10s (expected every 10s)");
     }
 
     #[test]
@@ -363,7 +396,10 @@ mod tests {
         c.heartbeat(&hb(40 * SEC, 4));
         c.shutdown(50 * SEC);
         let cov = c.finish();
-        assert!(cov.gaps.iter().any(|g| g.kind == KIND_SEQ_JUMP), "{:?}", cov.gaps);
+        assert_eq!(cov.gaps_total, 1, "{:?}", cov.gaps);
+        let g = &cov.gaps[0];
+        assert_eq!((g.kind.as_str(), g.start_ns, g.end_ns), (KIND_SEQ_JUMP, 20 * SEC, 40 * SEC));
+        assert!(g.detail.starts_with("1 heartbeat missing (seq 2 -> 4)"), "{}", g.detail);
     }
 
     #[test]
@@ -374,6 +410,9 @@ mod tests {
         c.heartbeat(&hb(20 * SEC, 1));
         c.shutdown(30 * SEC);
         let cov = c.finish();
-        assert!(cov.gaps.iter().any(|g| g.kind == KIND_SEQ_RESET), "{:?}", cov.gaps);
+        assert_eq!(cov.gaps_total, 1, "{:?}", cov.gaps);
+        let g = &cov.gaps[0];
+        assert_eq!((g.kind.as_str(), g.start_ns, g.end_ns), (KIND_SEQ_RESET, 10 * SEC, 20 * SEC));
+        assert!(g.detail.starts_with("seq went from 5 to 1;"), "{}", g.detail);
     }
 }

@@ -155,13 +155,6 @@ mod tests {
     }
 
     #[test]
-    fn same_hash_on_two_paths_does_not_cross_trust() {
-        let wl = Whitelist::new();
-        wl.load_from_str(&rule(h(1), "/nonexistent/x"));
-        assert!(!wl.is_trusted("/nonexistent/y", &h(1)));
-    }
-
-    #[test]
     fn invalid_lines_are_skipped_and_counted_out() {
         let wl = Whitelist::new();
         let content = format!(

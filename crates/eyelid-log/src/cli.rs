@@ -547,7 +547,11 @@ mod tests {
         let r = run(&["timeline", "--exe", "curl"]);
         assert!(matches!(r.command, Command::Timeline { .. }));
         let r = run(&["timeline", "--pid", "7", "--at", "1h", "--window", "10m"]);
-        assert!(matches!(r.command, Command::Report { pid: 7, window_ns, .. } if window_ns == 600_000_000_000));
+        assert!(matches!(
+            r.command,
+            Command::Report { pid: 7, at_ns, window_ns, .. }
+                if window_ns == 600_000_000_000 && at_ns == NOW - 3_600_000_000_000
+        ));
         assert!(err(&["timeline"]).contains("timeline needs"));
     }
 }

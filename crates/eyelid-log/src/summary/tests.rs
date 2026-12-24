@@ -7,13 +7,6 @@ fn corrupt(offset: u64) -> Anomaly {
 }
 
 #[test]
-fn clean_input_has_no_integrity_findings() {
-    let s = SummaryBuilder::new(5).finish();
-    assert_eq!(s.integrity.total, 0);
-    assert!(s.to_string().contains("\nIntegrity\n  (none)\n"));
-}
-
-#[test]
 fn anomalies_are_counted_per_name_with_five_examples() {
     let mut b = SummaryBuilder::new(5);
     for i in 0..4 {

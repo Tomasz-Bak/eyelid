@@ -169,5 +169,12 @@ fn decoder_is_recoverable() {
     let mut r = FrameReader::new(&buf[..]);
     while r.next().is_some() {}
     let offset = r.into_decoder().offset();
-    assert!(offset > 0 && offset <= buf.len() as u64);
+    // Every byte is consumed: the garbage is skipped, the cut-off tail ends the stream.
+    assert_eq!(offset, buf.len() as u64);
+    // 21 frames were encoded; the one the garbage landed in is lost, the rest resync.
+    let frames = collect(&buf[..])
+        .iter()
+        .filter(|i| matches!(i, Item::Frame(_)))
+        .count();
+    assert_eq!(frames, 20);
 }

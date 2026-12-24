@@ -179,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn hostname_only_hostname_hit_on_non_443_is_ignored() {
+    fn known_hostname_on_non_443_or_udp_is_ignored() {
         assert_eq!(classify(IPPROTO_TCP, ip(OTHER), 8443, Some("dns.google")), None);
         assert_eq!(classify(IPPROTO_UDP, ip(OTHER), 443, Some("dns.google")), None);
     }

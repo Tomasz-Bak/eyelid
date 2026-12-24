@@ -87,6 +87,7 @@ mod tests {
         assert_eq!(&buf[..6], b"second");
         send_retry(b.as_raw_fd(), b"reply").unwrap();
         assert_eq!(recv_retry(a.as_raw_fd(), &mut buf).unwrap(), 5);
+        assert_eq!(&buf[..5], b"reply");
     }
 
     #[test]

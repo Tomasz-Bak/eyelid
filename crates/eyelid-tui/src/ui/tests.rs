@@ -106,14 +106,6 @@ fn tab_cycles_in_both_directions_through_all_tabs() {
 }
 
 #[test]
-fn default_view_starts_on_processes_unfiltered() {
-    let v = View::default();
-    assert_eq!(v.tab, Tab::Processes);
-    assert_eq!(v.scroll, [0; 4]);
-    assert!(v.filter.is_empty() && !v.editing_filter && !v.paused);
-}
-
-#[test]
 fn too_small_terminal_shows_message_and_blank_rows() {
     let m = Model::new();
     let r = render(&m, &View::default(), &frame(39, 20));
@@ -435,7 +427,7 @@ fn dns_view_flags_missing_response_truncation_and_malformed() {
     // newest first: unsol, bad, tc, noresp
     assert!(b[1].contains("unsol.test") && !b[1].contains("250us"));
     assert!(b[2].contains("MALFORMED") && b[2].contains(" - ") && !b[2].contains("SERVFAIL"));
-    assert!(b[2].contains("99") && b[2].contains(" - "));
+    assert!(b[2].contains("99"));
     assert!(b[3].contains("NOERROR+TC"));
     assert!(b[4].contains("NO-RESPONSE") && b[4].contains("noresp.test"));
     // Missing response is highlighted in yellow.
@@ -467,7 +459,7 @@ fn dns_filter_applies_to_both_panes_but_only_upper_scrolls() {
 }
 
 #[test]
-fn dns_view_in_minimum_body_height_does_not_panic_and_keeps_height() {
+fn dns_view_in_minimum_body_height_keeps_frame_height() {
     let m = Model::new();
     let (r, b) = dns_view_lines(&m, MIN_ROWS as u16);
     assert_eq!(r.lines.len(), MIN_ROWS);

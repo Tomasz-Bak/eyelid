@@ -201,7 +201,7 @@ fn unsolicited_response_is_reported_once_with_unknown_latency() {
     assert!(ev.unsolicited);
     assert_eq!((ev.client_addr, ev.server_addr), (client(), server()));
     assert_eq!((ev.domain.as_str(), ev.latency_us, ev.timestamp_ns), ("late.test", 0, 42));
-    assert_eq!(ev.answers.len(), 1, "answers still shown");
+    assert_eq!(ev.answers, vec![IpAddr::V4(Ipv4Addr::new(7, 7, 7, 7))], "answers still shown");
     assert!(o.take_fresh_answers().is_empty(), "unsolicited answers must not feed the IP-to-domain cache");
     // A repeat of the same unsolicited response is a duplicate.
     assert!(feed(&mut o, server(), client(), &reply(5, "late.test", &[[7, 7, 7, 7]]), t0, 43).is_empty());

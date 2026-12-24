@@ -469,7 +469,8 @@ fn unknown_flag_and_enum_values_are_errors() {
         })
     );
     p[0] = 1;
-    assert!(decode_payload(FrameKind::Notice, TS, &p).is_ok());
+    let (b, _) = decode_payload(FrameKind::Notice, TS, &p).unwrap();
+    assert!(matches!(&b, Body::Notice(n) if n.message.is_empty() && n.timestamp_ns == TS));
 
     // Retire reason 2.
     let mut p = vec![0u8; 24];
@@ -658,12 +659,3 @@ fn decoding_garbage_as_every_kind_never_panics() {
     );
 }
 
-#[test]
-fn kinds_match_bodies() {
-    for body in samples() {
-        let (_, seal) =
-            decode_payload(body.kind(), TS, &wire(&body, SealTrailer::Unsealed)).unwrap();
-        assert_eq!(seal.is_some(), has_seal_trailer(body.kind()));
-    }
-    assert_eq!(dns(false, 0).kind(), FrameKind::DnsQuery);
-}

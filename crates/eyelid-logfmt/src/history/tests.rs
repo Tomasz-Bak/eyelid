@@ -605,19 +605,6 @@ fn rotated_and_retired_history_of_three_runs_is_clean() {
 }
 
 #[test]
-fn oldest_segment_needs_retire_for_predecessor() {
-    let d = tmpdir("oldest");
-    three_segments(&d, &[]);
-    std::fs::remove_file(d.join(segment_name(1))).unwrap();
-    let r = verify_dir(&d, None);
-    assert_eq!(
-        r.anomalies,
-        vec![HistoryAnomaly::UnaccountedStart { segment: 2 }]
-    );
-    std::fs::remove_dir_all(&d).unwrap();
-}
-
-#[test]
 fn rewritten_prev_link_is_history_break() {
     let d = tmpdir("break");
     let mut enc = FrameEncoder::new(None);

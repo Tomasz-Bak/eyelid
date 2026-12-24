@@ -85,7 +85,10 @@ fn header_flag_bits_do_not_bleed() {
 fn header_length_boundary() {
     assert_eq!(parse_header(&[]), Err(DnsWireError::PacketTooShort));
     assert_eq!(parse_header(&[0; 11]), Err(DnsWireError::PacketTooShort));
-    assert!(parse_header(&[0; 12]).is_ok());
+    assert_eq!(
+        parse_header(&[0; 12]),
+        Ok(DnsHeader { id: 0, qr: false, tc: false, rcode: 0, qdcount: 0, ancount: 0 })
+    );
 }
 
 // ---- parse_question ----
@@ -371,7 +374,7 @@ fn answers_hostile_names_terminate() {
     // Out-of-range pointer target is irrelevant: pointers are skipped, not resolved.
     let far = [0xC0, 0xFF];
     let p = response("example.com", 0x8180, 1, &[rr(&far, QTYPE_A, QCLASS_IN, &[1, 2, 3, 4])]);
-    assert_eq!(parse_answer_addrs(&p).len(), 1);
+    assert_eq!(parse_answer_addrs(&p), vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]);
 
     // Reserved label types 0x40/0x80 abort parsing.
     for bad in [0x40u8, 0x80, 0xBF] {

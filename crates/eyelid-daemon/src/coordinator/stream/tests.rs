@@ -548,7 +548,12 @@ fn size_limit_rotates_from_the_write_path() {
     let (files, anomalies, report) = read_all(&rig);
     assert!(anomalies.is_empty(), "{anomalies:?}");
     assert!(report.anomalies.is_empty(), "{:?}", report.anomalies);
-    assert!(files.len() > 2);
+    assert!(files.len() > 2, "a 300-byte limit must split 50 records across several segments");
+    let total = files.iter().flatten().filter(|f| matches!(f.body, Body::Record(_))).count();
+    assert_eq!(total, 50, "rotation must not lose records");
+    for file in &files[..files.len() - 1] {
+        assert!(matches!(file.last().unwrap().body, Body::SegmentEnd(_)), "rotated segments are closed");
+    }
 }
 
 #[test]

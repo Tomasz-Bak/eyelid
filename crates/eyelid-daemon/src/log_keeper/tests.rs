@@ -270,14 +270,6 @@ fn response_round_trip() {
 }
 
 #[test]
-fn request_decoding() {
-    assert_eq!(decode_request(&[VERSION, 2]), Ok(OpenReason::Age));
-    assert!(decode_request(&[VERSION, 3]).is_err());
-    assert!(decode_request(&[VERSION + 1, 0]).is_err());
-    assert!(decode_request(&[VERSION]).is_err());
-}
-
-#[test]
 fn decoding_rejects_truncation_and_oversized_counts() {
     let full = encode_response(&Response::Opened(sample_opened()));
     for cut in 0..full.len() {
@@ -443,7 +435,6 @@ fn keeper_process_first_start_in_empty_dir() {
         std::fs::read_link(dir.join(CURRENT_LINK)).unwrap(),
         PathBuf::from(segment_name(1))
     );
-    assert_ne!(process.pid(), 0);
     drop(client);
     process.reap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -868,6 +859,7 @@ fn append_only_policy_degrades_to_a_notice_without_the_capability() {
     );
     // The segment is usable regardless.
     grow_current(&k, 4);
+    assert_eq!(std::fs::metadata(dir.join(segment_name(1))).unwrap().len(), 4);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1437,6 +1429,13 @@ fn decode_rejects_bad_flags_reasons_and_statuses() {
 fn request_decoding_messages() {
     assert_eq!(decode_request(&[VERSION, 0]), Ok(OpenReason::Start));
     assert_eq!(decode_request(&[VERSION, 1]), Ok(OpenReason::Size));
+    assert_eq!(decode_request(&[VERSION, 2]), Ok(OpenReason::Age));
+    assert_eq!(decode_request(&[VERSION, 3]).unwrap_err(), "unknown open reason");
+    assert_eq!(decode_request(&[VERSION]).unwrap_err(), "malformed request");
+    assert_eq!(
+        decode_request(&[VERSION + 1, 0]).unwrap_err(),
+        "unsupported keeper protocol version"
+    );
     assert_eq!(decode_request(&[VERSION, 9]).unwrap_err(), "unknown open reason");
     assert_eq!(
         decode_request(&[0, 0]).unwrap_err(),

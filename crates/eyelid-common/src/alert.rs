@@ -115,7 +115,11 @@ mod tests {
             assert_eq!(Severity::from_u8(s as u8), Some(s));
         }
         assert!(Severity::Low < Severity::Critical);
-        assert!("urgent".parse::<Severity>().is_err());
+        assert_eq!(
+            "urgent".parse::<Severity>(),
+            Err("unknown severity 'urgent' (expected low, medium, high or critical)".to_string())
+        );
+        assert!("High".parse::<Severity>().is_err(), "names are case-sensitive");
         assert_eq!(Severity::from_u8(0), None);
         assert_eq!(Severity::from_u8(5), None);
     }

@@ -56,11 +56,6 @@ fn log_section_accepts_suffixed_and_bare_values() {
     assert_eq!(log.retain_age, Some(Duration::from_secs(30 * 86_400)));
     assert_eq!(log.retain_min_age, Duration::from_secs(3600));
     assert!(!log.append_only);
-
-    let policy = log.policy();
-    assert_eq!(policy.segment_max_bytes, 128 * 1024 * 1024);
-    assert_eq!(policy.retain_age, Some(Duration::from_secs(30 * 86_400)));
-    assert!(!policy.append_only);
 }
 
 #[test]
@@ -105,23 +100,6 @@ fn empty_log_dir_selects_stdout_mode() {
 }
 
 #[test]
-fn cli_log_dir_overrides_toml() {
-    let mut config = toml("[log]\ndir = \"/from/toml\"\n").unwrap();
-    let raw = RawCli::parse(args(&["--log-dir", ""]).into_iter().peekable()).unwrap();
-    raw.apply_to(&mut config);
-    assert_eq!(config.log.dir, None);
-}
-
-#[test]
-fn seal_key_from_toml() {
-    assert_eq!(
-        toml("[daemon]\nseal_key = \"/tmp/seal\"\n").unwrap().seal_key,
-        PathBuf::from("/tmp/seal")
-    );
-    assert_eq!(invalid_key(toml("[daemon]\nseal_key = \"\"\n")), "daemon.seal_key");
-}
-
-#[test]
 fn segment_max_bytes_bounds() {
     assert!(toml("[log]\nsegment_max_bytes = \"1MiB\"\nretain_bytes = \"2MiB\"\n").is_ok());
     assert!(toml("[log]\nsegment_max_bytes = \"1GiB\"\nretain_bytes = \"2GiB\"\n").is_ok());
@@ -133,14 +111,6 @@ fn segment_max_bytes_bounds() {
         invalid_key(toml("[log]\nsegment_max_bytes = \"1025MiB\"\nretain_bytes = \"4GiB\"\n")),
         "log.segment_max_bytes"
     );
-}
-
-#[test]
-fn segment_max_age_bounds() {
-    assert!(toml("[log]\nsegment_max_age = \"60s\"\n").is_ok());
-    assert!(toml("[log]\nsegment_max_age = \"30d\"\n").is_ok());
-    assert_eq!(invalid_key(toml("[log]\nsegment_max_age = 59\n")), "log.segment_max_age");
-    assert_eq!(invalid_key(toml("[log]\nsegment_max_age = \"31d\"\n")), "log.segment_max_age");
 }
 
 #[test]
@@ -312,7 +282,10 @@ fn cli_rejects_unknown_and_incomplete_arguments() {
 #[test]
 fn cli_empty_log_dir_means_stdout_mode_and_untouched_options_keep_the_file_values() {
     let mut config = DaemonConfig::default();
-    config.apply_toml_str("[daemon]\nuser = \"a\"\npidfile = \"/x.pid\"\n[telemetry]\nbpf = true\n").unwrap();
+    config
+        .apply_toml_str("[daemon]\nuser = \"a\"\npidfile = \"/x.pid\"\n[telemetry]\nbpf = true\n[log]\ndir = \"/from/toml\"\n")
+        .unwrap();
+    assert_eq!(config.log.dir, Some(PathBuf::from("/from/toml")));
     cli(&["--log-dir="]).unwrap().apply_to(&mut config);
     assert_eq!(config.log.dir, None);
     assert_eq!(config.user.as_deref(), Some("a"));

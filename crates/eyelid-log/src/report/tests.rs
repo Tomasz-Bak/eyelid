@@ -1041,7 +1041,11 @@ fn render_event_lines_use_the_plain_record_format() {
     let r = build(100, 5, &evs);
     assert_eq!(r.events.len(), 2);
     let out = text(&r);
+    let mut at = 0;
     for e in &r.events {
-        assert!(out.contains(&format!("  {}\n", e.format_plain())));
+        let line = format!("  {}\n", e.format_plain());
+        let i = out[at..].find(&line).unwrap_or_else(|| panic!("missing {line:?} in {out}"));
+        at += i + line.len();
     }
+    assert!(out[..at].contains("x.example"), "{out}");
 }

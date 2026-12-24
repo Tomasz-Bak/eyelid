@@ -145,8 +145,7 @@ fn finds_plain_member_byte_offsets() {
 fn skips_non_struct_types_and_unions_as_roots() {
     let mut b = Builder::new();
     let int = b.int("task"); // an INT named like the struct is not a match
-    let u = b.agg(BTF_KIND_UNION, "task", false, &[("x", int, 0)]);
-    let _ = u;
+    b.agg(BTF_KIND_UNION, "task", false, &[("x", int, 0)]);
     let btf = b.build();
     // Root lookup only accepts STRUCT kinds.
     assert_eq!(err(member_byte_offset(&btf, "task", "x")).0, ErrorKind::NotFound);
@@ -388,8 +387,7 @@ fn sections_extending_past_buffer_are_rejected() {
 #[test]
 fn struct_name_offset_outside_strings_is_error() {
     let mut b = Builder::new();
-    let int = b.int("int");
-    let _ = int;
+    b.int("int");
     b.raw(7777, BTF_KIND_STRUCT << 24, 0, &[]);
     let btf = b.build();
     assert!(err(member_byte_offset(&btf, "s", "m")).1.contains("string offset out of bounds"));

@@ -615,13 +615,12 @@ fn torn_tail_of_the_newest_file_is_a_live_write_warning() {
 #[test]
 fn torn_tail_before_new_run_is_only_a_warning() {
     let d = tmpdir("torn");
-    let p1 = write_run(&d, 1, None, 1, true, None);
+    write_run(&d, 1, None, 1, true, None);
     let path = d.join(segment_name(1));
     let mut bytes = std::fs::read(&path).unwrap();
     // Cut the final Shutdown frame in half: an unclean stop.
     bytes.truncate(bytes.len() - 20);
     std::fs::write(&path, bytes).unwrap();
-    let _ = p1;
     // The next run chains from the last whole frame; fake it by reusing the real tail.
     let tail = {
         let f = std::fs::File::open(&path).unwrap();
@@ -641,7 +640,10 @@ fn key_file_is_parsed_trimmed() {
     let d = tmpdir("keyfile");
     let good = d.join("k");
     std::fs::write(&good, format!("  {SEED_HEX}\n")).unwrap();
-    assert!(read_seed(good.to_str().unwrap()).is_ok());
+    assert_eq!(
+        read_seed(good.to_str().unwrap()).unwrap().fingerprint(),
+        seed(SEED_HEX).fingerprint()
+    );
     std::fs::write(&good, "nothex").unwrap();
     assert!(read_seed(good.to_str().unwrap())
         .unwrap_err()

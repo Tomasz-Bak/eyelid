@@ -171,6 +171,7 @@ mod tests {
         let enc = ok_response("/a").encode();
         assert_eq!(enc.len(), 35 + 2);
         assert_eq!(enc[0], 0);
+        assert_eq!(&enc[1..33], &[0xAA; 32], "hash follows the status byte");
         assert_eq!(&enc[33..35], &[2, 0], "path_len is little endian");
         assert_eq!(&enc[35..], b"/a");
 

@@ -42,7 +42,6 @@ fn begin_run_counts_runs_and_reloads_new_epoch_with_zeroed_old_slot() {
     let dir = temp_dir("run");
     let path = dir.join("seal.key");
     let mut store = SealStore::create_for_test(&path, &seed(), EPOCH_S, START_NS);
-    assert_eq!(store.epoch_len_s(), EPOCH_S);
     let old_active = store.active;
 
     let RunStart {
@@ -137,8 +136,10 @@ fn persist_with_lower_epoch_keeps_higher_one() {
     store.persist(&epoch_key(&seed(), 2), 2).unwrap();
     assert_eq!(store.state.epoch, 5);
 
-    let reloaded_busy = SealStore::open_with(&path, false);
-    assert!(reloaded_busy.is_err());
+    let busy = SealStore::open_with(&path, false)
+        .err()
+        .expect("key is still held by the live store");
+    assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
     let state_key = store.state.key;
     drop(store);
     let reloaded = SealStore::open_with(&path, false).unwrap().unwrap();
@@ -177,7 +178,7 @@ fn failed_slot_clearing_still_commits_the_new_state() {
             Err(io::Error::from_raw_os_error(libc::EIO))
         })
         .unwrap();
-    assert!(err.is_some());
+    assert_eq!(err.expect("clearing error is reported").raw_os_error(), Some(libc::EIO));
     assert_eq!(store.state.run, 1, "the new slot is the active state");
     assert_eq!(store.state.last_segment, 4);
     drop(store);

@@ -93,6 +93,7 @@ fn exec_strings_with_invalid_utf8_are_lossy() {
 fn exec_ignores_trailing_bytes_but_rejects_short_buffers() {
     let mut long = exec_sample();
     long.extend_from_slice(&[0xaa; 40]);
+    assert_eq!(decode_event(&long, 0), decode_event(&exec_sample(), 0));
     assert!(decode_event(&long, 0).is_some());
     assert!(decode_event(&exec_sample()[..PROCESS_EXEC_EVENT_LEN - 1], 0).is_none());
 }

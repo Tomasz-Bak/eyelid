@@ -89,7 +89,7 @@ fn reader_reassembles_split_sequence() {
     let mut r = KeyReader::default();
     let t0 = Instant::now();
     assert_eq!(r.feed(b"\x1b", t0), vec![]);
-    assert!(r.flush_in(t0).is_some());
+    assert_eq!(r.flush_in(t0), Some(ESC_TIMEOUT));
     assert_eq!(r.feed(b"[", t0), vec![]);
     assert_eq!(r.feed(b"A", t0), vec![Key::Up]);
     assert_eq!(r.flush_in(t0), None);

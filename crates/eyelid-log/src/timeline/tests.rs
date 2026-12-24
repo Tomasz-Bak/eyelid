@@ -261,7 +261,8 @@ fn event_filter_time_window_applies_to_events() {
             dns(Some(10), None, "c.d", T0 + 3 * SEC),
         ],
     );
-    assert_eq!(out[0].events.len(), 1);
+    assert_eq!(types(&out[0]), [EventType::DnsQuery]);
+    assert_eq!(out[0].events[0].timestamp_ns(), T0 + SEC);
 }
 
 #[test]
@@ -312,7 +313,7 @@ fn record_stamped_exactly_at_exit_is_attached_after_the_exit_was_seen() {
         ],
     );
     assert_eq!(out.len(), 1);
-    assert_eq!(out[0].events.len(), 3);
+    assert_eq!(types(&out[0]), [EventType::ProcessExec, EventType::ProcessExit, EventType::DnsQuery]);
 }
 
 #[test]

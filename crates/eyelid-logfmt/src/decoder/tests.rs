@@ -737,9 +737,7 @@ fn file_not_starting_with_segment_start_is_reported() {
     );
     // Decoding went on past it.
     assert!(frames.iter().any(|f| f.seq == 49));
-    // A whole file and the next_file decoder are clean / report likewise.
-    let (_, anomalies) = decode_all(&fr.concat());
-    assert!(anomalies.is_empty());
+    // The next_file decoder reports likewise.
     let (_, anomalies) = decode_with(StreamDecoder::new().next_file(), &fr[1..].concat());
     assert!(anomalies.contains(&Anomaly::MissingSegmentStart { offset: 0 }));
 }

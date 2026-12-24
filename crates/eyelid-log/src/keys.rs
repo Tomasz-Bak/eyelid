@@ -248,8 +248,11 @@ mod tests {
         std::fs::write(&target, b"keep").unwrap();
         let link = d.join("seal.key");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(setup(&link, 900, true, &mut Vec::new(), false).is_err());
+        let err = setup(&link, 900, true, &mut Vec::new(), false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("symbolic link"), "{err}");
         assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

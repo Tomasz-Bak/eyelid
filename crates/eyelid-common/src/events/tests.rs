@@ -77,8 +77,8 @@ fn format_time_is_utc_time_of_day_with_millis() {
     // Day boundary wraps; only the time of day is shown.
     assert_eq!(format_time(86_400_000_000_000 - 1_000_000), "23:59:59.999");
     assert_eq!(format_time(86_400_000_000_000), "00:00:00.000");
-    // u64::MAX must not overflow.
-    assert_eq!(format_time(u64::MAX).len(), 12);
+    // u64::MAX must not overflow: 18_446_744_073 s = 213_503 days + 23:34:33.
+    assert_eq!(format_time(u64::MAX), "23:34:33.709");
 }
 
 #[test]
@@ -175,9 +175,7 @@ fn exe_hash_hex_is_lowercase_64_chars() {
     h[31] = 0x0F;
     p.exe_hash = Some(h);
     let hex = p.exe_hash_hex().unwrap();
-    assert_eq!(hex.len(), 64);
-    assert!(hex.starts_with("ab"));
-    assert!(hex.ends_with("0f"));
+    assert_eq!(hex, format!("ab{}0f", "00".repeat(30)));
 }
 
 #[test]

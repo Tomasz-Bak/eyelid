@@ -188,8 +188,12 @@ mod tests {
     }
 
     #[test]
-    fn default_uses_default_capacity() {
+    fn default_cache_is_bounded_at_default_capacity() {
         let c = DomainCache::default();
-        assert_eq!(c.capacity, DEFAULT_DOMAIN_CACHE_CAPACITY);
+        for i in 0..=DEFAULT_DOMAIN_CACHE_CAPACITY as u32 {
+            c.record("d.test", &[IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + 1 + i))], u64::from(i));
+        }
+        assert_eq!(c.len(), DEFAULT_DOMAIN_CACHE_CAPACITY);
+        assert_eq!(c.lookup(IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0001))), None, "oldest evicted");
     }
 }

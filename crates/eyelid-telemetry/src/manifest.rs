@@ -93,11 +93,12 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let m = Manifest::parse(&format!("{H1}  {}\n", link.display()));
         assert_eq!(m.len(), 1);
-        assert!(m.get(link.to_str().unwrap()).is_some());
+        assert_eq!(m.get(link.to_str().unwrap()).unwrap().1, &[0x11; 32]);
         // The target was never named, but resolves to the listed link's canonical path.
         let canonical = fs::canonicalize(&real).unwrap();
         assert_eq!(m.get(canonical.to_str().unwrap()).unwrap().1, &[0x11; 32]);
-        assert!(m.get_canonical(link.to_str().unwrap()).is_some());
+        let (stored, digest) = m.get_canonical(link.to_str().unwrap()).unwrap();
+        assert_eq!((stored, digest), (canonical.as_path(), &[0x11; 32]));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -157,7 +157,8 @@ fn several_seeds_are_picked_per_file_by_boot_fingerprint() {
         Ok(Flow::Continue)
     })
     .unwrap();
-    assert!(valid >= 2, "valid {valid}");
+    // Per file: the two heartbeats are sealed; SegmentStart and Boot precede the seal.
+    assert_eq!(valid, 4, "two heartbeats in each of two files");
     assert_eq!(bad, 0);
     std::fs::remove_dir_all(&d).unwrap();
 }

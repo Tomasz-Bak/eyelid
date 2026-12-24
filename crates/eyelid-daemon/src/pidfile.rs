@@ -151,7 +151,6 @@ mod tests {
         let path = s.0.join("run/nested/eyelidd.pid");
         let pidfile = PidFile::create(&path).unwrap();
         assert_eq!(pidfile.path(), path);
-        assert!(pidfile.fd() >= 0);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{}\n", std::process::id()));
     }
 
