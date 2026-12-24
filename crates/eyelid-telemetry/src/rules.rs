@@ -13,6 +13,8 @@ use crate::manifest::Manifest;
 
 /// Rule name of the manifest digest check, as it appears in alerts and `rules.toml`.
 pub const RULE_HASH_MISMATCH: &str = "hash_mismatch";
+/// Change of a manifest entry between two loads (part of `hash_mismatch`, not configurable).
+pub const RULE_MANIFEST_CHANGE: &str = "manifest_change";
 /// Exec of a `memfd:` or deleted binary.
 pub const RULE_FILELESS_EXEC: &str = "fileless_exec";
 /// Exec of a binary under a world-writable directory.

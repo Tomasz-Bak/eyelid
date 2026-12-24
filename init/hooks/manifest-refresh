@@ -1,0 +1,52 @@
+#!/bin/sh
+# Package-manager hook: refresh the integrity manifest entries that a package operation changed.
+# Every digest is verified against the package database by `eyelidd manifest refresh --verified-only`;
+# entries that cannot be verified are left alone and still raise hash_mismatch when they run.
+#
+#   manifest-refresh dpkg              (apt DPkg::Post-Invoke)
+#   manifest-refresh portage CAT/PF    (portage post_pkg_postinst)
+#
+# Never fails the package manager: always exits 0, messages go to stderr.
+
+MANIFEST=/etc/eyelid/manifest.b3
+EYELIDD=/usr/local/bin/eyelidd
+
+warn() {
+    echo "eyelid manifest-refresh: $*" >&2
+}
+
+[ -e "$MANIFEST" ] || exit 0
+
+if [ ! -x "$EYELIDD" ]; then
+    warn "$EYELIDD not found; manifest not refreshed"
+    exit 0
+fi
+
+case "${1:-}" in
+    dpkg)
+        "$EYELIDD" manifest refresh --manifest "$MANIFEST" --all --verified-only \
+            --reason "dpkg post-invoke" || warn "refresh failed (see above); run: eyelidd manifest diff"
+        ;;
+    portage)
+        pkg="${2:-}"
+        case "$pkg" in
+            */* ) ;;
+            *)
+                warn "portage: expected CATEGORY/PF, got '$pkg'"
+                exit 0
+                ;;
+        esac
+        case "$pkg" in
+            *[!A-Za-z0-9+_./-]* | *..*)
+                warn "portage: refusing unusual package name '$pkg'"
+                exit 0
+                ;;
+        esac
+        "$EYELIDD" manifest refresh --manifest "$MANIFEST" --package "$pkg" --verified-only \
+            --reason "portage $pkg" || warn "refresh failed (see above); run: eyelidd manifest diff"
+        ;;
+    *)
+        warn "usage: manifest-refresh dpkg | portage CATEGORY/PF"
+        ;;
+esac
+exit 0

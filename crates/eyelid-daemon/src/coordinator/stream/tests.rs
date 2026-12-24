@@ -639,3 +639,36 @@ fn heartbeat_across_an_epoch_boundary_seals_old_then_new_epoch() {
         .iter()
         .all(|b| *b == 0));
 }
+
+#[test]
+fn every_rotated_segment_starts_with_the_latest_manifest_notice() {
+    let rig = rig("manifest-notice", vec![], u64::MAX);
+    rig.stream.rotate_now(); // before any notice: segment 2 has none
+    rig.stream
+        .manifest_notice("manifest /m: 1 entries, fingerprint aaaaaaaaaaaaaaaa");
+    rig.stream.rotate_now();
+    rig.stream
+        .manifest_notice("manifest /m: 2 entries, fingerprint bbbbbbbbbbbbbbbb");
+    rig.stream.rotate_now();
+    rig.stream.shutdown(now_epoch_ns(), None);
+
+    let (files, anomalies, report) = read_all(&rig);
+    assert!(anomalies.is_empty(), "{anomalies:?}");
+    assert!(report.anomalies.is_empty(), "{:?}", report.anomalies);
+    assert_eq!(files.len(), 4);
+    let count = |i: usize, needle: &str| notices(&files[i], needle);
+    assert_eq!(count(0, "manifest /m"), 0);
+    assert_eq!(count(1, "manifest /m"), 1, "written when it was recorded");
+    assert_eq!(count(2, "aaaaaaaaaaaaaaaa"), 1, "carried into segment 3");
+    assert_eq!(count(2, "bbbbbbbbbbbbbbbb"), 1, "and the newer notice too");
+    assert_eq!(
+        count(3, "bbbbbbbbbbbbbbbb"),
+        1,
+        "newest segment: latest notice"
+    );
+    assert_eq!(
+        count(3, "aaaaaaaaaaaaaaaa"),
+        0,
+        "the older notice is not repeated"
+    );
+}

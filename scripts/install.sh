@@ -367,6 +367,8 @@ install -D -m 0755 -o root -g root "$RELEASE/eyelid-log" /usr/local/bin/eyelid-l
 install -D -m 0755 -o root -g root "$RELEASE/eyelid-notify" /usr/local/bin/eyelid-notify
 # Shipped notification adapters (code-owned; operators add their own next to them)
 install -D -m 0755 -o root -g root "$REPO/init/adapters/notify-mako" /usr/local/libexec/eyelid/notify-mako
+# Package-manager hook that refreshes verified manifest digests after upgrades (code-owned)
+install -D -m 0755 -o root -g root "$REPO/init/hooks/manifest-refresh" /usr/local/libexec/eyelid/manifest-refresh
 # Manual pages (code-owned)
 install -D -m 0644 -o root -g root "$REPO/man/eyelidd.8" /usr/local/share/man/man8/eyelidd.8
 install -D -m 0644 -o root -g root "$REPO/man/eyelid-log.1" /usr/local/share/man/man1/eyelid-log.1
@@ -423,6 +425,82 @@ if [ ! -e /etc/eyelid/manifest.b3 ]; then
     echo "install.sh: generated /etc/eyelid/manifest.b3 ($(wc -l </etc/eyelid/manifest.b3) binaries)"
 else
     echo "install.sh: keeping existing /etc/eyelid/manifest.b3"
+fi
+
+# 8c. Package-manager integration for manifest refresh (code-owned, idempotent). The hooks only refresh
+# digests the package database confirms (eyelidd manifest refresh --verified-only); every change is
+# alerted by the daemon on the next reload.
+HOOK=/usr/local/libexec/eyelid/manifest-refresh
+if [ -d /etc/apt/apt.conf.d ]; then
+    cat >/etc/apt/apt.conf.d/80eyelid-manifest <<APT_EOF
+DPkg::Post-Invoke { "[ -x $HOOK ] && $HOOK dpkg || true"; };
+APT_EOF
+    chmod 0644 /etc/apt/apt.conf.d/80eyelid-manifest
+    echo "install.sh: apt hook installed (/etc/apt/apt.conf.d/80eyelid-manifest)"
+fi
+if [ -d /etc/portage ]; then
+    BASHRC=/etc/portage/bashrc
+    BEGIN_RE='^# BEGIN eyelid manifest refresh$'
+    END_RE='^# END eyelid manifest refresh$'
+    BASHRC_TMP="$(mktemp /etc/portage/.bashrc.XXXXXX)"
+    # Our block is stripped (and so replaced) only when BEGIN and END each appear exactly once, in
+    # that order; any other marker layout means hand edits, and the file is left untouched.
+    BLOCK=none
+    if [ -e "$BASHRC" ]; then
+        BLOCK="$(awk -v b="$BEGIN_RE" -v e="$END_RE" '
+            $0 ~ b { nb++; if (!bl) bl = NR }
+            $0 ~ e { ne++; if (!el) el = NR }
+            END {
+                if (nb == 0 && ne == 0) print "none"
+                else if (nb == 1 && ne == 1 && bl < el) print "ok"
+                else print "bad"
+            }' "$BASHRC")"
+    fi
+    HOOK_LINE="[ -x $HOOK ] && $HOOK portage \"\${CATEGORY}/\${PF}\" || true"
+    WRITE_BASHRC=1
+    if [ "$BLOCK" = bad ]; then
+        WRITE_BASHRC=0
+        echo "install.sh: $BASHRC has unpaired or repeated '# BEGIN/END eyelid manifest refresh' markers; leaving it untouched." >&2
+        echo "install.sh: fix the markers by hand, or call this from your post_pkg_postinst to refresh the manifest after each merge:" >&2
+        echo "install.sh:   $HOOK_LINE" >&2
+    else
+        # The file without our block (a previous install's block is replaced)
+        if [ "$BLOCK" = ok ]; then
+            awk -v b="$BEGIN_RE" -v e="$END_RE" '
+                $0 ~ b { skip = 1; next }
+                $0 ~ e { skip = 0; next }
+                !skip { print }
+            ' "$BASHRC" >"$BASHRC_TMP"
+        elif [ -e "$BASHRC" ]; then
+            cat "$BASHRC" >"$BASHRC_TMP"
+        fi
+        if grep -qE '^[[:space:]]*(function[[:space:]]+)?post_pkg_postinst[[:space:]]*(\(\))?[[:space:]]*(\{|$)' "$BASHRC_TMP"; then
+            echo "install.sh: $BASHRC already defines post_pkg_postinst; not adding the eyelid hook. Call this from it to refresh the manifest after each merge:" >&2
+            echo "install.sh:   $HOOK_LINE" >&2
+        else
+            cat >>"$BASHRC_TMP" <<BASHRC_EOF
+# BEGIN eyelid manifest refresh
+post_pkg_postinst() {
+    [ -x $HOOK ] && $HOOK portage "\${CATEGORY}/\${PF}" || true
+}
+# END eyelid manifest refresh
+BASHRC_EOF
+            echo "install.sh: portage hook installed (block in $BASHRC)"
+        fi
+        echo "install.sh: note: a post_pkg_postinst defined in a file that $BASHRC sources is not detected; if you have one, call the line above from it and remove the eyelid block, or one of the two will override the other." >&2
+    fi
+    # Only replace the file when the content changed (keeps mode and ownership of an existing bashrc)
+    if [ "$WRITE_BASHRC" -eq 0 ]; then
+        rm -f "$BASHRC_TMP"
+    elif [ ! -e "$BASHRC" ]; then
+        chmod 0644 "$BASHRC_TMP"
+        mv "$BASHRC_TMP" "$BASHRC"
+    elif ! cmp -s "$BASHRC_TMP" "$BASHRC"; then
+        cat "$BASHRC_TMP" >"$BASHRC"
+        rm -f "$BASHRC_TMP"
+    else
+        rm -f "$BASHRC_TMP"
+    fi
 fi
 
 # 9. Legacy NDJSON logs (only on request; the flag may be set on them). The service is stopped first so
@@ -531,7 +609,7 @@ echo "install.sh: dashboard: eyelid-top (requires membership in group eyelid)"
 echo "install.sh: reload whitelist without restart: $RELOAD_CMD"
 echo "install.sh: detection rules: /etc/eyelid/rules.toml (reload: $RELOAD_CMD)"
 echo "install.sh: DNS blocklist for the dns_blocklist rule: /etc/eyelid/blocklist.txt (one domain per line; reload: $RELOAD_CMD)"
-echo "install.sh: integrity manifest: /etc/eyelid/manifest.b3; after package upgrades regenerate it with eyelidd --hash <paths> and run: $RELOAD_CMD"
+echo "install.sh: integrity manifest: /etc/eyelid/manifest.b3; package upgrades refresh it through the apt/portage hook (verified against the package database); otherwise: eyelidd manifest diff, then eyelidd manifest refresh --reason TEXT PATH..."
 echo "install.sh: alerts are logged to $ALERT_LOG by eyelid-notify; add adapter programs (email, chat, ...) in /etc/eyelid/notify.toml, then: $RESTART_NOTIFY_CMD"
 if [ "$INIT" = systemd ]; then
     echo "install.sh: logs: journalctl -u eyelidd -u eyelid-notify"

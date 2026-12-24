@@ -159,8 +159,17 @@ fn quiet_config(rules: Option<&Path>, whitelist: Option<&Path>) -> DaemonConfig 
     config
 }
 
+/// A package database root that does not exist: annotated manifest changes cannot be
+/// re-verified there, whatever the host runs.
+fn no_pkgdb_root() -> PathBuf {
+    std::env::temp_dir().join("eyelid-coord-no-such-pkgdb-root")
+}
+
 fn coordinator(rules: Option<&Path>, whitelist: Option<&Path>) -> Coordinator {
-    Coordinator::new(quiet_config(rules, whitelist)).expect("coordinator starts without privileges")
+    let mut c = Coordinator::new(quiet_config(rules, whitelist))
+        .expect("coordinator starts without privileges");
+    c.pkg_root = no_pkgdb_root();
+    c
 }
 
 fn processor(c: &Coordinator) -> TapProcessor {
@@ -243,7 +252,8 @@ fn build_ruleset_needs_a_usable_manifest_only_when_enabled() {
         built.ruleset.hash_mismatch.severity,
         eyelid_common::Severity::High
     );
-    assert_eq!(built.manifest, Some((manifest.clone(), 1)));
+    let loaded = built.manifest.expect("manifest loaded");
+    assert_eq!((loaded.path, loaded.entries), (manifest.clone(), 1));
     let off = RulesConfig::parse("[hash_mismatch]\nenabled = false\nmanifest = \"/nonexistent\"\n")
         .unwrap();
     assert_eq!(build_ruleset(&off).unwrap().ruleset.enabled_count(), 0);
@@ -484,10 +494,18 @@ fn reload_swaps_the_rules_a_running_processor_uses() {
     handle_tap_record(&mut p, &stream, exec(2, &bin, SEC + 2 * DEDUP));
 
     let frames = frames_of(&segment);
+    // The hand-edited manifest raises its own change alert; the binary itself matches now.
+    let found = alerts(&frames);
+    assert_eq!(found.len(), 3, "{found:?}");
     assert_eq!(
-        alerts(&frames).len(),
+        found.iter().filter(|a| a.rule == "hash_mismatch").count(),
         1,
-        "after the reload the binary matches"
+        "only the first exec mismatched"
+    );
+    assert_eq!(
+        found.iter().filter(|a| a.rule == "manifest_change").count(),
+        2,
+        "the digest edit and the added entry"
     );
     assert_eq!(
         reloads(&frames),
@@ -934,7 +952,7 @@ fn blocklist_file_missing_disables_the_rule_at_startup_but_empty_is_valid() {
     );
     let config = quiet_config(Some(&rules), None);
     let mut notices = Vec::new();
-    let loaded = load_rules(&config, &mut notices).unwrap();
+    let (loaded, _) = load_rules(&config, &mut notices).unwrap();
     assert_eq!(notices.len(), 1);
     assert!(
         notices[0].starts_with("dns_blocklist rule disabled: cannot read blocklist '"),
@@ -952,7 +970,7 @@ fn blocklist_file_missing_disables_the_rule_at_startup_but_empty_is_valid() {
 
     std::fs::write(&missing, "# only comments\n\n").unwrap();
     let mut notices = Vec::new();
-    let loaded = load_rules(&config, &mut notices).unwrap();
+    let (loaded, _) = load_rules(&config, &mut notices).unwrap();
     assert!(notices.is_empty(), "{notices:?}");
     let rs = loaded.read();
     assert!(rs.dns_blocklist.enabled && rs.dns_blocklist.blocklist.is_empty());
@@ -1013,4 +1031,505 @@ fn reload_reports_the_enabled_rule_count_and_keeps_rules_on_a_broken_new_section
             "{m}"
         );
     }
+}
+
+const ANN_DPKG: &str =
+    "#@ changed=2026-12-24T15:04:05Z by=alice basis=dpkg:openssh-client reason=apt upgrade openssh\n";
+const ANN_FORCED: &str = "#@ changed=2026-12-24T15:04:05Z by=bob basis=forced reason=local build\n";
+
+/// Starts a coordinator on manifest text `before`, replaces the file with `after` and reloads;
+/// returns the segment's frames.
+fn reload_manifest(name: &str, before: &str, after: &str) -> (Vec<Frame>, Scratch) {
+    let s = Scratch::new(name);
+    let manifest = s.file("manifest.b3", before);
+    let rules = rules_toml(&s, &manifest);
+    let c = coordinator(Some(&rules), None);
+    let (stream, segment) = binary_stream(&s);
+    std::fs::write(&manifest, after).unwrap();
+    c.reload(&stream);
+    (frames_of(&segment), s)
+}
+
+fn change_alerts(frames: &[Frame]) -> Vec<&eyelid_common::Alert> {
+    alerts(frames)
+        .into_iter()
+        .filter(|a| a.rule == "manifest_change")
+        .collect()
+}
+
+#[test]
+fn reload_of_a_verified_refresh_alerts_medium_with_the_annotation() {
+    let old = format!("{}  /usr/bin/ssh\n", hex("11"));
+    let new = format!("{ANN_DPKG}{}  /usr/bin/ssh\n", hex("22"));
+    let (frames, _s) = reload_manifest("mc-verified", &old, &new);
+    let found = change_alerts(&frames);
+    assert_eq!(found.len(), 1, "{frames:?}");
+    let a = found[0];
+    assert_eq!(a.severity, Severity::Medium);
+    assert_eq!((a.pid, a.comm.as_deref()), (None, None));
+    assert_eq!(a.summary, "manifest entry changed: /usr/bin/ssh");
+    assert_eq!(
+        a.details,
+        [
+            ("path", "/usr/bin/ssh"),
+            ("old", hex("11").as_str()),
+            ("new", hex("22").as_str()),
+            ("basis", "dpkg:openssh-client"),
+            ("by", "alice"),
+            ("reason", "apt upgrade openssh"),
+            ("changed", "2026-12-24T15:04:05Z"),
+            ("reverified", "unavailable: no package database found"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    );
+}
+
+#[test]
+fn reload_of_a_hand_edit_alerts_critical_without_provenance() {
+    let old = format!("{}  /usr/bin/ssh\n", hex("11"));
+    let new = format!("{}  /usr/bin/ssh\n", hex("22"));
+    let (frames, _s) = reload_manifest("mc-hand", &old, &new);
+    let found = change_alerts(&frames);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].severity, Severity::Critical);
+    for key in ["basis", "by", "reason", "changed"] {
+        assert_eq!(found[0].detail(key), Some("-"), "{key}");
+    }
+    assert_eq!(
+        found[0].detail("note"),
+        Some("digest changed without a new annotation")
+    );
+}
+
+#[test]
+fn reload_of_a_forced_refresh_alerts_critical_with_the_annotation() {
+    let old = format!("{}  /usr/bin/ssh\n", hex("11"));
+    let new = format!("{ANN_FORCED}{}  /usr/bin/ssh\n", hex("22"));
+    let (frames, _s) = reload_manifest("mc-forced", &old, &new);
+    let found = change_alerts(&frames);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].severity, Severity::Critical);
+    assert_eq!(found[0].detail("basis"), Some("forced"));
+    assert_eq!(found[0].detail("by"), Some("bob"));
+    assert_eq!(found[0].detail("reason"), Some("local build"));
+}
+
+#[test]
+fn reload_of_an_added_entry_alerts_by_its_annotation() {
+    let keep = format!("{}  /usr/bin/ssh\n", hex("11"));
+    let (frames, _s) = reload_manifest(
+        "mc-added-plain",
+        &keep,
+        &format!("{keep}{}  /usr/bin/new\n", hex("33")),
+    );
+    let found = change_alerts(&frames);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].summary, "manifest entry added: /usr/bin/new");
+    assert_eq!(found[0].severity, Severity::Critical);
+    assert_eq!(found[0].detail("old"), Some("-"));
+    assert_eq!(found[0].detail("new"), Some(hex("33").as_str()));
+
+    let (frames, _s) = reload_manifest(
+        "mc-added-verified",
+        &keep,
+        &format!("{keep}{ANN_DPKG}{}  /usr/bin/new\n", hex("33")),
+    );
+    let found = change_alerts(&frames);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].severity, Severity::Medium);
+}
+
+#[test]
+fn reload_of_a_removal_alerts_by_its_tombstone() {
+    let both = format!("{}  /usr/bin/ssh\n{}  /usr/bin/scp\n", hex("11"), hex("22"));
+    let only_scp = format!("{}  /usr/bin/scp\n", hex("22"));
+
+    // Silently deleted line: no tombstone.
+    let (frames, _s) = reload_manifest("mc-rm-plain", &both, &only_scp);
+    let found = change_alerts(&frames);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].summary, "manifest entry removed: /usr/bin/ssh");
+    assert_eq!(found[0].severity, Severity::Critical);
+    assert_eq!(found[0].detail("new"), Some("-"));
+
+    // Tombstone with an operator-supplied basis.
+    let tomb = "#@ removed path=/usr/bin/ssh changed=2026-12-24T15:04:05Z by=alice basis=forced reason=uninstalled\n";
+    let (frames, _s) = reload_manifest("mc-rm-tomb", &both, &format!("{only_scp}{tomb}"));
+    let found = change_alerts(&frames);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].severity, Severity::High);
+    assert_eq!(found[0].detail("old"), Some(hex("11").as_str()));
+    assert_eq!(found[0].detail("reason"), Some("uninstalled"));
+    assert_eq!(found[0].detail("by"), Some("alice"));
+    assert_eq!(found[0].detail("changed"), Some("2026-12-24T15:04:05Z"));
+
+    // Tombstone verified against the package database.
+    let tomb = "#@ removed path=/usr/bin/ssh changed=2026-12-24T15:04:05Z by=alice basis=dpkg:openssh-client reason=package purged\n";
+    let (frames, _s) = reload_manifest("mc-rm-verified", &both, &format!("{only_scp}{tomb}"));
+    let found = change_alerts(&frames);
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].severity,
+        Severity::High,
+        "a removal is never Medium"
+    );
+    assert_eq!(found[0].detail("basis"), Some("dpkg:openssh-client"));
+}
+
+#[test]
+fn reload_alerts_once_per_change_and_not_without_one() {
+    let old = format!("{}  /usr/bin/a\n{}  /usr/bin/b\n", hex("11"), hex("22"));
+    let (frames, _s) = reload_manifest("mc-same", &old, &old);
+    assert!(change_alerts(&frames).is_empty(), "{frames:?}");
+
+    // Comment-only edits are not entry changes.
+    let (frames, _s) = reload_manifest("mc-comment", &old, &format!("# note\n{old}"));
+    assert!(change_alerts(&frames).is_empty());
+
+    let new = format!("{}  /usr/bin/a\n{}  /usr/bin/b\n", hex("33"), hex("44"));
+    let (frames, _s) = reload_manifest("mc-two", &old, &new);
+    let summaries: Vec<_> = change_alerts(&frames)
+        .iter()
+        .map(|a| a.summary.as_str())
+        .collect();
+    assert_eq!(
+        summaries,
+        [
+            "manifest entry changed: /usr/bin/a",
+            "manifest entry changed: /usr/bin/b"
+        ]
+    );
+}
+
+#[test]
+fn failed_reload_raises_no_manifest_alert_and_keeps_the_old_manifest() {
+    let s = Scratch::new("mc-failed");
+    let old = format!("{}  /usr/bin/ssh\n", hex("11"));
+    let manifest = s.file("manifest.b3", &old);
+    let rules = rules_toml(&s, &manifest);
+    let c = coordinator(Some(&rules), None);
+    let (stream, segment) = binary_stream(&s);
+
+    std::fs::write(&manifest, "# emptied by mistake\n").unwrap();
+    c.reload(&stream);
+    // The next good reload diffs against the manifest still in force, not the failed one.
+    std::fs::write(&manifest, &old).unwrap();
+    c.reload(&stream);
+
+    let frames = frames_of(&segment);
+    assert!(change_alerts(&frames).is_empty(), "{frames:?}");
+    assert_eq!(c.rules.read().hash_mismatch.manifest.len(), 1);
+}
+
+#[test]
+fn reload_after_the_manifest_was_unusable_raises_no_change_alert() {
+    let s = Scratch::new("mc-was-unusable");
+    let manifest = s.file("manifest.b3", "\n");
+    let rules = rules_toml(&s, &manifest);
+    let c = coordinator(Some(&rules), None);
+    let (stream, segment) = binary_stream(&s);
+    std::fs::write(&manifest, format!("{}  /usr/bin/ssh\n", hex("11"))).unwrap();
+    c.reload(&stream);
+    let frames = frames_of(&segment);
+    assert!(change_alerts(&frames).is_empty(), "{frames:?}");
+    assert!(c.rules.read().hash_mismatch.enabled);
+}
+
+#[test]
+fn manifest_fingerprint_notice_at_startup_and_on_reload() {
+    let s = Scratch::new("mc-fingerprint");
+    let first = format!(
+        "{}  /usr/bin/a\n# c\n{}  /usr/bin/b\n",
+        hex("11"),
+        hex("22")
+    );
+    let manifest = s.file("manifest.b3", &first);
+    let rules = rules_toml(&s, &manifest);
+    let c = coordinator(Some(&rules), None);
+    let want_first = format!(
+        "manifest {}: 2 entries, fingerprint {}",
+        manifest.display(),
+        Manifest::fingerprint_hex(&first)
+    );
+    assert_eq!(c.startup_notices, std::slice::from_ref(&want_first));
+    assert_eq!(Manifest::fingerprint_hex(&first).len(), 16);
+
+    let second = format!("{first}{}  /usr/bin/c\n", hex("33"));
+    std::fs::write(&manifest, &second).unwrap();
+    let (stream, segment) = binary_stream(&s);
+    c.reload(&stream);
+    let want_second = format!(
+        "manifest {}: 3 entries, fingerprint {}",
+        manifest.display(),
+        Manifest::fingerprint_hex(&second)
+    );
+    assert_ne!(want_first, want_second);
+    assert_eq!(notices(&frames_of(&segment)), [want_second.as_str()]);
+}
+
+fn ann(changed: &str, basis: &str) -> String {
+    format!("#@ changed={changed} by=alice basis={basis} reason=upgrade\n")
+}
+
+#[test]
+fn a_reused_or_stale_annotation_does_not_cover_a_new_digest() {
+    let dpkg = |changed: &str| ann(changed, "dpkg:openssh-client");
+    let old = format!(
+        "{}{}  /usr/bin/ssh\n",
+        dpkg("2026-12-24T15:04:05Z"),
+        hex("11")
+    );
+
+    // Only the digest was swapped under the existing annotation.
+    let new = format!(
+        "{}{}  /usr/bin/ssh\n",
+        dpkg("2026-12-24T15:04:05Z"),
+        hex("22")
+    );
+    let (frames, _s) = reload_manifest("mc-reuse", &old, &new);
+    let found = change_alerts(&frames);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].severity, Severity::Critical);
+    assert_eq!(found[0].detail("basis"), Some("-"));
+    assert_eq!(
+        found[0].detail("note"),
+        Some("digest changed without a new annotation")
+    );
+    assert_eq!(found[0].detail("reverified"), None);
+
+    // An annotation that is not later than the old one is no better.
+    let new = format!(
+        "{}{}  /usr/bin/ssh\n",
+        dpkg("2026-12-01T00:00:00Z"),
+        hex("22")
+    );
+    let (frames, _s) = reload_manifest("mc-stale-ann", &old, &new);
+    assert_eq!(change_alerts(&frames)[0].severity, Severity::Critical);
+
+    // A later one is a refresh.
+    let new = format!(
+        "{}{}  /usr/bin/ssh\n",
+        dpkg("2026-12-25T00:00:00Z"),
+        hex("22")
+    );
+    let (frames, _s) = reload_manifest("mc-new-ann", &old, &new);
+    let found = change_alerts(&frames);
+    assert_eq!(found[0].severity, Severity::Medium);
+    assert_eq!(found[0].detail("note"), None);
+}
+
+/// A dpkg database root where `openssh-client` recorded `genuine` for `/usr/bin/ssh` while the
+/// file on disk holds `live`. Returns the root and the BLAKE3 hex of the live file.
+fn dpkg_fixture(s: &Scratch, genuine: &[u8], live: &[u8]) -> (PathBuf, String) {
+    use sha2::Digest as _;
+    let root = s.path("pkgroot");
+    std::fs::create_dir_all(root.join("var/lib/dpkg/info")).unwrap();
+    std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+    let md5: String = md5::Md5::digest(genuine)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    std::fs::write(
+        root.join("var/lib/dpkg/info/openssh-client.md5sums"),
+        format!("{md5}  usr/bin/ssh\n"),
+    )
+    .unwrap();
+    std::fs::write(root.join("usr/bin/ssh"), live).unwrap();
+    let digest = eyelid_telemetry::Blake3Hasher::new(0)
+        .hash_file(root.join("usr/bin/ssh"))
+        .unwrap();
+    (root, eyelid_common::util::hex_encode_32(&digest))
+}
+
+/// Reloads `after` over `before` with the package database rooted at `root`.
+fn reload_with_pkg_root(s: &Scratch, root: &Path, before: &str, after: &str) -> Vec<Frame> {
+    let manifest = s.file("manifest.b3", before);
+    let rules = rules_toml(s, &manifest);
+    let mut c = coordinator(Some(&rules), None);
+    c.pkg_root = root.to_path_buf();
+    let (stream, segment) = binary_stream(s);
+    std::fs::write(&manifest, after).unwrap();
+    c.reload(&stream);
+    frames_of(&segment)
+}
+
+#[test]
+fn a_fresh_verified_annotation_is_rechecked_against_the_package_database() {
+    let old = format!("{}  /usr/bin/ssh\n", hex("11"));
+    let dpkg = ann("2026-12-24T15:04:05Z", "dpkg:openssh-client");
+    let check = |name: &str, genuine: &[u8], live: &[u8], basis: &str, wrong_digest: bool| {
+        let s = Scratch::new(name);
+        let (root, blake3) = dpkg_fixture(&s, genuine, live);
+        let digest = if wrong_digest { hex("22") } else { blake3 };
+        let annotation = if basis.is_empty() {
+            dpkg.clone()
+        } else {
+            ann("2026-12-24T15:04:05Z", basis)
+        };
+        let new = format!("{annotation}{digest}  /usr/bin/ssh\n");
+        let frames = reload_with_pkg_root(&s, &root, &old, &new);
+        let found = change_alerts(&frames);
+        assert_eq!(found.len(), 1);
+        (
+            found[0].severity,
+            found[0].detail("reverified").unwrap_or("").to_owned(),
+        )
+    };
+
+    // The package recorded other bytes: a forged annotation over a trojan digest.
+    let (sev, why) = check("rv-forged", b"genuine", b"trojan", "", false);
+    assert_eq!(sev, Severity::Critical);
+    assert!(why.starts_with("failed: the file does not match"), "{why}");
+
+    // The package agrees with the file and the manifest lists it.
+    let (sev, why) = check("rv-ok", b"genuine", b"genuine", "", false);
+    assert_eq!((sev, why.as_str()), (Severity::Medium, "ok"));
+
+    // The manifest lists something other than the file on disk.
+    let (sev, why) = check("rv-listed", b"genuine", b"genuine", "", true);
+    assert_eq!(sev, Severity::Critical);
+    assert!(why.starts_with("failed: the file's BLAKE3"), "{why}");
+
+    // The annotation names a package that does not own the file.
+    let (sev, why) = check("rv-owner", b"genuine", b"genuine", "dpkg:openssl", false);
+    assert_eq!(sev, Severity::Critical);
+    assert!(why.contains("openssh-client"), "{why}");
+
+    // Not checkable: an rpm basis on a dpkg system.
+    let (sev, why) = check("rv-rpm", b"genuine", b"genuine", "rpm:ssh-9-1", false);
+    assert_eq!(sev, Severity::Medium);
+    assert!(why.starts_with("unavailable:"), "{why}");
+}
+
+#[test]
+fn disabling_hash_mismatch_alerts_and_the_next_enable_diffs_against_the_last_manifest() {
+    let s = Scratch::new("mc-disable");
+    let old = format!("{}  /usr/bin/ssh\n", hex("11"));
+    let manifest = s.file("manifest.b3", &old);
+    let rules = rules_toml(&s, &manifest);
+    let c = coordinator(Some(&rules), None);
+    let (stream, segment) = binary_stream(&s);
+    let rules_with = |enabled: bool| {
+        std::fs::write(
+            &rules,
+            format!(
+                "[hash_mismatch]\nenabled = {enabled}\nmanifest = \"{}\"\n",
+                manifest.display()
+            ),
+        )
+        .unwrap();
+    };
+
+    rules_with(false);
+    c.reload(&stream);
+    // Edited while the rule is off, reloaded again while still off: nothing more to say.
+    std::fs::write(&manifest, format!("{}  /usr/bin/ssh\n", hex("22"))).unwrap();
+    c.reload(&stream);
+    rules_with(true);
+    c.reload(&stream);
+
+    let frames = frames_of(&segment);
+    let found = change_alerts(&frames);
+    let summaries: Vec<_> = found.iter().map(|a| a.summary.as_str()).collect();
+    assert_eq!(
+        summaries,
+        [
+            "hash_mismatch disabled",
+            "manifest entry changed: /usr/bin/ssh"
+        ]
+    );
+    assert_eq!(found[0].severity, Severity::High);
+    assert_eq!(found[0].detail("path"), manifest.to_str());
+    assert_eq!(found[1].severity, Severity::Critical);
+    assert_eq!(found[1].detail("old"), Some(hex("11").as_str()));
+    assert_eq!(found[1].detail("new"), Some(hex("22").as_str()));
+}
+
+#[test]
+fn startup_compares_the_manifest_with_the_newest_segments_last_notice() {
+    let s = Scratch::new("mc-baseline");
+    let manifest = s.file("manifest.b3", &format!("{}  /usr/bin/ssh\n", hex("11")));
+    let rules = rules_toml(&s, &manifest);
+    let mut notices = Vec::new();
+    let (_, loaded) = load_rules(&quiet_config(Some(&rules), None), &mut notices).unwrap();
+    let loaded = loaded.expect("manifest loaded");
+    let logs = s.path("log");
+
+    // No log directory contents, no baseline.
+    std::fs::create_dir_all(&logs).unwrap();
+    assert!(baseline_alerts(&logs, &loaded).is_empty());
+
+    let (stream, _) = binary_stream(&s);
+    // A segment with no notice for this manifest, or one for another file: no baseline.
+    stream.notice("something else");
+    stream.notice("manifest /other/manifest.b3: 1 entries, fingerprint 0123456789abcdef");
+    assert!(baseline_alerts(&logs, &loaded).is_empty());
+
+    // The last notice for this path wins; an unchanged file raises nothing.
+    stream.notice(&format!(
+        "manifest {}: 1 entries, fingerprint 0123456789abcdef",
+        manifest.display()
+    ));
+    stream.notice(&loaded.notice());
+    assert!(baseline_alerts(&logs, &loaded).is_empty());
+
+    // A different fingerprint means the file changed while the daemon was down.
+    let edited = s.file("manifest.b3", &format!("{}  /usr/bin/ssh\n", hex("22")));
+    let mut notices = Vec::new();
+    let (_, now) = load_rules(&quiet_config(Some(&rules), None), &mut notices).unwrap();
+    let now = now.unwrap();
+    assert_eq!(edited, manifest);
+    let alerts = baseline_alerts(&logs, &now);
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].rule, "manifest_change");
+    assert_eq!(alerts[0].severity, Severity::Critical);
+    assert_eq!(
+        alerts[0].summary,
+        "manifest changed while eyelidd was not running"
+    );
+    assert_eq!(alerts[0].detail("path"), manifest.to_str());
+    assert_eq!(alerts[0].detail("old"), Some(loaded.fingerprint.as_str()));
+    assert_eq!(alerts[0].detail("new"), Some(now.fingerprint.as_str()));
+}
+
+#[test]
+fn only_the_newest_segment_is_the_baseline() {
+    let s = Scratch::new("mc-newest");
+    let manifest = s.file("manifest.b3", &format!("{}  /usr/bin/ssh\n", hex("11")));
+    let rules = rules_toml(&s, &manifest);
+    let mut notices = Vec::new();
+    let (_, loaded) = load_rules(&quiet_config(Some(&rules), None), &mut notices).unwrap();
+    let loaded = loaded.unwrap();
+    let (stream, _) = binary_stream(&s);
+    stream.notice(&format!(
+        "manifest {}: 1 entries, fingerprint 0123456789abcdef",
+        manifest.display()
+    ));
+    // A newer segment that holds no notice hides the older one's.
+    let logs = s.path("log");
+    let newer = std::fs::File::create(logs.join(segment_name(2))).unwrap();
+    drop(newer);
+    assert!(baseline_alerts(&logs, &loaded).is_empty());
+}
+
+#[test]
+fn a_stale_tombstone_does_not_cover_a_removal() {
+    let tomb = "#@ removed path=/usr/bin/ssh changed=2026-12-24T15:04:05Z by=alice basis=dpkg:openssh-client reason=package purged\n";
+    // The entry was removed, re-added, and has now been deleted by hand: the old tombstone
+    // is still in the file.
+    let old = format!(
+        "{}  /usr/bin/ssh\n{}  /usr/bin/scp\n{tomb}",
+        hex("11"),
+        hex("22")
+    );
+    let new = format!("{}  /usr/bin/scp\n{tomb}", hex("22"));
+    let (frames, _s) = reload_manifest("mc-stale-tomb", &old, &new);
+    let found = change_alerts(&frames);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].severity, Severity::Critical);
+    assert_eq!(found[0].detail("basis"), Some("-"));
+    assert_eq!(
+        found[0].detail("note"),
+        Some("removed without a new tombstone")
+    );
 }

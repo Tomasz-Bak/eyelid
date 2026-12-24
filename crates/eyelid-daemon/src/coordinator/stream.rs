@@ -236,6 +236,9 @@ pub(crate) struct BinarySink {
     store: Option<SealStore>,
     out: Output,
     persist_warned: bool,
+    /// The latest manifest fingerprint notice, repeated at the start of every segment so the
+    /// newest segment always holds the baseline a later start compares against.
+    manifest_notice: Option<String>,
 }
 
 fn saturating_u32(v: impl TryInto<u32>) -> u32 {
@@ -370,6 +373,10 @@ impl BinarySink {
             prev_unreadable: false,
         }));
         self.keeper_events(retired, notices);
+        if let Some(message) = self.manifest_notice.take() {
+            self.notice_frame(&message);
+            self.manifest_notice = Some(message);
+        }
         self.persist_seal();
     }
 
@@ -463,6 +470,7 @@ impl Stream {
             store: None,
             out: Output::Stdout,
             persist_warned: false,
+            manifest_notice: None,
         };
         sink.emit(&Body::SegmentStart(SegmentStart {
             timestamp_ns: now_epoch_ns(),
@@ -514,6 +522,7 @@ impl Stream {
                 retry_at: None,
             }),
             persist_warned: false,
+            manifest_notice: None,
         };
         sink.emit(&start);
 
@@ -600,6 +609,20 @@ impl Stream {
                 sink.after_frame();
             }
         }
+    }
+
+    /// Records the manifest notice repeated at every segment rotation, without writing it now
+    /// (startup writes it with the other startup notices).
+    pub(super) fn remember_manifest_notice(&self, message: String) {
+        if let Stream::Binary(sink) = self {
+            Self::sink(sink).manifest_notice = Some(message);
+        }
+    }
+
+    /// Writes the manifest fingerprint notice and repeats it at every later segment start.
+    pub(super) fn manifest_notice(&self, message: &str) {
+        self.remember_manifest_notice(message.to_owned());
+        self.notice(message);
     }
 
     /// The frames that follow `SegmentStart` at startup, in the order the history rules need:

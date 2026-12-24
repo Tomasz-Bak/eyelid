@@ -6,21 +6,24 @@ pub(crate) mod stream;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eyelid_common::events::{DnsEvent, TelemetryRecord};
 use eyelid_dns::{Observer, PacketSocket, ATTRIBUTION_GRACE_MS};
-use eyelid_logfmt::body::{Retire, SealInfo};
+use eyelid_logfmt::body::{Body, Retire, SealInfo};
+use eyelid_logfmt::decoder::StreamDecoder;
+use eyelid_logfmt::reader::{FrameReader, Item};
+use eyelid_logfmt::segment::list_segments;
 use eyelid_telemetry::helper::HelperClient;
-use eyelid_telemetry::rules::{RULE_DNS_BLOCKLIST, RULE_HASH_MISMATCH};
+use eyelid_telemetry::rules::{RULE_DNS_BLOCKLIST, RULE_HASH_MISMATCH, RULE_MANIFEST_CHANGE};
 use eyelid_telemetry::{
-    Blocklist, DomainCache, Manifest, Rules, Ruleset, SocketTable, TapProcessor, Whitelist,
-    DEFAULT_DOMAIN_CACHE_CAPACITY,
+    Blocklist, DomainCache, Manifest, ManifestChange, Rules, Ruleset, SocketTable, TapProcessor,
+    Whitelist, DEFAULT_DOMAIN_CACHE_CAPACITY,
 };
 
 use crate::config::{DaemonConfig, OutputFormat, RulesConfig};
@@ -28,6 +31,7 @@ use crate::exe_helper::{self, HelperProcess};
 use crate::log_guard;
 use crate::log_keeper::{self, KeeperClient, KeeperError, KeeperProcess, OpenReason};
 use crate::log_tap::{self, LogTap};
+use crate::pkgdb::{PkgDb, Verification};
 use crate::privileges;
 use crate::sd_notify::{self, Notifier, Watchdog};
 use crate::seal_store::SealStore;
@@ -78,6 +82,15 @@ pub struct Coordinator {
     seal_info: Option<SealInfo>,
     /// Retirements and notices the keeper returned with the run's first segment.
     keeper_events: Option<(Vec<Retire>, Vec<String>)>,
+    /// The last manifest ever loaded, kept while `hash_mismatch` is disabled so that the next
+    /// load is diffed against it.
+    last_manifest: Mutex<Option<LastManifest>>,
+    /// Root the package database is read from when re-verifying annotated manifest changes.
+    pkg_root: PathBuf,
+    /// The manifest notice written at startup, handed to the stream for every segment rotation.
+    manifest_notice: Option<String>,
+    /// Alerts raised while starting up (manifest changed while the daemon was stopped).
+    startup_alerts: Vec<eyelid_common::Alert>,
     /// Interval between periodic stale socket cleanups (default `SOCKET_CLEANUP_INTERVAL`).
     pub cleanup_interval: Duration,
     /// Service-manager notifications, connected while still root (inert outside systemd).
@@ -100,7 +113,14 @@ impl Coordinator {
         let domain_cache = Arc::new(DomainCache::new(DEFAULT_DOMAIN_CACHE_CAPACITY));
         let whitelist = load_whitelist(&config);
         let mut startup_notices = Vec::new();
-        let rules = load_rules(&config, &mut startup_notices)?;
+        let (rules, loaded_manifest) = load_rules(&config, &mut startup_notices)?;
+        // Read the previous run's newest segment before this run opens its own.
+        let startup_alerts = match (&loaded_manifest, config.format, config.log.dir.as_deref()) {
+            (Some(loaded), OutputFormat::Binary, Some(dir)) => baseline_alerts(dir, loaded),
+            _ => Vec::new(),
+        };
+        let manifest_notice = loaded_manifest.as_ref().map(LoadedManifest::notice);
+        let last_manifest = Mutex::new(loaded_manifest.map(LastManifest::from));
         let (taps, exe_helper) = if config.bpf {
             let (taps, helper) = load_taps(&config, &mut startup_notices)?;
             (Some(taps), Some(helper))
@@ -124,6 +144,10 @@ impl Coordinator {
             startup_notices,
             seal_info: None,
             keeper_events: None,
+            last_manifest,
+            pkg_root: PathBuf::from("/"),
+            manifest_notice,
+            startup_alerts,
             cleanup_interval: SOCKET_CLEANUP_INTERVAL,
             notifier,
         })
@@ -146,6 +170,9 @@ impl Coordinator {
         let (stream, keeper_proc) = self.open_stream()?;
         let stream = Arc::new(stream);
         // The boot frame follows the segment start: nothing below emits before it.
+        if let Some(notice) = self.manifest_notice.take() {
+            stream.remember_manifest_notice(notice);
+        }
         let boot = BootInfo::capture(self.config.bpf, self.config.observe);
         let (retired, keeper_notices) = self.keeper_events.take().unwrap_or_default();
         stream.startup(
@@ -155,6 +182,9 @@ impl Coordinator {
             keeper_notices,
             std::mem::take(&mut self.startup_notices),
         );
+        for alert in std::mem::take(&mut self.startup_alerts) {
+            stream.alert(&alert);
+        }
         let mut heartbeat = (format == OutputFormat::Binary)
             .then(|| {
                 Heartbeat::new(
@@ -522,11 +552,32 @@ impl Coordinator {
         match loaded {
             Ok(built) => {
                 let enabled = built.ruleset.enabled_count();
+                let was_enabled = self.rules.read().hash_mismatch.enabled;
+                let mut last = self.last_manifest.lock().unwrap_or_else(|e| e.into_inner());
+                let alerts = match (&built.manifest, last.as_ref()) {
+                    (Some(loaded), Some(prev)) => {
+                        manifest_change_alerts(&prev.manifest, &loaded.parsed, &self.pkg_root)
+                    }
+                    (None, Some(prev)) if was_enabled => vec![hash_mismatch_disabled_alert(prev)],
+                    _ => Vec::new(),
+                };
                 self.rules.replace(built.ruleset);
                 let elapsed_ms = start.elapsed().as_millis();
                 stream.reload("rules", "Rules", enabled, path, elapsed_ms);
-                if let Some((manifest_path, entries)) = built.manifest {
-                    stream.reload("manifest", "Manifest", entries, &manifest_path, elapsed_ms);
+                if let Some(loaded) = built.manifest {
+                    stream.reload(
+                        "manifest",
+                        "Manifest",
+                        loaded.entries,
+                        &loaded.path,
+                        elapsed_ms,
+                    );
+                    stream.manifest_notice(&loaded.notice());
+                    *last = Some(LastManifest::from(loaded));
+                }
+                drop(last);
+                for alert in &alerts {
+                    stream.alert(alert);
                 }
             }
             Err(err) => stream.notice(&format!(
@@ -716,11 +767,290 @@ fn load_whitelist(config: &DaemonConfig) -> Arc<Whitelist> {
     whitelist
 }
 
-/// A ruleset built from `rules.toml`, with the manifest it loaded (path and entry count).
+/// The manifest a ruleset loaded: where from, how many entries, and the fingerprint of the
+/// file content as read.
+#[derive(Debug)]
+struct LoadedManifest {
+    path: PathBuf,
+    entries: usize,
+    fingerprint: String,
+    parsed: Manifest,
+}
+
+/// The last manifest the daemon loaded and where it came from.
+struct LastManifest {
+    path: PathBuf,
+    manifest: Manifest,
+}
+
+impl From<LoadedManifest> for LastManifest {
+    fn from(loaded: LoadedManifest) -> Self {
+        Self {
+            path: loaded.path,
+            manifest: loaded.parsed,
+        }
+    }
+}
+
+/// Parses a `manifest <path>: <N> entries, fingerprint <hex>` notice into path and fingerprint.
+fn parse_manifest_notice(message: &str) -> Option<(&str, &str)> {
+    let (head, fingerprint) = message
+        .strip_prefix("manifest ")?
+        .rsplit_once(", fingerprint ")?;
+    let (path, count) = head.rsplit_once(": ")?;
+    count.ends_with(" entries").then_some((path, fingerprint))
+}
+
+/// Critical alert when the newest existing log segment last recorded a different fingerprint
+/// for this manifest: it was edited while the daemon was not running. No segment or no
+/// notice for this path means no baseline and no alert; only the newest segment is read (every
+/// segment starts with the notice, so it holds the latest one).
+fn baseline_alerts(dir: &Path, loaded: &LoadedManifest) -> Vec<eyelid_common::Alert> {
+    let Some((_, newest)) = list_segments(dir).ok().and_then(|mut s| s.pop()) else {
+        return Vec::new();
+    };
+    let Ok(file) = std::fs::File::open(newest) else {
+        return Vec::new();
+    };
+    let path = loaded.path.to_string_lossy();
+    let mut baseline = None;
+    for item in FrameReader::from_decoder(file, StreamDecoder::new()) {
+        let Ok(item) = item else { break };
+        let Item::Frame(frame) = item else { continue };
+        if let Body::Notice(notice) = frame.body {
+            if let Some((p, fingerprint)) = parse_manifest_notice(&notice.message) {
+                if p == path {
+                    baseline = Some(fingerprint.to_owned());
+                }
+            }
+        }
+    }
+    match baseline {
+        Some(old) if old != loaded.fingerprint => vec![eyelid_common::Alert {
+            timestamp_ns: eyelid_common::util::now_epoch_ns(),
+            rule: RULE_MANIFEST_CHANGE.to_owned(),
+            severity: eyelid_common::Severity::Critical,
+            pid: None,
+            comm: None,
+            summary: "manifest changed while eyelidd was not running".to_owned(),
+            details: vec![
+                ("path".to_owned(), path.into_owned()),
+                ("old".to_owned(), old),
+                ("new".to_owned(), loaded.fingerprint.clone()),
+            ],
+        }],
+        _ => Vec::new(),
+    }
+}
+
+/// High alert for a reload that turns `hash_mismatch` off or drops its manifest.
+fn hash_mismatch_disabled_alert(last: &LastManifest) -> eyelid_common::Alert {
+    eyelid_common::Alert {
+        timestamp_ns: eyelid_common::util::now_epoch_ns(),
+        rule: RULE_MANIFEST_CHANGE.to_owned(),
+        severity: eyelid_common::Severity::High,
+        pid: None,
+        comm: None,
+        summary: "hash_mismatch disabled".to_owned(),
+        details: vec![("path".to_owned(), last.path.display().to_string())],
+    }
+}
+
+/// What re-checking a verified annotation against the package database found.
+enum Reverified {
+    Ok,
+    /// The database or the file contradicts the annotation.
+    Failed(String),
+    /// The check could not be made.
+    Unavailable(String),
+}
+
+/// Re-verifies, without executing anything, that `path` still belongs to the package named by
+/// `basis` (`dpkg:<pkg>` or `portage:<cat>/<pf>`) with the digest the package recorded, and that
+/// the live file is the one the manifest now lists.
+fn reverify(root: &Path, path: &Path, basis: &str, listed: &[u8; 32]) -> Reverified {
+    let Some((manager, package)) = basis.split_once(':') else {
+        return Reverified::Unavailable(format!("basis '{basis}' names no package"));
+    };
+    if manager == "rpm" {
+        return Reverified::Unavailable("rpm packages are not re-verified by the daemon".into());
+    }
+    let Some(db) = PkgDb::detect(root) else {
+        return Reverified::Unavailable("no package database found".into());
+    };
+    if db.manager().as_str() != manager {
+        return Reverified::Unavailable(format!(
+            "the system's package database is {}, not {manager}",
+            db.manager().as_str()
+        ));
+    }
+    let live = root.join(path.strip_prefix("/").unwrap_or(path));
+    let hash = || eyelid_telemetry::Blake3Hasher::new(0).hash_file(&live);
+    let digest = match hash() {
+        Ok(d) => d,
+        Err(err) => {
+            return Reverified::Unavailable(format!("cannot read {}: {err}", live.display()))
+        }
+    };
+    if &digest != listed {
+        return Reverified::Failed(
+            "the file's BLAKE3 digest differs from the manifest entry".into(),
+        );
+    }
+    // `dpkg` names multi-arch packages `name:arch`; the annotation may or may not.
+    let bare = |p: &str| p.split(':').next().unwrap_or(p).to_owned();
+    let verdict = match db.verify(path) {
+        Verification::Verified { package: owner, .. } if bare(&owner) == bare(package) => {
+            Reverified::Ok
+        }
+        Verification::Verified { package: owner, .. } => Reverified::Failed(format!(
+            "the file belongs to package {owner}, the annotation names {package}"
+        )),
+        Verification::Mismatch { package: owner, .. } => Reverified::Failed(format!(
+            "the file does not match the digest package {owner} recorded"
+        )),
+        Verification::NotOwned => Reverified::Failed("no package owns the file".into()),
+        Verification::Unavailable(why) => return Reverified::Unavailable(why),
+    };
+    // The file must not have been swapped while it was being checked.
+    match (&verdict, hash()) {
+        (Reverified::Ok, Ok(again)) if &again != listed => {
+            Reverified::Failed("the file changed while it was being verified".into())
+        }
+        _ => verdict,
+    }
+}
+
+impl LoadedManifest {
+    /// Log notice that makes manifest changes made while the daemon was stopped visible.
+    fn notice(&self) -> String {
+        format!(
+            "manifest {}: {} entries, fingerprint {}",
+            self.path.display(),
+            self.entries,
+            self.fingerprint
+        )
+    }
+}
+
+/// A ruleset built from `rules.toml`, with the manifest it loaded.
 #[derive(Debug)]
 struct BuiltRules {
     ruleset: Ruleset,
-    manifest: Option<(std::path::PathBuf, usize)>,
+    manifest: Option<LoadedManifest>,
+}
+
+/// One `manifest_change` alert per entry that differs between `old` and `new`.
+///
+/// An annotation or tombstone counts only when it is new for this change (absent from `old`,
+/// and for annotations stamped later than `old`'s). A new annotation naming a package database
+/// is re-verified against `pkg_root`: Medium when it holds or cannot be checked, Critical when
+/// the database contradicts it. Forced annotations, hand edits and reused annotations are
+/// Critical. A removal with a new tombstone is High, any other removal Critical.
+fn manifest_change_alerts(
+    old: &Manifest,
+    new: &Manifest,
+    pkg_root: &Path,
+) -> Vec<eyelid_common::Alert> {
+    let timestamp_ns = eyelid_common::util::now_epoch_ns();
+    Manifest::diff(old, new)
+        .into_iter()
+        .map(|change| manifest_change_alert(old, new, pkg_root, change, timestamp_ns))
+        .collect()
+}
+
+fn manifest_change_alert(
+    old: &Manifest,
+    new: &Manifest,
+    pkg_root: &Path,
+    change: ManifestChange,
+    timestamp_ns: u64,
+) -> eyelid_common::Alert {
+    let hex = |digest: Option<[u8; 32]>| {
+        digest.map_or_else(
+            || "-".to_owned(),
+            |d| eyelid_common::util::hex_encode_32(&d),
+        )
+    };
+    let path = change.path.display().to_string();
+    let mut extra = Vec::new();
+    let (verb, severity, facts) = match change.new {
+        Some(listed) => {
+            let old_annotation = old.annotation(&change.path);
+            let fresh = new.annotation(&change.path).filter(|a| {
+                Some(*a) != old_annotation && old_annotation.is_none_or(|o| a.changed > o.changed)
+            });
+            let severity = match fresh {
+                Some(a) if a.is_verified() => {
+                    let (severity, text) = match reverify(pkg_root, &change.path, &a.basis, &listed)
+                    {
+                        Reverified::Ok => (eyelid_common::Severity::Medium, "ok".to_owned()),
+                        Reverified::Failed(why) => {
+                            (eyelid_common::Severity::Critical, format!("failed: {why}"))
+                        }
+                        Reverified::Unavailable(why) => (
+                            eyelid_common::Severity::Medium,
+                            format!("unavailable: {why}"),
+                        ),
+                    };
+                    extra.push(("reverified".to_owned(), text));
+                    severity
+                }
+                Some(_) => eyelid_common::Severity::Critical,
+                None => {
+                    extra.push((
+                        "note".to_owned(),
+                        "digest changed without a new annotation".to_owned(),
+                    ));
+                    eyelid_common::Severity::Critical
+                }
+            };
+            let facts = fresh.map(|a| [&a.basis, &a.by, &a.reason, &a.changed]);
+            let verb = if change.old.is_some() {
+                "changed"
+            } else {
+                "added"
+            };
+            (verb, severity, facts)
+        }
+        None => {
+            let old_tombstone = old.tombstone(&change.path);
+            let fresh = new
+                .tombstone(&change.path)
+                .filter(|t| Some(*t) != old_tombstone);
+            let severity = if fresh.is_some() {
+                eyelid_common::Severity::High
+            } else {
+                extra.push((
+                    "note".to_owned(),
+                    "removed without a new tombstone".to_owned(),
+                ));
+                eyelid_common::Severity::Critical
+            };
+            let facts = fresh.map(|t| [&t.basis, &t.by, &t.reason, &t.changed]);
+            ("removed", severity, facts)
+        }
+    };
+    let field = |i: usize| facts.map_or("-", |f| f[i].as_str()).to_owned();
+    let mut details = vec![
+        ("path".to_owned(), path.clone()),
+        ("old".to_owned(), hex(change.old)),
+        ("new".to_owned(), hex(change.new)),
+        ("basis".to_owned(), field(0)),
+        ("by".to_owned(), field(1)),
+        ("reason".to_owned(), field(2)),
+        ("changed".to_owned(), field(3)),
+    ];
+    details.extend(extra);
+    eyelid_common::Alert {
+        timestamp_ns,
+        rule: RULE_MANIFEST_CHANGE.to_owned(),
+        severity,
+        pid: None,
+        comm: None,
+        summary: format!("manifest entry {verb}: {path}"),
+        details,
+    }
 }
 
 /// Reads and parses the rules file; the error is an operator-readable message.
@@ -747,8 +1077,13 @@ fn build_ruleset_lenient(cfg: &RulesConfig) -> (BuiltRules, Vec<(&'static str, S
         rs.hash_mismatch.severity = rule.severity;
         if rule.enabled {
             match load_manifest(&rule.manifest) {
-                Ok(manifest) => {
-                    built.manifest = Some((rule.manifest.clone(), manifest.len()));
+                Ok((manifest, fingerprint)) => {
+                    built.manifest = Some(LoadedManifest {
+                        path: rule.manifest.clone(),
+                        entries: manifest.len(),
+                        fingerprint,
+                        parsed: manifest.clone(),
+                    });
                     rs.hash_mismatch.enabled = true;
                     rs.hash_mismatch.manifest = manifest;
                 }
@@ -813,16 +1148,18 @@ fn build_ruleset_lenient(cfg: &RulesConfig) -> (BuiltRules, Vec<(&'static str, S
     (built, unusable)
 }
 
-fn load_manifest(path: &Path) -> Result<Manifest, String> {
-    let manifest = Manifest::load_from_file(path)
+/// Reads and parses the manifest; also returns the fingerprint of the content as read.
+fn load_manifest(path: &Path) -> Result<(Manifest, String), String> {
+    let content = std::fs::read_to_string(path)
         .map_err(|err| format!("cannot read manifest '{}': {err}", path.display()))?;
+    let manifest = Manifest::parse(&content);
     if manifest.is_empty() {
         return Err(format!(
             "manifest '{}' has no '<blake3-hash>  <path>' lines",
             path.display()
         ));
     }
-    Ok(manifest)
+    Ok((manifest, Manifest::fingerprint_hex(&content)))
 }
 
 /// Strict variant used by reload: any unusable manifest or blocklist is an error, so the
@@ -838,12 +1175,15 @@ fn build_ruleset(cfg: &RulesConfig) -> Result<BuiltRules, String> {
 /// Loads the detection rules at startup. A missing or invalid rules file is a startup error
 /// (security configuration must not fail open silently); an unusable manifest or blocklist only
 /// disables the rule that needs it, with a notice in the log.
-fn load_rules(config: &DaemonConfig, notices: &mut Vec<String>) -> io::Result<Arc<Rules>> {
+fn load_rules(
+    config: &DaemonConfig,
+    notices: &mut Vec<String>,
+) -> io::Result<(Arc<Rules>, Option<LoadedManifest>)> {
     let Some(path) = &config.rules_path else {
         eyelid_common::info!(
             "eyelidd: no [telemetry] rules configured; detection rules are disabled"
         );
-        return Ok(Arc::new(Rules::default()));
+        return Ok((Arc::new(Rules::default()), None));
     };
     let cfg =
         read_rules_config(path).map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
@@ -853,12 +1193,13 @@ fn load_rules(config: &DaemonConfig, notices: &mut Vec<String>) -> io::Result<Ar
             .into_iter()
             .map(|(rule, err)| format!("{rule} rule disabled: {err}")),
     );
+    notices.extend(built.manifest.as_ref().map(LoadedManifest::notice));
     eyelid_common::info!(
         "eyelidd: loaded {} detection rule(s) from '{}'",
         built.ruleset.enabled_count(),
         path.display()
     );
-    Ok(Arc::new(Rules::new(built.ruleset)))
+    Ok((Arc::new(Rules::new(built.ruleset)), built.manifest))
 }
 
 /// Emits a notice for events the kernel lost to a full ring buffer since the last check.

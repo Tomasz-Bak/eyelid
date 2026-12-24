@@ -84,7 +84,30 @@ if [ "$INIT" = systemd ]; then
     systemctl daemon-reload
 fi
 # Shipped adapters; the directory stays when it holds operator-added adapters
-rm -f /usr/local/libexec/eyelid/notify-mako
+rm -f /usr/local/libexec/eyelid/notify-mako /usr/local/libexec/eyelid/manifest-refresh
+# Package-manager hooks: the apt drop-in and the portage bashrc block (the rest of bashrc is kept)
+rm -f /etc/apt/apt.conf.d/80eyelid-manifest
+if [ -f /etc/portage/bashrc ] && grep -q '^# \(BEGIN\|END\) eyelid manifest refresh$' /etc/portage/bashrc; then
+    # Strip the block only when BEGIN and END each appear exactly once, in that order
+    BLOCK="$(awk '
+        /^# BEGIN eyelid manifest refresh$/ { nb++; if (!bl) bl = NR }
+        /^# END eyelid manifest refresh$/ { ne++; if (!el) el = NR }
+        END { print (nb == 1 && ne == 1 && bl < el) ? "ok" : "bad" }
+    ' /etc/portage/bashrc)"
+    if [ "$BLOCK" = ok ]; then
+        BASHRC_TMP="$(mktemp /etc/portage/.bashrc.XXXXXX)"
+        awk '
+            /^# BEGIN eyelid manifest refresh$/ { skip = 1; next }
+            /^# END eyelid manifest refresh$/ { skip = 0; next }
+            !skip { print }
+        ' /etc/portage/bashrc >"$BASHRC_TMP"
+        cat "$BASHRC_TMP" >/etc/portage/bashrc
+        rm -f "$BASHRC_TMP"
+    else
+        echo "uninstall.sh: /etc/portage/bashrc has unpaired or repeated eyelid markers; leaving it untouched." >&2
+        echo "uninstall.sh: remove the '# BEGIN eyelid manifest refresh' ... '# END eyelid manifest refresh' block by hand." >&2
+    fi
+fi
 # Manual pages
 rm -f /usr/local/share/man/man8/eyelidd.8 /usr/local/share/man/man1/eyelid-log.1 /usr/local/share/man/man1/eyelid-notify.1
 rmdir /usr/local/libexec/eyelid 2>/dev/null || true

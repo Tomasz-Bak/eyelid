@@ -607,7 +607,8 @@ impl DaemonConfig {
     /// Formats standardized CLI usage and help text.
     pub fn help_text() -> &'static str {
         concat!(
-            "Usage: eyelidd [OPTIONS]\n\n",
+            "Usage: eyelidd [OPTIONS]\n",
+            "       eyelidd manifest <diff|refresh|add|remove> [OPTIONS] [PATH...]  (see eyelidd manifest --help)\n\n",
             "Options:\n",
             "  -c, --config <PATH>           Path to TOML configuration file [default: /etc/eyelid/eyelid.toml]\n",
             "      --format <ansi|binary>    Telemetry output format [default: auto (ansi on TTY, binary otherwise)]\n",

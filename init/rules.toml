@@ -22,11 +22,28 @@ severity = "critical"
 # comments allowed (same format as the whitelist). If it is missing or empty at startup the rule is
 # disabled and a notice says why.
 #
-# Generate or regenerate it from binaries you trust, then reload:
+# Generate it once from binaries you trust (install.sh does this when the file is absent):
 #   eyelidd --hash /usr/bin/* /usr/sbin/* /bin/* /sbin/* > /etc/eyelid/manifest.b3
 #   rc-service eyelidd reload
-# Package upgrades change digests: regenerate the manifest after upgrading, or every updated
-# binary is reported as a mismatch.
+# Package upgrades change digests. Do NOT regenerate the whole file; refresh the changed entries as
+# root, which checks each file against the package database (dpkg, rpm, portage) and records who
+# changed it, when, why and on what basis (the apt and portage hooks installed by install.sh do this
+# automatically):
+#   eyelidd manifest diff
+#   eyelidd manifest refresh --reason "apt upgrade openssh" /usr/bin/ssh
+# --force skips the package check (basis "forced") and raises a critical alert.
+#
+# manifest_change: not a configurable rule, part of hash_mismatch. Whenever a reload finds the
+# manifest entries different from the previous ones, one alert per added, removed or changed entry
+# is logged (details: path, old, new, basis, by, reason, changed, reverified). Severity is medium
+# for a change the daemon re-verified against the package database at reload, high for a removal,
+# and critical for anything it cannot confirm: a forced change, an entry edited by hand (no
+# annotation), a reused annotation, a stale removal tombstone or a failed re-verification.
+# Disabling hash_mismatch raises a high alert; the next enable diffs against the last loaded
+# manifest. A manifest changed while the daemon was stopped raises a critical alert at the next
+# start. The log records "manifest <path>: <N> entries, fingerprint <16 hex>" at every start,
+# reload and log rotation. The write commands only touch this manifest, which must be a root-owned
+# regular file not writable by group or other.
 manifest = "/etc/eyelid/manifest.b3"
 
 

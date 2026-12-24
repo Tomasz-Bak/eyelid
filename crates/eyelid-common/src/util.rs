@@ -36,6 +36,26 @@ pub fn escape_control(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// True for characters that change how text displays without being visible: control
+/// characters, bidirectional overrides and isolates, zero-width and other format characters,
+/// and line/paragraph separators. Free text that ends up in alerts (a manifest change reason)
+/// must not contain them, or it can disguise what an operator reads.
+pub fn is_deceptive_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+        )
+}
+
 /// Encodes a 32-byte array into a 64-character lowercase hex string.
 pub fn hex_encode_32(bytes: &[u8; 32]) -> String {
     const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
@@ -139,6 +159,19 @@ mod tests {
             "\\x7f\\x85\\x9b\u{a0}"
         );
         assert_eq!(escape_control(""), "");
+    }
+
+    #[test]
+    fn deceptive_chars_cover_bidi_zero_width_and_separators_only() {
+        for c in [
+            '\u{202E}', '\u{2066}', '\u{200B}', '\u{200D}', '\u{FEFF}', '\u{2028}', '\u{00AD}',
+            '\n', '\u{85}',
+        ] {
+            assert!(is_deceptive_char(c), "{c:?}");
+        }
+        for c in ['a', ' ', 'é', '✓', '\u{00A0}', '-', '漢'] {
+            assert!(!is_deceptive_char(c), "{c:?}");
+        }
     }
 
     #[test]

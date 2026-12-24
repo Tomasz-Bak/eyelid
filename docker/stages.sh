@@ -609,6 +609,272 @@ check_hash_mismatch_hook() {
     rm -rf "$hookdir" "$hook" "$hook-pager" "$hook-high" "$probe"
 }
 
+# --- Audited manifest refresh -------------------------------------------------------------
+MF=/etc/eyelid/manifest.b3
+EYELIDD=/usr/local/bin/eyelidd
+MF_HOOKDIR=/run/eyelid-manifest-test
+MF_HOOK=/usr/local/libexec/eyelid-manifest-test-hook
+MF_COPY=/usr/local/bin/eyelid-e2e-copy
+
+# mf_fps: the fingerprints of every manifest notice in the log, oldest first.
+mf_fps() {
+    { "$BIN/eyelid-log" summary "$LOG" 2>/dev/null | grep -oE "manifest $MF: [0-9]+ entries, fingerprint [0-9a-f]{16}" || true; } | awk '{print $NF}'
+}
+# mf_fp_of_file: first 16 hex of the BLAKE3 of the manifest, as the daemon's notice prints it.
+mf_fp_of_file() { "$EYELIDD" --hash "$MF" | cut -c1-16; }
+# mf_wait_fp LABEL: waits until the newest notice carries the fingerprint of the manifest on disk.
+mf_wait_fp() {
+    local want last=""
+    want="$(mf_fp_of_file)"
+    for _ in $(seq 1 60); do
+        last="$(mf_fps | tail -n 1)"
+        [ "$last" != "$want" ] || return 0
+        sleep 0.5
+    done
+    "$BIN/eyelid-log" summary "$LOG" | sed -n '/^Notices/,/^Reloads/p' >&2 || true
+    fail "$1: newest manifest notice fingerprint '$last' != manifest fingerprint $want"
+}
+# mf_wait_alert LABEL SEVERITY SUMMARY [JSON-FRAGMENT...]: waits until the log summary lists the
+# manifest_change alert and the notify adapter received it with every JSON fragment.
+mf_wait_alert() {
+    local label="$1" sev="$2" summary="$3" cand frag in_log=0
+    shift 3
+    for _ in $(seq 1 60); do
+        "$BIN/eyelid-log" summary "$LOG" >"$work/mf-summary.txt" 2>&1 || true
+        if grep -qF "  ${sev^^}  manifest_change  $summary" "$work/mf-summary.txt"; then
+            in_log=1
+            cand="$(grep -F '"rule":"manifest_change"' "$MF_HOOKDIR/out" 2>/dev/null | grep -F "\"severity\":\"${sev,,}\"" | grep -F "\"summary\":\"$summary\"" || true)"
+            for frag in "$@"; do cand="$(grep -F -- "$frag" <<<"$cand" || true)"; done
+            [ -z "$cand" ] || return 0
+        fi
+        sleep 0.5
+    done
+    sed -n '/^Alerts/,/^Snapshot execs/p' "$work/mf-summary.txt" >&2 || true
+    cat "$MF_HOOKDIR/out" >&2 2>/dev/null || true
+    fail "$label: no $sev manifest_change alert '$summary' (in log: $in_log; adapter fragments: $*)"
+}
+# mf_wait_reload N: waits until the log holds more than N reload markers.
+mf_wait_reload() {
+    for _ in $(seq 1 60); do
+        [ "$(reload_markers)" -le "$1" ] || return 0
+        sleep 0.5
+    done
+    fail "$2: the service was not reloaded"
+}
+# mf_sed_digest PATH: replaces the manifest digest of PATH with a wrong one, as a hand edit.
+mf_sed_digest() { # PATH [HEXCHAR]: the digest becomes 64 times HEXCHAR (default b)
+    local c="${2:-b}"
+    sed -i -E "s#^[0-9a-f]{64}  $1\$#$(printf "$c%.0s" $(seq 1 64))  $1#" "$MF"
+    grep -qE "^$c{64}  $1\$" "$MF" || fail "could not corrupt the manifest line of $1"
+}
+# mf_count_alerts TEXT: how many alerts in the log summary carry TEXT.
+mf_count_alerts() { { "$BIN/eyelid-log" summary "$LOG" 2>/dev/null | grep -cF "$1" || true; }; }
+
+# Hook, apt drop-in (both inits) and, under OpenRC, the portage bashrc block after an install.
+assert_manifest_packaging() {
+    assert_file /usr/local/libexec/eyelid/manifest-refresh "root:root 755"
+    cmp -s /usr/local/libexec/eyelid/manifest-refresh /src/init/hooks/manifest-refresh || fail "manifest-refresh differs from the shipped hook"
+    assert_file /etc/apt/apt.conf.d/80eyelid-manifest "root:root 644"
+    grep -qF 'DPkg::Post-Invoke' /etc/apt/apt.conf.d/80eyelid-manifest \
+        && grep -qF '/usr/local/libexec/eyelid/manifest-refresh dpkg' /etc/apt/apt.conf.d/80eyelid-manifest \
+        || { cat /etc/apt/apt.conf.d/80eyelid-manifest >&2; fail "apt drop-in does not call the hook"; }
+    apt-config dump >"$work/apt-config.txt" 2>&1 || true
+    grep -qF 'manifest-refresh dpkg' "$work/apt-config.txt" || fail "apt does not pick up the post-invoke hook"
+}
+
+# check_manifest_refresh: the audited `eyelidd manifest` workflow end to end, against the running
+# service, with a notify adapter capturing the alert JSON.
+check_manifest_refresh() {
+    local m0 fp_a fp_b fp_c hook_copy_line
+    cp -p "$MF" "$work/manifest.mf-good"
+    cp -p /etc/eyelid/notify.toml "$work/notify.toml.mf-good"
+    grep -qE "^[0-9a-f]{64}  /usr/bin/false\$" "$MF" || fail "manifest lacks /usr/bin/false"
+
+    # Adapter that records every notification
+    install -d -o eyelid-notify -g eyelid -m 0755 "$MF_HOOKDIR"
+    if [ "$STAGE" = systemd ]; then
+        install -d /etc/systemd/system/eyelid-notify.service.d
+        printf '[Service]\nReadWritePaths=%s\n' "$MF_HOOKDIR" >/etc/systemd/system/eyelid-notify.service.d/manifest-test.conf
+        systemctl daemon-reload
+    fi
+    printf '#!/bin/sh\ncat >> %s/out\n' "$MF_HOOKDIR" >"$MF_HOOK"
+    chmod 0755 "$MF_HOOK"
+    printf '\n[adapter.manifest]\ncommand = "%s"\n' "$MF_HOOK" >>/etc/eyelid/notify.toml
+    svc_do restart eyelid-notify >/dev/null
+    wait_notify manifest-adapter
+    svc_up || fail "service is down before the manifest checks"
+
+    # 9a. a notice with the fingerprint of the manifest was written at start / the last reload
+    mf_wait_fp "notice at start"
+    fp_a="$(mf_fps | tail -n 1)"
+    [ -n "$fp_a" ] || fail "no manifest fingerprint notice in the log"
+
+    # 1. Hand edit raises a critical alert without a basis
+    m0="$(reload_markers)"
+    mf_sed_digest /usr/bin/true
+    svc_do reload eyelidd >/dev/null || fail "reload after the hand edit failed"
+    mf_wait_alert hand-edit critical "manifest entry changed: /usr/bin/true" '"path":"/usr/bin/true"' '"basis":"-"' '"by":"-"'
+    mf_wait_fp "notice after hand edit"
+    fp_b="$(mf_fps | tail -n 1)"
+    [ "$fp_b" != "$fp_a" ] || fail "fingerprint did not change after the hand edit"
+    ok "manifest hand edit: critical manifest_change alert (basis '-') and a new fingerprint notice"
+
+    # 2. diff
+    run_script mf-diff-bad 1 "$EYELIDD" manifest diff /usr/bin/true
+    grep -q '^changed /usr/bin/true ' "$work/mf-diff-bad.log" || { cat "$work/mf-diff-bad.log" >&2; fail "diff did not print 'changed /usr/bin/true'"; }
+
+    # 7. Non-root refresh is refused and writes nothing
+    cp -p "$MF" "$work/manifest.edited"
+    rm -f "$MF.prev"
+    run_script mf-nonroot 1 runuser -u tester -- "$EYELIDD" manifest refresh --reason x /usr/bin/true
+    cmp -s "$MF" "$work/manifest.edited" || fail "non-root refresh changed the manifest"
+    [ ! -e "$MF.prev" ] || fail "non-root refresh wrote $MF.prev"
+    ok "manifest diff exits 1 on a changed entry; a non-root refresh is refused and writes nothing"
+
+    # 3. Verified refresh: dpkg confirms the digest, the service is reloaded by the command itself
+    m0="$(reload_markers)"
+    run_script mf-refresh 0 "$EYELIDD" manifest refresh --reason "e2e" /usr/bin/true
+    grep -qE '^refreshed /usr/bin/true .*\(dpkg:coreutils' "$work/mf-refresh.log" || { cat "$work/mf-refresh.log" >&2; fail "refresh output lacks 'refreshed /usr/bin/true ... (dpkg:coreutils'"; }
+    grep -B1 -E "^[0-9a-f]{64}  /usr/bin/true\$" "$MF" | head -n 1 \
+        | grep -qE '^#@ changed=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z by=[^ ]+ basis=dpkg:coreutils reason=e2e$' \
+        || { grep -B2 -F '/usr/bin/true' "$MF" >&2; fail "no changed=... basis=dpkg:coreutils annotation before /usr/bin/true"; }
+    assert_file "$MF" "root:root 644"
+    assert_file "$MF.prev" "root:root 644"
+    cmp -s "$MF.prev" "$work/manifest.edited" || fail "manifest.b3.prev is not the pre-refresh manifest"
+    mf_wait_reload "$m0" refresh
+    mf_wait_alert refresh medium "manifest entry changed: /usr/bin/true" '"basis":"dpkg:coreutils"' '"reason":"e2e"' '"path":"/usr/bin/true"'
+    mf_wait_fp "notice after refresh"
+    fp_c="$(mf_fps | tail -n 1)"
+    [ "$fp_c" != "$fp_b" ] || fail "fingerprint did not change after the refresh"
+    run_script mf-diff-ok 0 "$EYELIDD" manifest diff /usr/bin/true
+    grep -q '^ok /usr/bin/true' "$work/mf-diff-ok.log" || { cat "$work/mf-diff-ok.log" >&2; fail "diff did not print 'ok /usr/bin/true'"; }
+    ok "manifest refresh: dpkg-verified, annotated, .prev kept, service reloaded, medium alert with basis and reason, new fingerprint"
+
+    # 4. Unverifiable additions are refused without --force; forced ones raise a critical alert
+    cp /usr/bin/true "$MF_COPY"
+    chmod 0755 "$MF_COPY"
+    cp -p "$MF" "$work/manifest.pre-add"
+    run_script mf-add-refused 1 "$EYELIDD" manifest add --reason e2e "$MF_COPY"
+    cmp -s "$MF" "$work/manifest.pre-add" || fail "a refused add changed the manifest"
+    m0="$(reload_markers)"
+    run_script mf-add-force 0 "$EYELIDD" manifest add --force --reason e2e "$MF_COPY"
+    grep -q "^added $MF_COPY " "$work/mf-add-force.log" || { cat "$work/mf-add-force.log" >&2; fail "forced add did not print 'added $MF_COPY'"; }
+    grep -qE "^[0-9a-f]{64}  $MF_COPY\$" "$MF" || fail "forced add did not list $MF_COPY"
+    mf_wait_reload "$m0" add-force
+    mf_wait_alert add-force critical "manifest entry added: $MF_COPY" '"basis":"forced"' '"reason":"e2e"'
+    ok "manifest add: refused (manifest byte-identical) without --force; --force lists it with a critical alert (basis forced)"
+
+    # 6. The package-manager hook refreshes what dpkg confirms and leaves the rest
+    mf_sed_digest /usr/bin/false
+    svc_do reload eyelidd >/dev/null || fail "reload after corrupting /usr/bin/false failed"
+    mf_wait_alert hook-corrupt critical "manifest entry changed: /usr/bin/false" '"basis":"-"'
+    printf 'tampered\n' >>"$MF_COPY"
+    hook_copy_line="$(grep -E "^[0-9a-f]{64}  $MF_COPY\$" "$MF")"
+    m0="$(reload_markers)"
+    run_script mf-hook 0 /usr/local/libexec/eyelid/manifest-refresh dpkg
+    grep -B1 -E "^[0-9a-f]{64}  /usr/bin/false\$" "$MF" | head -n 1 \
+        | grep -qE '^#@ changed=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z by=[^ ]+ basis=dpkg:coreutils reason=dpkg post-invoke$' \
+        || { cat "$work/mf-hook.log" >&2; grep -B2 -F '/usr/bin/false' "$MF" >&2; fail "hook did not refresh /usr/bin/false with a dpkg annotation"; }
+    [ "$(grep -E "^[0-9a-f]{64}  $MF_COPY\$" "$MF")" = "$hook_copy_line" ] || fail "hook refreshed an entry the package database cannot verify"
+    run_script mf-hook-diff-false 0 "$EYELIDD" manifest diff /usr/bin/false
+    run_script mf-hook-diff-copy 1 "$EYELIDD" manifest diff "$MF_COPY"
+    mf_wait_reload "$m0" hook
+    mf_wait_alert hook medium "manifest entry changed: /usr/bin/false" '"basis":"dpkg:coreutils"' '"reason":"dpkg post-invoke"'
+    ok "manifest-refresh dpkg: refreshed the corrupted /usr/bin/false (annotated dpkg:coreutils), left the unverifiable entry, exit 0"
+
+    # 5. Removal leaves a tombstone and raises a high alert
+    run_script mf-remove 0 "$EYELIDD" manifest remove --reason e2e "$MF_COPY"
+    grep -q "^removed $MF_COPY" "$work/mf-remove.log" || { cat "$work/mf-remove.log" >&2; fail "remove did not print 'removed $MF_COPY'"; }
+    grep -qE "^#@ removed path=$MF_COPY changed=[^ ]+ by=[^ ]+ basis=manual reason=e2e\$" "$MF" || { tail -n 3 "$MF" >&2; fail "no tombstone for $MF_COPY"; }
+    if grep -qE "^[0-9a-f]{64}  $MF_COPY\$" "$MF"; then fail "remove left the entry listed"; fi
+    mf_wait_alert remove high "manifest entry removed: $MF_COPY" '"basis":"manual"' '"reason":"e2e"'
+    ok "manifest remove: tombstone written, high alert (basis manual)"
+
+    # Write commands only touch the configured manifest; reasons may not hide text
+    cp -p "$MF" "$work/manifest.pre-elsewhere"
+    cp -p "$MF" "$work/other.b3"
+    cp -p "$work/other.b3" "$work/other.b3.pre"
+    mf_sed_digest /usr/bin/true
+    cp -p "$MF" "$work/manifest.pre-elsewhere"
+    run_script mf-elsewhere-refresh 1 "$EYELIDD" manifest refresh --manifest "$work/other.b3" --reason e2e /usr/bin/true
+    run_script mf-elsewhere-add 1 "$EYELIDD" manifest add --force --manifest "$work/other.b3" --reason e2e /usr/bin/true
+    cmp -s "$work/other.b3" "$work/other.b3.pre" || fail "a write command changed a manifest other than the configured one"
+    cmp -s "$MF" "$work/manifest.pre-elsewhere" || fail "a refused write command changed the configured manifest"
+    run_script mf-bidi 2 "$EYELIDD" manifest refresh --reason "$(printf 'e2e \342\200\256gnp.exe')" /usr/bin/true
+    cmp -s "$MF" "$work/manifest.pre-elsewhere" || fail "a refused bidi reason changed the manifest"
+    cp -p "$work/manifest.mf-good" "$MF"
+    ok "manifest write commands refuse --manifest other than the configured file (exit 1, untouched) and a reason with U+202E (exit 2)"
+
+    # Annotation reuse: swapping only the hex digest under a valid annotation is not a verified change
+    mf_sed_digest /usr/bin/head
+    m0="$(reload_markers)"
+    run_script mf-reuse-refresh 0 "$EYELIDD" manifest refresh --reason e2e /usr/bin/head
+    mf_wait_reload "$m0" reuse-refresh
+    mf_wait_fp "after the verified refresh of head"
+    grep -B1 -E "^[0-9a-f]{64}  /usr/bin/head\$" "$MF" | head -n 1 | grep -q 'basis=dpkg:coreutils' || fail "no dpkg annotation before /usr/bin/head"
+    mf_sed_digest /usr/bin/head c
+    svc_do reload eyelidd >/dev/null || fail "reload after the digest swap failed"
+    mf_wait_alert annotation-reuse critical "manifest entry changed: /usr/bin/head" '"new":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"' '"note":"digest changed without a new annotation"'
+    cp -p "$work/manifest.mf-good" "$MF"
+    svc_do reload eyelidd >/dev/null || fail "reload after restoring the manifest failed"
+    mf_wait_fp "after annotation reuse"
+    ok "a digest swapped under an existing annotation raises a critical alert with the 'without a new annotation' note"
+
+    # Disable and enable hash_mismatch around a manifest edit
+    cp -p /etc/eyelid/rules.toml "$work/rules.toml.mf-good"
+    sed -i -E '/^\[hash_mismatch\]/,/^\[/ s/^enabled[[:space:]]*=.*/enabled = false/' /etc/eyelid/rules.toml
+    grep -A3 '^\[hash_mismatch\]' /etc/eyelid/rules.toml | grep -qx 'enabled = false' || fail "could not disable hash_mismatch in rules.toml"
+    svc_do reload eyelidd >/dev/null || fail "reload with hash_mismatch disabled failed"
+    mf_wait_alert disable high "hash_mismatch disabled" "\"path\":\"$MF\""
+    mf_sed_digest /usr/bin/cat
+    cp -p "$work/rules.toml.mf-good" /etc/eyelid/rules.toml
+    svc_do reload eyelidd >/dev/null || fail "reload with hash_mismatch re-enabled failed"
+    mf_wait_alert enable critical "manifest entry changed: /usr/bin/cat" '"path":"/usr/bin/cat"' '"basis":"-"' '"note":"digest changed without a new annotation"'
+    cp -p "$work/manifest.mf-good" "$MF"
+    svc_do reload eyelidd >/dev/null || fail "reload after restoring the manifest failed"
+    mf_wait_fp "after re-enable"
+    ok "disabling hash_mismatch raises a high alert; re-enabling diffs against the last loaded manifest (critical, unannotated edit)"
+
+    # Restart baseline: a manifest edited while the daemon is stopped is reported at the next start
+    local base_alerts fp_old fp_new
+    base_alerts="$(mf_count_alerts 'manifest changed while eyelidd was not running')"
+    [ "$base_alerts" -eq 0 ] || fail "a restart baseline alert exists before the test"
+    fp_old="$(mf_fp_of_file)"
+    local nfp; nfp="$(mf_fps | wc -l)"
+    svc_do restart eyelidd >/dev/null || fail "restart without a change failed"
+    wait_service restart-unchanged
+    for _ in $(seq 1 60); do [ "$(mf_fps | wc -l)" -gt "$nfp" ] && break; sleep 0.5; done
+    [ "$(mf_fps | wc -l)" -gt "$nfp" ] || fail "no manifest notice after the restart"
+    [ "$(mf_count_alerts 'manifest changed while eyelidd was not running')" -eq 0 ] || { "$BIN/eyelid-log" summary "$LOG" >&2; fail "restart without a change raised a baseline alert"; }
+    svc_do stop eyelidd >/dev/null || fail "stopping eyelidd failed"
+    for _ in $(seq 1 50); do svc_down && break; sleep 0.1; done
+    svc_down || fail "eyelidd did not stop"
+    mf_sed_digest /usr/bin/ls
+    fp_new="$(mf_fp_of_file)"
+    [ "$fp_new" != "$fp_old" ] || fail "editing the manifest did not change its fingerprint"
+    svc_do start eyelidd >/dev/null || fail "starting eyelidd failed"
+    wait_service restart-changed
+    mf_wait_alert baseline critical "manifest changed while eyelidd was not running" "\"old\":\"$fp_old\"" "\"new\":\"$fp_new\"" "\"path\":\"$MF\""
+    cp -p "$work/manifest.mf-good" "$MF"
+    svc_do reload eyelidd >/dev/null || fail "reload after restoring the manifest failed"
+    mf_wait_fp "after baseline"
+    ok "restart baseline: no alert for an unchanged restart; a manifest edited while stopped raises a critical alert with old and new fingerprint"
+
+    # Restore the pristine manifest and notifier
+    rm -f "$MF_COPY" "$MF.prev"
+    cp -p "$work/manifest.mf-good" "$MF"
+    cp -p "$work/notify.toml.mf-good" /etc/eyelid/notify.toml
+    svc_do reload eyelidd >/dev/null || fail "reload after restoring the manifest failed"
+    if [ "$STAGE" = systemd ]; then
+        rm -rf /etc/systemd/system/eyelid-notify.service.d
+        systemctl daemon-reload
+        systemctl reset-failed eyelid-notify 2>/dev/null || true
+    fi
+    svc_do restart eyelid-notify >/dev/null
+    wait_notify manifest-adapter-removed
+    rm -rf "$MF_HOOKDIR" "$MF_HOOK"
+}
+
 # A legacy (NDJSON + logrotate) install: account, configs, logrotate policy and append-only logs.
 legacy_state() {
     groupadd --system eyelid
@@ -656,7 +922,16 @@ stage_install() {
     touch /run/openrc/softlevel
 
     # --- Fresh install -----------------------------------------------------------------------
+    # /etc/portage exists before the first install: the installer adds its bashrc block there.
+    mkdir -p /etc/portage
     run_script install-fresh 0 "$INSTALL" --viewer tester
+    assert_manifest_packaging
+    [ "$(grep -c '^# BEGIN eyelid manifest refresh$' /etc/portage/bashrc)" -eq 1 ] \
+        && [ "$(grep -c '^# END eyelid manifest refresh$' /etc/portage/bashrc)" -eq 1 ] \
+        && grep -qF 'manifest-refresh portage "${CATEGORY}/${PF}"' /etc/portage/bashrc \
+        && grep -qE '^post_pkg_postinst\(\)' /etc/portage/bashrc || { cat /etc/portage/bashrc >&2; fail "fresh install did not add the portage bashrc block once"; }
+    bash -n /etc/portage/bashrc || fail "portage bashrc block is not valid shell"
+    cp -p /etc/portage/bashrc "$work/bashrc.block"
     grep -q "setup-keys" "$work/install-fresh.log" || { cat "$work/install-fresh.log" >&2; fail "no setup-keys hint without a seal key"; }
     getent passwd eyelid | grep -q ':/sbin/nologin$' || fail "user eyelid missing or has a login shell"
     id -nG tester | tr ' ' '\n' | grep -qx eyelid || fail "--viewer did not add tester to group eyelid"
@@ -714,6 +989,9 @@ stage_install() {
     verify_expect "log with alert frames still verifies" 0 "sealed yes" --key-file "$work/seed.hex" "$LOG"
     ok "hash_mismatch: exec of a binary with a wrong manifest digest raised an alert, delivered as JSON to the notify.toml adapters by severity; an invalid notify.toml blocks start"
 
+    check_manifest_refresh
+    verify_expect "log with manifest_change alerts still verifies" 0 "sealed yes" --key-file "$work/seed.hex" "$LOG"
+
     # --- Re-install over a running service ---------------------------------------------------
     run_script install-again 0 "$INSTALL"
     grep -q "keeping existing /etc/eyelid/eyelid.toml" "$work/install-again.log" || fail "re-install did not keep the config"
@@ -721,7 +999,9 @@ stage_install() {
     if grep -q "setup-keys" "$work/install-again.log"; then fail "setup-keys hint shown although a seal key exists"; fi
     wait_service reinstall
     wait_notify reinstall
-    ok "re-install keeps configs and restarts the service"
+    assert_manifest_packaging
+    cmp -s /etc/portage/bashrc "$work/bashrc.block" || { cat /etc/portage/bashrc >&2; fail "re-install changed the portage bashrc (block not idempotent)"; }
+    ok "re-install keeps configs and restarts the service; the hook files and the portage block are unchanged"
 
     # --- Refused installs leave the running install untouched --------------------------------
     bin_before="$(stat -c %Y /usr/local/bin/eyelidd)"
@@ -753,6 +1033,8 @@ stage_install() {
     if rc-update show default 2>/dev/null | grep -qw eyelid-notify; then fail "uninstall left eyelid-notify in the runlevel"; fi
     assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-top /usr/local/bin/eyelid-log /etc/init.d/eyelidd
     assert_gone /usr/local/bin/eyelid-notify /etc/init.d/eyelid-notify /usr/local/libexec/eyelid/notify-mako
+    assert_gone /usr/local/libexec/eyelid/manifest-refresh /etc/apt/apt.conf.d/80eyelid-manifest
+    if grep -q 'eyelid manifest refresh' /etc/portage/bashrc; then cat /etc/portage/bashrc >&2; fail "uninstall left the portage bashrc block"; fi
     assert_man_pages_gone
     for p in /etc/eyelid/eyelid.toml /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify /var/lib/eyelid/seal.key "$LOG/current.elog"; do
         [ -e "$p" ] || fail "uninstall without --purge removed $p"
@@ -760,13 +1042,30 @@ stage_install() {
     getent passwd eyelid >/dev/null || fail "uninstall without --purge removed user eyelid"
     getent passwd eyelid-notify >/dev/null || fail "uninstall without --purge removed user eyelid-notify"
     verify_expect "kept log verifies after uninstall" 0 "result ok" --key-file "$work/seed.hex" "$LOG"
+    # A bashrc that already defines post_pkg_postinst keeps it: no block, the rest untouched.
+    printf '# local portage settings\nMAKEOPTS="-j2"\npost_pkg_postinst() {\n    echo local hook\n}\n' >/etc/portage/bashrc
+    cp -p /etc/portage/bashrc "$work/bashrc.own"
     run_script install-after-uninstall 0 "$INSTALL"
     wait_service reinstall-after-uninstall
     wait_notify reinstall-after-uninstall
-    ok "uninstall keeps configs, key, log and account; a later install picks them up"
+    cmp -s /etc/portage/bashrc "$work/bashrc.own" || { cat /etc/portage/bashrc >&2; fail "install touched a bashrc that defines post_pkg_postinst"; }
+    grep -q 'already defines post_pkg_postinst' "$work/install-after-uninstall.log" || { cat "$work/install-after-uninstall.log" >&2; fail "install did not explain the post_pkg_postinst conflict"; }
+    assert_manifest_packaging
+    ok "uninstall keeps configs, key, log and account and removes hook, apt drop-in and portage block; a later install picks them up and respects a bashrc with its own post_pkg_postinst"
+
+    # A bashrc with a BEGIN marker but no END marker is never rewritten, by install or uninstall
+    printf '# local\nMAKEOPTS="-j2"\n# BEGIN eyelid manifest refresh\npost_pkg_postinst() { echo half; }\n' >/etc/portage/bashrc
+    cp -p /etc/portage/bashrc "$work/bashrc.unpaired"
+    run_script install-unpaired 0 "$INSTALL"
+    cmp -s /etc/portage/bashrc "$work/bashrc.unpaired" || { cat /etc/portage/bashrc >&2; fail "install rewrote a bashrc with an unpaired BEGIN marker"; }
+    grep -q 'unpaired or repeated' "$work/install-unpaired.log" || { cat "$work/install-unpaired.log" >&2; fail "install did not explain the unpaired markers"; }
+    wait_service reinstall-unpaired
+    wait_notify reinstall-unpaired
 
     # --- Uninstall --purge -------------------------------------------------------------------
     run_script uninstall-purge 0 "$UNINSTALL" --purge
+    cmp -s /etc/portage/bashrc "$work/bashrc.unpaired" || { cat /etc/portage/bashrc >&2; fail "uninstall rewrote a bashrc with an unpaired BEGIN marker"; }
+    assert_gone /usr/local/libexec/eyelid/manifest-refresh /etc/apt/apt.conf.d/80eyelid-manifest
     svc_down || fail "purge left eyelidd running"
     notify_down || fail "purge left eyelid-notify running"
     assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-notify /etc/init.d/eyelidd /etc/init.d/eyelid-notify /etc/eyelid /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify "$LOG" /var/lib/eyelid /run/eyelidd
@@ -799,6 +1098,7 @@ stage_install() {
 
     run_script uninstall-final 0 "$UNINSTALL" --purge
     assert_gone /etc/eyelid "$LOG"
+    rm -rf /etc/portage
     echo "PASS: install"
 }
 
@@ -1003,6 +1303,10 @@ stage_systemd() {
     verify_expect "log with alert frames still verifies" 0 "sealed yes" --key-file "$work/seed.hex" "$LOG"
     ok "alert delivered as JSON to the notify.toml adapters by severity; an invalid notify.toml blocks start"
 
+    assert_manifest_packaging
+    check_manifest_refresh
+    verify_expect "log with manifest_change alerts still verifies" 0 "sealed yes" --key-file "$work/seed.hex" "$LOG"
+
     # --- Readiness: a broken config must fail the start --------------------------------------
     cp -p /etc/eyelid/eyelid.toml "$work/eyelid.toml.good"
     sed -i 's/^heartbeat_secs = 5$/heartbeat_secs = "abc"/' /etc/eyelid/eyelid.toml
@@ -1082,6 +1386,7 @@ stage_systemd() {
     notify_down || fail "uninstall left eyelid-notify running"
     [ "$(systemctl is-enabled eyelid-notify 2>&1 || true)" != enabled ] || fail "uninstall left eyelid-notify enabled"
     assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-top /usr/local/bin/eyelid-log /usr/local/bin/eyelid-notify /usr/local/libexec/eyelid/notify-mako
+    assert_gone /usr/local/libexec/eyelid/manifest-refresh /etc/apt/apt.conf.d/80eyelid-manifest
     assert_man_pages_gone
     assert_gone "$SD_SYSTEM/eyelidd.service" "$SD_SYSTEM/eyelid-notify.service" /etc/systemd/system/multi-user.target.wants/eyelidd.service /etc/systemd/system/multi-user.target.wants/eyelid-notify.service
     systemctl cat eyelidd >/dev/null 2>&1 && fail "systemd still knows eyelidd.service after uninstall"

@@ -23,7 +23,7 @@ pub use blocklist::Blocklist;
 pub use dns_rules::DnsRuleChecker;
 pub use domain_cache::{DomainCache, DEFAULT_DOMAIN_CACHE_CAPACITY};
 pub use hasher::{Blake3Hasher, DEFAULT_HASH_CACHE_CAPACITY};
-pub use manifest::Manifest;
+pub use manifest::{Annotation, Manifest, ManifestChange, ManifestDoc, Tombstone};
 pub use processor::TapProcessor;
 pub use rules::{HashMismatchRule, Rules, Ruleset, RULE_HASH_MISMATCH};
 pub use socket_table::{SocketEntry, SocketTable};

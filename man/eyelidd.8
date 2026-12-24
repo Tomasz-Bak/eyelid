@@ -11,6 +11,10 @@ eyelidd \- eBPF process, socket and DNS monitor with a sealed binary log
 .I PATH
 .RB [ \-\-hash
 .IR PATH "]..."
+.br
+.B eyelidd manifest
+.RB { diff | refresh | add | remove }
+.RI [ OPTIONS "] [" PATH ...]
 .SH DESCRIPTION
 .B eyelidd
 records process starts and exits and TCP and UDP socket activity through eBPF
@@ -374,8 +378,18 @@ comments allowed; default
 .IR /etc/eyelid/manifest.b3 .
 If the manifest is missing or empty at startup the rule is disabled and a
 notice says why.
-Regenerate it after package upgrades (see
-.BR EXAMPLES ).
+Lines starting with
+.B #@
+are audit annotations written by
+.B eyelidd manifest
+and are read as comments by older parsers.
+Refresh it after package upgrades (see
+.BR "MANIFEST MAINTENANCE" ).
+Every change to it is alerted as
+.BR manifest_change ,
+which is part of
+.B hash_mismatch
+and has no settings of its own.
 .TP
 .B fileless_exec
 (on, critical)
@@ -478,6 +492,237 @@ and
 .PP
 Reload the ruleset, manifest and blocklist with
 .BR SIGHUP .
+.SH MANIFEST MAINTENANCE
+.B eyelidd manifest
+maintains the
+.B hash_mismatch
+manifest without regenerating it.
+It must be the first argument; the daemon's own options do not apply.
+The daemon never writes the manifest: changes are made by this command, as root,
+and are picked up on reload.
+.TP
+.BI "diff [\-\-manifest " PATH "] [" PATH ...]
+For each listed path (every entry when none is given) print
+.RB \(lq "changed|missing|unreadable|ok <path> <old16>\(->" "<new16>" \(rq
+with the first 16 hex digits of the manifest and the current digest.
+Exit 0 when everything is ok, 1 when anything differs.
+Any user who can read the files may run it.
+.TP
+.B refresh
+Replace the digest of listed entries with the current digest of the file.
+Select entries by
+.IR PATH ,
+by
+.BI \-\-package " PKG"
+(the entries owned by that package) or by
+.B \-\-all
+(every entry whose file differs).
+A path that is not listed is refused; use
+.BR add .
+.TP
+.B add
+List new paths.
+A path that is already listed is refused.
+.TP
+.B remove
+Drop entries and leave a tombstone.
+.PP
+.B refresh, add
+and
+.B remove
+require root, and a
+.BI \-\-reason " TEXT"
+(at most 200 characters; control, bidirectional and other invisible
+characters are refused).
+Paths must be absolute and contain no whitespace or control characters.
+Nothing to change exits 0 without writing or reloading.
+.PP
+The write commands act only on the manifest configured through
+.I eyelid.toml
+and
+.IR rules.toml ,
+which must be a root\-owned regular file that is not writable by group or
+other.
+They take a lock on the manifest, and run the package tools as child
+processes with a cleared environment.
+.SS Options
+.TP
+.BI \-\-manifest " PATH"
+Manifest file (default
+.IR /etc/eyelid/manifest.b3 ).
+.TP
+.B \-\-force
+Skip package verification.
+The entry gets the basis
+.BR forced ,
+a warning is printed and the change raises a critical alert.
+.TP
+.B \-\-verified\-only
+Skip, with a note, any path that cannot be verified instead of failing
+(used by the hooks).
+Incompatible with
+.BR \-\-force .
+.TP
+.B \-\-no\-reload
+Do not reload the daemon.
+.TP
+.BR \-h ", " \-\-help
+Print usage.
+.PP
+Without
+.BR \-\-force ,
+each file is checked against the package database: dpkg
+.RI ( *.md5sums ),
+portage
+.RI ( CONTENTS )
+or rpm (file digests).
+The file must belong to a package and match the digest recorded for it.
+Otherwise the path is refused and nothing is written.
+Output is one line per path:
+.RB \(lq "refreshed|added|removed|skipped <path> [old16\(->new16] (<basis or reason>)" \(rq .
+Exit status 0 is success, 1 refused or failed, 2 usage.
+.PP
+The file is written atomically after the previous one has been copied to
+.IR manifest.b3.prev .
+Afterwards the daemon is reloaded
+.RB ( "systemctl reload eyelidd"
+under systemd when the service is active,
+.B "rc\-service eyelidd reload"
+under OpenRC when it is running); otherwise the change applies at the next
+start.
+A failed reload is reported and exits 1, but the manifest stays written.
+.SS Annotations
+Each entry written by the command is preceded by a comment line
+.PP
+.RS
+.EX
+#@ changed=2026\-12\-24T15:04:05Z by=alice basis=dpkg:openssh\-client reason=apt upgrade openssh
+.EE
+.RE
+.PP
+.B by
+is
+.B $SUDO_USER
+is used only when the login uid is unavailable, and the invoking user after
+that; the basis is
+.BR dpkg:\fIpackage\fR ,
+.BR rpm:\fIname\-version\-release\fR ,
+.BR portage:\fIcategory/pf\fR
+(verified against that package database),
+.B forced
+(\fB\-\-force\fR) or
+.B initial
+(never written by the installer, which keeps the generated manifest plain).
+A removal appends
+.B "#@ removed path=\fIPATH\fB changed=\&... by=\&... basis=\&... reason=\&..."
+at the end of the file, with basis
+.BR manual :
+no package database can vouch for a removal, so it raises a
+.B high
+alert.
+Unknown or malformed
+.B #@
+lines are ignored by the daemon and preserved by the editor.
+.SS Alerts
+On every successful reload the daemon compares the old and new manifest and
+raises one alert with rule
+.B manifest_change
+per added, removed or changed entry (summary
+.RB \(lq "manifest entry changed: <path>" \(rq ,
+.B added:
+or
+.BR removed: ).
+Details:
+.BR path ,
+.BR old ,
+.B new
+(digest or
+.BR \- ),
+.BR basis ,
+.BR by ,
+.BR reason ,
+.B changed
+(from the annotation or tombstone,
+.B \-
+when absent) and, for dpkg and portage bases,
+.B reverified
+.RB ( ok ,
+.B failed
+or
+.BR unavailable ).
+The daemon re\-checks the annotation against the package database at reload.
+Severity is
+.B medium
+when the entry has a verified basis that the daemon confirmed,
+.B high
+for a removal (never medium), and
+.B critical
+for anything the daemon cannot confirm: a forced change, an entry modified by
+hand, an annotation reused from an earlier change, a stale removal tombstone,
+or a failed re\-verification.
+Disabling
+.B hash_mismatch
+raises a
+.B high
+alert, and the next enable diffs against the last loaded manifest.
+At every start, reload and log rotation the daemon also writes the notice
+.RB \(lq "manifest <path>: <N> entries, fingerprint <16 hex>" \(rq .
+.SS Procedure
+After a package upgrade run
+.B "eyelidd manifest diff"
+and refresh what changed with a reason that names the upgrade.
+Prefer verified refreshes.
+Use
+.B \-\-force
+only for files no package owns, after checking them yourself, and expect a
+critical alert.
+Do not regenerate the whole manifest with
+.BR "eyelidd \-\-hash" :
+that records whatever is on disk, a trojaned binary included.
+Use that only for the initial setup.
+.PP
+Package verification is a consistency check, not a security boundary: the
+package database is writable by root, so an attacker with root can change the
+database and the binary together.
+It catches mistakes and unsophisticated tampering.
+The safeguard is the sealed log of
+.B manifest_change
+alerts.
+At start the daemon compares the manifest fingerprint with the one in the
+newest log segment; a manifest changed while the daemon was stopped raises a
+.B critical
+alert.
+.SS Hooks
+.B install.sh
+installs
+.I /usr/local/libexec/eyelid/manifest\-refresh
+.RB ( "dpkg" " or " "portage \fICAT/PF\fR" ),
+which runs
+.B "eyelidd manifest refresh \-\-verified\-only"
+with
+.B \-\-all
+(dpkg) or
+.BI \-\-package " CAT/PF"
+(portage), and never fails the package manager.
+It does nothing when the manifest is absent.
+On apt systems
+.I /etc/apt/apt.conf.d/80eyelid\-manifest
+runs it from
+.BR DPkg::Post\-Invoke .
+On Gentoo a block between
+.B "# BEGIN eyelid manifest refresh"
+and
+.B "# END eyelid manifest refresh"
+in
+.I /etc/portage/bashrc
+defines
+.BR post_pkg_postinst ;
+if the file already defines that function the installer prints the line to
+add instead.
+.B uninstall.sh
+removes the hook, the drop\-in and the block.
+Entries the hooks cannot verify are left alone and still raise
+.BR hash_mismatch .
 .SH LOG LAYOUT
 With the binary format the log is a directory of segments:
 .PP
@@ -754,7 +999,20 @@ Detection ruleset.
 .I /etc/eyelid/manifest.b3
 Expected digests for
 .BR hash_mismatch .
-The installer generates it once if absent.
+The installer generates it once if absent; afterwards only
+.B eyelidd manifest
+changes it.
+.TP
+.I /etc/eyelid/manifest.b3.prev
+The manifest as it was before the last
+.BR "eyelidd manifest" " write."
+.TP
+.I /usr/local/libexec/eyelid/manifest\-refresh
+Package\-manager hook (see
+.BR "MANIFEST MAINTENANCE" ).
+.TP
+.I /etc/apt/apt.conf.d/80eyelid\-manifest
+apt drop\-in that runs the hook after every dpkg run.
 .TP
 .I /etc/eyelid/blocklist.txt
 Domain list for
@@ -865,7 +1123,7 @@ eyelidd \-\-check\-caps
 .EE
 .RE
 .PP
-Build the
+Build the initial
 .B hash_mismatch
 manifest from trusted binaries and reload:
 .PP
@@ -876,8 +1134,16 @@ rc\-service eyelidd reload      # or: systemctl reload eyelidd
 .EE
 .RE
 .PP
-Package upgrades change digests; regenerate the manifest afterwards, or every
-updated binary is reported as a mismatch.
+After package upgrades, refresh the changed entries instead of regenerating
+the file (see
+.BR "MANIFEST MAINTENANCE" ):
+.PP
+.RS
+.EX
+eyelidd manifest diff
+eyelidd manifest refresh \-\-reason "apt upgrade openssh" /usr/bin/ssh
+.EE
+.RE
 .SH SECURITY
 Sealing gives tamper evidence, not prevention.
 The seed printed by
