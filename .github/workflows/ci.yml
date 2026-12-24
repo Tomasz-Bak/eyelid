@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+# The privileged Docker stages (scripts/docker-test.sh daemon|install|systemd) load eBPF
+# programs and change host-wide state; they run locally before a release, not here.
+jobs:
+  lint:
+    name: fmt and clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - name: Install clang (BPF target)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets
+
+  test:
+    name: test (${{ matrix.toolchain }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, "1.88"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install ${{ matrix.toolchain }} --profile minimal
+          rustup default ${{ matrix.toolchain }}
+      - name: Install clang (BPF target)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.toolchain }}
+      - run: cargo test --workspace --all-targets
+
+  docs:
+    name: docs and scripts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Install clang and mandoc
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang mandoc
+      - uses: Swatinem/rust-cache@v2
+      - name: Man pages lint clean
+        run: |
+          for page in man/*; do
+            out=$(mandoc -T lint -W warning "$page")
+            if [ -n "$out" ]; then echo "$out"; exit 1; fi
+          done
+      - name: Shell syntax
+        run: |
+          for f in scripts/*.sh docker/stages.sh; do bash -n "$f"; done
+          for f in init/hooks/* init/openrc/*.initd init/adapters/*; do sh -n "$f"; done
+      - name: README help blocks match the binaries
+        run: |
+          cargo build -q -p eyelid-daemon -p eyelid-notify
+          for bin in eyelidd eyelid-notify; do
+            diff <(target/debug/$bin --help) \
+              <(awk -v u="Usage: $bin" 'index($0, u) == 1 {p=1} p && /^```/ {exit} p' README.md)
+          done
