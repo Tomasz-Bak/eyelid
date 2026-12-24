@@ -1,0 +1,502 @@
+.TH EYELID\-LOG 1 2026-12-24 "Eyelid 0.1.0" "Eyelid Manual"
+.SH NAME
+eyelid\-log \- read, summarise and verify Eyelid sealed binary logs
+.SH SYNOPSIS
+.B eyelid\-log filter
+.RI [ FILTER\-OPTIONS ]
+.RB [ \-\-color ]
+.RB [ \-\-limit
+.IR N ]
+.RI [ PATH ...]
+.br
+.B eyelid\-log summary
+.RI [ FILTER\-OPTIONS ]
+.RB [ \-\-top
+.IR N ]
+.RI [ PATH ...]
+.br
+.B eyelid\-log timeline
+.RB { \-\-pid
+.I N
+|
+.B \-\-comm
+.I NAME
+|
+.B \-\-exe
+.I SUBSTR
+|
+.B \-\-exe\-hash
+.IR PREFIX }...
+.RB [ \-\-type
+.IR T ]...
+.RB [ \-\-domain
+.IR NAME ]
+.RB [ \-\-since
+.IR T ]
+.RB [ \-\-until
+.IR T ]
+.RI [ PATH ...]
+.br
+.B eyelid\-log timeline \-\-pid
+.I N
+.B \-\-at
+.I T
+.RB [ \-\-window
+.IR DURATION ]
+.RB [ \-\-depth
+.IR N ]
+.RI [ PATH ...]
+.br
+.B eyelid\-log verify
+.RB [ \-\-key\-file
+.IR PATH | \- ]...
+.RB [ \-\-strict ]
+.RI [ PATH ...]
+.br
+.B eyelid\-log setup\-keys
+.RB [ \-\-path
+.IR PATH ]
+.RB [ \-\-epoch
+.IR DURATION ]
+.RB [ \-\-force ]
+.br
+.B eyelid\-log
+.RB { \-h | \-\-help | \-V | \-\-version }
+.SH DESCRIPTION
+.B eyelid\-log
+reads the hash\-chained, forward\-secure sealed binary log written by
+.BR eyelidd (8)
+and prints it as text.
+There is no JSON output.
+.PP
+Every subcommand except
+.B setup\-keys
+takes zero or more
+.IR PATH s.
+A
+.I PATH
+is a log file or a directory of segments; they are read in the order given.
+.B \-
+reads standard input.
+The default is
+.IR /var/log/eyelid .
+.PP
+Options take their value as
+.BI \-\-name " value"
+or
+.BI \-\-name = value\fR.
+An option that a subcommand does not use is a usage error.
+.SH SUBCOMMANDS
+.TP
+.B filter
+Print the records that match the filtering options, one per line, in log order.
+.TP
+.B summary
+Print an aggregate over the matching records, including the integrity state of the stream.
+.TP
+.B timeline
+Print the life of every process instance picked by a selector.
+At least one of
+.BR \-\-pid ,
+.BR \-\-comm ,
+.B \-\-exe
+or
+.B \-\-exe\-hash
+is required.
+Only
+.BR \-\-type ,
+.BR \-\-domain ,
+.B \-\-since
+and
+.B \-\-until
+further restrict the events shown.
+.IP
+With
+.B \-\-at
+it instead prints a point\-in\-time report for one process:
+the process itself, its ancestry, children, siblings, sockets and events around the given time.
+This form needs
+.B \-\-pid
+and cannot be combined with
+.BR \-\-comm ,
+.BR \-\-exe ,
+.BR \-\-exe\-hash ,
+.BR \-\-type ,
+.BR \-\-domain ,
+.B \-\-since
+or
+.BR \-\-until .
+.TP
+.B verify
+Check the hash chain, the seals and the segment history, and print one line per run.
+See
+.BR VERIFY .
+.TP
+.B setup\-keys
+Create the seal state file and print the seed once.
+See
+.BR SETUP\-KEYS .
+.SH OPTIONS
+.SS Filtering (filter, summary, timeline)
+.TP
+.BI \-\-type " T"
+Keep only event type
+.IR T :
+.BR process_exec ,
+.BR process_exit ,
+.BR socket_state ,
+.B dns_query
+or
+.BR encrypted_dns .
+Repeatable.
+.TP
+.BI \-\-pid " N"
+Record pid or client pid.
+.B process_exec
+also matches on parent pid.
+.TP
+.BI \-\-comm " NAME"
+Exact process name.
+For exit and socket records the name is taken from the preceding exec record of the same process.
+.TP
+.BI \-\-domain " NAME"
+Domain or any subdomain of it.
+Applies to
+.BR dns_query ,
+the remote domain of socket records, and
+.BR encrypted_dns .
+.TP
+.BI \-\-exe\-hash " PREFIX"
+Hex prefix of the BLAKE3 hash of the executable.
+.TP
+.BI \-\-since " T" "\fR, " \-\-until " T"
+Time bounds; see
+.BR "TIME FORMATS" .
+.SS filter
+.TP
+.B \-\-color
+Colour the output with ANSI badges.
+.TP
+.BI \-\-limit " N"
+Stop after
+.I N
+records.
+.SS summary
+.TP
+.BI \-\-top " N"
+Number of entries in each top list.
+Default 10.
+.SS timeline
+.TP
+.BI \-\-exe " SUBSTR"
+Select processes whose executable path contains
+.IR SUBSTR .
+.TP
+.BI \-\-at " T"
+Switch to the point\-in\-time report around time
+.IR T .
+.TP
+.BI \-\-window " DURATION"
+Half\-width of the report window around
+.BR \-\-at ,
+as
+.IR n s,
+.IR n m,
+.IR n h
+or
+.IR n d.
+Default 5m.
+Needs
+.BR \-\-at .
+.TP
+.BI \-\-depth " N"
+Maximum number of ancestry entries shown, from 1 to 64.
+Default 5.
+Needs
+.BR \-\-at .
+.SS verify
+.TP
+.BI \-\-key\-file " PATH"
+File holding the 64\-hex\-character seed, or
+.B \-
+for standard input.
+Repeatable, once per key lineage.
+Standard input may be used only once and not together with
+.B \-
+as a log
+.IR PATH .
+.TP
+.B \-\-strict
+Also fail on unsealed runs, unclean stops, a torn tail in the newest segment, segments retired during the scan, and runs whose seals were not checked.
+.SS setup\-keys
+.TP
+.BI \-\-path " PATH"
+Seal state file to create.
+Default
+.IR /var/lib/eyelid/seal.key .
+.TP
+.BI \-\-epoch " DURATION"
+Epoch length: how often the seal key ratchets.
+Form
+.IR n s,
+.IR n m,
+.IR n h
+or
+.IR n d,
+from 1m to 1d.
+Default 15m.
+.TP
+.B \-\-force
+Replace an existing state file.
+.SS Common
+.TP
+.BR \-h ", " \-\-help
+Print the usage text and exit.
+.TP
+.BR \-V ", " \-\-version
+Print the version and exit.
+.SH TIME FORMATS
+Accepted by
+.BR \-\-since ,
+.B \-\-until
+and
+.BR \-\-at .
+All times are UTC; numeric offsets are not supported.
+.TP
+.IB n s | m | h | d
+.I n
+seconds, minutes, hours or days ago, e.g.
+.BR 30m ,
+.BR 2h ,
+.BR 1d .
+.TP
+.I SECONDS
+Seconds since the Unix epoch, with an optional fraction of up to nine digits, e.g.
+.BR 1700000000 " or " 1700000000.5 .
+A bare number is never relative.
+.TP
+.IB YYYY\-MM\-DD [( T | space ) HH:MM [: SS ]][ Z ]
+A calendar date, midnight UTC if no time is given.
+.PP
+.B \-\-window
+and
+.B \-\-epoch
+take only the relative
+.IR n {s,m,h,d}
+form.
+.SH VERIFY
+.B verify
+reads the whole input in order and checks:
+.IP \(bu 2
+the BLAKE3 hash chain (always, no key needed): edited, deleted or inserted frames, and sequence gaps;
+.IP \(bu 2
+the forward\-secure seals, when a seed is given;
+.IP \(bu 2
+the segment history: missing, duplicate or rolled\-back segments, a history that does not start where expected, and the run counter.
+.PP
+Pass the segment directory, not a single file; a single file reports its predecessor as unaccounted for.
+.PP
+Without
+.B \-\-key\-file
+the first line is
+.BR "seals not checked (no \-\-key\-file)" .
+With several
+.B \-\-key\-file
+options, each run is checked with the seed whose fingerprint matches it.
+A run that none of them matches fails.
+.PP
+Output is one line per run:
+.PP
+.RS
+.EX
+run N TIME boot_id ID frames F sealed S last_sealed_seq Q unsealed_tail U anomalies A
+.EE
+.RE
+.PP
+where
+.I S
+is
+.BR yes ,
+.BR no ,
+.B not\-checked
+(sealed, but no seed was given) or
+.B key\-mismatch
+(no given seed matches the run).
+Findings follow, then a summary line:
+.PP
+.RS
+.EX
+total runs R frames F decoder_anomalies D errors E warnings W result ok|failed
+.EE
+.RE
+.PP
+Findings always fail the verification when they are:
+decoder anomalies (chain breaks, bad frames, sequence gaps, truncated data in an older segment);
+an invalid or late seal;
+stripped seals;
+a run sealed with an unknown seed;
+an empty segment;
+a run counter gap;
+an unsealed tail longer than two epochs in a run that is not the newest;
+or a history anomaly (missing, duplicate or rolled\-back segment, history break, misplaced run start, frames after a segment end, a bad retire record).
+.PP
+These are printed with
+.B (warning)
+and fail only with
+.BR \-\-strict :
+an unsealed run, an unclean stop (a segment that ends without a shutdown before the next run), a torn tail in the newest segment, a segment retired during the scan.
+A sealed run whose seals were not checked, and a long unsealed tail in the newest run, are warnings even with
+.BR \-\-strict .
+.SH SETUP\-KEYS
+.B setup\-keys
+must run as root.
+It generates a random seed, creates the seal state file with mode 0600 (and its directory with mode 0700 if missing), and prints the seed and its fingerprint on standard output once.
+The seed is not kept on the host and cannot be shown again.
+.PP
+An existing state file is refused unless
+.B \-\-force
+is given.
+With
+.B \-\-force
+the new state is written to a sibling file and renamed over the old one, so a running daemon is not disturbed; a symbolic link is never replaced.
+Logs sealed with the replaced seed need the old seed to verify.
+.PP
+Restart
+.BR eyelidd (8)
+afterwards so that it seals with the new state.
+.SH SIGNALS
+None are handled specially.
+A closed output pipe (for example
+.BR "| head" )
+ends the run silently with status 0.
+.SH FILES
+.TP
+.I /var/log/eyelid
+Default log directory; segments such as
+.IR current.elog .
+.TP
+.I /var/lib/eyelid/seal.key
+Default seal state file written by
+.BR setup\-keys .
+.SH ENVIRONMENT
+None.
+.SH EXIT STATUS
+.TP
+.B 0
+Success.
+For
+.BR verify :
+no failing finding.
+For
+.BR filter ,
+.B summary
+and
+.BR timeline :
+success, even if stream anomalies were seen; these are counted on standard error with a hint to run
+.BR verify .
+.TP
+.B 1
+Runtime failure: unreadable input, no instance of the pid for
+.BR "timeline \-\-at" ,
+.B setup\-keys
+failures (including a refusal to overwrite), or
+.B verify
+found at least one failing anomaly.
+.TP
+.B 2
+Usage error (unknown subcommand or option, bad value, invalid option combination), an unreadable or malformed seed for
+.BR verify ,
+or standard input being a terminal.
+The usage text is printed to standard error.
+.SH EXAMPLES
+Last 50 exec records from the past two hours:
+.PP
+.RS
+.EX
+eyelid\-log filter \-\-type process_exec \-\-since 2h \-\-limit 50
+.EE
+.RE
+.PP
+DNS queries for a domain and its subdomains on one day, in colour:
+.PP
+.RS
+.EX
+eyelid\-log filter \-\-type dns_query \-\-domain example.org \e
+    \-\-since 2026\-12\-23 \-\-until 2026\-12\-24 \-\-color
+.EE
+.RE
+.PP
+Top 20 entries of the last day:
+.PP
+.RS
+.EX
+eyelid\-log summary \-\-since 1d \-\-top 20
+.EE
+.RE
+.PP
+Life of every
+.B curl
+process:
+.PP
+.RS
+.EX
+eyelid\-log timeline \-\-exe curl
+.EE
+.RE
+.PP
+Process 4242 as it was at a given moment, with a ten\-minute window:
+.PP
+.RS
+.EX
+eyelid\-log timeline \-\-pid 4242 \-\-at 2026\-12\-24T03:15 \-\-window 10m
+.EE
+.RE
+.PP
+Create the seal key (as root); store the printed seed off\-host:
+.PP
+.RS
+.EX
+sudo eyelid\-log setup\-keys \-\-epoch 15m
+.EE
+.RE
+.PP
+Verify the retained history on another host, seed on standard input:
+.PP
+.RS
+.EX
+eyelid\-log verify \-\-key\-file \- /var/log/eyelid < seed.txt
+.EE
+.RE
+.PP
+Audit across a re\-key, one seed per key lineage:
+.PP
+.RS
+.EX
+eyelid\-log verify \-\-strict \-\-key\-file old\-seed.txt \e
+    \-\-key\-file seed.txt /var/log/eyelid
+.EE
+.RE
+.SH SECURITY
+The seal is symmetric: whoever holds the seed can verify seals and also forge them for any epoch.
+Sealing protects history only while the seed stays off the host.
+If it is stored on the host, an attacker with root obtains it too.
+.PP
+The seed is read from a file or standard input and is never accepted on the command line, where it would show in the process list and shell history.
+Use standard input or a file on tmpfs and delete it afterwards.
+Verify on a trusted machine, with a copy of the segment directory.
+.PP
+Keep each retired seed for as long as the segments it sealed are retained.
+Exclude
+.I /var/lib/eyelid
+from backups and snapshots: an old copy of the state holds an old epoch key.
+Sealing gives tamper evidence, not prevention.
+See the Seal Key Security section of the Eyelid README.
+.SH SEE ALSO
+.BR eyelidd (8),
+.BR eyelid\-notify (1),
+.BR systemctl (1),
+.BR rc\-service (8)
+.PP
+The
+.B eyelid\-top
+binary is a live dashboard over the same log.

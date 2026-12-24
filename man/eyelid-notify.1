@@ -1,0 +1,539 @@
+'\" t
+.TH EYELID-NOTIFY 1 2026-12-24 "Eyelid 0.1.0" "Eyelid Manual"
+.SH NAME
+eyelid-notify \- forward Eyelid alerts and log events to syslog and adapter programs
+.SH SYNOPSIS
+.B eyelid-notify
+.RB [ \-\-log
+.IR PATH ]
+.RB [ \-\-config
+.IR PATH ]
+.RB [ \-\-min\-severity
+.IR LEVEL ]
+.RB [ \-\-from\-start ]
+.br
+.B eyelid-notify \-\-check\-config
+.RB [ \-\-config
+.IR PATH ]
+.br
+.B eyelid-notify
+.RB ( \-h " | " \-\-help " | " \-V " | " \-\-version )
+.SH DESCRIPTION
+.B eyelid-notify
+follows the binary log written by
+.BR eyelidd (8)
+and turns the events an operator should see into notifications.
+It never writes to the log and never talks to the daemon.
+.PP
+Every notification is written as one line to standard error.
+Under a service manager that is syslog (tag
+.BR eyelid-notify )
+or the journal.
+In addition, each notification is passed to every
+.I adapter
+whose severity floor it meets.
+An adapter is an external program, in any language, configured in
+.IR notify.toml :
+email, chat, pager, desktop notification and so on.
+.PP
+The log is polled every 250 ms.
+By default only frames appended after start-up are processed, so
+notifications for frames written while the notifier was stopped are not sent
+(use
+.B \-\-from\-start
+to process the existing log).
+.BR eyelid-log (1)
+.B summary
+still lists them.
+If the log does not exist yet,
+.B eyelid-notify
+warns once and retries every 3 seconds.
+.SS Notifications
+.TS
+l l l l.
+Source	type	rule	severity
+_
+alert frame	alert	the rule id	from the rule
+log_tamper frame	log_tamper	log_tamper	high
+notice frame	notice	daemon_notice	medium
+decoder anomaly	anomaly	log_integrity	high
+.TE
+.PP
+.B alert
+is a detection rule match (for example
+.BR hash_mismatch ).
+.B log_tamper
+means something other than the daemon modified the log directory; its
+details are
+.B ops
+and
+.BR path .
+.B notice
+is a message from the daemon itself.
+.B anomaly
+is a problem found while decoding the followed log (chain break, corrupt
+frame and similar); its details are
+.B source
+and
+.BR offset .
+Other frame kinds are ignored.
+.SS stderr line
+.RS
+.EX
+eyelid\-notify: [SEVERITY] rule: summary (pid N, comm NAME)
+.EE
+.RE
+.PP
+The
+.RI ( "pid N, comm NAME" )
+part is omitted for the fields that are not known.
+Control characters in untrusted text are escaped.
+.SS Journal priorities
+Under systemd, where standard error is the journal, each line carries a
+priority, so
+.B journalctl \-p
+filters by severity:
+.TS
+l l.
+critical	crit (2)
+high	err (3)
+medium	warning (4)
+low	info (6)
+.TE
+.PP
+Operational messages of
+.B eyelid-notify
+itself (adapter failures, missing log) are warnings; fatal errors are errors.
+Outside the journal the lines are written unchanged.
+.SH OPTIONS
+Options taking a value also accept the form
+.BI \-\-option= value\fR.
+.TP
+.BI \-\-log " PATH"
+Binary Eyelid log to follow.
+Default
+.IR /var/log/eyelid/current.elog .
+.TP
+.BI \-\-config " PATH"
+Adapter configuration file.
+Default
+.IR /etc/eyelid/notify.toml .
+The file is optional at the default path (no adapters, stderr only);
+a path given with this option must exist.
+.TP
+.B \-\-check\-config
+Parse the adapter configuration, list the adapters and exit without
+reading the log.
+Each line shows the name, command, severity floor, timeout and
+.BR pass_env .
+.TP
+.BI \-\-min\-severity " LEVEL"
+Drop notifications below
+.BR low ,
+.BR medium ,
+.B high
+or
+.B critical
+for every output, stderr included.
+Default
+.BR low .
+Names are lower case.
+.TP
+.B \-\-from\-start
+Process the existing log from its start instead of only new frames.
+.TP
+.BR \-h ", " \-\-help
+Print usage and exit.
+.TP
+.BR \-V ", " \-\-version
+Print the version and exit.
+.SH CONFIGURATION
+.I notify.toml
+holds one table per adapter, read at start-up in file order.
+It is not full TOML: only
+.BI [adapter. name ]
+tables and the four keys below are understood.
+Values are strings in single or double quotes (or bare numbers);
+.B #
+starts a comment outside quotes.
+.PP
+.BI [adapter. name ]
+.RS
+.I name
+consists of ASCII letters, digits,
+.B _
+and
+.BR \- ,
+and must be unique.
+.RE
+.TP
+.B command
+Required.
+Absolute path of the program.
+It is executed directly, never through a shell, without arguments.
+.TP
+.B min_severity
+Lowest severity the adapter receives:
+.BR low " (default), " medium ", " high " or " critical .
+.TP
+.B timeout_secs
+Time limit of one run, 1 to 3600.
+Default 10.
+.TP
+.B pass_env
+Space-separated names of environment variables to copy from the environment of
+.B eyelid-notify
+into the adapter's (when set there).
+Names must be upper case (letters, digits,
+.BR _ )
+and must not be
+.B PATH
+or start with
+.BR EYELID_ .
+.PP
+Unknown sections or keys, keys outside a table, duplicate names, a missing
+.BR command ,
+a relative path and bad values are errors that stop
+.B eyelid-notify
+at start-up (and fail
+.BR \-\-check\-config ),
+so that a typo cannot silently drop an alert path.
+.SH ADAPTER CONTRACT
+The notification is serialized once and delivered to each accepting adapter
+in file order, one notification and one adapter at a time.
+.TP
+.B Execution
+Run directly as the user
+.B eyelid-notify
+runs as, with the configured
+.B command
+and no arguments.
+Standard output and standard error are inherited from the notifier, so they
+reach syslog or the journal.
+.TP
+.B Environment
+Cleared, then set to only:
+.RS
+.IP \(bu 2
+.B PATH=/usr/bin:/bin
+.IP \(bu 2
+.BR EYELID_TYPE ,
+.BR EYELID_RULE ,
+.BR EYELID_SEVERITY ,
+.BR EYELID_HOST ,
+.B EYELID_PID
+(empty when unknown),
+.B EYELID_COMM
+and
+.BR EYELID_SUMMARY ;
+control characters are escaped in the text ones.
+.IP \(bu 2
+the variables named in
+.BR pass_env .
+.RE
+.TP
+.B Standard input
+One JSON object on one line, followed by a newline:
+.RS
+.TP
+.B type
+.BR alert ,
+.BR log_tamper ,
+.B notice
+or
+.BR anomaly .
+.TP
+.B rule
+Rule name.
+.TP
+.B severity
+.BR low ,
+.BR medium ,
+.B high
+or
+.BR critical .
+.TP
+.B time
+UTC time of the event,
+.IR YYYY\-MM\-DDTHH:MM:SS.mmmZ .
+.TP
+.B timestamp_ns
+Event time in nanoseconds since the epoch.
+For
+.B anomaly
+it is the time of detection.
+.TP
+.B host
+Host name of the machine running the notifier.
+.TP
+.B pid
+Process ID, or
+.B null
+when unknown.
+.TP
+.B comm
+Command name of that process, or
+.B null
+.
+.TP
+.B summary
+One-line description.
+.TP
+.B details
+Object of string keys and string values; may be empty.
+.PP
+Example:
+.PP
+.EX
+{"type":"alert","rule":"hash_mismatch","severity":"critical",
+ "time":"2026\-12\-19T10:04:05.123Z","timestamp_ns":1797674645123000000,
+ "host":"web1","pid":4242,"comm":"ls",
+ "summary":"binary /usr/bin/ls does not match the manifest",
+ "details":{"path":"/usr/bin/ls","expected":"7f1e\&...","actual":"02a9\&..."}}
+.EE
+.PP
+(shown wrapped; the real input is a single line).
+.RE
+.TP
+.B Success
+Exit status 0.
+.TP
+.B Timeout
+After
+.B timeout_secs
+the program is killed with
+.BR SIGKILL .
+A program that never reads its input cannot block the notifier past the
+timeout.
+.TP
+.B Failure
+A timeout, a non-zero exit status or death by signal, and a program that
+cannot be started are each reported as a warning on standard error
+(for example
+.IR "adapter mail (/path) failed: exit status: 1" ).
+The notification is not retried, and the remaining adapters still run.
+Because adapters run one after another, a slow adapter delays the others and
+the following of the log by up to its timeout.
+.PP
+Text from the monitored system (command names, paths, summaries) is
+untrusted.
+It is escaped for control characters, but an adapter must still quote it
+before using it in a mail header, a shell command or markup.
+Adapters keep their own settings (recipients, tokens) in their own files.
+.SH DESKTOP NOTIFICATIONS
+.B /usr/local/libexec/eyelid/notify\-mako
+is shipped as an adapter that shows each notification with
+.BR notify\-send
+(libnotify) through the session's notification daemon: mako, or any other
+.B org.freedesktop.Notifications
+server.
+It uses the
+.B EYELID_*
+environment, drains standard input, and exits 127 if
+.B notify\-send
+is missing.
+Notifications get app name
+.BR eyelid ,
+category
+.BI eyelid. type
+and an urgency from the severity:
+.B low
+\(-> low,
+.B medium
+\(-> normal,
+.B high
+and
+.B critical
+\(-> critical.
+The text is escaped for Pango markup.
+.PP
+Only the logged-in user can reach the session bus, so this adapter must run
+in a second, per-user
+.B eyelid-notify
+started in the session, not in the system service.
+That user must be able to read the log (group
+.BR eyelid ).
+The user's configuration, for example
+.IR ~/.config/eyelid/notify.toml :
+.PP
+.RS
+.EX
+[adapter.desktop]
+command = "/usr/local/libexec/eyelid/notify\-mako"
+pass_env = "DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR"
+min_severity = "medium"
+.EE
+.RE
+.PP
+Without
+.B DBUS_SESSION_BUS_ADDRESS
+the adapter falls back to
+.IR $XDG_RUNTIME_DIR/bus ,
+or
+.IR /run/user/UID/bus ,
+and fails if that socket does not exist.
+.PP
+Start the notifier from the compositor, for sway in
+.IR ~/.config/sway/config :
+.PP
+.RS
+.EX
+exec eyelid\-notify \-\-config ~/.config/eyelid/notify.toml
+.EE
+.RE
+.PP
+On systemd hosts use the shipped user unit instead.
+The session must first export the bus address to the user manager:
+.PP
+.RS
+.EX
+# ~/.config/sway/config
+exec dbus\-update\-activation\-environment \-\-systemd \e
+    DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY
+.EE
+.RE
+.PP
+.RS
+.EX
+$ systemctl \-\-user enable \-\-now eyelid\-notify\-desktop
+.EE
+.RE
+.PP
+The unit runs
+.B eyelid\-notify \-\-config %h/.config/eyelid/notify.toml
+and restarts on failure.
+Mako can style the notifications by criteria such as
+.BR "app\-name=eyelid urgency=critical" .
+.SH SIGNALS
+.TP
+.BR SIGINT ", " SIGTERM
+Stop after the current notification and exit with status 0.
+Configuration is read only at start-up; restart the service after editing it.
+.SH FILES
+.TP
+.I /etc/eyelid/notify.toml
+Adapter configuration (installed
+.I 0640 root:eyelid
+when absent).
+.TP
+.I /var/log/eyelid/current.elog
+Default log followed.
+.TP
+.I /usr/local/libexec/eyelid/notify\-mako
+Shipped desktop adapter.
+.TP
+.I /etc/conf.d/eyelid\-notify
+OpenRC: user (\fBEYELID_NOTIFY_USER\fR, default
+.BR eyelid\-notify )
+and command-line options
+.RB ( EYELID_NOTIFY_OPTS ).
+.TP
+.I eyelid\-notify.service
+systemd system unit.
+It runs as user
+.BR eyelid\-notify ,
+group
+.BR eyelid ,
+checks the configuration with
+.B \-\-check\-config
+before start and runs adapters inside its read-only sandbox; an adapter that
+has to write somewhere needs a drop-in with
+.BR ReadWritePaths= .
+.TP
+.I eyelid\-notify\-desktop.service
+systemd user unit for the desktop notifier.
+.TP
+.I ~/.config/eyelid/notify.toml
+Conventional per-user configuration.
+.SH ENVIRONMENT
+.B eyelid-notify
+reads no variables of its own, except
+.B JOURNAL_STREAM
+(set by systemd) to decide whether to prefix stderr lines with a priority.
+Variables listed in
+.B pass_env
+are copied to the adapter that lists them; everything else is withheld from
+adapters.
+.SH EXIT STATUS
+.TP
+.B 0
+Normal exit: stopped by a signal, or
+.BR \-\-help ,
+.B \-\-version
+or a valid
+.BR \-\-check\-config .
+.TP
+.B 1
+Runtime error: configuration unreadable, invalid or, with
+.BR \-\-config ,
+missing; log cannot be opened (other than not existing yet).
+.TP
+.B 2
+Usage error: unknown argument, missing option value or invalid severity.
+Usage is printed to standard error.
+.SH EXAMPLES
+Validate the configuration and list the adapters:
+.PP
+.RS
+.EX
+$ eyelid\-notify \-\-check\-config
+eyelid\-notify: 1 adapter(s)
+  email: /usr/local/libexec/eyelid/notify\-email (min_severity high, timeout 30s)
+.EE
+.RE
+.PP
+Print only medium and above, replaying the existing log, with a test
+configuration:
+.PP
+.RS
+.EX
+$ eyelid\-notify \-\-from\-start \-\-min\-severity medium \e
+      \-\-config ./notify.toml
+.EE
+.RE
+.PP
+Configuration for a mail adapter that only receives high and critical events:
+.PP
+.RS
+.EX
+[adapter.email]
+command = "/usr/local/libexec/eyelid/notify\-email"
+min_severity = "high"
+timeout_secs = 30
+.EE
+.RE
+.PP
+A minimal
+.I notify\-email
+(mode 0755, set the recipient in the script or in a file it reads):
+.PP
+.RS
+.EX
+#!/bin/sh
+# Uses only the EYELID_* environment; stdin is not needed.
+cat >/dev/null
+{
+  printf 'To: root\en'
+  printf 'Subject: [eyelid %s] %s on %s\en\en' \e
+      "$EYELID_SEVERITY" "$EYELID_RULE" "$EYELID_HOST"
+  printf '%s\en' "$EYELID_SUMMARY"
+  [ \-n "$EYELID_PID" ] && printf 'pid %s comm %s\en' "$EYELID_PID" "$EYELID_COMM"
+} | /usr/sbin/sendmail \-t
+.EE
+.RE
+.SH SECURITY
+Run the notifier as an unprivileged user that can only read the log.
+The adapter environment is cleared so secrets of the notifier do not leak;
+pass only the variables an adapter needs.
+Treat every text field as attacker-influenced: a process chooses its own
+.B comm
+and file names.
+.SH SEE ALSO
+.BR eyelidd (8),
+.BR eyelid\-log (1),
+.BR systemctl (1),
+.BR rc\-service (8)
+.PP
+The terminal viewer is the separate
+.B eyelid\-top
+binary.

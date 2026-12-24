@@ -85,6 +85,8 @@ if [ "$INIT" = systemd ]; then
 fi
 # Shipped adapters; the directory stays when it holds operator-added adapters
 rm -f /usr/local/libexec/eyelid/notify-mako
+# Manual pages
+rm -f /usr/local/share/man/man8/eyelidd.8 /usr/local/share/man/man1/eyelid-log.1 /usr/local/share/man/man1/eyelid-notify.1
 rmdir /usr/local/libexec/eyelid 2>/dev/null || true
 
 # 4. State handling

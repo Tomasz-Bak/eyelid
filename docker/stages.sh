@@ -457,6 +457,20 @@ svc_up() { svc_is_up eyelidd; }
 svc_down() { ! svc_up && ! pgrep -x eyelidd >/dev/null; }
 md5() { md5sum <"$1"; }
 assert_file() { [ "$(stat -c '%U:%G %a' "$1" 2>/dev/null)" = "$2" ] || fail "$1 is '$(stat -c '%U:%G %a' "$1" 2>&1)', want '$2'"; }
+MAN_PAGES="man8/eyelidd.8 man1/eyelid-log.1 man1/eyelid-notify.1"
+# assert_man_pages: each page is installed root:root 644 and equals its source in /src/man.
+assert_man_pages() {
+    local m
+    for m in $MAN_PAGES; do
+        assert_file "/usr/local/share/man/$m" "root:root 644"
+        cmp -s "/usr/local/share/man/$m" "/src/man/${m#*/}" || fail "man page $m differs from its source"
+    done
+}
+# assert_man_pages_gone: no page is left behind.
+assert_man_pages_gone() {
+    local m
+    for m in $MAN_PAGES; do assert_gone "/usr/local/share/man/$m"; done
+}
 assert_gone() { local p; for p in "$@"; do [ ! -e "$p" ] && [ ! -L "$p" ] || fail "$p still exists"; done; }
 
 # Waits until the service runs as user eyelid and has written its first segment.
@@ -649,6 +663,7 @@ stage_install() {
     for b in eyelidd eyelid-top eyelid-log eyelid-notify; do assert_file "/usr/local/bin/$b" "root:root 755"; done
     assert_file /usr/local/libexec/eyelid/notify-mako "root:root 755"
     cmp -s /usr/local/libexec/eyelid/notify-mako /src/init/adapters/notify-mako || fail "notify-mako differs from the shipped adapter"
+    assert_man_pages
     assert_file /etc/init.d/eyelidd "root:root 755"
     assert_file /etc/init.d/eyelid-notify "root:root 755"
     getent passwd eyelid-notify | grep -q ':/sbin/nologin$' || fail "user eyelid-notify missing or has a login shell"
@@ -738,6 +753,7 @@ stage_install() {
     if rc-update show default 2>/dev/null | grep -qw eyelid-notify; then fail "uninstall left eyelid-notify in the runlevel"; fi
     assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-top /usr/local/bin/eyelid-log /etc/init.d/eyelidd
     assert_gone /usr/local/bin/eyelid-notify /etc/init.d/eyelid-notify /usr/local/libexec/eyelid/notify-mako
+    assert_man_pages_gone
     for p in /etc/eyelid/eyelid.toml /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify /var/lib/eyelid/seal.key "$LOG/current.elog"; do
         [ -e "$p" ] || fail "uninstall without --purge removed $p"
     done
@@ -859,6 +875,7 @@ stage_systemd() {
     for b in eyelidd eyelid-top eyelid-log eyelid-notify; do assert_file "/usr/local/bin/$b" "root:root 755"; done
     assert_file /usr/local/libexec/eyelid/notify-mako "root:root 755"
     cmp -s /usr/local/libexec/eyelid/notify-mako /src/init/adapters/notify-mako || fail "notify-mako differs from the shipped adapter"
+    assert_man_pages
     for u in eyelidd eyelid-notify; do
         assert_file "$SD_SYSTEM/$u.service" "root:root 644"
         cmp -s "$SD_SYSTEM/$u.service" "/src/init/systemd/$u.service" || fail "$u.service differs from init/systemd"
@@ -1065,6 +1082,7 @@ stage_systemd() {
     notify_down || fail "uninstall left eyelid-notify running"
     [ "$(systemctl is-enabled eyelid-notify 2>&1 || true)" != enabled ] || fail "uninstall left eyelid-notify enabled"
     assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-top /usr/local/bin/eyelid-log /usr/local/bin/eyelid-notify /usr/local/libexec/eyelid/notify-mako
+    assert_man_pages_gone
     assert_gone "$SD_SYSTEM/eyelidd.service" "$SD_SYSTEM/eyelid-notify.service" /etc/systemd/system/multi-user.target.wants/eyelidd.service /etc/systemd/system/multi-user.target.wants/eyelid-notify.service
     systemctl cat eyelidd >/dev/null 2>&1 && fail "systemd still knows eyelidd.service after uninstall"
     for p in /etc/eyelid/eyelid.toml /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml /var/lib/eyelid/seal.key "$LOG/current.elog" "$SD_TMPFILES" "$SD_USER/eyelid-notify-desktop.service"; do

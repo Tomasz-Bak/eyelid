@@ -143,7 +143,10 @@ fn setup(
         out,
         "Then restart the daemon so it seals with the new state:"
     )?;
-    writeln!(out, "  rc-service eyelidd restart")?;
+    // Same detection as install.sh: systemd when it is the running init, else OpenRC.
+    let restart =
+        if Path::new("/run/systemd/system").is_dir() { "systemctl restart eyelidd" } else { "rc-service eyelidd restart" };
+    writeln!(out, "  {restart}")?;
     writeln!(
         out,
         "Verify logs later with the seed in a file (or on stdin):"

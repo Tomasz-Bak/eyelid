@@ -428,6 +428,9 @@ The system installer (`scripts/install.sh`) installs and configures the followin
 | `/usr/local/bin/eyelid-top` | `0755` | `root:root` | Terminal dashboard binary |
 | `/usr/local/bin/eyelid-log` | `0755` | `root:root` | Log parser CLI |
 | `/usr/local/bin/eyelid-notify` | `0755` | `root:root` | Notifier binary |
+| `/usr/local/share/man/man8/eyelidd.8` | `0644` | `root:root` | Daemon manual page; overwritten on reinstall, removed by `uninstall.sh` |
+| `/usr/local/share/man/man1/eyelid-log.1` | `0644` | `root:root` | Log reader manual page; overwritten on reinstall, removed by `uninstall.sh` |
+| `/usr/local/share/man/man1/eyelid-notify.1` | `0644` | `root:root` | Notifier manual page; overwritten on reinstall, removed by `uninstall.sh` |
 | `/etc/init.d/eyelid-notify` | `0755` | `root:root` | OpenRC only: notifier runscript (runs as `eyelid-notify:eyelid`) |
 | `/etc/conf.d/eyelid-notify` | `0644` | `root:root` | OpenRC only: notifier options (`EYELID_NOTIFY_USER`, `EYELID_NOTIFY_OPTS`); kept on reinstall |
 | `/usr/local/lib/systemd/system/eyelidd.service` | `0644` | `root:root` | systemd only: daemon unit; overwritten on reinstall, customized with drop-ins |

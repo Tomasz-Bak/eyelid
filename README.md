@@ -19,6 +19,8 @@ cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log -p eyelid-not
 sudo ./scripts/install.sh --viewer "$USER"
 ```
 
+The installer also installs the manual pages: `man eyelidd`, `man eyelid-log`, `man eyelid-notify`.
+
 **3. Seal the log.** Without a seal key the log is hash-chained but not sealed. Create the key, store the printed seed **off this host** (see "Seal Key Security"), then restart the daemon:
 
 ```bash
@@ -88,6 +90,10 @@ init/
     ├── eyelid-notify.service          # Notifier unit
     ├── eyelid-notify-desktop.service  # Per-user desktop notifier (systemd --user)
     └── eyelid.tmpfiles                # Log and seal state directories
+man/
+├── eyelidd.8         # Daemon manual page (section 8)
+├── eyelid-log.1      # Log reader manual page
+└── eyelid-notify.1   # Notifier manual page
 docker/
 ├── Dockerfile        # Test image (toolchain, dnsmasq, dig, e2fsprogs, OpenRC)
 ├── Dockerfile.systemd # Test image booting systemd as PID 1 for the systemd stage
@@ -181,16 +187,16 @@ Usage: eyelidd [OPTIONS]
 Options:
   -c, --config <PATH>           Path to TOML configuration file [default: /etc/eyelid/eyelid.toml]
       --format <ansi|binary>    Telemetry output format [default: auto (ansi on TTY, binary otherwise)]
+      --seal-key <PATH>         Forward-secure seal state file [default: /var/lib/eyelid/seal.key]
+      --log-dir <PATH>          Binary log segment directory; "" writes to stdout [default: /var/log/eyelid]
   -f, --foreground              Run daemon in foreground [default: true in standalone]
   -w, --whitelist <PATH>        Path to trusted binary checksum whitelist
-      --rules <PATH>            Detection ruleset (rules.toml); no rules run without one
+      --rules <PATH>            Path to the detection ruleset (rules.toml) [default: none]
       --user <NAME|UID>         Target unprivileged user (name, or numeric UID if no such name) for privilege dropping if started as root
       --group <NAME|GID>        Target unprivileged group (name, or numeric GID if no such name) for privilege dropping if started as root
   -p, --pidfile <PATH>          Path to process lock and PID file
       --check-caps              Inspect and display process capabilities, then exit
       --hash <PATH>             Print '<blake3>  <PATH>' whitelist line(s) and exit (repeatable)
-      --seal-key <PATH>         Forward-secure seal state [default: /var/lib/eyelid/seal.key]
-      --log-dir <PATH>          Log segment directory [default: /var/log/eyelid]; "" writes the binary log to stdout
       --no-bpf                  Disable eBPF process/socket taps (DNS observer only; needs CAP_NET_RAW instead of root)
       --no-observe              Disable the passive DNS observer (taps only)
   -h, --help                    Print help information and exit
@@ -359,7 +365,7 @@ eyelid-log verify --key-file seed.txt /var/log/eyelid
 eyelid-log verify --key-file - /var/log/eyelid < seed.txt
 eyelid-log verify --key-file old-seed.txt --key-file seed.txt /var/log/eyelid   # history re-keyed by setup-keys: one seed per key lineage
 eyelid-log verify /var/log/eyelid            # without a key: chain only, seals reported as "not checked"
-eyelid-log verify --strict /var/log/eyelid   # also fails on unclean stops, a torn tail in the newest segment, segments retired during the scan, and unsealed or not-checked runs
+eyelid-log verify --strict /var/log/eyelid   # also fails on unclean stops, a torn tail in the newest segment, segments retired during the scan, and unsealed runs (runs whose seals were not checked, for lack of a key, stay warnings)
 ```
 
 `verify` exits 0 when clean, 1 on any anomaly, invalid or late seal, or run-counter gap, and 2 on a usage error. A long unsealed tail is an error in an older run and only a warning in the newest run, even with `--strict`. `--key-file` is repeatable; a seed that does not match a run's key fingerprint is an error. Verifying a single segment file instead of the directory reports its predecessor as unaccounted for (the earlier segments are not part of the input), so verify the directory for a clean result. `Retire` frames only explain segments older than the oldest segment present. If the seed is kept on the host, an attacker with root gets it too; keep it off-host. The seal state file `/var/lib/eyelid/seal.key` is 8192 bytes: two 128-byte slots at offsets 0 and 4096. See ARCHITECTURE.md section 10.
@@ -474,6 +480,8 @@ Usage: eyelid-notify [OPTIONS]
   --check-config        parse the adapter configuration, list the adapters and exit
   --min-severity LEVEL  drop notifications below low|medium|high|critical (default low)
   --from-start          process the existing log from its start (default: only new frames)
+  -h, --help            show this help
+  -V, --version         show version
 ```
 
 The service runs as user `eyelid-notify` (group `eyelid`, which can read the log). It never touches the daemon. Options go in `EYELID_NOTIFY_OPTS` in `/etc/conf.d/eyelid-notify`; `rc-service eyelid-notify checkconfig` validates the adapters, and an invalid `notify.toml` keeps the service from starting. It starts at the end of the log, so notifications for frames written while it was stopped are not sent; `eyelid-log summary` still lists them. A log that does not exist yet is retried every 3 s.

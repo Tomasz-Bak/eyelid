@@ -367,6 +367,13 @@ install -D -m 0755 -o root -g root "$RELEASE/eyelid-log" /usr/local/bin/eyelid-l
 install -D -m 0755 -o root -g root "$RELEASE/eyelid-notify" /usr/local/bin/eyelid-notify
 # Shipped notification adapters (code-owned; operators add their own next to them)
 install -D -m 0755 -o root -g root "$REPO/init/adapters/notify-mako" /usr/local/libexec/eyelid/notify-mako
+# Manual pages (code-owned)
+install -D -m 0644 -o root -g root "$REPO/man/eyelidd.8" /usr/local/share/man/man8/eyelidd.8
+install -D -m 0644 -o root -g root "$REPO/man/eyelid-log.1" /usr/local/share/man/man1/eyelid-log.1
+install -D -m 0644 -o root -g root "$REPO/man/eyelid-notify.1" /usr/local/share/man/man1/eyelid-notify.1
+if command -v mandb >/dev/null 2>&1; then
+    mandb -q >/dev/null 2>&1 || true
+fi
 if [ "$INIT" = systemd ]; then
     install -D -m 0644 -o root -g root "$REPO/init/systemd/eyelidd.service" /usr/local/lib/systemd/system/eyelidd.service
     install -D -m 0644 -o root -g root "$REPO/init/systemd/eyelid-notify.service" /usr/local/lib/systemd/system/eyelid-notify.service

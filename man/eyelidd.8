@@ -1,0 +1,905 @@
+.TH EYELIDD 8 2026-12-24 "Eyelid 0.1.0" "Eyelid Manual"
+.SH NAME
+eyelidd \- eBPF process, socket and DNS monitor with a sealed binary log
+.SH SYNOPSIS
+.B eyelidd
+.RI [ OPTIONS ]
+.br
+.B eyelidd \-\-check\-caps
+.br
+.B eyelidd \-\-hash
+.I PATH
+.RB [ \-\-hash
+.IR PATH "]..."
+.SH DESCRIPTION
+.B eyelidd
+records process starts and exits and TCP and UDP socket activity through eBPF
+tracepoints.
+It passively observes plaintext DNS on every interface and pairs each query
+with its response and the process that sent it.
+It detects connections that look like encrypted DNS (DoT, DoQ, known DoH).
+It hashes executed binaries with BLAKE3 and evaluates detection rules on the
+resulting records.
+It never sits in the DNS path and never changes resolver settings.
+.PP
+With
+.B \-\-format binary
+the daemon writes a framed, hash\-chained binary log into a segment directory
+(by default
+.IR /var/log/eyelid ),
+optionally sealed with a forward\-secure key.
+Read it with
+.BR eyelid\-log (1).
+The
+.B eyelid\-top
+binary is a live dashboard of the same log.
+With
+.B \-\-format ansi
+it prints coloured, columnar records to standard output.
+.PP
+Without
+.B \-\-format
+the format is
+.B ansi
+when standard output is a terminal and
+.B binary
+otherwise.
+.PP
+Settings are read from the configuration file (see
+.BR CONFIGURATION ),
+then overridden by command\-line options.
+.PP
+.B eyelidd
+needs root to load the eBPF taps.
+A start without root is rejected unless
+.B \-\-no\-bpf
+is given; then only
+.B CAP_NET_RAW
+is needed (see
+.BR \-\-check\-caps ).
+.SH OPTIONS
+.TP
+.BR \-c ", " \-\-config " \fIPATH\fR"
+TOML configuration file.
+Default:
+.IR /etc/eyelid/eyelid.toml .
+The default path is used only if it exists.
+A file named explicitly must be readable and valid, or the daemon exits.
+.TP
+.BI \-\-format " ansi" | binary
+Output format.
+Default: auto (ansi on a terminal, binary otherwise).
+.TP
+.BI \-\-seal\-key " PATH"
+Forward\-secure seal state file.
+Default:
+.IR /var/lib/eyelid/seal.key .
+Overrides
+.B seal_key
+in
+.BR [daemon] .
+.TP
+.BI \-\-log\-dir " PATH"
+Binary log segment directory.
+An empty string
+.RB ( \-\-log\-dir\ \(dq\(dq )
+writes the binary log to standard output (no rotation, no log keeper, never
+sealed).
+Default:
+.IR /var/log/eyelid .
+.TP
+.BR \-f ", " \-\-foreground
+Run in the foreground.
+This is the default; the daemon does not detach under either init system.
+.TP
+.BR \-w ", " \-\-whitelist " \fIPATH\fR"
+Trusted binary checksum whitelist (BLAKE3 lines as printed by
+.BR \-\-hash ).
+Suppresses high\-frequency background utilities.
+Default: none.
+.TP
+.BI \-\-rules " PATH"
+Detection ruleset
+.RI ( rules.toml ).
+Default: none; without it no detection rules run.
+An unreadable or invalid file is a startup error.
+.TP
+.BI \-\-user " NAME" | UID
+Unprivileged user to drop to when started as root.
+A name wins; a number is used as a UID only if no such name exists.
+.TP
+.BI \-\-group " NAME" | GID
+Unprivileged group to drop to when started as root.
+Same rule as
+.BR \-\-user .
+.TP
+.BR \-p ", " \-\-pidfile " \fIPATH\fR"
+Process lock and PID file, taken with
+.BR flock (2) .
+A second daemon on the same file fails to start.
+The file is emptied on shutdown but not unlinked, because the lock is held on
+its inode.
+.TP
+.B \-\-check\-caps
+Print the process capability status and exit.
+Exit status 0 if the required capability
+.RB ( CAP_NET_RAW )
+is present, else 1 after printing remediation steps.
+The configuration file is read first, so an invalid file also exits 1.
+.TP
+.BI \-\-hash " PATH"
+Print
+.RB \(lq "<blake3>  <PATH>" \(rq
+for the file and exit.
+May be repeated, or given once per path from a shell glob.
+The output has the format of the whitelist and of the
+.B hash_mismatch
+manifest.
+Unreadable files are reported on standard error and make the exit status 1;
+the others are still printed.
+.TP
+.B \-\-no\-bpf
+Disable the eBPF process and socket taps.
+Only the DNS observer runs, without process attribution and without
+encrypted\-DNS detection.
+Needs
+.B CAP_NET_RAW
+instead of root.
+Sets
+.B bpf = false
+in
+.BR [telemetry] .
+.TP
+.B \-\-no\-observe
+Disable the passive DNS observer; only the taps run.
+Sets
+.B observe = false
+in
+.BR [dns] .
+.TP
+.BR \-h ", " \-\-help
+Print the usage text and exit.
+.TP
+.BR \-V ", " \-\-version
+Print
+.RB \(lq "eyelidd 0.1.0" \(rq
+and exit.
+.PP
+Value options accept
+.BI \-\-option= value
+as well as
+.BI \-\-option " value" .
+Switches such as
+.B \-\-no\-bpf
+take no value.
+An unknown argument is an error.
+.SH CONFIGURATION
+The configuration file is a subset of TOML:
+.BR [section] " headers, " key = value
+lines, and
+.B #
+comments.
+Strings are quoted.
+Sizes take a byte count or
+.IR n KiB,
+.IR n MiB
+or
+.IR n GiB .
+Ages take seconds or
+.IR n s,
+.IR n m,
+.IR n h
+or
+.IR n d .
+Unknown keys in this file are ignored; a line that is neither a header, a
+comment nor
+.B key = value
+is an error.
+The shipped template is
+.IR /etc/eyelid/eyelid.toml .
+.SS [daemon]
+.TP
+.B format
+.B binary
+or
+.BR ansi .
+Template:
+.BR binary .
+.TP
+.B pidfile
+PID file path.
+Default: none.
+.TP
+.BR user ", " group
+Account for the privilege drop.
+Default: none (the template sets
+.BR eyelid ).
+.TP
+.B foreground
+Boolean, default
+.BR true .
+.TP
+.B seal_key
+Seal state file.
+Default:
+.IR /var/lib/eyelid/seal.key .
+Must not be empty.
+If the file is missing, unreadable, too permissive or held by another
+.BR eyelidd ,
+the run is unsealed and a notice says why.
+.TP
+.B heartbeat_secs
+Seconds between heartbeat frames.
+Default:
+.BR 60 ;
+0 disables them; at most 86400.
+With a usable seal key it must be non\-zero and no longer than the seal epoch,
+or the daemon does not start.
+.SS [log]
+.TP
+.B dir
+Segment directory.
+Default:
+.IR /var/log/eyelid .
+Empty: standard output.
+A directory other than the default must exist and be owned by the target
+user and group with mode 0750.
+.TP
+.B segment_max_bytes
+Rotate at this size.
+Default: 64MiB; range 1MiB to 1GiB.
+.TP
+.B segment_max_age
+Rotate at this age.
+Default: 1d; range 1m to 30d.
+.TP
+.B retain_bytes
+Total size budget of all segments; the oldest are retired first.
+Default: 2GiB; at least twice
+.BR segment_max_bytes .
+.TP
+.B retain_age
+Also retire segments whose last frame is older than this.
+Default: 0 (off); when set, at least
+.BR retain_min_age .
+.TP
+.B retain_min_age
+Never retire a segment younger than this, even over budget (a notice is
+written instead).
+Default: 7d; at most 365d.
+.TP
+.B append_only
+Set the append\-only flag
+.RB ( chattr\ +a )
+on segments.
+Default:
+.BR true .
+.SS [dns]
+.TP
+.B observe
+Observe plaintext DNS (UDP port 53).
+Default:
+.BR true .
+Needs
+.BR CAP_NET_RAW .
+.TP
+.B response_timeout_ms
+How long a query waits for its response before it is logged as unanswered.
+Default: 5000; must be greater than 0.
+.SS [telemetry]
+.TP
+.B hash_cache_capacity
+Entries in the BLAKE3 (device, inode, mtime) cache.
+Default: 4096.
+.TP
+.B stale_socket_timeout_secs
+Seconds before a stale socket entry is evicted.
+Default: 120.
+.TP
+.B whitelist
+Whitelist path (as
+.BR \-\-whitelist ).
+Template:
+.IR /etc/eyelid/whitelist.txt .
+.TP
+.B rules
+Ruleset path (as
+.BR \-\-rules ).
+Template:
+.IR /etc/eyelid/rules.toml .
+.TP
+.B bpf
+Load the eBPF taps.
+Default:
+.BR true .
+.SH DETECTION RULES
+Rules are configured in
+.IR rules.toml ,
+named by
+.B rules
+in
+.B [telemetry]
+or by
+.BR \-\-rules .
+Findings are written to the log as alert frames; they are delivered by
+.BR eyelid\-notify (1).
+.PP
+One
+.BI [ rule ]
+table per rule.
+A rule whose table is absent is off.
+Inside a table
+.B enabled
+defaults to
+.BR true .
+Unknown sections or keys, keys outside a section, malformed lines and bad
+values are errors, so that a typo cannot silently disable a rule.
+Lists are one quoted string of space\-separated items.
+Process names are kernel
+.I comm
+names (at most 15 bytes).
+Every rule reports the same key at most once per 10 minutes.
+Exec rules also check processes already running at daemon start; their alerts
+carry
+.BR "snapshot = true" .
+.PP
+Every table accepts:
+.TP
+.B enabled
+Boolean.
+.TP
+.B severity
+.BR low ,
+.BR medium ,
+.B high
+or
+.BR critical .
+.PP
+The rules, with their defaults in the shipped template:
+.TP
+.B hash_mismatch
+(on, critical)
+An executed binary whose BLAKE3 digest differs from the one the manifest lists
+for its path.
+Binaries not in the manifest and binaries that could not be hashed are never
+reported.
+The same path and digest is reported at most once per 10 minutes.
+Key
+.BR manifest :
+file of
+.RB \(lq "<64 hex digits>  <absolute path>" \(rq
+lines,
+.B #
+comments allowed; default
+.IR /etc/eyelid/manifest.b3 .
+If the manifest is missing or empty at startup the rule is disabled and a
+notice says why.
+Regenerate it after package upgrades (see
+.BR EXAMPLES ).
+.TP
+.B fileless_exec
+(on, critical)
+A process executed from an anonymous memory file
+.RI ( /memfd:... )
+or from a binary deleted after it started
+.RI ( "(deleted)" ).
+No other keys.
+.TP
+.B writable_dir_exec
+(on, high)
+A binary executed from a world\-writable directory.
+Keys:
+.B dirs
+(default
+.IR "/tmp /var/tmp /dev/shm" ),
+.B allow_paths
+(absolute directories or files; a directory covers everything below it;
+default empty),
+.B allow_parents
+(parent
+.I comm
+names; default empty).
+Paths must be absolute; the root directory alone is refused.
+.TP
+.B service_shell
+(on, high)
+A shell, interpreter or network tool started directly by a network service.
+Keys:
+.B shells
+(child names:
+.IR "sh bash dash zsh ksh mksh csh tcsh fish busybox python python3 perl ruby php lua nc ncat netcat socat" ),
+.B services
+(parent names; the template lists common web, database, mail and DNS servers).
+Remove a name from a list to allowlist it.
+.TP
+.B privilege_change
+(off, high)
+A root process started by a parent that ran as a non\-root user.
+Key
+.B allow_parents
+(default
+.IR "sudo sudo-rs su doas pkexec login sshd cron crond atd systemd polkitd" ).
+.TP
+.B shell_connect
+(on, high)
+A shell or network tool makes an outgoing TCP connection (reverse shell).
+Keys:
+.B comms
+(default
+.IR "sh bash dash zsh ksh mksh nc ncat netcat socat telnet" ),
+.B ports
+(remote ports, space\-separated; empty means any),
+.B ignore_loopback
+(default
+.BR true ).
+.TP
+.B new_listener
+(off, medium)
+A process starts listening on a TCP port that is not expected.
+Keys:
+.B allow_ports
+(default
+.IR "22 53 80 443" ),
+.B allow_comms
+(default
+.IR "sshd systemd systemd-resolve dnsmasq named nginx apache2 httpd cupsd" ),
+.B ignore_loopback
+(default
+.BR true ).
+.TP
+.B dns_blocklist
+(on, high)
+A DNS query for a domain, or any subdomain of one, listed in the blocklist
+file.
+Key
+.BR blocklist :
+default
+.IR /etc/eyelid/blocklist.txt ;
+must not be empty.
+The file has one domain per line;
+.B #
+starts a comment and blank lines are ignored.
+An entry matches that name and every subdomain, ignoring case and a trailing
+dot
+.RI ( evil.example
+matches
+.I www.evil.example
+but not
+.IR notevil.example ).
+Invalid entries are skipped.
+A missing or unreadable file at startup or reload disables the rule with a
+notice; an empty file is valid and matches nothing.
+The alert carries the client process and the details
+.BR domain ,
+.BR listed ,
+.B qtype
+and
+.BR server .
+.PP
+Reload the ruleset, manifest and blocklist with
+.BR SIGHUP .
+.SH LOG LAYOUT
+With the binary format the log is a directory of segments:
+.PP
+.EX
+/var/log/eyelid/
+    eyelidd\-0000000001.elog
+    eyelidd\-0000000002.elog
+    current.elog \-> eyelidd\-0000000002.elog
+.EE
+.PP
+Segments are written in index order and are never renamed or reopened.
+Each starts with a
+.B SegmentStart
+frame and ends with
+.B SegmentEnd
+(rotation),
+.B Shutdown
+(clean stop) or nothing (crash).
+.B current.elog
+is a symlink to the newest segment.
+Every frame carries a BLAKE3 link to the previous frame, across segments and
+runs, so edited, deleted or inserted frames are detected by
+.BR eyelid\-log (1)
+.BR verify .
+Segments are not compressed.
+.PP
+Rotation and retention are done by the daemon, through a small log keeper
+process forked before the privilege drop that holds only
+.BR CAP_LINUX_IMMUTABLE .
+logrotate is not used.
+Policy is set in
+.BR [log] .
+If the keeper dies, rotation stops for the run and a notice is written.
+.PP
+.B Append\-only.
+The keeper sets the append\-only flag on each segment, so the kernel refuses
+truncation, rename, deletion and in\-place writes until root clears it.
+Where the filesystem lacks the flag, a notice is written and the daemon
+continues.
+.PP
+.B Tamper tap.
+The daemon marks the log directory with
+.BR fanotify (7)
+(best effort; Linux 5.9 or later) and writes a
+.B log_tamper
+frame for every create, delete, rename,
+.BR chattr (1)
+or close\-after\-write not made by the daemon or its keeper.
+If the kernel refuses, one
+.RB \(lq "eyelidd: log tap disabled: <reason>" \(rq
+line goes to standard error.
+.PP
+.B Heartbeats and seals.
+Every
+.B heartbeat_secs
+seconds a heartbeat frame is written;
+.BR eyelid\-log (1)
+.B summary
+uses them to report coverage gaps.
+Heartbeat, rotation and shutdown frames carry a forward\-secure keyed MAC.
+The key ratchets once per epoch (15 minutes by default, set by
+.BR "eyelid\-log setup\-keys" )
+and the old key is overwritten, so root at time
+.I t
+cannot forge frames sealed before
+.IR t .
+Without a usable seal key the run is unsealed (chained only) and
+.B verify
+says so.
+The seed stays off the host.
+The daemon holds an exclusive lock on the seal state for its lifetime, so only
+one
+.B eyelidd
+may use a given seal state.
+.PP
+Notices (ring buffer overflow, dropped packets, helper death, failed seal key
+save, retention overruns) are written to the log as
+.B notice
+frames.
+.SH PRIVILEGE MODEL
+.B eyelidd
+starts as root.
+In that phase it opens the
+.B AF_PACKET
+DNS capture socket (kernel\-filtered to UDP port 53, filter locked), loads or
+adopts the eBPF taps, opens the log directory and the
+.BR fanotify (7)
+group, and then opens the seal state.
+.PP
+Two helper processes are forked before the drop, while the daemon is still
+single\-threaded.
+Each is a separate process, never a thread, and exits if the daemon dies.
+.TP
+.B exe helper
+Keeps
+.B CAP_DAC_READ_SEARCH
+and
+.B CAP_SYS_PTRACE
+under the target user.
+It opens
+.I /proc/PID/exe
+of exec events and returns the digest and absolute path of the binary that
+actually ran.
+If it cannot acquire these capabilities, the daemon refuses to start; in a
+container pass
+.B \-\-cap\-add SYS_PTRACE \-\-cap\-add DAC_READ_SEARCH
+or run privileged.
+If it dies later the daemon warns once and falls back to hashing by path.
+.TP
+.B log keeper
+Keeps only
+.BR CAP_LINUX_IMMUTABLE ,
+for segment creation, the append\-only flag and retention.
+Without
+.B \-\-user
+(daemon left as root) it also keeps
+.B CAP_DAC_OVERRIDE
+and
+.BR CAP_FOWNER .
+If the daemon was not started as root, the keeper has no capability and
+segments are created without the append\-only flag, with a notice.
+.PP
+The daemon then clears supplementary groups, calls
+.BR setgid (2)
+and
+.BR setuid (2)
+to
+.B \-\-user
+and
+.BR \-\-group ,
+and sets
+.BR PR_SET_NO_NEW_PRIVS .
+It holds no capabilities afterwards.
+It is marked non\-dumpable.
+Without
+.B \-\-user
+and
+.B \-\-group
+no drop takes place and it keeps running as root.
+.PP
+With
+.B \-\-no\-bpf
+the only privilege needed is
+.BR CAP_NET_RAW ,
+for example from
+.RS
+.EX
+setcap cap_net_raw=+ep /usr/local/bin/eyelidd
+.EE
+.RE
+.PP
+and it is dropped as soon as the capture socket is open.
+.SH SIGNALS
+.TP
+.BR SIGHUP
+Reload without restarting; observation continues.
+Re\-reads the whitelist, the detection rules, the hash manifest and the
+blocklist.
+If the whitelist cannot be read, the previous entries are kept and a warning
+goes to standard error.
+If the rules, manifest or blocklist cannot be read or are invalid, the
+previous ruleset is kept and a notice is logged.
+Other configuration is not reloaded; restart the service after changing it.
+.TP
+.BR SIGTERM ", " SIGINT
+Graceful shutdown: report queries still waiting for a response, flush, write a
+sealed
+.B Shutdown
+frame, and empty the PID file.
+.SH SERVICE INTEGRATION
+The daemon runs in the foreground under both init systems.
+.SS systemd
+.I eyelidd.service
+is
+.BR Type=notify .
+The daemon sends
+.B READY=1
+after the boot frames are written and the tap and DNS observer threads run;
+.B RELOADING=1
+and
+.B READY=1
+around a
+.B SIGHUP
+reload;
+and
+.B STOPPING=1
+on exit.
+Only the main process notifies.
+Without
+.B NOTIFY_SOCKET
+these calls are no\-ops.
+.PP
+With
+.B WatchdogSec=30s
+the main loop sends
+.B WATCHDOG=1
+about every half interval, only while the tap and DNS observer threads have
+made progress since the last ping.
+A hung main loop, blocked log writer or stuck worker stops the pings and
+systemd restarts the service
+.RB ( Restart=on-failure ,
+at most 5 times in 60 s).
+.PP
+.B KillMode=mixed
+sends
+.B SIGTERM
+to the daemon alone so it can write its sealed
+.B Shutdown
+frame.
+.B systemctl reload
+sends
+.BR SIGHUP .
+When stderr is the stream named by
+.BR JOURNAL_STREAM ,
+each diagnostic line is prefixed with its syslog priority
+.RB ( <2>
+critical to
+.B <6>
+info), so
+.B journalctl \-p
+filters them.
+Elsewhere lines are written unchanged.
+.PP
+The unit restricts the daemon with a capability bounding set, strict
+filesystem protection (writable:
+.IR /var/log/eyelid ,
+.IR /var/lib/eyelid ,
+.IR /sys/fs/bpf ),
+and similar options; it deliberately does not hide processes, network
+interfaces or kernel interfaces, which would blind the monitor.
+.SS OpenRC
+.I /etc/init.d/eyelidd
+uses
+.BR supervise\-daemon (8)
+with
+.B respawn_delay=3
+and
+.BR respawn_max=5 ,
+and
+.BR no_new_privs .
+It reads
+.BR EYELID_USER ,
+.BR EYELID_GROUP ,
+.B EYELID_CONFIG
+and
+.B EYELID_OPTS
+from
+.IR /etc/conf.d/eyelidd ,
+and passes
+.B \-\-user
+and
+.B \-\-group
+itself.
+Standard output is
+.IR /dev/null ,
+so the binary format is required; standard error goes to syslog with tag
+.BR eyelidd .
+.TP
+.B rc\-service eyelidd reload
+Sends
+.BR SIGHUP .
+.TP
+.B rc\-service eyelidd checkconfig
+Runs
+.BR "eyelidd \-\-check\-caps" .
+.SH FILES
+.TP
+.I /etc/eyelid/eyelid.toml
+Daemon configuration.
+.TP
+.I /etc/eyelid/rules.toml
+Detection ruleset.
+.TP
+.I /etc/eyelid/manifest.b3
+Expected digests for
+.BR hash_mismatch .
+The installer generates it once if absent.
+.TP
+.I /etc/eyelid/blocklist.txt
+Domain list for
+.BR dns_blocklist .
+.TP
+.I /etc/eyelid/whitelist.txt
+Trusted binary checksum whitelist.
+.TP
+.I /var/log/eyelid/
+Log directory (0750, owner and group of the target account).
+.TP
+.I /var/log/eyelid/eyelidd\-<index>.elog
+Log segments (0640, append\-only unless disabled).
+.TP
+.I /var/log/eyelid/current.elog
+Symlink to the newest segment.
+.TP
+.I /var/lib/eyelid/seal.key
+Forward\-secure seal state, created by
+.BR "eyelid\-log setup\-keys" .
+Must be 0600 root:root in a 0700 directory.
+.TP
+.I /sys/fs/bpf/eyelid/
+Pinned eBPF taps.
+A complete set pinned by the same build is adopted at start, so events
+recorded while no daemon ran are not lost; otherwise a new set is loaded and
+pinned.
+.TP
+.I /run/eyelidd/eyelidd.pid
+PID file under OpenRC.
+.TP
+.I /etc/conf.d/eyelidd
+OpenRC settings.
+.TP
+.I /usr/local/lib/systemd/system/eyelidd.service
+systemd unit.
+.SH ENVIRONMENT
+.TP
+.B NOTIFY_SOCKET
+.TQ
+.B WATCHDOG_USEC
+.TQ
+.B WATCHDOG_PID
+Set by systemd; see
+.BR "SERVICE INTEGRATION" .
+.TP
+.B JOURNAL_STREAM
+If it names the stream of standard error, diagnostics are prefixed with syslog
+priorities.
+.PP
+The daemon reads no other environment variables.
+The OpenRC variables above are read by the init script, not by
+.BR eyelidd .
+.SH EXIT STATUS
+.TP
+.B 0
+Normal shutdown;
+.BR \-\-help ;
+.BR \-\-version ;
+.B \-\-hash
+with every file hashed;
+.B \-\-check\-caps
+with the required capability present.
+.TP
+.B 1
+Invalid arguments or configuration, an unreadable
+.B \-\-hash
+file, missing capability for
+.BR \-\-check\-caps ,
+failure to install signal handlers, to take the PID file, to initialise
+(privileges, taps, log directory, rules, heartbeat/seal configuration), or a
+runtime error.
+.SH EXAMPLES
+Interactive run with coloured output, DNS only (root or
+.BR CAP_NET_RAW ):
+.PP
+.RS
+.EX
+sudo eyelidd \-\-no\-bpf \-\-format ansi
+.EE
+.RE
+.PP
+Binary log into a scratch directory, without touching the production seal
+state, then read it back:
+.PP
+.RS
+.EX
+mkdir \-p /tmp/eyelid\-log
+sudo eyelidd \-\-no\-bpf \-\-format binary \-\-log\-dir /tmp/eyelid\-log \e
+    \-\-seal\-key /nonexistent/seal.key \-\-user "$USER" \-\-group "$(id \-gn)"
+eyelid\-log summary /tmp/eyelid\-log
+.EE
+.RE
+.PP
+Production start with privilege drop:
+.PP
+.RS
+.EX
+sudo eyelidd \-\-user eyelid \-\-group eyelid
+.EE
+.RE
+.PP
+Check capabilities:
+.PP
+.RS
+.EX
+eyelidd \-\-check\-caps
+.EE
+.RE
+.PP
+Build the
+.B hash_mismatch
+manifest from trusted binaries and reload:
+.PP
+.RS
+.EX
+eyelidd \-\-hash /usr/bin/* /usr/sbin/* > /etc/eyelid/manifest.b3
+rc\-service eyelidd reload      # or: systemctl reload eyelidd
+.EE
+.RE
+.PP
+Package upgrades change digests; regenerate the manifest afterwards, or every
+updated binary is reported as a mismatch.
+.SH SECURITY
+Sealing gives tamper evidence, not prevention.
+The seed printed by
+.B eyelid\-log setup\-keys
+must be kept off the monitored host; anyone holding it can forge seals.
+Exclude
+.I /var/lib/eyelid
+from backups and snapshots, since an old copy holds an old epoch key.
+Run only one
+.B eyelidd
+per seal state.
+.PP
+Process\-controlled text in alerts (names, paths) is untrusted.
+.SH SEE ALSO
+.BR eyelid\-log (1),
+.BR eyelid\-notify (1),
+.BR systemctl (1),
+.BR rc\-service (8),
+.BR supervise\-daemon (8),
+.BR capabilities (7),
+.BR chattr (1)
+.PP
+The
+.B eyelid\-top
+binary (terminal dashboard) is not documented separately.
