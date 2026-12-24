@@ -105,8 +105,8 @@ if [ "$PURGE" -eq 1 ]; then
     fi
 else
     if [ "$INIT" = systemd ]; then
-        echo "uninstall.sh: kept /etc/eyelid (rules.toml, manifest.b3, notify.toml), /var/log/eyelid, /var/lib/eyelid, the tmpfiles entry, the desktop user unit and users eyelid, eyelid-notify (use --purge to remove)"
+        echo "uninstall.sh: kept /etc/eyelid (rules.toml, blocklist.txt, manifest.b3, notify.toml), /var/log/eyelid, /var/lib/eyelid, the tmpfiles entry, the desktop user unit and users eyelid, eyelid-notify (use --purge to remove)"
     else
-        echo "uninstall.sh: kept /etc/eyelid (rules.toml, manifest.b3, notify.toml), /etc/conf.d/eyelidd, /etc/conf.d/eyelid-notify, /var/log/eyelid, /var/lib/eyelid and users eyelid, eyelid-notify (use --purge to remove)"
+        echo "uninstall.sh: kept /etc/eyelid (rules.toml, blocklist.txt, manifest.b3, notify.toml), /etc/conf.d/eyelidd, /etc/conf.d/eyelid-notify, /var/log/eyelid, /var/lib/eyelid and users eyelid, eyelid-notify (use --purge to remove)"
     fi
 fi

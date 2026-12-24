@@ -3,14 +3,185 @@
 //! The ruleset is built by the daemon from `rules.toml` and its manifest; this module only
 //! holds the configuration and the shared, hot-swappable handle.
 
+use std::collections::HashSet;
 use std::sync::{RwLock, RwLockReadGuard};
 
 use eyelid_common::Severity;
 
+use crate::blocklist::Blocklist;
 use crate::manifest::Manifest;
 
 /// Rule name of the manifest digest check, as it appears in alerts and `rules.toml`.
 pub const RULE_HASH_MISMATCH: &str = "hash_mismatch";
+/// Exec of a `memfd:` or deleted binary.
+pub const RULE_FILELESS_EXEC: &str = "fileless_exec";
+/// Exec of a binary under a world-writable directory.
+pub const RULE_WRITABLE_DIR_EXEC: &str = "writable_dir_exec";
+/// Shell or interpreter started by a network service.
+pub const RULE_SERVICE_SHELL: &str = "service_shell";
+/// Exec as root whose parent ran as another user.
+pub const RULE_PRIVILEGE_CHANGE: &str = "privilege_change";
+/// Outbound TCP connection by a shell or netcat-like tool.
+pub const RULE_SHELL_CONNECT: &str = "shell_connect";
+/// TCP listener on a port outside the allowlist.
+pub const RULE_NEW_LISTENER: &str = "new_listener";
+/// DNS query for a blocklisted domain.
+pub const RULE_DNS_BLOCKLIST: &str = "dns_blocklist";
+
+/// Default `writable_dir_exec.dirs`.
+pub const DEFAULT_WRITABLE_DIRS: &str = "/tmp /var/tmp /dev/shm";
+/// Default `service_shell.shells`.
+pub const DEFAULT_SHELLS: &str =
+    "sh bash dash zsh ksh mksh csh tcsh fish busybox python python3 perl ruby php lua nc ncat netcat socat";
+/// Default `service_shell.services`.
+pub const DEFAULT_SERVICES: &str = "nginx apache2 httpd lighttpd caddy php-fpm php-fpm8.2 php-fpm8.3 node java \
+     tomcat postgres mysqld mariadbd redis-server mongod named dnsmasq vsftpd proftpd smbd exim4 postfix dovecot";
+/// Default `privilege_change.allow_parents`.
+pub const DEFAULT_PRIVILEGE_PARENTS: &str = "sudo sudo-rs su doas pkexec login sshd cron crond atd systemd polkitd";
+/// Default `shell_connect.comms`.
+pub const DEFAULT_CONNECT_COMMS: &str = "sh bash dash zsh ksh mksh nc ncat netcat socat telnet";
+/// Default `new_listener.allow_ports`.
+pub const DEFAULT_LISTENER_PORTS: &str = "22 53 80 443";
+/// Default `new_listener.allow_comms`.
+pub const DEFAULT_LISTENER_COMMS: &str = "sshd systemd systemd-resolve dnsmasq named nginx apache2 httpd cupsd";
+/// Default `dns_blocklist.blocklist`.
+pub const DEFAULT_BLOCKLIST_PATH: &str = "/etc/eyelid/blocklist.txt";
+
+/// Splits a space-separated list setting into owned items (empty string: empty list).
+pub fn list_items(s: &str) -> impl Iterator<Item = String> + '_ {
+    s.split_whitespace().map(str::to_owned)
+}
+
+/// `fileless_exec`: the exec'd path starts with `/memfd:` or `memfd:` or ends with ` (deleted)`.
+#[derive(Debug, Clone)]
+pub struct FilelessExecRule {
+    pub enabled: bool,
+    pub severity: Severity,
+}
+
+impl Default for FilelessExecRule {
+    fn default() -> Self {
+        Self { enabled: false, severity: Severity::Critical }
+    }
+}
+
+/// `writable_dir_exec`: exec of a path under one of `dirs`, unless under `allow_paths` or the
+/// parent comm is in `allow_parents`. Entries are absolute paths without a trailing slash.
+#[derive(Debug, Clone)]
+pub struct WritableDirExecRule {
+    pub enabled: bool,
+    pub severity: Severity,
+    pub dirs: Vec<String>,
+    pub allow_paths: Vec<String>,
+    pub allow_parents: HashSet<String>,
+}
+
+impl Default for WritableDirExecRule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            severity: Severity::High,
+            dirs: list_items(DEFAULT_WRITABLE_DIRS).collect(),
+            allow_paths: Vec::new(),
+            allow_parents: HashSet::new(),
+        }
+    }
+}
+
+/// `service_shell`: exec with comm in `shells` whose parent comm is in `services`.
+#[derive(Debug, Clone)]
+pub struct ServiceShellRule {
+    pub enabled: bool,
+    pub severity: Severity,
+    pub shells: HashSet<String>,
+    pub services: HashSet<String>,
+}
+
+impl Default for ServiceShellRule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            severity: Severity::High,
+            shells: list_items(DEFAULT_SHELLS).collect(),
+            services: list_items(DEFAULT_SERVICES).collect(),
+        }
+    }
+}
+
+/// `privilege_change`: exec with (real) uid 0 whose parent's last known uid is non-zero and
+/// whose parent comm is not in `allow_parents`.
+#[derive(Debug, Clone)]
+pub struct PrivilegeChangeRule {
+    pub enabled: bool,
+    pub severity: Severity,
+    pub allow_parents: HashSet<String>,
+}
+
+impl Default for PrivilegeChangeRule {
+    fn default() -> Self {
+        Self { enabled: false, severity: Severity::High, allow_parents: list_items(DEFAULT_PRIVILEGE_PARENTS).collect() }
+    }
+}
+
+/// `shell_connect`: active TCP connect (SYN_SENT -> ESTABLISHED) by a comm in `comms`, to a
+/// remote port in `ports` (empty: any), skipping loopback remotes when `ignore_loopback`.
+#[derive(Debug, Clone)]
+pub struct ShellConnectRule {
+    pub enabled: bool,
+    pub severity: Severity,
+    pub comms: HashSet<String>,
+    pub ports: HashSet<u16>,
+    pub ignore_loopback: bool,
+}
+
+impl Default for ShellConnectRule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            severity: Severity::High,
+            comms: list_items(DEFAULT_CONNECT_COMMS).collect(),
+            ports: HashSet::new(),
+            ignore_loopback: true,
+        }
+    }
+}
+
+/// `new_listener`: TCP transition to LISTEN on a port outside `allow_ports` by a comm outside
+/// `allow_comms`, skipping loopback binds when `ignore_loopback`.
+#[derive(Debug, Clone)]
+pub struct NewListenerRule {
+    pub enabled: bool,
+    pub severity: Severity,
+    pub allow_ports: HashSet<u16>,
+    pub allow_comms: HashSet<String>,
+    pub ignore_loopback: bool,
+}
+
+impl Default for NewListenerRule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            severity: Severity::Medium,
+            allow_ports: DEFAULT_LISTENER_PORTS.split_whitespace().filter_map(|p| p.parse().ok()).collect(),
+            allow_comms: list_items(DEFAULT_LISTENER_COMMS).collect(),
+            ignore_loopback: true,
+        }
+    }
+}
+
+/// `dns_blocklist`: DNS query for a listed domain or one of its subdomains.
+#[derive(Debug, Clone)]
+pub struct DnsBlocklistRule {
+    pub enabled: bool,
+    pub severity: Severity,
+    pub blocklist: Blocklist,
+}
+
+impl Default for DnsBlocklistRule {
+    fn default() -> Self {
+        Self { enabled: false, severity: Severity::High, blocklist: Blocklist::default() }
+    }
+}
 
 /// Configuration of the `hash_mismatch` rule: an exec whose binary digest differs from the one
 /// the manifest lists for its path.
@@ -35,12 +206,31 @@ impl Default for HashMismatchRule {
 pub struct Ruleset {
     /// The manifest digest check.
     pub hash_mismatch: HashMismatchRule,
+    pub fileless_exec: FilelessExecRule,
+    pub writable_dir_exec: WritableDirExecRule,
+    pub service_shell: ServiceShellRule,
+    pub privilege_change: PrivilegeChangeRule,
+    pub shell_connect: ShellConnectRule,
+    pub new_listener: NewListenerRule,
+    pub dns_blocklist: DnsBlocklistRule,
 }
 
 impl Ruleset {
     /// Number of enabled rules.
     pub fn enabled_count(&self) -> usize {
-        usize::from(self.hash_mismatch.enabled)
+        [
+            self.hash_mismatch.enabled,
+            self.fileless_exec.enabled,
+            self.writable_dir_exec.enabled,
+            self.service_shell.enabled,
+            self.privilege_change.enabled,
+            self.shell_connect.enabled,
+            self.new_listener.enabled,
+            self.dns_blocklist.enabled,
+        ]
+        .into_iter()
+        .filter(|&e| e)
+        .count()
     }
 }
 

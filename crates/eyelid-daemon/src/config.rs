@@ -1,5 +1,6 @@
 //! Daemon configuration loading, CLI argument parsing, and TOML ingestion.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -7,6 +8,10 @@ use std::time::Duration;
 
 use eyelid_common::conf::{strip_inline_comment, unquote};
 use eyelid_common::Severity;
+use eyelid_telemetry::rules::{
+    list_items, DEFAULT_BLOCKLIST_PATH, DEFAULT_CONNECT_COMMS, DEFAULT_LISTENER_COMMS, DEFAULT_LISTENER_PORTS,
+    DEFAULT_PRIVILEGE_PARENTS, DEFAULT_SERVICES, DEFAULT_SHELLS, DEFAULT_WRITABLE_DIRS,
+};
 
 /// Telemetry and log output formatting style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -631,11 +636,157 @@ impl Default for HashMismatchConfig {
 /// Default manifest location for the `hash_mismatch` rule.
 pub const DEFAULT_MANIFEST_PATH: &str = "/etc/eyelid/manifest.b3";
 
+/// Settings of the `[fileless_exec]` section of `rules.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilelessExecConfig {
+    pub enabled: bool,
+    pub severity: Severity,
+}
+
+impl Default for FilelessExecConfig {
+    fn default() -> Self {
+        Self { enabled: true, severity: Severity::Critical }
+    }
+}
+
+/// Settings of the `[writable_dir_exec]` section of `rules.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WritableDirExecConfig {
+    pub enabled: bool,
+    pub severity: Severity,
+    /// Absolute directories whose binaries must not be executed.
+    pub dirs: Vec<String>,
+    /// Absolute path prefixes exempt from the rule.
+    pub allow_paths: Vec<String>,
+    /// Parent comms exempt from the rule.
+    pub allow_parents: HashSet<String>,
+}
+
+impl Default for WritableDirExecConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            severity: Severity::High,
+            dirs: list_items(DEFAULT_WRITABLE_DIRS).collect(),
+            allow_paths: Vec::new(),
+            allow_parents: HashSet::new(),
+        }
+    }
+}
+
+/// Settings of the `[service_shell]` section of `rules.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceShellConfig {
+    pub enabled: bool,
+    pub severity: Severity,
+    pub shells: HashSet<String>,
+    pub services: HashSet<String>,
+}
+
+impl Default for ServiceShellConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            severity: Severity::High,
+            shells: list_items(DEFAULT_SHELLS).collect(),
+            services: list_items(DEFAULT_SERVICES).collect(),
+        }
+    }
+}
+
+/// Settings of the `[privilege_change]` section of `rules.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivilegeChangeConfig {
+    pub enabled: bool,
+    pub severity: Severity,
+    pub allow_parents: HashSet<String>,
+}
+
+impl Default for PrivilegeChangeConfig {
+    fn default() -> Self {
+        Self { enabled: true, severity: Severity::High, allow_parents: list_items(DEFAULT_PRIVILEGE_PARENTS).collect() }
+    }
+}
+
+/// Settings of the `[shell_connect]` section of `rules.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellConnectConfig {
+    pub enabled: bool,
+    pub severity: Severity,
+    pub comms: HashSet<String>,
+    /// Remote ports that trigger the rule (empty: any).
+    pub ports: HashSet<u16>,
+    pub ignore_loopback: bool,
+}
+
+impl Default for ShellConnectConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            severity: Severity::High,
+            comms: list_items(DEFAULT_CONNECT_COMMS).collect(),
+            ports: HashSet::new(),
+            ignore_loopback: true,
+        }
+    }
+}
+
+/// Settings of the `[new_listener]` section of `rules.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewListenerConfig {
+    pub enabled: bool,
+    pub severity: Severity,
+    pub allow_ports: HashSet<u16>,
+    pub allow_comms: HashSet<String>,
+    pub ignore_loopback: bool,
+}
+
+impl Default for NewListenerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            severity: Severity::Medium,
+            allow_ports: DEFAULT_LISTENER_PORTS.split_whitespace().filter_map(|p| p.parse().ok()).collect(),
+            allow_comms: list_items(DEFAULT_LISTENER_COMMS).collect(),
+            ignore_loopback: true,
+        }
+    }
+}
+
+/// Settings of the `[dns_blocklist]` section of `rules.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsBlocklistConfig {
+    pub enabled: bool,
+    pub severity: Severity,
+    /// File with one blocked domain per line.
+    pub blocklist: PathBuf,
+}
+
+impl Default for DnsBlocklistConfig {
+    fn default() -> Self {
+        Self { enabled: true, severity: Severity::High, blocklist: PathBuf::from(DEFAULT_BLOCKLIST_PATH) }
+    }
+}
+
 /// Parsed `rules.toml`. A rule whose section is absent is not configured (disabled).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RulesConfig {
     /// The `[hash_mismatch]` section, if present.
     pub hash_mismatch: Option<HashMismatchConfig>,
+    /// The `[fileless_exec]` section, if present.
+    pub fileless_exec: Option<FilelessExecConfig>,
+    /// The `[writable_dir_exec]` section, if present.
+    pub writable_dir_exec: Option<WritableDirExecConfig>,
+    /// The `[service_shell]` section, if present.
+    pub service_shell: Option<ServiceShellConfig>,
+    /// The `[privilege_change]` section, if present.
+    pub privilege_change: Option<PrivilegeChangeConfig>,
+    /// The `[shell_connect]` section, if present.
+    pub shell_connect: Option<ShellConnectConfig>,
+    /// The `[new_listener]` section, if present.
+    pub new_listener: Option<NewListenerConfig>,
+    /// The `[dns_blocklist]` section, if present.
+    pub dns_blocklist: Option<DnsBlocklistConfig>,
 }
 
 impl RulesConfig {
@@ -654,7 +805,28 @@ impl RulesConfig {
                 let name = trimmed[1..trimmed.len() - 1].trim();
                 match name {
                     "hash_mismatch" => {
-                        rules.hash_mismatch.get_or_insert_with(HashMismatchConfig::default);
+                        rules.hash_mismatch.get_or_insert_with(Default::default);
+                    }
+                    "fileless_exec" => {
+                        rules.fileless_exec.get_or_insert_with(Default::default);
+                    }
+                    "writable_dir_exec" => {
+                        rules.writable_dir_exec.get_or_insert_with(Default::default);
+                    }
+                    "service_shell" => {
+                        rules.service_shell.get_or_insert_with(Default::default);
+                    }
+                    "privilege_change" => {
+                        rules.privilege_change.get_or_insert_with(Default::default);
+                    }
+                    "shell_connect" => {
+                        rules.shell_connect.get_or_insert_with(Default::default);
+                    }
+                    "new_listener" => {
+                        rules.new_listener.get_or_insert_with(Default::default);
+                    }
+                    "dns_blocklist" => {
+                        rules.dns_blocklist.get_or_insert_with(Default::default);
                     }
                     other => {
                         return Err(ConfigError::Parse(format!("line {lineno}: unknown section [{other}]")));
@@ -668,37 +840,149 @@ impl RulesConfig {
             };
             let key = raw_key.trim();
             let val = unquote(raw_val.trim());
-            match (section, rules.hash_mismatch.as_mut()) {
-                (Some("hash_mismatch"), Some(rule)) => match key {
-                    "enabled" => rule.enabled = parse_bool("hash_mismatch.enabled", val)?,
-                    "severity" => {
-                        rule.severity = val.parse().map_err(|_| ConfigError::InvalidValue {
-                            key: "hash_mismatch.severity".to_string(),
-                            message: format!("unknown severity '{val}', expected low, medium, high or critical"),
-                        })?;
-                    }
-                    "manifest" => {
-                        if val.is_empty() {
-                            return Err(ConfigError::InvalidValue {
-                                key: "hash_mismatch.manifest".to_string(),
-                                message: "must not be empty".to_string(),
-                            });
+            let Some(name) = section else {
+                return Err(ConfigError::Parse(format!("line {lineno}: key '{key}' outside any section")));
+            };
+            let unknown = || ConfigError::Parse(format!("line {lineno}: unknown key '{key}' in [{name}]"));
+            let qualified = format!("{name}.{key}");
+            // The section header created the entry, so each `get_or_insert_with` below only reads it.
+            match name {
+                "hash_mismatch" => {
+                    let rule = rules.hash_mismatch.get_or_insert_with(Default::default);
+                    if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
+                        if key != "manifest" {
+                            return Err(unknown());
                         }
-                        rule.manifest = PathBuf::from(val);
+                        rule.manifest = non_empty_path(&qualified, val)?;
                     }
-                    other => {
-                        return Err(ConfigError::Parse(format!(
-                            "line {lineno}: unknown key '{other}' in [hash_mismatch]"
-                        )));
-                    }
-                },
-                _ => {
-                    return Err(ConfigError::Parse(format!("line {lineno}: key '{key}' outside any section")));
                 }
+                "fileless_exec" => {
+                    let rule = rules.fileless_exec.get_or_insert_with(Default::default);
+                    if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
+                        return Err(unknown());
+                    }
+                }
+                "writable_dir_exec" => {
+                    let rule = rules.writable_dir_exec.get_or_insert_with(Default::default);
+                    if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
+                        match key {
+                            "dirs" => rule.dirs = parse_abs_paths(&qualified, val)?,
+                            "allow_paths" => rule.allow_paths = parse_abs_paths(&qualified, val)?,
+                            "allow_parents" => rule.allow_parents = list_items(val).collect(),
+                            _ => return Err(unknown()),
+                        }
+                    }
+                }
+                "service_shell" => {
+                    let rule = rules.service_shell.get_or_insert_with(Default::default);
+                    if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
+                        match key {
+                            "shells" => rule.shells = list_items(val).collect(),
+                            "services" => rule.services = list_items(val).collect(),
+                            _ => return Err(unknown()),
+                        }
+                    }
+                }
+                "privilege_change" => {
+                    let rule = rules.privilege_change.get_or_insert_with(Default::default);
+                    if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
+                        if key != "allow_parents" {
+                            return Err(unknown());
+                        }
+                        rule.allow_parents = list_items(val).collect();
+                    }
+                }
+                "shell_connect" => {
+                    let rule = rules.shell_connect.get_or_insert_with(Default::default);
+                    if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
+                        match key {
+                            "comms" => rule.comms = list_items(val).collect(),
+                            "ports" => rule.ports = parse_ports(&qualified, val)?,
+                            "ignore_loopback" => rule.ignore_loopback = parse_bool(&qualified, val)?,
+                            _ => return Err(unknown()),
+                        }
+                    }
+                }
+                "new_listener" => {
+                    let rule = rules.new_listener.get_or_insert_with(Default::default);
+                    if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
+                        match key {
+                            "allow_ports" => rule.allow_ports = parse_ports(&qualified, val)?,
+                            "allow_comms" => rule.allow_comms = list_items(val).collect(),
+                            "ignore_loopback" => rule.ignore_loopback = parse_bool(&qualified, val)?,
+                            _ => return Err(unknown()),
+                        }
+                    }
+                }
+                "dns_blocklist" => {
+                    let rule = rules.dns_blocklist.get_or_insert_with(Default::default);
+                    if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
+                        if key != "blocklist" {
+                            return Err(unknown());
+                        }
+                        rule.blocklist = non_empty_path(&qualified, val)?;
+                    }
+                }
+                _ => unreachable!("section names are validated at the header"),
             }
         }
         Ok(rules)
     }
+}
+
+fn invalid(key: &str, message: String) -> ConfigError {
+    ConfigError::InvalidValue { key: key.to_string(), message }
+}
+
+/// Handles the `enabled` and `severity` keys every rule section accepts. Returns false for
+/// any other key.
+fn common_key(
+    qualified: &str,
+    key: &str,
+    val: &str,
+    enabled: &mut bool,
+    severity: &mut Severity,
+) -> Result<bool, ConfigError> {
+    match key {
+        "enabled" => *enabled = parse_bool(qualified, val)?,
+        "severity" => {
+            *severity = val.parse().map_err(|_| {
+                invalid(qualified, format!("unknown severity '{val}', expected low, medium, high or critical"))
+            })?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn non_empty_path(key: &str, val: &str) -> Result<PathBuf, ConfigError> {
+    if val.is_empty() {
+        return Err(invalid(key, "must not be empty".to_string()));
+    }
+    Ok(PathBuf::from(val))
+}
+
+/// Parses a space-separated list of absolute paths, dropping trailing slashes.
+fn parse_abs_paths(key: &str, val: &str) -> Result<Vec<String>, ConfigError> {
+    list_items(val)
+        .map(|item| {
+            if !item.starts_with('/') {
+                return Err(invalid(key, format!("'{item}' is not an absolute path")));
+            }
+            let trimmed = item.trim_end_matches('/');
+            if trimmed.is_empty() {
+                return Err(invalid(key, "the root directory '/' is not allowed".to_string()));
+            }
+            Ok(trimmed.to_string())
+        })
+        .collect()
+}
+
+/// Parses a space-separated list of TCP ports.
+fn parse_ports(key: &str, val: &str) -> Result<HashSet<u16>, ConfigError> {
+    val.split_whitespace()
+        .map(|item| item.parse::<u16>().map_err(|e| invalid(key, format!("invalid port '{item}': {e}"))))
+        .collect()
 }
 
 /// Validates a value-less flag: `--flag=value` is rejected. Returns `true` for the flag being set.

@@ -73,6 +73,7 @@ crates/
 init/
 ├── eyelid.toml       # Production configuration template
 ├── rules.toml        # Detection ruleset template
+├── blocklist.txt     # DNS blocklist template (comments only)
 ├── notify.toml       # Notification adapter list template
 ├── adapters/
 │   └── notify-mako   # Desktop notification adapter (notify-send to mako)
@@ -409,7 +410,7 @@ The desktop notifier for mako is a user unit, `eyelid-notify-desktop.service` (s
 
 ```mermaid
 flowchart LR
-  exec[exec / boot snapshot] --> rules[rules.toml + manifest.b3]
+  exec[exec / boot snapshot<br/>TCP state, DNS] --> rules[rules.toml + manifest.b3<br/>+ blocklist.txt]
   rules -->|alert frame| log[(sealed log)]
   tap[log tamper tap] -->|log_tamper frame| log
   log --> notify[eyelid-notify]
@@ -419,11 +420,38 @@ flowchart LR
 
 ### Rules
 
-The ruleset is `/etc/eyelid/rules.toml`, set by `[telemetry] rules` in `eyelid.toml` or by `--rules`. Without one, no rules run. The file is strict: an unknown section or key, an invalid value or an unreadable file stops the daemon at startup. `rc-service eyelidd reload` re-reads the rules and the manifest; a failed reload keeps the previous rules and logs a notice.
+The ruleset is `/etc/eyelid/rules.toml`, set by `[telemetry] rules` in `eyelid.toml` or by `--rules`. Without one, no rules run. The file is strict: an unknown section or key, an invalid value or an unreadable file stops the daemon at startup. `rc-service eyelidd reload` (`systemctl reload eyelidd` on systemd) re-reads the rules, the manifest and the DNS blocklist; a failed reload keeps the previous rules and logs a notice.
 
 | Rule | Fires when | Keys (defaults) |
 |---|---|---|
 | `hash_mismatch` | A binary listed in the manifest runs, and its BLAKE3 digest differs from the listed one. This covers processes already running when the daemon starts. Unlisted binaries and binaries that could not be hashed are never reported. The same path and digest is reported at most once every 10 minutes. | `enabled` (`true` when the section is present), `severity` (`critical`; one of `low`, `medium`, `high`, `critical`), `manifest` (`/etc/eyelid/manifest.b3`) |
+
+Every other rule is evaluated on the same records. Inside a present section `enabled` defaults to `true`; a rule whose section is absent is off. All rules accept `severity`. Lists are one quoted string of space-separated items. Each rule reports the same key at most once every 10 minutes. Exec rules also check processes already running at daemon start (alert detail `snapshot = true`).
+
+| Rule | Default | Severity | Fires when | Main keys |
+|---|---|---|---|---|
+| `hash_mismatch` | on | critical | A listed binary's digest differs from the manifest | `manifest` |
+| `fileless_exec` | on | critical | A process runs from `/memfd:` or a deleted binary (`(deleted)`) | none |
+| `writable_dir_exec` | on | high | A binary runs from `dirs` (`/tmp /var/tmp /dev/shm`) | `dirs`, `allow_paths`, `allow_parents` |
+| `service_shell` | on | high | A network service (`services`) starts a shell or interpreter (`shells`) | `shells`, `services` |
+| `privilege_change` | off | high | A root process whose parent ran as a non-root user, unless the parent is in `allow_parents` | `allow_parents` |
+| `shell_connect` | on | high | A shell or network tool (`comms`) opens an outgoing TCP connection (reverse shell) | `comms`, `ports`, `ignore_loopback` |
+| `new_listener` | off | medium | A process starts listening on a TCP port outside `allow_ports`/`allow_comms` | `allow_ports`, `allow_comms`, `ignore_loopback` |
+| `dns_blocklist` | on | high | A DNS query names a listed domain or a subdomain of one | `blocklist` (`/etc/eyelid/blocklist.txt`) |
+
+The shipped `rules.toml` lists every key with its default and notes how to allowlist. Typical false positives:
+
+- `fileless_exec`: software still running after a package upgrade replaced its binary, and some JIT or sandbox launchers.
+- `writable_dir_exec`: build and test runs, installers and package scripts in `/tmp`. Add `allow_paths` or `allow_parents`.
+- `service_shell`: services that spawn helpers through a shell (PHP mail, node or java tooling). Remove the shell or service from the lists.
+- `privilege_change`: setuid helpers and desktop session components. Add the parent to `allow_parents`. Off by default; enable it once the list fits the host.
+- `shell_connect`: administrators using `nc` or `telnet`, scripts using `/dev/tcp`. Narrow `comms` or `ports`.
+- `new_listener`: any new daemon or development server. Off by default; add expected ports and programs to the allow lists. Names are kernel comm names (15 bytes at most).
+- `dns_blocklist`: a listed domain that is also used legitimately. Remove it from the file.
+
+`dns_blocklist` reads one domain per line from the blocklist file (`#` comments and blank lines allowed; invalid entries are skipped). An entry matches the name and every subdomain, case-insensitively. A missing or unreadable file at startup or reload disables the rule with a notice naming the file; an empty file is valid and matches nothing. The alert has the client process as `pid`/`comm` and carries `domain`, `listed`, `qtype` and `server`. `install.sh` installs a comments-only `blocklist.txt` when absent; `uninstall.sh` keeps it and `--purge` removes it. Reload with `rc-service eyelidd reload` or `systemctl reload eyelidd`.
+
+Alert details by rule: `fileless_exec` `path`, `uid`, `ppid`; `writable_dir_exec` `path`, `uid`, `ppid`, `parent_comm`; `service_shell` `parent_comm`, `ppid`, `path`, `uid`; `privilege_change` `parent_comm`, `parent_uid`, `ppid`, `path`; `shell_connect` `remote`, `remote_domain` (when known), `local_port`; `new_listener` `address`, `port`.
 
 A `hash_mismatch` alert carries `path`, `expected` and `actual` digests, `filename` (the literal `execve` path, when it differs from `path`), `uid`, `ppid`, and `snapshot = true` for processes found at daemon start.
 

@@ -1,0 +1,12 @@
+# Eyelid DNS blocklist (/etc/eyelid/blocklist.txt), read by the dns_blocklist rule in rules.toml.
+#
+# One domain per line. An entry matches that exact name and every subdomain of it
+# (evil.example also matches www.evil.example, but not notevil.example). Matching ignores case
+# and a trailing dot. '#' starts a comment; blank lines are ignored. Invalid entries (spaces,
+# empty labels) are skipped and counted.
+#
+# The file is empty of entries by default, which matches nothing. Add domains you want reported,
+# then reload: `rc-service eyelidd reload` or `systemctl reload eyelidd`.
+#
+# Example (remove the leading '#' to enable):
+# malware.example.com

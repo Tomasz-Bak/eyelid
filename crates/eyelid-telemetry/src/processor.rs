@@ -3,7 +3,10 @@ use std::sync::Arc;
 use crate::domain_cache::DomainCache;
 use crate::hasher::Blake3Hasher;
 use crate::socket_table::SocketTable;
-use crate::rules::{Rules, RULE_HASH_MISMATCH};
+use crate::rules::{
+    Rules, RULE_FILELESS_EXEC, RULE_HASH_MISMATCH, RULE_NEW_LISTENER, RULE_PRIVILEGE_CHANGE, RULE_SERVICE_SHELL,
+    RULE_SHELL_CONNECT, RULE_WRITABLE_DIR_EXEC,
+};
 use crate::whitelist::Whitelist;
 use eyelid_common::{proto, util, Alert, EncryptedDnsEvent, ProcessEvent, ProcessExitEvent, SocketEvent, TelemetryRecord};
 use crate::encrypted_dns::{classify, ENCRYPTED_DNS_PORT};
@@ -32,12 +35,39 @@ const HASH_MISMATCH_DEDUP_NS: u64 = 600 * util::NANOS_PER_SEC;
 /// Bound on the mismatch dedup table; it is simply reset when full.
 const MAX_RECENT_MISMATCHES: usize = 4096;
 
-/// Per-PID state: exec start time (if the exec was observed), command name, and
-/// whether the executable matched the whitelist (its exec/exit events are suppressed).
+/// The same (rule, key) finding from the exec/socket rules is alerted at most this often.
+const ALERT_DEDUP_NS: u64 = 600 * util::NANOS_PER_SEC;
+
+/// Bound on the shared dedup table of the exec/socket rules; it is simply reset when full.
+const MAX_RECENT_ALERTS: usize = 4096;
+
+/// Per-PID state: exec start time (if the exec was observed), command name, real uid (from
+/// the exec/snapshot record), and whether the executable matched the whitelist (its
+/// exec/exit events are suppressed).
 struct LiveProc {
     start_ns: Option<u64>,
     comm: String,
+    uid: Option<u32>,
     trusted: bool,
+}
+
+/// Returns true (and records `now`) unless `(rule, key)` was already reported within the window.
+fn dedup_allows(table: &mut HashMap<(&'static str, String), u64>, rule: &'static str, key: String, now: u64) -> bool {
+    if let Some(&last) = table.get(&(rule, key.clone())) {
+        if now.saturating_sub(last) < ALERT_DEDUP_NS {
+            return false;
+        }
+    }
+    if table.len() >= MAX_RECENT_ALERTS {
+        table.clear();
+    }
+    table.insert((rule, key), now);
+    true
+}
+
+/// `p == dir || p` is below `dir`.
+fn path_under(p: &str, dir: &str) -> bool {
+    p.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 pub struct TapProcessor {
@@ -56,6 +86,8 @@ pub struct TapProcessor {
     alerts: Vec<Alert>,
     /// Last `hash_mismatch` alert time per (manifest path, actual digest).
     recent_mismatches: HashMap<(String, [u8; 32]), u64>,
+    /// Last alert time per (rule, key) for the exec and socket rules.
+    recent_alerts: HashMap<(&'static str, String), u64>,
 }
 
 impl TapProcessor {
@@ -78,6 +110,7 @@ impl TapProcessor {
             recent_encrypted: HashMap::new(),
             alerts: Vec::new(),
             recent_mismatches: HashMap::new(),
+            recent_alerts: HashMap::new(),
         }
     }
 
@@ -168,6 +201,183 @@ impl TapProcessor {
         });
     }
 
+    /// Exec rules: `fileless_exec`, `writable_dir_exec`, `service_shell`, `privilege_change`.
+    /// Runs before the exec'ing process is tracked, so parent lookups never see itself.
+    fn check_exec_rules(&mut self, e: &ProcessEvent) {
+        let rules = self.rules.read();
+        let path = e.exe_path.as_deref().unwrap_or(&e.filename);
+        let timestamp_ns = if e.snapshot { util::now_epoch_ns() } else { e.timestamp_ns };
+        let comm = e.comm.as_str();
+        let parent = self.live.get(&e.ppid);
+        let alerts = &mut self.alerts;
+        let recent = &mut self.recent_alerts;
+        let mut raise = |rule: &'static str, severity, summary: String, mut details: Vec<(String, String)>| {
+            if e.snapshot {
+                details.push(("snapshot".to_string(), "true".to_string()));
+            }
+            alerts.push(Alert {
+                timestamp_ns,
+                rule: rule.to_string(),
+                severity,
+                pid: Some(e.pid),
+                comm: Some(e.comm.clone()),
+                summary,
+                details,
+            });
+        };
+
+        let r = &rules.fileless_exec;
+        if r.enabled
+            && (path.starts_with("/memfd:") || path.starts_with("memfd:") || path.ends_with(" (deleted)"))
+            && dedup_allows(recent, RULE_FILELESS_EXEC, format!("{path}\0{comm}"), timestamp_ns)
+        {
+            raise(
+                RULE_FILELESS_EXEC,
+                r.severity,
+                format!("process {comm} runs from a fileless or deleted binary {path}"),
+                vec![
+                    ("path".to_string(), path.to_string()),
+                    ("uid".to_string(), e.uid.to_string()),
+                    ("ppid".to_string(), e.ppid.to_string()),
+                ],
+            );
+        }
+
+        let r = &rules.writable_dir_exec;
+        if r.enabled
+            && r.dirs.iter().any(|d| path_under(path, d))
+            && !r.allow_paths.iter().any(|d| path_under(path, d))
+            && !parent.is_some_and(|p| r.allow_parents.contains(p.comm.as_str()))
+            && dedup_allows(recent, RULE_WRITABLE_DIR_EXEC, path.to_string(), timestamp_ns)
+        {
+            raise(
+                RULE_WRITABLE_DIR_EXEC,
+                r.severity,
+                format!("binary executed from writable directory: {path}"),
+                vec![
+                    ("path".to_string(), path.to_string()),
+                    ("uid".to_string(), e.uid.to_string()),
+                    ("ppid".to_string(), e.ppid.to_string()),
+                    ("parent_comm".to_string(), parent.map_or("?", |p| p.comm.as_str()).to_string()),
+                ],
+            );
+        }
+
+        let r = &rules.service_shell;
+        if r.enabled && r.shells.contains(comm) {
+            if let Some(p) = parent.filter(|p| r.services.contains(p.comm.as_str())) {
+                if dedup_allows(recent, RULE_SERVICE_SHELL, format!("{}\0{comm}", p.comm), timestamp_ns) {
+                    raise(
+                        RULE_SERVICE_SHELL,
+                        r.severity,
+                        format!("{} (pid {}) started {comm}", p.comm, e.ppid),
+                        vec![
+                            ("parent_comm".to_string(), p.comm.clone()),
+                            ("ppid".to_string(), e.ppid.to_string()),
+                            ("path".to_string(), path.to_string()),
+                            ("uid".to_string(), e.uid.to_string()),
+                        ],
+                    );
+                }
+            }
+        }
+
+        let r = &rules.privilege_change;
+        if r.enabled && e.uid == 0 {
+            if let Some((p, parent_uid)) = parent.and_then(|p| p.uid.filter(|&u| u != 0).map(|u| (p, u))) {
+                if !r.allow_parents.contains(p.comm.as_str())
+                    && dedup_allows(recent, RULE_PRIVILEGE_CHANGE, format!("{}\0{comm}", p.comm), timestamp_ns)
+                {
+                    raise(
+                        RULE_PRIVILEGE_CHANGE,
+                        r.severity,
+                        format!("{comm} runs as root, started by {} running as uid {parent_uid}", p.comm),
+                        vec![
+                            ("parent_comm".to_string(), p.comm.clone()),
+                            ("parent_uid".to_string(), parent_uid.to_string()),
+                            ("ppid".to_string(), e.ppid.to_string()),
+                            ("path".to_string(), path.to_string()),
+                        ],
+                    );
+                }
+            }
+        }
+    }
+
+    /// Socket rules: `shell_connect` (SYN_SENT -> ESTABLISHED) and `new_listener` (-> LISTEN).
+    fn check_socket_rules(&mut self, s: &SocketEvent) {
+        if s.protocol != proto::IPPROTO_TCP {
+            return;
+        }
+        let connect = s.old_state == proto::TCP_SYN_SENT && s.new_state == proto::TCP_ESTABLISHED && s.pid != 0;
+        let listen = s.new_state == proto::TCP_LISTEN;
+        if !connect && !listen {
+            return;
+        }
+        {
+            let rules = self.rules.read();
+            if !((connect && rules.shell_connect.enabled) || (listen && rules.new_listener.enabled)) {
+                return;
+            }
+        }
+        let comm = if s.pid != 0 { self.comm_for(s.pid) } else { None };
+        let rules = self.rules.read();
+        let ts = s.timestamp_ns;
+        if connect {
+            let r = &rules.shell_connect;
+            let Some(comm) = comm.as_deref() else { return };
+            if r.enabled
+                && r.comms.contains(comm)
+                && (r.ports.is_empty() || r.ports.contains(&s.dport))
+                && !(r.ignore_loopback && s.daddr.is_loopback())
+            {
+                let remote = std::net::SocketAddr::new(s.daddr, s.dport).to_string();
+                if dedup_allows(&mut self.recent_alerts, RULE_SHELL_CONNECT, format!("{} {remote}", s.pid), ts) {
+                    let summary = match &s.remote_domain {
+                        Some(d) => format!("{comm} connected to {remote} ({d})"),
+                        None => format!("{comm} connected to {remote}"),
+                    };
+                    let mut details = vec![("remote".to_string(), remote)];
+                    if let Some(d) = &s.remote_domain {
+                        details.push(("remote_domain".to_string(), d.clone()));
+                    }
+                    details.push(("local_port".to_string(), s.sport.to_string()));
+                    self.alerts.push(Alert {
+                        timestamp_ns: ts,
+                        rule: RULE_SHELL_CONNECT.to_string(),
+                        severity: r.severity,
+                        pid: Some(s.pid),
+                        comm: Some(comm.to_string()),
+                        summary,
+                        details,
+                    });
+                }
+            }
+        } else {
+            let r = &rules.new_listener;
+            let name = comm.as_deref().unwrap_or("?");
+            if r.enabled
+                && !r.allow_ports.contains(&s.sport)
+                && !r.allow_comms.contains(name)
+                && !(r.ignore_loopback && s.saddr.is_loopback())
+                && dedup_allows(&mut self.recent_alerts, RULE_NEW_LISTENER, format!("{name}\0{}", s.sport), ts)
+            {
+                self.alerts.push(Alert {
+                    timestamp_ns: ts,
+                    rule: RULE_NEW_LISTENER.to_string(),
+                    severity: r.severity,
+                    pid: (s.pid != 0).then_some(s.pid),
+                    comm: comm.clone(),
+                    summary: format!("{name} listens on {}:{}", s.saddr, s.sport),
+                    details: vec![
+                        ("address".to_string(), s.saddr.to_string()),
+                        ("port".to_string(), s.sport.to_string()),
+                    ],
+                });
+            }
+        }
+    }
+
     /// Command name for `pid`: the tracked one, else read from `/proc` (and tracked if room).
     fn comm_for(&mut self, pid: u32) -> Option<String> {
         if let Some(p) = self.live.get(&pid) {
@@ -176,7 +386,7 @@ impl TapProcessor {
         let resolved = crate::read_proc_comm(pid);
         if let Some(c) = &resolved {
             if self.live.len() < MAX_LIVE_PROCESSES {
-                self.live.insert(pid, LiveProc { start_ns: None, comm: c.clone(), trusted: false });
+                self.live.insert(pid, LiveProc { start_ns: None, comm: c.clone(), uid: None, trusted: false });
             }
         }
         resolved
@@ -275,12 +485,14 @@ impl TapProcessor {
                 e.exe_path = Some(path);
             }
         }
+        // Trusted binaries are still evaluated: an attacker may abuse one.
+        self.check_exec_rules(e);
         if self.live.len() >= MAX_LIVE_PROCESSES {
             evict_oldest(&mut self.live);
         }
         self.live.insert(
             e.pid,
-            LiveProc { start_ns: Some(e.timestamp_ns), comm: e.comm.clone(), trusted: is_trusted },
+            LiveProc { start_ns: Some(e.timestamp_ns), comm: e.comm.clone(), uid: Some(e.uid), trusted: is_trusted },
         );
         !is_trusted
     }
@@ -310,6 +522,7 @@ impl TapProcessor {
             self.socket_table.remove(s.protocol, s.sport);
         }
         self.note_encrypted_dns(s);
+        self.check_socket_rules(s);
         // UDP routing records exist only to attribute DNS queries (and spot DoQ); they
         // are not connections worth showing.
         !(s.protocol == proto::IPPROTO_UDP && (s.dport == proto::DNS_PORT || s.dport == ENCRYPTED_DNS_PORT))
@@ -337,143 +550,4 @@ fn is_hashable_path(path: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::manifest::Manifest;
-    use crate::rules::Ruleset;
-    use eyelid_common::Severity;
-    use std::path::PathBuf;
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("eyelid-proc-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn processor(manifest_text: &str, enabled: bool) -> TapProcessor {
-        let mut ruleset = Ruleset::default();
-        ruleset.hash_mismatch.enabled = enabled;
-        ruleset.hash_mismatch.severity = Severity::High;
-        ruleset.hash_mismatch.manifest = Manifest::parse(manifest_text);
-        TapProcessor::new(
-            Arc::new(SocketTable::new()),
-            Arc::new(DomainCache::new(16)),
-            Arc::new(Whitelist::new()),
-            16,
-        )
-        .with_rules(Arc::new(Rules::new(ruleset)))
-    }
-
-    fn exec(filename: &str, ts: u64, snapshot: bool) -> TelemetryRecord {
-        TelemetryRecord::ProcessExec(ProcessEvent {
-            pid: 42,
-            ppid: 7,
-            uid: 1000,
-            gid: 1000,
-            comm: "prog".into(),
-            filename: filename.into(),
-            exe_hash: None,
-            exe_path: None,
-            snapshot,
-            timestamp_ns: ts,
-        })
-    }
-
-    fn binary(dir: &std::path::Path, content: &[u8]) -> (String, [u8; 32]) {
-        let path = dir.join("prog");
-        std::fs::write(&path, content).unwrap();
-        let path = path.to_str().unwrap().to_string();
-        let digest = Blake3Hasher::new(4).hash_file(&path).unwrap();
-        (path, digest)
-    }
-
-    #[test]
-    fn mismatch_alerts_with_the_contract_details() {
-        let dir = scratch("mismatch");
-        let (path, actual) = binary(&dir, b"tampered");
-        let manifest = format!("{}  {path}\n", util::hex_encode_32(&[0xab; 32]));
-        let mut p = processor(&manifest, true);
-        assert!(p.process(&mut exec(&path, 5, false)));
-        let alerts = p.take_alerts();
-        assert_eq!(alerts.len(), 1);
-        let a = &alerts[0];
-        assert_eq!((a.rule.as_str(), a.severity, a.pid, a.timestamp_ns), ("hash_mismatch", Severity::High, Some(42), 5));
-        assert_eq!(a.comm.as_deref(), Some("prog"));
-        assert_eq!(a.summary, format!("binary {path} does not match the manifest"));
-        let keys: Vec<&str> = a.details.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(keys, ["path", "expected", "actual", "uid", "ppid"]);
-        assert_eq!(a.detail("path"), Some(path.as_str()));
-        assert_eq!(a.detail("expected"), Some(util::hex_encode_32(&[0xab; 32]).as_str()));
-        assert_eq!(a.detail("actual"), Some(util::hex_encode_32(&actual).as_str()));
-        assert_eq!((a.detail("uid"), a.detail("ppid")), (Some("1000"), Some("7")));
-        assert!(p.take_alerts().is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn snapshot_alert_is_flagged_and_symlinked_exec_reports_the_filename() {
-        let dir = scratch("snapshot");
-        let (path, _) = binary(&dir, b"tampered");
-        let link = dir.join("link");
-        std::os::unix::fs::symlink(&path, &link).unwrap();
-        let manifest = format!("{}  {path}\n", util::hex_encode_32(&[1; 32]));
-        let mut p = processor(&manifest, true);
-        let link = link.to_str().unwrap().to_string();
-        p.process(&mut exec(&link, 5, true));
-        let alerts = p.take_alerts();
-        assert_eq!(alerts.len(), 1);
-        let canonical = std::fs::canonicalize(&path).unwrap();
-        // The canonical alias of the listed path matched; the literal argument is reported too.
-        assert_eq!(alerts[0].detail("path"), Some(canonical.to_str().unwrap()));
-        assert_eq!(alerts[0].detail("filename"), Some(link.as_str()));
-        assert_eq!(alerts[0].detail("snapshot"), Some("true"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn matching_unlisted_unhashed_and_disabled_do_not_alert() {
-        let dir = scratch("quiet");
-        let (path, actual) = binary(&dir, b"genuine");
-        let good = format!("{}  {path}\n", util::hex_encode_32(&actual));
-        let mut p = processor(&good, true);
-        p.process(&mut exec(&path, 1, false));
-        assert!(p.take_alerts().is_empty(), "matching digest");
-
-        let other = format!("{}  /usr/bin/something-else\n", util::hex_encode_32(&[9; 32]));
-        let mut p = processor(&other, true);
-        p.process(&mut exec(&path, 1, false));
-        assert!(p.take_alerts().is_empty(), "unlisted path");
-
-        let bad = format!("{}  /nonexistent/eyelid-test-bin\n", util::hex_encode_32(&[9; 32]));
-        let mut p = processor(&bad, true);
-        p.process(&mut exec("/nonexistent/eyelid-test-bin", 1, false));
-        assert!(p.take_alerts().is_empty(), "unhashable exec");
-
-        let bad = format!("{}  {path}\n", util::hex_encode_32(&[9; 32]));
-        let mut p = processor(&bad, false);
-        p.process(&mut exec(&path, 1, false));
-        assert!(p.take_alerts().is_empty(), "rule disabled");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn repeat_is_deduplicated_per_digest_and_expires() {
-        let dir = scratch("dedup");
-        let (path, _) = binary(&dir, b"first");
-        let manifest = format!("{}  {path}\n", util::hex_encode_32(&[3; 32]));
-        let mut p = processor(&manifest, true);
-        p.process(&mut exec(&path, 1_000, false));
-        assert_eq!(p.take_alerts().len(), 1);
-        p.process(&mut exec(&path, 1_000 + HASH_MISMATCH_DEDUP_NS - 1, false));
-        assert!(p.take_alerts().is_empty(), "repeat inside the window");
-        // The binary changes again: a different digest is a new finding.
-        std::fs::write(&path, b"second, different").unwrap();
-        // The inode cache keys on mtime/size; the length differs, so it rehashes.
-        p.process(&mut exec(&path, 2_000, false));
-        assert_eq!(p.take_alerts().len(), 1, "different digest");
-        p.process(&mut exec(&path, 2_000 + HASH_MISMATCH_DEDUP_NS, false));
-        assert_eq!(p.take_alerts().len(), 1, "after the window");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

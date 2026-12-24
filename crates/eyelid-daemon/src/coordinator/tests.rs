@@ -702,3 +702,101 @@ fn taps_are_refused_without_root() {
     let err = Coordinator::new(config).err().expect("bpf needs root");
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 }
+
+#[test]
+fn build_ruleset_fills_every_rule_from_the_config() {
+    let s = Scratch::new("build-all");
+    let blocklist = s.file("blocklist.txt", "evil.example\n");
+    let cfg = RulesConfig::parse(&format!(
+        "[fileless_exec]\nseverity = \"high\"\n\
+         [writable_dir_exec]\ndirs = \"/srv/up\"\nallow_paths = \"/srv/up/ok\"\nallow_parents = \"make\"\n\
+         [service_shell]\nshells = \"sh\"\nservices = \"nginx\"\n\
+         [privilege_change]\nallow_parents = \"sudo\"\n\
+         [shell_connect]\ncomms = \"bash\"\nports = \"4444\"\nignore_loopback = false\n\
+         [new_listener]\nenabled = false\nallow_ports = \"22\"\nallow_comms = \"sshd\"\nseverity = \"low\"\n\
+         [dns_blocklist]\nblocklist = \"{}\"\nseverity = \"critical\"\n",
+        blocklist.display()
+    ))
+    .unwrap();
+    let rs = build_ruleset(&cfg).unwrap().ruleset;
+    assert_eq!(rs.enabled_count(), 6, "hash_mismatch absent, new_listener disabled");
+    assert!(!rs.hash_mismatch.enabled && !rs.new_listener.enabled);
+    assert!(rs.fileless_exec.enabled);
+    assert_eq!(rs.fileless_exec.severity, eyelid_common::Severity::High);
+    assert_eq!(rs.writable_dir_exec.dirs, ["/srv/up"]);
+    assert_eq!(rs.writable_dir_exec.allow_paths, ["/srv/up/ok"]);
+    assert!(rs.writable_dir_exec.allow_parents.contains("make"));
+    assert_eq!(rs.service_shell.shells.len(), 1);
+    assert!(rs.service_shell.services.contains("nginx") && rs.service_shell.services.len() == 1);
+    assert!(rs.privilege_change.allow_parents.contains("sudo") && rs.privilege_change.allow_parents.len() == 1);
+    assert!(rs.shell_connect.comms.contains("bash") && rs.shell_connect.ports.contains(&4444));
+    assert!(!rs.shell_connect.ignore_loopback);
+    assert_eq!(rs.new_listener.severity, eyelid_common::Severity::Low);
+    assert_eq!(rs.new_listener.allow_ports.len(), 1);
+    assert_eq!(rs.dns_blocklist.severity, eyelid_common::Severity::Critical);
+    assert_eq!(rs.dns_blocklist.blocklist.matches("a.evil.example"), Some("evil.example"));
+}
+
+#[test]
+fn blocklist_file_missing_disables_the_rule_at_startup_but_empty_is_valid() {
+    let s = Scratch::new("blocklist-startup");
+    let missing = s.path("absent.txt");
+    let rules = s.file(
+        "rules.toml",
+        &format!("[fileless_exec]\n[dns_blocklist]\nblocklist = \"{}\"\n", missing.display()),
+    );
+    let config = quiet_config(Some(&rules), None);
+    let mut notices = Vec::new();
+    let loaded = load_rules(&config, &mut notices).unwrap();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].starts_with("dns_blocklist rule disabled: cannot read blocklist '"), "{}", notices[0]);
+    assert!(notices[0].contains(missing.to_str().unwrap()), "{}", notices[0]);
+    let rs = loaded.read();
+    assert!(!rs.dns_blocklist.enabled);
+    assert!(rs.fileless_exec.enabled, "other rules stay active");
+
+    std::fs::write(&missing, "# only comments\n\n").unwrap();
+    let mut notices = Vec::new();
+    let loaded = load_rules(&config, &mut notices).unwrap();
+    assert!(notices.is_empty(), "{notices:?}");
+    let rs = loaded.read();
+    assert!(rs.dns_blocklist.enabled && rs.dns_blocklist.blocklist.is_empty());
+    assert_eq!(rs.enabled_count(), 2);
+}
+
+#[test]
+fn reload_reports_the_enabled_rule_count_and_keeps_rules_on_a_broken_new_section() {
+    let s = Scratch::new("reload-sections");
+    let blocklist = s.file("blocklist.txt", "evil.example\n");
+    let rules = s.file("rules.toml", "[fileless_exec]\n[shell_connect]\n");
+    let c = coordinator(Some(&rules), None);
+    let (stream, segment) = binary_stream(&s);
+    assert_eq!(c.rules.read().enabled_count(), 2);
+
+    std::fs::write(
+        &rules,
+        format!("[fileless_exec]\n[shell_connect]\n[service_shell]\n[dns_blocklist]\nblocklist = \"{}\"\n", blocklist.display()),
+    )
+    .unwrap();
+    c.reload(&stream);
+    assert_eq!(c.rules.read().enabled_count(), 4);
+    assert!(c.rules.read().dns_blocklist.enabled);
+
+    // A bad port in a new section, then a vanished blocklist: the four-rule set survives both.
+    std::fs::write(&rules, "[fileless_exec]\n[new_listener]\nallow_ports = \"99999\"\n").unwrap();
+    c.reload(&stream);
+    std::fs::write(&rules, format!("[dns_blocklist]\nblocklist = \"{}\"\n", blocklist.display())).unwrap();
+    std::fs::remove_file(&blocklist).unwrap();
+    c.reload(&stream);
+    assert_eq!(c.rules.read().enabled_count(), 4);
+
+    let frames = frames_of(&segment);
+    assert_eq!(reloads(&frames), [("rules", 4, rules.to_str().unwrap())]);
+    let messages = notices(&frames);
+    assert_eq!(messages.len(), 2);
+    assert!(messages[0].contains("new_listener.allow_ports"), "{}", messages[0]);
+    assert!(messages[1].contains("cannot read blocklist"), "{}", messages[1]);
+    for m in messages {
+        assert!(m.starts_with("rules reload failed: ") && m.ends_with("; previous rules retained"), "{m}");
+    }
+}

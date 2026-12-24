@@ -2,8 +2,10 @@
 #
 # Findings are written to the log as alert frames (view with `eyelid-log` / `eyelid-top`; delivered
 # by eyelid-notify). Unknown sections or keys, bad values and unreadable files are errors: a typo
-# in security configuration must fail loudly rather than disable a rule. Reload with
-# `rc-service eyelidd reload` (SIGHUP); a failed reload keeps the previous rules and logs a notice.
+# in security configuration must fail loudly rather than disable a rule. A rule whose section is
+# absent is off; inside a section `enabled` defaults to true. Lists are one quoted string of
+# space-separated items. Every rule reports the same key at most once per 10 minutes. Reload with
+# `rc-service eyelidd reload` or `systemctl reload eyelidd` (SIGHUP); a failed reload keeps the previous rules and logs a notice.
 
 # hash_mismatch: an executed binary whose BLAKE3 digest differs from the one the manifest lists for
 # its path (a modified or replaced system binary). Binaries not in the manifest are never reported.
@@ -26,3 +28,73 @@ severity = "critical"
 # Package upgrades change digests: regenerate the manifest after upgrading, or every updated
 # binary is reported as a mismatch.
 manifest = "/etc/eyelid/manifest.b3"
+
+
+# fileless_exec: a process executed from an anonymous memory file (/memfd:...) or from a binary that
+# was deleted after it started ("... (deleted)"). Typical of in-memory malware loaders. False
+# positives: some JIT/sandbox launchers and software updated while running (a deleted binary that
+# is still running after a package upgrade). There is no allowlist; set enabled = false if noisy.
+[fileless_exec]
+enabled = true
+severity = "critical"
+
+# writable_dir_exec: a binary executed from a world-writable directory, where droppers usually
+# stage payloads. False positives: build/test runs, installers, package scripts. Allowlist by
+# binary location (allow_paths, absolute directories or files; a directory covers everything below
+# it) or by parent process name (allow_parents, kernel comm, max 15 bytes). All entries absolute.
+[writable_dir_exec]
+enabled = true
+severity = "high"
+dirs = "/tmp /var/tmp /dev/shm"
+allow_paths = ""
+allow_parents = ""
+
+# service_shell: a shell, interpreter or network tool (shells) started directly by a network
+# service (services): the classic result of a web shell or remote code execution. False positives:
+# services that legitimately spawn helpers (PHP mail via sh, node/java build tooling, cron-like
+# jobs). Remove the shell or service name from the lists to allowlist; names are kernel comm.
+[service_shell]
+enabled = true
+severity = "high"
+shells = "sh bash dash zsh ksh mksh csh tcsh fish busybox python python3 perl ruby php lua nc ncat netcat socat"
+services = "nginx apache2 httpd lighttpd caddy php-fpm php-fpm8.2 php-fpm8.3 node java tomcat postgres mysqld mariadbd redis-server mongod named dnsmasq vsftpd proftpd smbd exim4 postfix dovecot"
+
+# privilege_change: a root process started by a parent that ran as a non-root user, outside the
+# usual escalation tools. Off by default because it is noisy until allow_parents fits your system.
+# False positives: setuid helpers, desktop session components, anything not in allow_parents.
+# Allowlist by adding the parent's comm to allow_parents.
+[privilege_change]
+enabled = false
+severity = "high"
+allow_parents = "sudo sudo-rs su doas pkexec login sshd cron crond atd systemd polkitd"
+
+# shell_connect: a shell or network tool (comms) that makes an outgoing TCP connection: a reverse
+# shell. ports restricts the remote ports (space-separated, empty = any port). Loopback targets
+# are ignored while ignore_loopback = true. False positives: admins using nc/telnet, scripts using
+# bash /dev/tcp. Allowlist by removing the comm from comms or narrowing ports.
+[shell_connect]
+enabled = true
+severity = "high"
+comms = "sh bash dash zsh ksh mksh nc ncat netcat socat telnet"
+ports = ""
+ignore_loopback = true
+
+# new_listener: a process that starts listening on a TCP port that is not expected. Off by default
+# because every host has its own set of services. False positives: any new daemon or dev server.
+# Allowlist with allow_ports (space-separated numbers) and allow_comms (kernel comm names).
+[new_listener]
+enabled = false
+severity = "medium"
+allow_ports = "22 53 80 443"
+allow_comms = "sshd systemd systemd-resolve dnsmasq named nginx apache2 httpd cupsd"
+ignore_loopback = true
+
+# dns_blocklist: a DNS query for a domain (or any subdomain) listed in the blocklist file. The file
+# has one domain per line, '#' comments allowed (see /etc/eyelid/blocklist.txt). If it is missing or
+# unreadable at startup or reload the rule is disabled and a notice says why; an empty file is
+# valid and matches nothing. False positives: a listed domain that is also legitimately used;
+# remove it from the file and reload.
+[dns_blocklist]
+enabled = true
+severity = "high"
+blocklist = "/etc/eyelid/blocklist.txt"

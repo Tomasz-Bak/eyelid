@@ -299,10 +299,10 @@ Enumerations: `DnsQuery.action` 0 = observed, 1 = malformed; `EncryptedDns.kind`
 
 ### Alert Frame
 
-A detection rule matched. The rules live in `/etc/eyelid/rules.toml` (`[telemetry] rules`, `--rules`) and are evaluated by `TapProcessor` on every exec, including boot-time snapshot execs. An alert follows the record that raised it. Alerts are not sealed themselves; the next heartbeat seal covers them like any other frame. In ANSI mode one prints as `[ALERT]    CRITICAL hash_mismatch PID: <pid> COMM: <comm> <summary>`. They are never written to stderr. `eyelid-log summary` lists them under **Alerts**, `eyelid-top` turns its header red with `alert <SEVERITY> <rule>: <summary> (pid <pid>, <comm>)`, and `eyelid-notify` forwards them.
+A detection rule matched. The rules live in `/etc/eyelid/rules.toml` (`[telemetry] rules`, `--rules`) and are evaluated by `TapProcessor` on every exec (including boot-time snapshot execs) and on TCP socket state changes; `dns_blocklist` is evaluated in the DNS observer. An alert follows the record that raised it. Alerts are not sealed themselves; the next heartbeat seal covers them like any other frame. In ANSI mode one prints as `[ALERT]    CRITICAL hash_mismatch PID: <pid> COMM: <comm> <summary>`. They are never written to stderr. `eyelid-log summary` lists them under **Alerts**, `eyelid-top` turns its header red with `alert <SEVERITY> <rule>: <summary> (pid <pid>, <comm>)`, and `eyelid-notify` forwards them.
 
 - Every string has a hard bound (table above), so the worst case stays below `MAX_PAYLOAD`; the encoder truncates at a char boundary and drops details past 8, while the decoder rejects longer fields, an empty rule and an unknown severity.
-- `hash_mismatch` (the only rule so far): the exec'd binary is listed in the integrity manifest (`b3sum` format, same parser as the whitelist) and its digest differs. Lookup tries the helper-resolved path, then the literal `execve` path; only without a helper-resolved path is the literal path canonicalized. Unlisted or unhashable binaries never fire. The same `(path, actual digest)` is reported at most once per 10 minutes (table of 4,096 entries, cleared when full). Details, in order: `path`, `expected`, `actual`, `filename` (only when it differs from `path`), `uid`, `ppid`, `snapshot` (`true` only for snapshot execs, whose alert timestamp is the scan time rather than the process start).
+- `hash_mismatch`: the exec'd binary is listed in the integrity manifest (`b3sum` format, same parser as the whitelist) and its digest differs. Lookup tries the helper-resolved path, then the literal `execve` path; only without a helper-resolved path is the literal path canonicalized. Unlisted or unhashable binaries never fire. The same `(path, actual digest)` is reported at most once per 10 minutes (table of 4,096 entries, cleared when full). Details, in order: `path`, `expected`, `actual`, `filename` (only when it differs from `path`), `uid`, `ppid`, `snapshot` (`true` only for snapshot execs, whose alert timestamp is the scan time rather than the process start).
 - The ruleset is swapped atomically on `SIGHUP` (`Rules`, an `RwLock` read by the tap thread per exec). At startup an unreadable or invalid rules file is fatal; an unreadable or empty manifest only disables `hash_mismatch` with a startup notice. On reload both are failures that keep the previous ruleset.
 
 ### Notice Frame
@@ -384,6 +384,28 @@ Additional CLI flags:
 | `[hash_mismatch]` | `enabled` | bool | `true` when the section is present (an absent section disables the rule) | Evaluate the rule |
 | `[hash_mismatch]` | `severity` | string | `"critical"` | `low`, `medium`, `high` or `critical` |
 | `[hash_mismatch]` | `manifest` | string | `"/etc/eyelid/manifest.b3"` | Expected digests, `<blake3>  <path>` per line |
+| `[fileless_exec]` | `enabled`, `severity` | bool, string | `true` when present, `"critical"` | Exec from `/memfd:` or a `(deleted)` binary |
+| `[writable_dir_exec]` | `enabled`, `severity` | bool, string | `true` when present, `"high"` | Exec from a writable directory |
+| `[writable_dir_exec]` | `dirs` | string list | `"/tmp /var/tmp /dev/shm"` | Absolute directories to watch |
+| `[writable_dir_exec]` | `allow_paths` | string list | `""` | Absolute paths (prefix match) that are exempt |
+| `[writable_dir_exec]` | `allow_parents` | string list | `""` | Parent comms that are exempt |
+| `[service_shell]` | `enabled`, `severity` | bool, string | `true` when present, `"high"` | A service starts a shell |
+| `[service_shell]` | `shells` | string list | `"sh bash dash zsh ksh mksh csh tcsh fish busybox python python3 perl ruby php lua nc ncat netcat socat"` | Child comms that alert |
+| `[service_shell]` | `services` | string list | `"nginx apache2 httpd lighttpd caddy php-fpm php-fpm8.2 php-fpm8.3 node java tomcat postgres mysqld mariadbd redis-server mongod named dnsmasq vsftpd proftpd smbd exim4 postfix dovecot"` | Parent comms that alert |
+| `[privilege_change]` | `enabled`, `severity` | bool, string | `true` when present, `"high"` (template: `false`) | Root exec whose parent last ran as non-root |
+| `[privilege_change]` | `allow_parents` | string list | `"sudo sudo-rs su doas pkexec login sshd cron crond atd systemd polkitd"` | Parent comms that are exempt |
+| `[shell_connect]` | `enabled`, `severity` | bool, string | `true` when present, `"high"` | Outgoing TCP connect by a shell or network tool |
+| `[shell_connect]` | `comms` | string list | `"sh bash dash zsh ksh mksh nc ncat netcat socat telnet"` | Process comms that alert |
+| `[shell_connect]` | `ports` | string list (u16) | `""` (any) | Remote ports that alert |
+| `[shell_connect]` | `ignore_loopback` | bool | `true` | Skip loopback remotes |
+| `[new_listener]` | `enabled`, `severity` | bool, string | `true` when present, `"medium"` (template: `false`) | A process starts listening on TCP |
+| `[new_listener]` | `allow_ports` | string list (u16) | `"22 53 80 443"` | Local ports that are exempt |
+| `[new_listener]` | `allow_comms` | string list | `"sshd systemd systemd-resolve dnsmasq named nginx apache2 httpd cupsd"` | Comms that are exempt |
+| `[new_listener]` | `ignore_loopback` | bool | `true` | Skip loopback binds |
+| `[dns_blocklist]` | `enabled`, `severity` | bool, string | `true` when present, `"high"` | A DNS query for a listed domain or subdomain |
+| `[dns_blocklist]` | `blocklist` | string | `"/etc/eyelid/blocklist.txt"` | Domain list, one per line, `#` comments; non-empty path. Missing or unreadable disables the rule with a notice; empty is valid |
+
+Lists are one quoted string of space-separated items. Every rule reports the same key at most once per 600 s (one table of 4,096 entries shared by the new rules, cleared when full). `SIGHUP` rebuilds the whole ruleset (rules, manifest, blocklist) and keeps the previous one on any error.
 
 `eyelid-notify` flags (set through `EYELID_NOTIFY_OPTS` in `/etc/conf.d/eyelid-notify`): `--log PATH` (default `/var/log/eyelid/current.elog`), `--config PATH` (default `/etc/eyelid/notify.toml`, which may be absent), `--check-config`, `--min-severity LEVEL` (default `low`, applies to every output), `--from-start`.
 
@@ -413,6 +435,7 @@ The system installer (`scripts/install.sh`) installs and configures the followin
 | `/usr/local/lib/systemd/user/eyelid-notify-desktop.service` | `0644` | `root:root` | systemd only: per-user desktop notifier unit; installed, never enabled by the installer; removed by `uninstall.sh --purge` |
 | `/usr/local/lib/tmpfiles.d/eyelid.conf` | `0644` | `root:root` | systemd only: creates `/var/log/eyelid` and `/var/lib/eyelid` with the modes below; removed by `uninstall.sh --purge` |
 | `/etc/eyelid/rules.toml` | `0644` | `root:root` | Detection ruleset; installed when absent |
+| `/etc/eyelid/blocklist.txt` | `0644` | `root:root` | DNS blocklist for `dns_blocklist` (comments only); installed when absent, kept on uninstall, removed by `--purge` |
 | `/etc/eyelid/notify.toml` | `0640` | `root:eyelid` | Notification adapters for `eyelid-notify`; installed when absent (template lists none) |
 | `/usr/local/libexec/eyelid/notify-mako` | `0755` | `root:root` | Shipped desktop notification adapter (`notify-send` to mako); for a per-user `eyelid-notify` in the desktop session. The directory is kept on uninstall when it holds other adapters |
 | `/etc/eyelid/manifest.b3` | `0644` | `root:root` | Integrity manifest for `hash_mismatch`; generated by the installer from `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin`, `/usr/local/bin` when absent, never regenerated |

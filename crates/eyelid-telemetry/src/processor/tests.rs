@@ -1,0 +1,433 @@
+use super::*;
+use crate::manifest::Manifest;
+use crate::rules::Ruleset;
+use eyelid_common::Severity;
+use std::path::PathBuf;
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("eyelid-proc-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn processor(manifest_text: &str, enabled: bool) -> TapProcessor {
+    let mut ruleset = Ruleset::default();
+    ruleset.hash_mismatch.enabled = enabled;
+    ruleset.hash_mismatch.severity = Severity::High;
+    ruleset.hash_mismatch.manifest = Manifest::parse(manifest_text);
+    TapProcessor::new(
+        Arc::new(SocketTable::new()),
+        Arc::new(DomainCache::new(16)),
+        Arc::new(Whitelist::new()),
+        16,
+    )
+    .with_rules(Arc::new(Rules::new(ruleset)))
+}
+
+fn exec(filename: &str, ts: u64, snapshot: bool) -> TelemetryRecord {
+    TelemetryRecord::ProcessExec(ProcessEvent {
+        pid: 42,
+        ppid: 7,
+        uid: 1000,
+        gid: 1000,
+        comm: "prog".into(),
+        filename: filename.into(),
+        exe_hash: None,
+        exe_path: None,
+        snapshot,
+        timestamp_ns: ts,
+    })
+}
+
+fn binary(dir: &std::path::Path, content: &[u8]) -> (String, [u8; 32]) {
+    let path = dir.join("prog");
+    std::fs::write(&path, content).unwrap();
+    let path = path.to_str().unwrap().to_string();
+    let digest = Blake3Hasher::new(4).hash_file(&path).unwrap();
+    (path, digest)
+}
+
+#[test]
+fn mismatch_alerts_with_the_contract_details() {
+    let dir = scratch("mismatch");
+    let (path, actual) = binary(&dir, b"tampered");
+    let manifest = format!("{}  {path}\n", util::hex_encode_32(&[0xab; 32]));
+    let mut p = processor(&manifest, true);
+    assert!(p.process(&mut exec(&path, 5, false)));
+    let alerts = p.take_alerts();
+    assert_eq!(alerts.len(), 1);
+    let a = &alerts[0];
+    assert_eq!((a.rule.as_str(), a.severity, a.pid, a.timestamp_ns), ("hash_mismatch", Severity::High, Some(42), 5));
+    assert_eq!(a.comm.as_deref(), Some("prog"));
+    assert_eq!(a.summary, format!("binary {path} does not match the manifest"));
+    let keys: Vec<&str> = a.details.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(keys, ["path", "expected", "actual", "uid", "ppid"]);
+    assert_eq!(a.detail("path"), Some(path.as_str()));
+    assert_eq!(a.detail("expected"), Some(util::hex_encode_32(&[0xab; 32]).as_str()));
+    assert_eq!(a.detail("actual"), Some(util::hex_encode_32(&actual).as_str()));
+    assert_eq!((a.detail("uid"), a.detail("ppid")), (Some("1000"), Some("7")));
+    assert!(p.take_alerts().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snapshot_alert_is_flagged_and_symlinked_exec_reports_the_filename() {
+    let dir = scratch("snapshot");
+    let (path, _) = binary(&dir, b"tampered");
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let manifest = format!("{}  {path}\n", util::hex_encode_32(&[1; 32]));
+    let mut p = processor(&manifest, true);
+    let link = link.to_str().unwrap().to_string();
+    p.process(&mut exec(&link, 5, true));
+    let alerts = p.take_alerts();
+    assert_eq!(alerts.len(), 1);
+    let canonical = std::fs::canonicalize(&path).unwrap();
+    // The canonical alias of the listed path matched; the literal argument is reported too.
+    assert_eq!(alerts[0].detail("path"), Some(canonical.to_str().unwrap()));
+    assert_eq!(alerts[0].detail("filename"), Some(link.as_str()));
+    assert_eq!(alerts[0].detail("snapshot"), Some("true"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn matching_unlisted_unhashed_and_disabled_do_not_alert() {
+    let dir = scratch("quiet");
+    let (path, actual) = binary(&dir, b"genuine");
+    let good = format!("{}  {path}\n", util::hex_encode_32(&actual));
+    let mut p = processor(&good, true);
+    p.process(&mut exec(&path, 1, false));
+    assert!(p.take_alerts().is_empty(), "matching digest");
+
+    let other = format!("{}  /usr/bin/something-else\n", util::hex_encode_32(&[9; 32]));
+    let mut p = processor(&other, true);
+    p.process(&mut exec(&path, 1, false));
+    assert!(p.take_alerts().is_empty(), "unlisted path");
+
+    let bad = format!("{}  /nonexistent/eyelid-test-bin\n", util::hex_encode_32(&[9; 32]));
+    let mut p = processor(&bad, true);
+    p.process(&mut exec("/nonexistent/eyelid-test-bin", 1, false));
+    assert!(p.take_alerts().is_empty(), "unhashable exec");
+
+    let bad = format!("{}  {path}\n", util::hex_encode_32(&[9; 32]));
+    let mut p = processor(&bad, false);
+    p.process(&mut exec(&path, 1, false));
+    assert!(p.take_alerts().is_empty(), "rule disabled");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repeat_is_deduplicated_per_digest_and_expires() {
+    let dir = scratch("dedup");
+    let (path, _) = binary(&dir, b"first");
+    let manifest = format!("{}  {path}\n", util::hex_encode_32(&[3; 32]));
+    let mut p = processor(&manifest, true);
+    p.process(&mut exec(&path, 1_000, false));
+    assert_eq!(p.take_alerts().len(), 1);
+    p.process(&mut exec(&path, 1_000 + HASH_MISMATCH_DEDUP_NS - 1, false));
+    assert!(p.take_alerts().is_empty(), "repeat inside the window");
+    // The binary changes again: a different digest is a new finding.
+    std::fs::write(&path, b"second, different").unwrap();
+    // The inode cache keys on mtime/size; the length differs, so it rehashes.
+    p.process(&mut exec(&path, 2_000, false));
+    assert_eq!(p.take_alerts().len(), 1, "different digest");
+    p.process(&mut exec(&path, 2_000 + HASH_MISMATCH_DEDUP_NS, false));
+    assert_eq!(p.take_alerts().len(), 1, "after the window");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn tap(configure: impl FnOnce(&mut Ruleset)) -> TapProcessor {
+    let mut ruleset = Ruleset::default();
+    configure(&mut ruleset);
+    TapProcessor::new(Arc::new(SocketTable::new()), Arc::new(DomainCache::new(16)), Arc::new(Whitelist::new()), 16)
+        .with_rules(Arc::new(Rules::new(ruleset)))
+}
+
+fn run(pid: u32, ppid: u32, uid: u32, comm: &str, filename: &str, ts: u64, snapshot: bool) -> TelemetryRecord {
+    TelemetryRecord::ProcessExec(ProcessEvent {
+        pid,
+        ppid,
+        uid,
+        gid: uid,
+        comm: comm.into(),
+        filename: filename.into(),
+        exe_hash: None,
+        exe_path: None,
+        snapshot,
+        timestamp_ns: ts,
+    })
+}
+
+fn go(p: &mut TapProcessor, mut r: TelemetryRecord) -> Vec<Alert> {
+    p.process(&mut r);
+    p.take_alerts()
+}
+
+fn details(a: &Alert) -> Vec<(&str, &str)> {
+    a.details.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+}
+
+#[test]
+fn fileless_exec_alerts_on_memfd_and_deleted_paths_only() {
+    let mut p = tap(|r| r.fileless_exec.enabled = true);
+    let alerts = go(&mut p, run(10, 1, 33, "evil", "/memfd:x (deleted)", 5, false));
+    assert_eq!(alerts.len(), 1);
+    let a = &alerts[0];
+    assert_eq!((a.rule.as_str(), a.severity, a.pid, a.timestamp_ns), ("fileless_exec", Severity::Critical, Some(10), 5));
+    assert_eq!(a.comm.as_deref(), Some("evil"));
+    assert_eq!(a.summary, "process evil runs from a fileless or deleted binary /memfd:x (deleted)");
+    assert_eq!(details(a), [("path", "/memfd:x (deleted)"), ("uid", "33"), ("ppid", "1")]);
+
+    assert_eq!(go(&mut p, run(11, 1, 0, "a", "memfd:y", 6, false)).len(), 1);
+    assert_eq!(go(&mut p, run(12, 1, 0, "b", "/usr/bin/gone (deleted)", 6, false)).len(), 1);
+    assert!(go(&mut p, run(13, 1, 0, "c", "/usr/bin/memfd:ok", 6, false)).is_empty());
+    assert!(go(&mut p, run(14, 1, 0, "d", "/usr/bin/ls", 6, false)).is_empty());
+}
+
+#[test]
+fn fileless_exec_uses_the_resolved_path_and_flags_snapshots() {
+    let mut p = tap(|r| r.fileless_exec.enabled = true);
+    let mut rec = run(10, 1, 0, "evil", "/proc/self/fd/3", 5, true);
+    if let TelemetryRecord::ProcessExec(e) = &mut rec {
+        e.exe_path = Some("/memfd:payload (deleted)".into());
+    }
+    let alerts = go(&mut p, rec);
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].detail("path"), Some("/memfd:payload (deleted)"));
+    assert_eq!(alerts[0].detail("snapshot"), Some("true"));
+    assert_ne!(alerts[0].timestamp_ns, 5, "snapshot alerts are stamped now");
+}
+
+#[test]
+fn rules_are_silent_when_disabled() {
+    let mut p = tap(|_| {});
+    assert!(go(&mut p, run(10, 1, 0, "evil", "/memfd:x", 5, false)).is_empty());
+    assert!(go(&mut p, run(11, 1, 0, "x", "/tmp/x", 5, false)).is_empty());
+}
+
+#[test]
+fn dedup_is_per_key_with_a_600s_window() {
+    let mut p = tap(|r| r.fileless_exec.enabled = true);
+    assert_eq!(go(&mut p, run(10, 1, 0, "evil", "/memfd:x", 1_000, false)).len(), 1);
+    assert!(go(&mut p, run(11, 1, 0, "evil", "/memfd:x", 1_000 + ALERT_DEDUP_NS - 1, false)).is_empty());
+    assert_eq!(go(&mut p, run(12, 1, 0, "other", "/memfd:x", 2_000, false)).len(), 1, "comm is part of the key");
+    assert_eq!(go(&mut p, run(13, 1, 0, "evil", "/memfd:x", 1_000 + ALERT_DEDUP_NS, false)).len(), 1);
+}
+
+#[test]
+fn writable_dir_exec_triggers_on_dir_boundaries_and_honors_allowlists() {
+    let mut p = tap(|r| {
+        r.writable_dir_exec.enabled = true;
+        r.writable_dir_exec.allow_paths = vec!["/tmp/build".into()];
+        r.writable_dir_exec.allow_parents = ["make".to_string()].into();
+    });
+    assert!(go(&mut p, run(5, 1, 0, "make", "/usr/bin/make", 1, false)).is_empty());
+    let alerts = go(&mut p, run(10, 7, 1000, "payload", "/dev/shm/payload", 5, false));
+    assert_eq!(alerts.len(), 1);
+    let a = &alerts[0];
+    assert_eq!((a.rule.as_str(), a.severity, a.pid), ("writable_dir_exec", Severity::High, Some(10)));
+    assert_eq!(a.comm.as_deref(), Some("payload"));
+    assert_eq!(a.summary, "binary executed from writable directory: /dev/shm/payload");
+    assert_eq!(
+        details(a),
+        [("path", "/dev/shm/payload"), ("uid", "1000"), ("ppid", "7"), ("parent_comm", "?")]
+    );
+    assert_eq!(go(&mut p, run(11, 1, 0, "x", "/tmp", 5, false)).len(), 1, "the dir itself");
+    assert!(go(&mut p, run(12, 1, 0, "x", "/tmpfoo/x", 5, false)).is_empty(), "prefix is not a boundary");
+    assert!(go(&mut p, run(13, 1, 0, "x", "/tmp/build/cc", 5, false)).is_empty(), "allow_paths");
+    assert!(go(&mut p, run(14, 5, 0, "x", "/tmp/y", 5, false)).is_empty(), "allow_parents");
+    assert!(go(&mut p, run(15, 1, 0, "x", "/usr/bin/x", 5, false)).is_empty());
+    // Same path again is deduplicated; parent comm is reported when known.
+    assert!(go(&mut p, run(16, 1, 0, "x", "/dev/shm/payload", 6, false)).is_empty());
+    let alerts = go(&mut p, run(17, 10, 0, "x", "/var/tmp/z", 6, false));
+    assert_eq!(alerts[0].detail("parent_comm"), Some("payload"));
+}
+
+#[test]
+fn service_shell_needs_a_known_service_parent() {
+    let mut p = tap(|r| r.service_shell.enabled = true);
+    assert!(go(&mut p, run(20, 99, 33, "sh", "/bin/sh", 1, false)).is_empty(), "unknown parent");
+    assert!(go(&mut p, run(2, 1, 33, "nginx", "/usr/sbin/nginx", 1, false)).is_empty());
+    let alerts = go(&mut p, run(21, 2, 33, "sh", "/bin/dash", 5, false));
+    assert_eq!(alerts.len(), 1);
+    let a = &alerts[0];
+    assert_eq!((a.rule.as_str(), a.severity, a.pid, a.timestamp_ns), ("service_shell", Severity::High, Some(21), 5));
+    assert_eq!(a.comm.as_deref(), Some("sh"));
+    assert_eq!(a.summary, "nginx (pid 2) started sh");
+    assert_eq!(details(a), [("parent_comm", "nginx"), ("ppid", "2"), ("path", "/bin/dash"), ("uid", "33")]);
+    assert!(go(&mut p, run(22, 2, 33, "sh", "/bin/sh", 6, false)).is_empty(), "dedup");
+    assert!(go(&mut p, run(23, 2, 33, "ls", "/bin/ls", 6, false)).is_empty(), "not a shell");
+    assert!(go(&mut p, run(24, 21, 33, "bash", "/bin/bash", 6, false)).is_empty(), "parent sh is no service");
+}
+
+#[test]
+fn an_exec_is_never_its_own_parent() {
+    let mut p = tap(|r| r.service_shell.enabled = true);
+    go(&mut p, run(2, 1, 33, "nginx", "/usr/sbin/nginx", 1, false));
+    // pid 2 re-execs as sh with itself as ppid: its own earlier entry must not count.
+    assert!(go(&mut p, run(30, 30, 33, "sh", "/bin/sh", 2, false)).is_empty());
+}
+
+#[test]
+fn trusted_binaries_are_still_evaluated() {
+    let dir = scratch("trusted");
+    let (path, digest) = binary(&dir, b"trusted-binary");
+    let mut p = tap(|r| {
+        r.writable_dir_exec.enabled = true;
+        r.writable_dir_exec.dirs = vec![dir.to_str().unwrap().to_string()];
+    });
+    p.whitelist.load_from_str(&format!("{}  {path}\n", util::hex_encode_32(&digest)));
+    let mut rec = run(10, 1, 0, "prog", &path, 5, false);
+    assert!(!p.process(&mut rec), "suppressed from output");
+    assert_eq!(p.take_alerts().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn privilege_change_needs_a_known_non_root_non_allowed_parent() {
+    let mut p = tap(|r| r.privilege_change.enabled = true);
+    assert!(go(&mut p, run(40, 99, 0, "root-sh", "/bin/sh", 1, false)).is_empty(), "unknown parent");
+    go(&mut p, run(3, 1, 1000, "exploit", "/home/u/exploit", 1, false));
+    go(&mut p, run(4, 1, 1000, "sudo", "/usr/bin/sudo", 1, false));
+    go(&mut p, run(5, 1, 0, "daemon", "/usr/bin/daemon", 1, false));
+    assert!(go(&mut p, run(41, 4, 0, "id", "/usr/bin/id", 2, false)).is_empty(), "allowed parent");
+    assert!(go(&mut p, run(42, 5, 0, "id", "/usr/bin/id", 2, false)).is_empty(), "root parent");
+    assert!(go(&mut p, run(43, 3, 1000, "id", "/usr/bin/id", 2, false)).is_empty(), "child not root");
+    let alerts = go(&mut p, run(44, 3, 0, "rootsh", "/bin/sh", 7, false));
+    assert_eq!(alerts.len(), 1);
+    let a = &alerts[0];
+    assert_eq!((a.rule.as_str(), a.severity, a.pid, a.timestamp_ns), ("privilege_change", Severity::High, Some(44), 7));
+    assert_eq!(a.comm.as_deref(), Some("rootsh"));
+    assert_eq!(a.summary, "rootsh runs as root, started by exploit running as uid 1000");
+    assert_eq!(
+        details(a),
+        [("parent_comm", "exploit"), ("parent_uid", "1000"), ("ppid", "3"), ("path", "/bin/sh")]
+    );
+    assert!(go(&mut p, run(45, 3, 0, "rootsh", "/bin/sh", 8, false)).is_empty(), "dedup");
+}
+
+fn sock(pid: u32, old: u8, new: u8, daddr: &str, dport: u16, ts: u64) -> TelemetryRecord {
+    TelemetryRecord::SocketState(SocketEvent {
+        pid,
+        protocol: proto::IPPROTO_TCP,
+        family: 2,
+        saddr: "10.0.0.5".parse().unwrap(),
+        daddr: daddr.parse().unwrap(),
+        sport: 41000,
+        dport,
+        old_state: old,
+        new_state: new,
+        timestamp_ns: ts,
+        remote_domain: None,
+    })
+}
+
+fn connect(pid: u32, daddr: &str, dport: u16, ts: u64) -> TelemetryRecord {
+    sock(pid, proto::TCP_SYN_SENT, proto::TCP_ESTABLISHED, daddr, dport, ts)
+}
+
+#[test]
+fn shell_connect_triggers_on_active_connect_by_listed_comm() {
+    let mut p = tap(|r| r.shell_connect.enabled = true);
+    go(&mut p, run(50, 1, 0, "bash", "/bin/bash", 1, false));
+    go(&mut p, run(51, 1, 0, "curl", "/usr/bin/curl", 1, false));
+    let alerts = go(&mut p, connect(50, "203.0.113.9", 4444, 9));
+    assert_eq!(alerts.len(), 1);
+    let a = &alerts[0];
+    assert_eq!((a.rule.as_str(), a.severity, a.pid, a.timestamp_ns), ("shell_connect", Severity::High, Some(50), 9));
+    assert_eq!(a.comm.as_deref(), Some("bash"));
+    assert_eq!(a.summary, "bash connected to 203.0.113.9:4444");
+    assert_eq!(details(a), [("remote", "203.0.113.9:4444"), ("local_port", "41000")]);
+
+    assert!(go(&mut p, connect(50, "203.0.113.9", 4444, 10)).is_empty(), "dedup");
+    assert_eq!(go(&mut p, connect(50, "203.0.113.9", 4445, 10)).len(), 1, "other port");
+    assert!(go(&mut p, connect(51, "203.0.113.9", 4444, 10)).is_empty(), "comm not listed");
+    assert!(go(&mut p, connect(50, "127.0.0.1", 4444, 10)).is_empty(), "loopback");
+    // Passive accept and other transitions are not connects.
+    assert!(go(&mut p, sock(50, proto::TCP_SYN_RECV, proto::TCP_ESTABLISHED, "203.0.113.10", 1, 10)).is_empty());
+    assert!(go(&mut p, sock(50, proto::TCP_SYN_SENT, proto::TCP_CLOSE, "203.0.113.10", 1, 10)).is_empty());
+    assert_eq!(go(&mut p, connect(50, "203.0.113.9", 4444, 9 + ALERT_DEDUP_NS)).len(), 1, "window expired");
+}
+
+#[test]
+fn shell_connect_port_filter_loopback_option_and_domain() {
+    let mut p = tap(|r| {
+        r.shell_connect.enabled = true;
+        r.shell_connect.ports = [4444].into();
+        r.shell_connect.ignore_loopback = false;
+    });
+    go(&mut p, run(50, 1, 0, "nc", "/bin/nc", 1, false));
+    assert!(go(&mut p, connect(50, "203.0.113.9", 80, 2)).is_empty(), "port not listed");
+    p.domain_cache.record("c2.example", &["127.0.0.1".parse().unwrap()], 1);
+    let alerts = go(&mut p, connect(50, "127.0.0.1", 4444, 3));
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].summary, "nc connected to 127.0.0.1:4444 (c2.example)");
+    assert_eq!(alerts[0].detail("remote_domain"), Some("c2.example"));
+}
+
+#[test]
+fn shell_connect_is_silent_when_disabled_or_comm_unknown() {
+    let mut p = tap(|_| {});
+    go(&mut p, run(50, 1, 0, "bash", "/bin/bash", 1, false));
+    assert!(go(&mut p, connect(50, "203.0.113.9", 4444, 2)).is_empty());
+    let mut p = tap(|r| r.shell_connect.enabled = true);
+    assert!(go(&mut p, connect(u32::MAX - 1, "203.0.113.9", 4444, 2)).is_empty());
+}
+
+fn listen(pid: u32, addr: &str, port: u16, ts: u64) -> TelemetryRecord {
+    let mut rec = sock(pid, proto::TCP_CLOSE, proto::TCP_LISTEN, "0.0.0.0", 0, ts);
+    if let TelemetryRecord::SocketState(s) = &mut rec {
+        s.saddr = addr.parse().unwrap();
+        s.sport = port;
+    }
+    rec
+}
+
+#[test]
+fn new_listener_alerts_outside_the_allowlists() {
+    let mut p = tap(|r| r.new_listener.enabled = true);
+    go(&mut p, run(60, 1, 1000, "backdoor", "/tmp/b", 1, false));
+    go(&mut p, run(61, 1, 0, "sshd", "/usr/sbin/sshd", 1, false));
+    let alerts = go(&mut p, listen(60, "0.0.0.0", 31337, 9));
+    assert_eq!(alerts.len(), 1);
+    let a = &alerts[0];
+    assert_eq!((a.rule.as_str(), a.severity, a.pid, a.timestamp_ns), ("new_listener", Severity::Medium, Some(60), 9));
+    assert_eq!(a.comm.as_deref(), Some("backdoor"));
+    assert_eq!(a.summary, "backdoor listens on 0.0.0.0:31337");
+    assert_eq!(details(a), [("address", "0.0.0.0"), ("port", "31337")]);
+
+    assert!(go(&mut p, listen(60, "0.0.0.0", 31337, 10)).is_empty(), "dedup");
+    assert!(go(&mut p, listen(60, "0.0.0.0", 443, 10)).is_empty(), "allowed port");
+    assert!(go(&mut p, listen(61, "0.0.0.0", 2222, 10)).is_empty(), "allowed comm");
+    assert!(go(&mut p, listen(60, "127.0.0.1", 9000, 10)).is_empty(), "loopback");
+    assert!(go(&mut p, listen(60, "::1", 9000, 10)).is_empty(), "loopback v6");
+    assert_eq!(go(&mut p, listen(60, "0.0.0.0", 31337, 9 + ALERT_DEDUP_NS)).len(), 1, "window expired");
+}
+
+#[test]
+fn new_listener_with_unknown_comm_still_alerts_and_loopback_can_be_included() {
+    let mut p = tap(|r| {
+        r.new_listener.enabled = true;
+        r.new_listener.ignore_loopback = false;
+    });
+    let alerts = go(&mut p, listen(0, "127.0.0.1", 9000, 4));
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].comm, None);
+    assert_eq!(alerts[0].pid, None);
+    assert_eq!(alerts[0].summary, "? listens on 127.0.0.1:9000");
+    let mut p = tap(|_| {});
+    assert!(go(&mut p, listen(0, "0.0.0.0", 9000, 4)).is_empty(), "disabled");
+}
+
+#[test]
+fn dedup_table_resets_when_full() {
+    let mut table = HashMap::new();
+    for i in 0..MAX_RECENT_ALERTS {
+        assert!(dedup_allows(&mut table, "r", i.to_string(), 1));
+    }
+    assert_eq!(table.len(), MAX_RECENT_ALERTS);
+    assert!(dedup_allows(&mut table, "r", "new".into(), 1));
+    assert_eq!(table.len(), 1);
+    assert!(dedup_allows(&mut table, "r", "0".into(), 2), "forgotten after the reset");
+}

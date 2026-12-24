@@ -253,6 +253,12 @@ else
     echo "install.sh: keeping existing /etc/eyelid/rules.toml"
 fi
 
+if [ ! -e /etc/eyelid/blocklist.txt ]; then
+    install -D -m 0644 "$REPO/init/blocklist.txt" /etc/eyelid/blocklist.txt
+else
+    echo "install.sh: keeping existing /etc/eyelid/blocklist.txt"
+fi
+
 # 5b. Migrate configs kept from the NDJSON install to the binary log (idempotent)
 CONFD=/etc/conf.d/eyelidd
 TOML=/etc/eyelid/eyelid.toml
@@ -517,6 +523,7 @@ echo "install.sh: log directory: /var/log/eyelid (segments eyelidd-*.elog, curre
 echo "install.sh: dashboard: eyelid-top (requires membership in group eyelid)"
 echo "install.sh: reload whitelist without restart: $RELOAD_CMD"
 echo "install.sh: detection rules: /etc/eyelid/rules.toml (reload: $RELOAD_CMD)"
+echo "install.sh: DNS blocklist for the dns_blocklist rule: /etc/eyelid/blocklist.txt (one domain per line; reload: $RELOAD_CMD)"
 echo "install.sh: integrity manifest: /etc/eyelid/manifest.b3; after package upgrades regenerate it with eyelidd --hash <paths> and run: $RELOAD_CMD"
 echo "install.sh: alerts are logged to $ALERT_LOG by eyelid-notify; add adapter programs (email, chat, ...) in /etc/eyelid/notify.toml, then: $RESTART_NOTIFY_CMD"
 if [ "$INIT" = systemd ]; then

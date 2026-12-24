@@ -6,6 +6,8 @@
 //! - [`DomainCache`]: Bounded IP-to-domain mapping cache populated from DNS responses.
 //! - [`Whitelist`]: Cryptographic trusted binary whitelist for suppressing high-frequency trusted utilities.
 
+pub mod blocklist;
+pub mod dns_rules;
 mod checksum;
 pub mod hasher;
 pub mod manifest;
@@ -22,6 +24,8 @@ pub use domain_cache::{DomainCache, DEFAULT_DOMAIN_CACHE_CAPACITY};
 pub use processor::TapProcessor;
 pub use socket_table::{SocketEntry, SocketTable};
 pub use manifest::Manifest;
+pub use blocklist::Blocklist;
+pub use dns_rules::DnsRuleChecker;
 pub use rules::{HashMismatchRule, Rules, Ruleset, RULE_HASH_MISMATCH};
 pub use whitelist::Whitelist;
 

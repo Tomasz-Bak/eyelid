@@ -225,7 +225,32 @@ dir = "$LOG"
 segment_max_age = "1m"
 retain_age = "90s"
 retain_min_age = "0"
+
+[telemetry]
+rules = "$work/rules.toml"
 EOF
+    # Detection rules, all seven new ones with test-friendly settings. Run 1 is the only run that
+    # triggers them; the later runs only start with the same files.
+    mkdir "$work/wdx" "$work/allowed"
+    printf '# test blocklist\nok.example\n' >"$work/blocklist.txt"
+    cat >"$work/rules.toml" <<EOF
+[fileless_exec]
+[writable_dir_exec]
+dirs = "/tmp /dev/shm"
+allow_paths = "$work/allowed"
+[service_shell]
+services = "nginx"
+[privilege_change]
+[shell_connect]
+ignore_loopback = false
+[new_listener]
+allow_ports = ""
+allow_comms = "dnsmasq"
+ignore_loopback = false
+[dns_blocklist]
+blocklist = "$work/blocklist.txt"
+EOF
+    chmod 0644 "$work/rules.toml" "$work/blocklist.txt"
     dnsmasq -C /dev/null --keep-in-foreground --port=53 --listen-address=127.0.0.1 --bind-interfaces \
         --no-resolv --no-hosts --no-poll --address=/ok.example/10.9.8.7 >"$work/dnsmasq.log" 2>&1 &
     dnsmasq_pid=$!
@@ -266,6 +291,32 @@ EOF
     # The tap reads the actor's comm when the event arrives, so the actor must outlive it.
     perl -e 'open(my $f, ">", $ARGV[0]) or die; close($f); unlink($ARGV[0]) or die; sleep 2' "$LOG/intruder"
 
+    # Detection rules (see rules.toml above): one trigger each, asserted after the daemon stops.
+    # fileless_exec: /bin/true copied into a memfd (memfd_create is syscall 319 on x86_64), executed.
+    perl -e '$^F = 1000; my $name = "evil"; my $fd = syscall(319, $name, 0); $fd >= 0 or die "memfd_create: $!";
+        open(my $m, ">&=", $fd) or die; open(my $t, "<", "/bin/true") or die; binmode($m); binmode($t);
+        local $/; print {$m} scalar <$t>; close($t); $m->flush; exec {"/proc/self/fd/$fd"} "evil" or die "exec: $!"'
+    # writable_dir_exec: copies of true under /tmp (alert), /dev/shm (alert) and an allow_paths directory (none).
+    cp /bin/true "$work/wdx/wd-bad"
+    cp /bin/true "$work/allowed/wd-ok"
+    "$work/wdx/wd-bad"
+    "$work/allowed/wd-ok"
+    # (/dev/shm is often mounted noexec; then nothing executes there and nothing is asserted.)
+    shm_exec=0
+    cp /bin/true /dev/shm/wd-shm 2>/dev/null && /dev/shm/wd-shm 2>/dev/null && shm_exec=1
+    rm -f /dev/shm/wd-shm
+    # service_shell: a process named nginx starts a shell that does not exec-replace itself.
+    cp /bin/bash "$work/nginx"
+    "$work/nginx" -c "sh -c 'true; true'; :"
+    # privilege_change: real uid 1000 with euid 0 (setpriv --ruid), then it becomes uid 0 and forks a child that execs.
+    setpriv --ruid 1000 perl -e '$ENV{PATH} = "/bin"; $< = 0; $< == 0 or die; system("/bin/true") == 0 or die'
+    # shell_connect: a connecting nc that outlives its connect (a second listener also feeds new_listener).
+    nc -l 127.0.0.1 18081 >/dev/null &
+    nc2_pid=$!
+    for _ in $(seq 1 100); do grep -qi ':46a1 .* 0a' /proc/net/tcp 2>/dev/null && break; sleep 0.02; done
+    sleep 2 | nc -w 3 127.0.0.1 18081 || fail "second nc probe failed"
+    wait "$nc2_pid" 2>/dev/null || true
+
     # One rotation by age plus at least one epoch ratchet.
     while [ $((SECONDS - run1_start)) -lt 130 ]; do
         kill -0 "$DAEMON" 2>/dev/null || { cat "$work/run1.err" >&2; fail "run1: eyelidd died"; }
@@ -300,8 +351,28 @@ EOF
     "$L" summary "$LOG" >"$work/summary.txt"
     grep -E 'pid [0-9]+ perl +[a-z_,]*create' "$work/summary.txt" >/dev/null || { sed -n '/Log tamper/,/^$/p' "$work/summary.txt" >&2; fail "tamper tap did not name the creating process"; }
     grep -E 'pid [0-9]+ perl +[a-z_,]*delete' "$work/summary.txt" >/dev/null || { sed -n '/Log tamper/,/^$/p' "$work/summary.txt" >&2; fail "tamper tap did not name the deleting process"; }
-    if grep -E 'pid [0-9]+ eyelid' "$work/summary.txt" | grep -q .; then fail "daemon or keeper reported as tamperer"; fi
+    # Only the tamper section: alerts use the same "pid N comm" form for any process.
+    if sed -n '/^Log tamper/,/^$/p' "$work/summary.txt" | grep -qE 'pid [0-9]+ eyelid'; then fail "daemon or keeper reported as tamperer"; fi
     ok "records, DNS, sockets and named tamper events in the log"
+
+    # Detection rules: each trigger produced its alert frame (the summary's Alerts section).
+    sed -n '/^Alerts$/,/^Snapshot execs$/p' "$work/summary.txt" >"$work/alerts.txt"
+    alert_has() { # RULE SUBSTRING
+        grep -F "  $1  " "$work/alerts.txt" | grep -qF -- "$2" || {
+            cat "$work/alerts.txt" >&2; fail "no $1 alert containing '$2'"; }
+    }
+    alert_has fileless_exec "runs from a fileless or deleted binary /memfd:evil"
+    alert_has writable_dir_exec "binary executed from writable directory: $work/wdx/wd-bad"
+    [ "$shm_exec" -eq 0 ] || alert_has writable_dir_exec "binary executed from writable directory: /dev/shm/wd-shm"
+    alert_has service_shell "nginx (pid "
+    alert_has service_shell "started sh"
+    alert_has privilege_change "true runs as root, started by perl running as uid 1000"
+    alert_has shell_connect "nc connected to 127.0.0.1:18081"
+    alert_has new_listener "nc listens on 127.0.0.1:18080"
+    alert_has dns_blocklist "DNS query for blocklisted domain ok.example"
+    "$L" filter --type process_exec --comm wd-ok "$LOG" | grep -q . || fail "allowlisted exec was not logged"
+    if grep -qF "$work/allowed" "$work/alerts.txt"; then cat "$work/alerts.txt" >&2; fail "writable_dir_exec alerted on an allow_paths binary"; fi
+    ok "all seven detection rules alert; allow_paths exec stays silent"
 
     # --- Run 2: new key, retention at start ------------------------------------------------
     # Segment 1 ended at the first rotation (~60 s); retain_age (90 s) keeps it through the
@@ -903,7 +974,8 @@ stage_systemd() {
     "$L" summary "$LOG" >"$work/summary.txt"
     grep -E 'pid [0-9]+ perl +[a-z_,]*create' "$work/summary.txt" >/dev/null || { sed -n '/Log tamper/,/^$/p' "$work/summary.txt" >&2; fail "tamper tap did not name the creating process under the sandbox"; }
     grep -E 'pid [0-9]+ perl +[a-z_,]*delete' "$work/summary.txt" >/dev/null || { sed -n '/Log tamper/,/^$/p' "$work/summary.txt" >&2; fail "tamper tap did not name the deleting process under the sandbox"; }
-    if grep -E 'pid [0-9]+ eyelid' "$work/summary.txt" | grep -q .; then fail "daemon or keeper reported as tamperer"; fi
+    # Only the tamper section: alerts use the same "pid N comm" form for any process.
+    if sed -n '/^Log tamper/,/^$/p' "$work/summary.txt" | grep -qE 'pid [0-9]+ eyelid'; then fail "daemon or keeper reported as tamperer"; fi
     if journal_of -u eyelidd --since "$restart_mark" | grep -E '^(Error|Daemon runtime error)|without the append-only flag|log sealing disabled|log tap disabled'; then
         fail "unexpected error or degraded mode in the daemon's journal"
     fi

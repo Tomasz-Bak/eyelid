@@ -18,8 +18,9 @@ use eyelid_logfmt::body::{Retire, SealInfo};
 use eyelid_dns::{Observer, PacketSocket, ATTRIBUTION_GRACE_MS};
 use eyelid_telemetry::helper::HelperClient;
 use eyelid_telemetry::{
-    DomainCache, Manifest, Rules, Ruleset, SocketTable, TapProcessor, Whitelist, DEFAULT_DOMAIN_CACHE_CAPACITY,
+    Blocklist, DomainCache, Manifest, Rules, Ruleset, SocketTable, TapProcessor, Whitelist, DEFAULT_DOMAIN_CACHE_CAPACITY,
 };
+use eyelid_telemetry::rules::{RULE_DNS_BLOCKLIST, RULE_HASH_MISMATCH};
 
 use crate::config::{DaemonConfig, OutputFormat, RulesConfig};
 use crate::exe_helper::{self, HelperProcess};
@@ -337,6 +338,7 @@ impl Coordinator {
             attribution_grace,
         );
         let domain_cache = Arc::clone(&self.domain_cache);
+        let mut dns_rules = eyelid_telemetry::DnsRuleChecker::new(Arc::clone(&self.rules));
         let shutdown = Arc::clone(shutdown);
         let liveness = Arc::clone(liveness);
         thread::spawn(move || {
@@ -352,7 +354,13 @@ impl Coordinator {
                 &mut observer,
                 &shutdown,
                 &liveness,
-                |event: DnsEvent| stream.record(&TelemetryRecord::DnsQuery(event)),
+                |event: DnsEvent| {
+                    let alert = dns_rules.check(&event);
+                    stream.record(&TelemetryRecord::DnsQuery(event));
+                    if let Some(alert) = alert {
+                        stream.alert(&alert);
+                    }
+                },
                 // Only answers of exchanges whose query was seen reach the cache.
                 |domain, answers, timestamp_ns| {
                     if record_domains {
@@ -662,49 +670,112 @@ fn read_rules_config(path: &Path) -> Result<RulesConfig, String> {
     RulesConfig::parse(&text).map_err(|err| format!("invalid rules file '{}': {err}", path.display()))
 }
 
-/// Builds the active ruleset from a parsed rules file, loading the manifests of enabled rules.
-/// An unreadable or empty manifest is an error: the rule could not detect anything.
-fn build_ruleset(cfg: &RulesConfig) -> Result<BuiltRules, String> {
+/// Builds the active ruleset from a parsed rules file, loading the manifest and blocklist of
+/// enabled rules. A rule whose file is unusable stays disabled and is reported in the returned
+/// `(rule, reason)` list; a manifest with no entries counts as unusable (it could not detect
+/// anything), an empty blocklist does not.
+fn build_ruleset_lenient(cfg: &RulesConfig) -> (BuiltRules, Vec<(&'static str, String)>) {
     let mut built = BuiltRules { ruleset: Ruleset::default(), manifest: None };
-    let Some(rule) = &cfg.hash_mismatch else { return Ok(built) };
-    built.ruleset.hash_mismatch.severity = rule.severity;
-    if !rule.enabled {
-        return Ok(built);
+    let mut unusable = Vec::new();
+    let rs = &mut built.ruleset;
+
+    if let Some(rule) = &cfg.hash_mismatch {
+        rs.hash_mismatch.severity = rule.severity;
+        if rule.enabled {
+            match load_manifest(&rule.manifest) {
+                Ok(manifest) => {
+                    built.manifest = Some((rule.manifest.clone(), manifest.len()));
+                    rs.hash_mismatch.enabled = true;
+                    rs.hash_mismatch.manifest = manifest;
+                }
+                Err(err) => unusable.push((RULE_HASH_MISMATCH, err)),
+            }
+        }
     }
-    let manifest = Manifest::load_from_file(&rule.manifest)
-        .map_err(|err| format!("cannot read manifest '{}': {err}", rule.manifest.display()))?;
+    if let Some(rule) = &cfg.fileless_exec {
+        rs.fileless_exec.enabled = rule.enabled;
+        rs.fileless_exec.severity = rule.severity;
+    }
+    if let Some(rule) = &cfg.writable_dir_exec {
+        rs.writable_dir_exec.enabled = rule.enabled;
+        rs.writable_dir_exec.severity = rule.severity;
+        rs.writable_dir_exec.dirs = rule.dirs.clone();
+        rs.writable_dir_exec.allow_paths = rule.allow_paths.clone();
+        rs.writable_dir_exec.allow_parents = rule.allow_parents.clone();
+    }
+    if let Some(rule) = &cfg.service_shell {
+        rs.service_shell.enabled = rule.enabled;
+        rs.service_shell.severity = rule.severity;
+        rs.service_shell.shells = rule.shells.clone();
+        rs.service_shell.services = rule.services.clone();
+    }
+    if let Some(rule) = &cfg.privilege_change {
+        rs.privilege_change.enabled = rule.enabled;
+        rs.privilege_change.severity = rule.severity;
+        rs.privilege_change.allow_parents = rule.allow_parents.clone();
+    }
+    if let Some(rule) = &cfg.shell_connect {
+        rs.shell_connect.enabled = rule.enabled;
+        rs.shell_connect.severity = rule.severity;
+        rs.shell_connect.comms = rule.comms.clone();
+        rs.shell_connect.ports = rule.ports.clone();
+        rs.shell_connect.ignore_loopback = rule.ignore_loopback;
+    }
+    if let Some(rule) = &cfg.new_listener {
+        rs.new_listener.enabled = rule.enabled;
+        rs.new_listener.severity = rule.severity;
+        rs.new_listener.allow_ports = rule.allow_ports.clone();
+        rs.new_listener.allow_comms = rule.allow_comms.clone();
+        rs.new_listener.ignore_loopback = rule.ignore_loopback;
+    }
+    if let Some(rule) = &cfg.dns_blocklist {
+        rs.dns_blocklist.severity = rule.severity;
+        if rule.enabled {
+            match Blocklist::load_from_file(&rule.blocklist) {
+                Ok(blocklist) => {
+                    rs.dns_blocklist.enabled = true;
+                    rs.dns_blocklist.blocklist = blocklist;
+                }
+                Err(err) => unusable.push((
+                    RULE_DNS_BLOCKLIST,
+                    format!("cannot read blocklist '{}': {err}", rule.blocklist.display()),
+                )),
+            }
+        }
+    }
+    (built, unusable)
+}
+
+fn load_manifest(path: &Path) -> Result<Manifest, String> {
+    let manifest = Manifest::load_from_file(path)
+        .map_err(|err| format!("cannot read manifest '{}': {err}", path.display()))?;
     if manifest.is_empty() {
-        return Err(format!(
-            "manifest '{}' has no '<blake3-hash>  <path>' lines",
-            rule.manifest.display()
-        ));
+        return Err(format!("manifest '{}' has no '<blake3-hash>  <path>' lines", path.display()));
     }
-    built.manifest = Some((rule.manifest.clone(), manifest.len()));
-    built.ruleset.hash_mismatch.enabled = true;
-    built.ruleset.hash_mismatch.manifest = manifest;
-    Ok(built)
+    Ok(manifest)
+}
+
+/// Strict variant used by reload: any unusable manifest or blocklist is an error, so the
+/// previous ruleset stays in place.
+fn build_ruleset(cfg: &RulesConfig) -> Result<BuiltRules, String> {
+    let (built, unusable) = build_ruleset_lenient(cfg);
+    match unusable.into_iter().next() {
+        Some((_, err)) => Err(err),
+        None => Ok(built),
+    }
 }
 
 /// Loads the detection rules at startup. A missing or invalid rules file is a startup error
-/// (security configuration must not fail open silently); an unusable manifest only disables
-/// the rule that needs it, with a notice in the log.
+/// (security configuration must not fail open silently); an unusable manifest or blocklist only
+/// disables the rule that needs it, with a notice in the log.
 fn load_rules(config: &DaemonConfig, notices: &mut Vec<String>) -> io::Result<Arc<Rules>> {
     let Some(path) = &config.rules_path else {
         eyelid_common::info!("eyelidd: no [telemetry] rules configured; detection rules are disabled");
         return Ok(Arc::new(Rules::default()));
     };
     let cfg = read_rules_config(path).map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
-    let built = match build_ruleset(&cfg) {
-        Ok(built) => built,
-        Err(err) => {
-            notices.push(format!("hash_mismatch rule disabled: {err}"));
-            let mut built = BuiltRules { ruleset: Ruleset::default(), manifest: None };
-            if let Some(rule) = &cfg.hash_mismatch {
-                built.ruleset.hash_mismatch.severity = rule.severity;
-            }
-            built
-        }
-    };
+    let (built, unusable) = build_ruleset_lenient(&cfg);
+    notices.extend(unusable.into_iter().map(|(rule, err)| format!("{rule} rule disabled: {err}")));
     eyelid_common::info!(
         "eyelidd: loaded {} detection rule(s) from '{}'",
         built.ruleset.enabled_count(),

@@ -470,3 +470,166 @@ fn rules_file_edge_cases() {
     // An unknown section is rejected even if keys follow it.
     assert!(RulesConfig::parse("[other]\nenabled = true\n").is_err());
 }
+
+fn set(items: &[&str]) -> HashSet<String> {
+    items.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn new_rule_sections_default_to_enabled_with_contract_defaults() {
+    let all = RulesConfig::parse(
+        "[fileless_exec]\n[writable_dir_exec]\n[service_shell]\n[privilege_change]\n[shell_connect]\n[new_listener]\n[dns_blocklist]\n",
+    )
+    .unwrap();
+    let fileless = all.fileless_exec.unwrap();
+    assert!(fileless.enabled);
+    assert_eq!(fileless.severity, Severity::Critical);
+
+    let writable = all.writable_dir_exec.unwrap();
+    assert!(writable.enabled);
+    assert_eq!(writable.severity, Severity::High);
+    assert_eq!(writable.dirs, ["/tmp", "/var/tmp", "/dev/shm"]);
+    assert!(writable.allow_paths.is_empty() && writable.allow_parents.is_empty());
+
+    let shell = all.service_shell.unwrap();
+    assert_eq!(shell.severity, Severity::High);
+    assert!(shell.shells.contains("bash") && shell.shells.contains("socat") && shell.shells.len() == 20);
+    assert!(shell.services.contains("nginx") && shell.services.contains("dovecot") && shell.services.len() == 24);
+
+    let privilege = all.privilege_change.unwrap();
+    assert!(privilege.enabled);
+    assert_eq!(privilege.allow_parents.len(), 12);
+    assert!(privilege.allow_parents.contains("sudo-rs"));
+
+    let connect = all.shell_connect.unwrap();
+    assert_eq!(connect.severity, Severity::High);
+    assert_eq!(connect.comms, set(&["sh", "bash", "dash", "zsh", "ksh", "mksh", "nc", "ncat", "netcat", "socat", "telnet"]));
+    assert!(connect.ports.is_empty());
+    assert!(connect.ignore_loopback);
+
+    let listener = all.new_listener.unwrap();
+    assert_eq!(listener.severity, Severity::Medium);
+    assert_eq!(listener.allow_ports, HashSet::from([22, 53, 80, 443]));
+    assert_eq!(listener.allow_comms.len(), 9);
+    assert!(listener.ignore_loopback);
+
+    let dns = all.dns_blocklist.unwrap();
+    assert_eq!(dns.severity, Severity::High);
+    assert_eq!(dns.blocklist, PathBuf::from("/etc/eyelid/blocklist.txt"));
+}
+
+#[test]
+fn new_rule_sections_accept_overrides() {
+    let rules = RulesConfig::parse(
+        r#"
+[fileless_exec]
+enabled = false
+severity = "high"
+[writable_dir_exec]
+severity = "medium"
+dirs = "/srv/upload/ /mnt"
+allow_paths = "/tmp/ok"
+allow_parents = "make cargo"
+[service_shell]
+shells = "sh"
+services = "nginx redis-server"
+[privilege_change]
+enabled = false
+allow_parents = ""
+[shell_connect]
+comms = "bash"
+ports = "4444 31337"
+ignore_loopback = false
+[new_listener]
+enabled = false
+allow_ports = "22 8080"
+allow_comms = ""
+ignore_loopback = false
+severity = "low"
+[dns_blocklist]
+blocklist = "/srv/bl.txt"
+severity = "critical"
+"#,
+    )
+    .unwrap();
+    assert_eq!(rules.fileless_exec, Some(FilelessExecConfig { enabled: false, severity: Severity::High }));
+    let writable = rules.writable_dir_exec.unwrap();
+    assert_eq!(writable.severity, Severity::Medium);
+    assert_eq!(writable.dirs, ["/srv/upload", "/mnt"], "trailing slash dropped");
+    assert_eq!(writable.allow_paths, ["/tmp/ok"]);
+    assert_eq!(writable.allow_parents, set(&["make", "cargo"]));
+    let shell = rules.service_shell.unwrap();
+    assert_eq!((shell.shells, shell.services), (set(&["sh"]), set(&["nginx", "redis-server"])));
+    let privilege = rules.privilege_change.unwrap();
+    assert!(!privilege.enabled && privilege.allow_parents.is_empty());
+    let connect = rules.shell_connect.unwrap();
+    assert_eq!(connect.comms, set(&["bash"]));
+    assert_eq!(connect.ports, HashSet::from([4444, 31337]));
+    assert!(!connect.ignore_loopback);
+    let listener = rules.new_listener.unwrap();
+    assert!(!listener.enabled && !listener.ignore_loopback);
+    assert_eq!(listener.severity, Severity::Low);
+    assert_eq!(listener.allow_ports, HashSet::from([22, 8080]));
+    assert!(listener.allow_comms.is_empty());
+    let dns = rules.dns_blocklist.unwrap();
+    assert_eq!((dns.blocklist, dns.severity), (PathBuf::from("/srv/bl.txt"), Severity::Critical));
+}
+
+#[test]
+fn new_rule_bad_values_name_their_key() {
+    for (body, key) in [
+        ("[fileless_exec]\nseverity = \"urgent\"\n", "fileless_exec.severity"),
+        ("[fileless_exec]\nenabled = maybe\n", "fileless_exec.enabled"),
+        ("[writable_dir_exec]\ndirs = \"/tmp relative\"\n", "writable_dir_exec.dirs"),
+        ("[writable_dir_exec]\ndirs = \"/\"\n", "writable_dir_exec.dirs"),
+        ("[writable_dir_exec]\nallow_paths = \"bin/x\"\n", "writable_dir_exec.allow_paths"),
+        ("[service_shell]\nenabled = 2\n", "service_shell.enabled"),
+        ("[privilege_change]\nseverity = \"\"\n", "privilege_change.severity"),
+        ("[shell_connect]\nports = \"80 65536\"\n", "shell_connect.ports"),
+        ("[shell_connect]\nports = \"http\"\n", "shell_connect.ports"),
+        ("[shell_connect]\nignore_loopback = \"yes\"\n", "shell_connect.ignore_loopback"),
+        ("[new_listener]\nallow_ports = \"-1\"\n", "new_listener.allow_ports"),
+        ("[new_listener]\nignore_loopback = 1\n", "new_listener.ignore_loopback"),
+        ("[dns_blocklist]\nblocklist = \"\"\n", "dns_blocklist.blocklist"),
+    ] {
+        match RulesConfig::parse(body) {
+            Err(ConfigError::InvalidValue { key: got, .. }) => assert_eq!(got, key, "{body}"),
+            other => panic!("expected InvalidValue for {body:?}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn new_rule_unknown_keys_are_rejected_per_section() {
+    for (body, want) in [
+        ("[fileless_exec]\ndirs = \"/tmp\"\n", "unknown key 'dirs' in [fileless_exec]"),
+        ("[writable_dir_exec]\nshells = \"sh\"\n", "unknown key 'shells' in [writable_dir_exec]"),
+        ("[service_shell]\nports = \"1\"\n", "unknown key 'ports' in [service_shell]"),
+        ("[privilege_change]\nallow_ports = \"1\"\n", "unknown key 'allow_ports' in [privilege_change]"),
+        ("[shell_connect]\nallow_ports = \"1\"\n", "unknown key 'allow_ports' in [shell_connect]"),
+        ("[new_listener]\nports = \"1\"\n", "unknown key 'ports' in [new_listener]"),
+        ("[dns_blocklist]\nmanifest = \"/m\"\n", "unknown key 'manifest' in [dns_blocklist]"),
+        ("[hash_mismatch]\nblocklist = \"/b\"\n", "unknown key 'blocklist' in [hash_mismatch]"),
+    ] {
+        match RulesConfig::parse(body) {
+            Err(ConfigError::Parse(msg)) => assert!(msg.contains(want), "{msg}"),
+            other => panic!("expected Parse error for {body:?}, got {other:?}"),
+        }
+    }
+}
+
+/// The shipped template must parse with every rule present: the low-noise rules on, the
+/// noisy ones (`new_listener`, `privilege_change`) present but off.
+#[test]
+fn shipped_rules_template_parses_with_the_intended_defaults() {
+    let cfg = RulesConfig::parse(include_str!("../../../../init/rules.toml")).unwrap();
+    let state = |enabled: Option<bool>| enabled.expect("section missing from init/rules.toml");
+    assert!(state(cfg.hash_mismatch.as_ref().map(|r| r.enabled)));
+    assert!(state(cfg.fileless_exec.as_ref().map(|r| r.enabled)));
+    assert!(state(cfg.writable_dir_exec.as_ref().map(|r| r.enabled)));
+    assert!(state(cfg.service_shell.as_ref().map(|r| r.enabled)));
+    assert!(state(cfg.shell_connect.as_ref().map(|r| r.enabled)));
+    assert!(state(cfg.dns_blocklist.as_ref().map(|r| r.enabled)));
+    assert!(!state(cfg.new_listener.as_ref().map(|r| r.enabled)));
+    assert!(!state(cfg.privilege_change.as_ref().map(|r| r.enabled)));
+}
