@@ -1,5 +1,7 @@
 //! Common timing and encoding utilities.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Number of nanoseconds in one second.
@@ -13,6 +15,25 @@ pub fn now_epoch_ns() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64
+}
+
+/// Escapes control characters (U+0000..U+001F, U+007F..U+009F) as `\xNN` for text output.
+///
+/// Comms, paths and DNS names in records come from the monitored host; printed raw they could
+/// inject terminal escapes or fake lines. Borrows `s` unchanged when it has no control character.
+pub fn escape_control(s: &str) -> Cow<'_, str> {
+    if !s.chars().any(char::is_control) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        if c.is_control() {
+            let _ = write!(out, "\\x{:02x}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// Encodes a 32-byte array into a 64-character lowercase hex string.
@@ -101,6 +122,14 @@ mod tests {
         h[1] = 0xcd;
         h[31] = 0x0f;
         h
+    }
+
+    #[test]
+    fn escape_control_escapes_c0_del_and_c1_only() {
+        assert!(matches!(escape_control("/usr/bin/zé ✓"), Cow::Borrowed("/usr/bin/zé ✓")));
+        assert_eq!(escape_control("a\x1b[2J\nb\0\t\r"), "a\\x1b[2J\\x0ab\\x00\\x09\\x0d");
+        assert_eq!(escape_control("\x7f\u{85}\u{9b}\u{a0}"), "\\x7f\\x85\\x9b\u{a0}");
+        assert_eq!(escape_control(""), "");
     }
 
     #[test]

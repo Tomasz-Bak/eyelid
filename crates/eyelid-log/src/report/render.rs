@@ -4,7 +4,7 @@ use eyelid_common::util;
 
 use super::{BootInfo, ProcRef, Report, TargetOrigin};
 use crate::text::{end_or_running, opt, or_q, short_id, ts_or_q};
-use eyelid_common::util::format_utc;
+use eyelid_common::util::{escape_control, format_utc};
 
 fn write_proc_refs(out: &mut dyn Write, total: usize, list: &[ProcRef]) -> io::Result<()> {
     if list.is_empty() {
@@ -182,7 +182,13 @@ impl Report {
                 writeln!(out, "      ... {} intermediate execs omitted", h.execs_dropped)?;
             }
             for s in &h.execs {
-                writeln!(out, "      exec -> {}  {}  {}", s.exe, s.comm, format_utc(s.timestamp_ns))?;
+                writeln!(
+                    out,
+                    "      exec -> {}  {}  {}",
+                    escape_control(&s.exe),
+                    escape_control(&s.comm),
+                    format_utc(s.timestamp_ns)
+                )?;
             }
         }
 
@@ -209,7 +215,7 @@ impl Report {
         for s in &self.sockets_at_t {
             write!(out, "  {}  {} -> {}  {}", s.protocol, s.local, s.remote, s.state)?;
             if let Some(d) = &s.remote_domain {
-                write!(out, "  ({d})")?;
+                write!(out, "  ({})", escape_control(d))?;
             }
             writeln!(out, "  since {}", format_utc(s.since_ns))?;
         }

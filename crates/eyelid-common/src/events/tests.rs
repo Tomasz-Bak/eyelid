@@ -301,6 +301,36 @@ fn ansi_wraps_only_the_tag_and_plain_strips_nothing_else() {
     assert_eq!(rec.to_string(), rec.format_plain());
 }
 
+/// Comms, paths and DNS names are host-controlled: record lines (plain and ANSI, used by
+/// `eyelid-log filter`, its reports and the daemon's stdout mode) must escape their control
+/// characters, while the ANSI form still wraps only its own tag.
+#[test]
+fn record_lines_escape_host_controlled_names() {
+    let mut p = exec_event();
+    p.comm = "a\x1b[2J".into();
+    p.filename = "/tmp/x\ny".into();
+    let mut d = dns_event();
+    d.client_comm = Some("c\u{9b}31m".into());
+    d.domain = "ev\x07il.example".into();
+    let mut e = enc_event();
+    e.comm = Some("f\r".into());
+    e.remote_domain = Some("dns\0.example".into());
+    let recs: [TelemetryRecord; 3] = [p.into(), d.into(), e.into()];
+    let expected = [
+        "COMM: a\\x1b[2J     PATH: /tmp/x\\x0ay",
+        "COMM: c\\x9b31m SRV: 9.9.9.9:53 Q: ev\\x07il.example (AAAA)",
+        "COMM: f\\x0d DOH TCP -> 1.1.1.1:443 (dns\\x00.example)",
+    ];
+    for (rec, want) in recs.iter().zip(expected) {
+        let plain = rec.format_plain();
+        assert!(plain.contains(want), "{plain:?}");
+        assert!(!plain.chars().any(char::is_control), "{plain:?}");
+        let ansi = rec.format_ansi();
+        assert_eq!(ansi.matches('\x1b').count(), 2, "only the tag's SGR pair: {ansi:?}");
+        assert!(ansi.contains(want), "{ansi:?}");
+    }
+}
+
 #[test]
 fn ansi_codes_differ_per_record_kind() {
     let recs: Vec<TelemetryRecord> = vec![

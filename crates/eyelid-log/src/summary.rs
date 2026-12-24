@@ -1,7 +1,7 @@
 //! Aggregate statistics over a stream of decoded log frames, with a text rendering.
 
 use std::collections::HashMap;
-use std::fmt::{self, Write as _};
+use std::fmt;
 
 use eyelid_common::{Alert, DnsAction, EventType, TelemetryRecord, proto};
 use eyelid_logfmt::body::{Body, Boot, Heartbeat, LogTamper, Shutdown};
@@ -538,7 +538,9 @@ fn section(f: &mut fmt::Formatter<'_>, title: &str, rows: &[Count]) -> fmt::Resu
         return writeln!(f, "  (none)");
     }
     for r in rows {
-        writeln!(f, "  {:>10}  {}", r.count, r.key)?;
+        write!(f, "  {:>10}  ", r.count)?;
+        write_escaped(f, &r.key)?;
+        writeln!(f)?;
     }
     Ok(())
 }
@@ -547,20 +549,9 @@ fn count_row(f: &mut fmt::Formatter<'_>, count: u64, label: &str) -> fmt::Result
     writeln!(f, "  {count:>10}  {label}")
 }
 
-/// Writes `s` with control characters escaped (`\x1b`, `\x0a`, `\u{85}`...), so a hostile
-/// process name from the log cannot inject terminal escapes into the text report.
+/// Writes a name from the log (comm, path, domain, notice) with control characters escaped.
 fn write_escaped(f: &mut fmt::Formatter<'_>, s: &str) -> fmt::Result {
-    for c in s.chars() {
-        if c.is_control() {
-            match u8::try_from(u32::from(c)) {
-                Ok(b) => write!(f, "\\x{b:02x}")?,
-                Err(_) => write!(f, "\\u{{{:x}}}", u32::from(c))?,
-            }
-        } else {
-            f.write_char(c)?;
-        }
-    }
-    Ok(())
+    f.write_str(&eyelid_common::util::escape_control(s))
 }
 
 impl fmt::Display for Summary {
@@ -599,7 +590,9 @@ impl fmt::Display for Summary {
             writeln!(f, "  (none)")?;
         }
         for n in &self.notices {
-            writeln!(f, "  {n}")?;
+            f.write_str("  ")?;
+            write_escaped(f, n)?;
+            writeln!(f)?;
         }
         writeln!(f, "\nReloads")?;
         count_row(f, self.reloads, "reload markers")?;
@@ -743,133 +736,4 @@ impl fmt::Display for Summary {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use eyelid_logfmt::body::{Reload, Retire, RetireReason, SegmentEnd, SegmentStart, TamperOps};
-    use eyelid_logfmt::kind::FrameKind;
-
-    fn corrupt(offset: u64) -> Anomaly {
-        Anomaly::Corrupt { offset, skipped: 3, reason: "bad crc".into() }
-    }
-
-    #[test]
-    fn clean_input_has_no_integrity_findings() {
-        let s = SummaryBuilder::new(5).finish();
-        assert_eq!(s.integrity.total, 0);
-        assert!(s.to_string().contains("\nIntegrity\n  (none)\n"));
-    }
-
-    #[test]
-    fn anomalies_are_counted_per_name_with_five_examples() {
-        let mut b = SummaryBuilder::new(5);
-        for i in 0..4 {
-            b.add_anomaly("a.log", &corrupt(i * 10));
-        }
-        b.add_anomaly("b.log", &Anomaly::ChainBreak { offset: 7, seq: 9 });
-        b.add_anomaly("b.log", &Anomaly::TruncatedTail { offset: 99, have: 4 });
-        b.add_anomaly(
-            "b.log",
-            &Anomaly::Undecodable { offset: 1, kind: FrameKind::Boot, reason: "x".into() },
-        );
-        let s = b.finish();
-        let counts: Vec<(&str, u64)> =
-            s.integrity.by_name.iter().map(|c| (c.key.as_str(), c.count)).collect();
-        assert_eq!(
-            counts,
-            [
-                ("corrupt", 4),
-                ("chain-break", 1),
-                ("undecodable", 1),
-                ("seq-gap", 0),
-                ("bad-seq", 0),
-                ("truncated-tail", 1),
-            ]
-        );
-        assert_eq!(s.integrity.total, 7);
-        assert_eq!(s.integrity.examples.len(), 5);
-        assert_eq!(s.integrity.examples[4].source, "b.log");
-        assert_eq!(s.integrity.examples[4].offset, 7);
-        let text = s.to_string();
-        assert!(text.contains("  a.log:30  corrupt data at 30"));
-        assert!(!text.contains("b.log:99"));
-    }
-
-    #[test]
-    fn segment_markers_are_counted() {
-        let mut b = SummaryBuilder::new(5);
-        b.add_body(&Body::SegmentStart(SegmentStart {
-            timestamp_ns: 1,
-            segment: 1,
-            prev: None,
-            prev_unreadable: false,
-        }));
-        b.add_body(&Body::SegmentEnd(SegmentEnd { timestamp_ns: 2, next_segment: 2 }));
-        b.add_body(&Body::SegmentStart(SegmentStart {
-            timestamp_ns: 3,
-            segment: 2,
-            prev: None,
-            prev_unreadable: false,
-        }));
-        for (segment, bytes) in [(1, 100), (0, 50)] {
-            b.add_body(&Body::Retire(Retire {
-                timestamp_ns: 4,
-                segment,
-                bytes,
-                last_ts: 2,
-                reason: RetireReason::RetainBytes,
-            }));
-        }
-        let s = b.finish();
-        assert_eq!(
-            s.segments,
-            SegmentStats { segments: 2, rotations: 1, retired: 2, retired_bytes: 150 }
-        );
-        assert!(s.to_string().contains("2 segments, 1 rotations, 2 retired (150 bytes)"));
-    }
-
-    #[test]
-    fn markers_feed_reloads_and_tamper() {
-        let mut b = SummaryBuilder::new(5);
-        b.add_body(&Body::Reload(Reload {
-            timestamp_ns: 1,
-            target: "rules".into(),
-            rules: 1,
-            elapsed_ms: 1,
-            path: "/x".into(),
-        }));
-        b.add_body(&Body::LogTamper(LogTamper {
-            timestamp_ns: 5,
-            pid: 42,
-            ops: TamperOps::CLOSE_WRITE | TamperOps::DELETE,
-            comm: Some("evil".into()),
-            path: "/var/log/eyelid".into(),
-        }));
-        let s = b.finish();
-        assert_eq!(s.reloads, 1);
-        assert_eq!(s.log_tamper_total, 1);
-        assert_eq!(s.log_tamper[0].ops, ["close_write", "delete"]);
-        assert!(s.to_string().contains("pid 42 evil  close_write,delete"));
-    }
-
-    #[test]
-    fn alerts_are_listed_in_time_order_and_escaped() {
-        let mut b = SummaryBuilder::new(5);
-        let alert = |ts: u64, comm: &str| Alert {
-            timestamp_ns: ts,
-            rule: "hash_mismatch".into(),
-            severity: eyelid_common::Severity::Critical,
-            pid: Some(7),
-            comm: Some(comm.into()),
-            summary: "binary /usr/bin/ls does not match the manifest".into(),
-            details: Vec::new(),
-        };
-        b.add_body(&Body::Alert(alert(9, "late")));
-        b.add_body(&Body::Alert(alert(3, "ev\x1bil")));
-        let s = b.finish();
-        assert_eq!(s.alerts_total, 2);
-        assert_eq!(s.alerts[0].timestamp_ns, 3);
-        let text = s.to_string();
-        assert!(text.contains("CRITICAL  hash_mismatch  pid 7 ev\\x1bil  binary /usr/bin/ls"), "{text}");
-        assert!(!text.contains('\x1b'));
-    }
-}
+mod tests;

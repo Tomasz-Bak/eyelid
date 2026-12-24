@@ -1,13 +1,16 @@
 //! Placeholder-aware formatting shared by the text renderings.
 
-use eyelid_common::util::format_utc;
+use std::borrow::Cow;
+
+use eyelid_common::util::{escape_control, format_utc};
 
 pub(crate) fn opt<T: ToString>(v: Option<T>) -> String {
     v.map_or_else(|| "?".to_owned(), |v| v.to_string())
 }
 
-pub(crate) fn or_q(v: &Option<String>) -> &str {
-    v.as_deref().unwrap_or("?")
+/// A comm or path from the log with control characters escaped, `?` when absent.
+pub(crate) fn or_q(v: &Option<String>) -> Cow<'_, str> {
+    v.as_deref().map_or(Cow::Borrowed("?"), escape_control)
 }
 
 pub(crate) fn ts_or_q(v: Option<u64>) -> String {
@@ -35,6 +38,7 @@ mod tests {
         assert_eq!(or_q(&None), "?");
         assert_eq!(or_q(&Some(String::new())), "", "an empty string is present");
         assert_eq!(or_q(&Some("x".into())), "x");
+        assert_eq!(or_q(&Some("a\x1b[2J\nb".into())), "a\\x1b[2J\\x0ab");
         assert_eq!(ts_or_q(None), "?");
         assert_eq!(end_or_running(None), "running");
     }

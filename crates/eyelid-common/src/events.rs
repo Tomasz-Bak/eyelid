@@ -2,7 +2,7 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
 use crate::proto;
-use crate::util;
+use crate::util::{self, escape_control};
 
 /// Primary event classification tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -329,7 +329,14 @@ impl TelemetryRecord {
                 let snapshot_str = if p.snapshot { " [snapshot]" } else { "" };
                 format!(
                     "[{}] {} PID: {:<6} PPID: {:<5} COMM: {:<12} PATH: {}{}{}",
-                    ts, badge, p.pid, p.ppid, p.comm, p.filename, hash_str, snapshot_str
+                    ts,
+                    badge,
+                    p.pid,
+                    p.ppid,
+                    escape_control(&p.comm),
+                    escape_control(&p.filename),
+                    hash_str,
+                    snapshot_str
                 )
             }
             Self::ProcessExit(e) => {
@@ -364,7 +371,7 @@ impl TelemetryRecord {
                     DnsAction::Malformed => badge(ansi, "1;35", "[DNS-MALF]", ""),
                 };
                 let pid_str = d.client_pid.map_or_else(|| "-".to_string(), |pid| pid.to_string());
-                let comm_str = d.client_comm.as_deref().unwrap_or("-");
+                let comm_str = escape_control(d.client_comm.as_deref().unwrap_or("-"));
                 let server_str = d.server_addr;
                 let outcome = if d.truncated {
                     format!("{}+TC", d.rcode_name())
@@ -374,14 +381,23 @@ impl TelemetryRecord {
                 let unsolicited = if d.unsolicited { " [unsolicited]" } else { "" };
                 format!(
                     "[{}] {:<11} PID: {:<6} COMM: {:<5} SRV: {} Q: {} ({}) -> {} ({}µs){}",
-                    ts, badge, pid_str, comm_str, server_str, d.domain, d.qtype_name(), outcome, d.latency_us, unsolicited
+                    ts,
+                    badge,
+                    pid_str,
+                    comm_str,
+                    server_str,
+                    escape_control(&d.domain),
+                    d.qtype_name(),
+                    outcome,
+                    d.latency_us,
+                    unsolicited
                 )
             }
             Self::EncryptedDns(e) => {
                 let badge = badge(ansi, "1;33", "[DNS-ENC]", "");
                 let pid_str = if e.pid == 0 { "-".to_string() } else { e.pid.to_string() };
-                let comm_str = e.comm.as_deref().unwrap_or("-");
-                let domain_str = e.remote_domain.as_deref().unwrap_or("-");
+                let comm_str = escape_control(e.comm.as_deref().unwrap_or("-"));
+                let domain_str = escape_control(e.remote_domain.as_deref().unwrap_or("-"));
                 format!(
                     "[{}] {:<11} PID: {:<6} COMM: {:<5} {} {} -> {} ({}) [{}]",
                     ts,

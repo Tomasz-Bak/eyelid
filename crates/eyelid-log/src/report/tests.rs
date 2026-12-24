@@ -245,6 +245,25 @@ fn exe_path_change_alone_counts_as_a_new_image() {
     assert_eq!(hop.execs[0].exe, "/opt/b/tool");
 }
 
+/// Comms, paths and DNS names come from the monitored host: no line of the report may carry
+/// their control characters to the terminal.
+#[test]
+fn render_escapes_host_controlled_names() {
+    let evs = [
+        ex(1, 0, "init", 1),
+        Ev::Rec(exec(100, 1, "a\x1b[2J", "/tmp/x\ny", s(2))),
+        Ev::Rec(exec(100, 1, "b\u{9b}31m", "/tmp/\rz", s(3))),
+        sk(5000, 443, proto::TCP_ESTABLISHED, 4),
+        rec(sock_domain(100, "ev\x07il.example", s(5))),
+    ];
+    let out = text(&build(100, 6, &evs));
+    assert!(out.contains("  pid 100  ppid 1  b\\x9b31m  /tmp/\\x0dz\n"), "{out}");
+    assert!(out.contains("  pid 100  a\\x1b[2J  /tmp/x\\x0ay  ?  "), "{out}");
+    assert!(out.contains("      exec -> /tmp/\\x0dz  b\\x9b31m  "), "{out}");
+    assert!(out.contains("  (ev\\x07il.example)  since"), "{out}");
+    assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
+}
+
 #[test]
 fn exec_trail_is_capped_keeping_first_and_latest_images() {
     let mut evs = vec![ex(1, 0, "init", 1)];

@@ -322,6 +322,22 @@ fn exit_of_unmatched_instance_is_dropped() {
 }
 
 #[test]
+fn render_text_escapes_comm_and_exe() {
+    let hostile = ProcessInstance {
+        pid: 12,
+        comm: Some("x\x1b]0;t\x07".into()),
+        exe: Some("/tmp/a\nb".into()),
+        events: vec![exec(12, 1, "x\x1b]0;t\x07", "/tmp/a\nb", T0)],
+        ..ProcessInstance::default()
+    };
+    let mut buf = Vec::new();
+    render_text(&[hostile], &mut buf).unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    assert!(text.starts_with("== pid 12 ppid ? x\\x1b]0;t\\x07 /tmp/a\\x0ab  "), "{text}");
+    assert!(!text.chars().any(|c| c.is_control() && c != '\n'), "{text:?}");
+}
+
+#[test]
 fn render_text_formats_complete_and_partial_instances() {
     let mut buf = Vec::new();
     render_text(&[], &mut buf).unwrap();
