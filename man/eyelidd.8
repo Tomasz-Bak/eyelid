@@ -849,7 +849,7 @@ and
 If the daemon was not started as root, the keeper has no capability and
 segments are created without the append\-only flag, with a notice.
 .PP
-The daemon then clears supplementary groups, calls
+The daemon then replaces its supplementary groups with the target primary group, calls
 .BR setgid (2)
 and
 .BR setuid (2)
