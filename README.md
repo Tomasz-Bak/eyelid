@@ -80,6 +80,8 @@ init/
 ├── adapters/
 │   └── notify-mako   # Desktop notification adapter (notify-send to mako)
 ├── whitelist.txt     # Trusted executable hash whitelist template
+├── hooks/
+│   └── manifest-refresh  # apt/portage hook: refreshes package-verified manifest digests
 ├── openrc/
 │   ├── eyelidd.initd        # OpenRC supervise-daemon service runscript
 │   ├── eyelidd.confd        # OpenRC environment configuration
@@ -183,6 +185,7 @@ The `eyelidd` binary can be run directly from the command line in standalone mod
 
 ```
 Usage: eyelidd [OPTIONS]
+       eyelidd manifest <diff|refresh|add|remove> [OPTIONS] [PATH...]  (see eyelidd manifest --help)
 
 Options:
   -c, --config <PATH>           Path to TOML configuration file [default: /etc/eyelid/eyelid.toml]
@@ -461,14 +464,7 @@ Alert details by rule: `fileless_exec` `path`, `uid`, `ppid`; `writable_dir_exec
 
 A `hash_mismatch` alert carries `path`, `expected` and `actual` digests, `filename` (the literal `execve` path, when it differs from `path`), `uid`, `ppid`, and `snapshot = true` for processes found at daemon start.
 
-The manifest uses the same `<blake3>  <path>` format as `whitelist.txt`. `install.sh` generates it once from `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin` and `/usr/local/bin` when it does not exist. Package upgrades change digests, so regenerate it from binaries you trust after upgrading:
-
-```bash
-sudo sh -c 'eyelidd --hash /usr/bin/* /usr/sbin/* > /etc/eyelid/manifest.b3'
-sudo rc-service eyelidd reload
-```
-
-If the manifest is missing or empty at startup, the rule is disabled and a notice in the log says why.
+The `hash_mismatch` manifest, how to keep it current after upgrades, and the alerts every change produces are described in "Integrity Manifest Management" below.
 
 ### Notifier (`eyelid-notify`)
 
@@ -562,6 +558,88 @@ systemctl --user enable --now eyelid-notify-desktop
 background-color=#8b0000
 default-timeout=0
 ```
+
+</details>
+
+<details>
+<summary><h2>Integrity Manifest Management</h2></summary>
+
+The integrity manifest, `/etc/eyelid/manifest.b3`, lists the expected BLAKE3 digest of each system binary. It drives the `hash_mismatch` rule: when a listed binary runs with a different digest, `eyelidd` raises a critical alert. That makes the manifest the first thing an attacker who replaced `/usr/bin/ssh` wants to change, so every change to it is recorded, checked and alerted, and the daemon itself never writes it.
+
+| File | Purpose |
+|---|---|
+| `/etc/eyelid/manifest.b3` | Expected digests, `<blake3>  <path>` per line (same format as `whitelist.txt`); root-owned, `0644` |
+| `/etc/eyelid/manifest.b3.prev` | The previous version, kept by every `eyelidd manifest` write |
+| `[hash_mismatch] manifest` in `rules.toml` | Which manifest the daemon loads and the write commands accept |
+| `/usr/local/libexec/eyelid/manifest-refresh` | Package-manager hook |
+| `/etc/apt/apt.conf.d/80eyelid-manifest` | Runs the hook after every dpkg run (Debian, Ubuntu) |
+| `/etc/portage/bashrc` (marked block) | Runs the hook after every merged package (Gentoo) |
+
+### Initial setup
+
+`install.sh` generates the manifest once, when it does not exist, from `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin` and `/usr/local/bin`. Generate it only on a system you trust, ideally right after installation from known media; whatever is on disk at that moment becomes the reference. To build one by hand:
+
+```bash
+sudo sh -c 'eyelidd --hash /usr/bin/* /usr/sbin/* > /etc/eyelid/manifest.b3'
+sudo rc-service eyelidd reload       # or: sudo systemctl reload eyelidd
+```
+
+If the manifest is missing or empty at startup, `hash_mismatch` is disabled and a notice in the log says why. After the initial setup, never regenerate the whole file: that blesses whatever is on disk, a trojaned binary included.
+
+### Commands
+
+```bash
+eyelidd manifest diff                       # which listed files differ from the manifest (exit 1 if any)
+sudo eyelidd manifest refresh --reason "apt upgrade openssh" /usr/bin/ssh
+sudo eyelidd manifest refresh --package openssh-client --reason "apt upgrade openssh"
+sudo eyelidd manifest refresh --all --reason "full upgrade"   # every entry whose file differs
+sudo eyelidd manifest add --reason "new tool" /usr/local/bin/mytool
+sudo eyelidd manifest remove --reason "package removed" /usr/bin/oldtool
+```
+
+- `refresh`, `add` and `remove` need root and a `--reason` (no control, bidi or other invisible characters). They only write the configured manifest, which must be a root-owned regular file not writable by group or other. They write atomically under a lock, keep the previous file as `manifest.b3.prev`, and reload the daemon afterwards (`--no-reload` to skip).
+- **Verification.** Unless `--force` is given, each file must belong to a package and match the digest that package recorded (dpkg `*.md5sums`, portage `CONTENTS`, rpm file digests). The entry then carries the basis `dpkg:<package>`, `portage:<category>/<pf>` or `rpm:<name-version-release>`. Anything else is refused and nothing is written; `--verified-only` skips such paths with a note instead (the hooks use it).
+- **`--force`** skips verification and records the basis `forced`. It is meant for files no package owns, such as a local build in `/usr/local/bin`, after you have checked them yourself. It always raises a critical alert.
+- Every written entry gets an annotation line, `#@ changed=… by=… basis=… reason=…` (`by` comes from the login uid, so it names the admin even under sudo); a removal leaves `#@ removed path=… basis=manual …` at the end of the file. Older parsers read these lines as comments.
+
+### After package upgrades
+
+| Package manager | What happens |
+|---|---|
+| dpkg (apt) | The hook runs after every dpkg run and refreshes every changed entry dpkg can verify (`--all --verified-only`). |
+| portage | The hook runs after each merged package and refreshes that package's entries (`--package CAT/PF --verified-only`). |
+| rpm (dnf, zypper) | No hook: run `sudo eyelidd manifest refresh --all --verified-only --reason "dnf upgrade"` after upgrading. |
+
+Entries the hook cannot verify are left alone and keep raising `hash_mismatch` when they run, so a person has to look at them. The hook never fails the package manager. The installer edits `/etc/portage/bashrc` only between its own BEGIN and END markers, and only when each appears exactly once in that order; if `bashrc` already defines `post_pkg_postinst` (or the markers are damaged), it leaves the file alone and prints the line to add by hand. A `post_pkg_postinst` defined in a file that `bashrc` sources is not detected. `uninstall.sh` removes the hook, the apt drop-in and the `bashrc` block.
+
+### Procedure
+
+1. Upgrade as usual. The hook refreshes the entries the package database confirms.
+2. Run `sudo eyelidd manifest diff`. Every remaining `changed` line is a binary that differs from the manifest and that no package vouched for.
+3. For each one, find out why before touching the manifest: a local build, a file no package owns, a package that failed to install cleanly, or tampering. `hash_mismatch` alerts for that path tell you when and by which process it was last run.
+4. Refresh it only once you are satisfied, with a specific `--reason` ("rebuilt mytool 2.1 from source"). Use `--force` only for files no package owns; expect the critical alert it raises.
+5. Check that the `manifest_change` alerts reached your off-host notification channel, and that their `by`, `basis` and `reason` match what you did. An alert you cannot account for is an incident.
+6. Do not edit the manifest by hand, and do not stop the daemon to change it: both are reported as critical (below).
+
+### What gets recorded
+
+On every reload the daemon compares the old and new manifest and writes one `manifest_change` alert per added, changed or removed entry into the sealed log, with `path`, `old`, `new`, `basis`, `by`, `reason`, `changed` and, for dpkg and portage, `reverified`: the daemon re-checks the annotation against the package database itself (`ok`, `failed`, or `unavailable` for rpm and unreadable files).
+
+| Change | Severity |
+|---|---|
+| Refresh or add verified against the package database and re-verified by the daemon | medium |
+| Removal with a new tombstone | high |
+| `hash_mismatch` disabled by a reload (the next enable diffs against the last loaded manifest) | high |
+| `--force`, an edit by hand, an annotation reused from an earlier change, a stale tombstone, a failed re-verification | critical |
+| The manifest changed while the daemon was stopped (detected at the next start) | critical |
+
+The daemon also logs `manifest <path>: <N> entries, fingerprint <16 hex>` at every start, reload and log rotation; at startup it compares the current fingerprint with the last one in the newest log segment, which is how a change made while it was stopped is caught. `manifest_change` is part of `hash_mismatch` and has no settings of its own.
+
+### Limits
+
+- Package verification is a consistency check, not a security boundary. The package database is writable by root, so an attacker with root can edit it together with the binary and get a verified (medium) refresh. The check catches mistakes and unsophisticated tampering; the control that matters is that every change is sealed in the log and forwarded off-host, where root on this host cannot take it back.
+- rpm annotations and files the daemon cannot read are not re-verified (`reverified=unavailable`), because the unprivileged daemon does not run other programs.
+- Like everything the log records, alerts written after an attacker gained root can be suppressed from then on; earlier sealed alerts cannot be removed without `eyelid-log verify` noticing (see "Seal Key Security").
 
 </details>
 
