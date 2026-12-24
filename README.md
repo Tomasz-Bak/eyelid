@@ -2,6 +2,52 @@
 
 A lightweight, high-performance Linux system telemetry and DNS observation daemon.
 
+<details open>
+<summary><h2>Quick Start</h2></summary>
+
+Needs the tools under Prerequisites. `install.sh` detects the init system: systemd when `/run/systemd/system` exists, otherwise OpenRC (override with `--init openrc|systemd`).
+
+**1. Build** (as your user):
+
+```bash
+cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log -p eyelid-notify
+```
+
+**2. Install and start** (as root). This creates the `eyelid` accounts, installs the binaries, configs and services, and starts `eyelidd` and `eyelid-notify`. `--viewer` lets your user read the log; log out and back in for the group to apply.
+
+```bash
+sudo ./scripts/install.sh --viewer "$USER"
+```
+
+**3. Seal the log.** Without a seal key the log is hash-chained but not sealed. Create the key, store the printed seed **off this host** (see "Seal Key Security"), then restart the daemon:
+
+```bash
+sudo eyelid-log setup-keys
+```
+
+**4. Check and operate the services:**
+
+| Task | OpenRC | systemd |
+|---|---|---|
+| Restart (e.g. after `setup-keys`) | `sudo rc-service eyelidd restart` | `sudo systemctl restart eyelidd` |
+| Status | `rc-service eyelidd status` | `systemctl status eyelidd eyelid-notify` |
+| Reload whitelist, rules, manifest | `sudo rc-service eyelidd reload` | `sudo systemctl reload eyelidd` |
+| Daemon and notifier messages | syslog, tags `eyelidd` and `eyelid-notify` | `journalctl -u eyelidd -u eyelid-notify` |
+| Start at boot | enabled by `install.sh` (`default` runlevel) | enabled by `install.sh` |
+
+**5. Look at what it records:**
+
+```bash
+eyelid-top                                                # live dashboard of the current log
+eyelid-log summary /var/log/eyelid                        # counts, top processes and domains, alerts
+eyelid-log filter --type dns_query /var/log/eyelid        # records of one type
+eyelid-log verify --key-file seed.txt /var/log/eyelid     # chain and seals; best run off-host
+```
+
+**Next:** detection rules and alert adapters (email, chat, desktop) are in "Detection Rules & Notifications". The init-specific details are in "OpenRC Service Integration" and "systemd Service Integration". To uninstall, run `sudo ./scripts/uninstall.sh`; add `--purge` to also remove the configs, the seal key, the log and the accounts.
+
+</details>
+
 <details>
 <summary><h2>Architecture</h2></summary>
 
@@ -80,9 +126,10 @@ cargo build --release -p eyelid-daemon -p eyelid-init -p eyelid-tui -p eyelid-lo
 
 ```bash
 cargo test --workspace          # unit tests, no privileges needed
-scripts/docker-test.sh          # all stages in containers: unit, daemon, install
-scripts/docker-test.sh e2e      # only the privileged stages (daemon, install)
+scripts/docker-test.sh          # all stages in containers: unit, daemon, install, systemd
+scripts/docker-test.sh e2e      # only the privileged stages (daemon, install, systemd)
 scripts/docker-test.sh install  # only install.sh / uninstall.sh under OpenRC
+scripts/docker-test.sh systemd  # only install.sh / uninstall.sh under systemd (booted as PID 1)
 ```
 
 `scripts/docker-test.sh` needs a running Docker daemon (`rc-service docker start`, once, as root) and membership in group `docker`; nothing else runs as root on the host. The `unit` stage builds every target with `-D warnings` and runs the test suite as an unprivileged user. The `daemon` stage runs as root in a `--privileged --pid=host` container and checks what otherwise needs a root install:
