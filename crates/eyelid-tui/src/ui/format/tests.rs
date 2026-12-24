@@ -32,7 +32,7 @@ fn fit_pads_exact_and_truncates_with_ellipsis() {
 
 #[test]
 fn fit_counts_columns_after_sanitizing() {
-    assert_eq!(fit("日本語", 4), "???" .to_string() + " ");
+    assert_eq!(fit("日本語", 4), "???".to_string() + " ");
     assert_eq!(fit("日本語日", 3), "??…");
     assert_eq!(fit("a\x1bb", 3), "a?b");
     // Already-full width ending in the ellipsis glyph is not double-cut.

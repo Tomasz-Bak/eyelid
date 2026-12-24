@@ -68,7 +68,11 @@ fn binary_stream(scratch: &Scratch) -> (Stream, PathBuf) {
     let logs = scratch.path("log");
     std::fs::create_dir_all(&logs).unwrap();
     let segment = logs.join(segment_name(1));
-    let file = std::fs::OpenOptions::new().append(true).create_new(true).open(&segment).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .open(&segment)
+        .unwrap();
     let opened = Opened {
         file,
         segment: 1,
@@ -91,12 +95,13 @@ fn binary_stream(scratch: &Scratch) -> (Stream, PathBuf) {
 
 /// Every frame of one unsealed segment, without the leading `SegmentStart`.
 fn frames_of(segment: &Path) -> Vec<Frame> {
-    let mut frames: Vec<Frame> = FrameReader::from_decoder(File::open(segment).unwrap(), StreamDecoder::new())
-        .map(|item| match item.unwrap() {
-            Item::Frame(f) => f,
-            Item::Anomaly(a) => panic!("anomaly {a:?}"),
-        })
-        .collect();
+    let mut frames: Vec<Frame> =
+        FrameReader::from_decoder(File::open(segment).unwrap(), StreamDecoder::new())
+            .map(|item| match item.unwrap() {
+                Item::Frame(f) => f,
+                Item::Anomaly(a) => panic!("anomaly {a:?}"),
+            })
+            .collect();
     assert!(matches!(frames.remove(0).body, Body::SegmentStart(_)));
     frames
 }
@@ -153,12 +158,19 @@ fn quiet_config(rules: Option<&Path>, whitelist: Option<&Path>) -> DaemonConfig 
 }
 
 fn coordinator(rules: Option<&Path>, whitelist: Option<&Path>) -> Coordinator {
-    Coordinator::new(quiet_config(rules, whitelist)).ok().expect("coordinator starts without privileges")
+    Coordinator::new(quiet_config(rules, whitelist))
+        .ok()
+        .expect("coordinator starts without privileges")
 }
 
 fn processor(c: &Coordinator) -> TapProcessor {
-    TapProcessor::new(Arc::clone(&c.socket_table), Arc::clone(&c.domain_cache), Arc::clone(&c.whitelist), 16)
-        .with_rules(Arc::clone(&c.rules))
+    TapProcessor::new(
+        Arc::clone(&c.socket_table),
+        Arc::clone(&c.domain_cache),
+        Arc::clone(&c.whitelist),
+        16,
+    )
+    .with_rules(Arc::clone(&c.rules))
 }
 
 fn exec(pid: u32, filename: &Path, timestamp_ns: u64) -> TelemetryRecord {
@@ -201,7 +213,10 @@ fn digest_of(c: &Coordinator, path: &Path) -> String {
 
 /// `rules.toml` pointing at `manifest`.
 fn rules_toml(scratch: &Scratch, manifest: &Path) -> PathBuf {
-    scratch.file("rules.toml", &format!("[hash_mismatch]\nmanifest = \"{}\"\n", manifest.display()))
+    scratch.file(
+        "rules.toml",
+        &format!("[hash_mismatch]\nmanifest = \"{}\"\n", manifest.display()),
+    )
 }
 
 #[test]
@@ -209,17 +224,28 @@ fn build_ruleset_needs_a_usable_manifest_only_when_enabled() {
     let dir = std::env::temp_dir().join(format!("eyelid-coord-rules-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let manifest = dir.join("manifest.b3");
-    let cfg = RulesConfig::parse(&format!("[hash_mismatch]\nseverity = \"high\"\nmanifest = \"{}\"\n", manifest.display()))
-        .unwrap();
-    assert!(build_ruleset(&cfg).unwrap_err().contains("cannot read manifest"));
+    let cfg = RulesConfig::parse(&format!(
+        "[hash_mismatch]\nseverity = \"high\"\nmanifest = \"{}\"\n",
+        manifest.display()
+    ))
+    .unwrap();
+    assert!(build_ruleset(&cfg)
+        .unwrap_err()
+        .contains("cannot read manifest"));
     std::fs::write(&manifest, "# nothing\n").unwrap();
-    assert!(build_ruleset(&cfg).unwrap_err().contains("no '<blake3-hash>"));
+    assert!(build_ruleset(&cfg)
+        .unwrap_err()
+        .contains("no '<blake3-hash>"));
     std::fs::write(&manifest, format!("{}  /bin/sh\n", "ab".repeat(32))).unwrap();
     let built = build_ruleset(&cfg).unwrap();
     assert_eq!(built.ruleset.enabled_count(), 1);
-    assert_eq!(built.ruleset.hash_mismatch.severity, eyelid_common::Severity::High);
+    assert_eq!(
+        built.ruleset.hash_mismatch.severity,
+        eyelid_common::Severity::High
+    );
     assert_eq!(built.manifest, Some((manifest.clone(), 1)));
-    let off = RulesConfig::parse("[hash_mismatch]\nenabled = false\nmanifest = \"/nonexistent\"\n").unwrap();
+    let off = RulesConfig::parse("[hash_mismatch]\nenabled = false\nmanifest = \"/nonexistent\"\n")
+        .unwrap();
     assert_eq!(build_ruleset(&off).unwrap().ruleset.enabled_count(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -248,14 +274,20 @@ fn unprivileged_seal_open_failure_keeps_the_plan_wording() {
             "log sealing disabled: cannot open seal key at /var/lib/eyelid/seal.key: {err} (run eyelid-log setup-keys)"
         )
     );
-    assert_eq!(seal_open_notice(path, &err, true), format!("log sealing disabled: {err}"));
+    assert_eq!(
+        seal_open_notice(path, &err, true),
+        format!("log sealing disabled: {err}")
+    );
 }
 
 #[test]
 fn manifest_mismatch_alert_follows_the_exec_record() {
     let s = Scratch::new("alert");
     let bin = s.file("tool", "payload-A");
-    let manifest = s.file("manifest.b3", &format!("{}  {}\n", hex("ab"), bin.display()));
+    let manifest = s.file(
+        "manifest.b3",
+        &format!("{}  {}\n", hex("ab"), bin.display()),
+    );
     let c = coordinator(Some(&rules_toml(&s, &manifest)), None);
     let actual = digest_of(&c, &bin);
     let (stream, segment) = binary_stream(&s);
@@ -264,16 +296,28 @@ fn manifest_mismatch_alert_follows_the_exec_record() {
     handle_tap_record(&mut p, &stream, exec(42, &bin, 5 * SEC));
 
     let frames = frames_of(&segment);
-    assert!(matches!(&frames[0].body, Body::Record(TelemetryRecord::ProcessExec(e)) if e.pid == 42));
+    assert!(
+        matches!(&frames[0].body, Body::Record(TelemetryRecord::ProcessExec(e)) if e.pid == 42)
+    );
     let found = alerts(&frames);
     assert_eq!(frames.len(), 2, "record then alert: {frames:?}");
     assert_eq!(found.len(), 1);
     let a = found[0];
     assert_eq!(a.rule, "hash_mismatch");
     assert_eq!(a.severity, Severity::Critical);
-    assert_eq!((a.pid, a.comm.as_deref(), a.timestamp_ns), (Some(42), Some("tool"), 5 * SEC));
-    assert_eq!(a.summary, format!("binary {} does not match the manifest", bin.display()));
-    let details: Vec<(&str, &str)> = a.details.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    assert_eq!(
+        (a.pid, a.comm.as_deref(), a.timestamp_ns),
+        (Some(42), Some("tool"), 5 * SEC)
+    );
+    assert_eq!(
+        a.summary,
+        format!("binary {} does not match the manifest", bin.display())
+    );
+    let details: Vec<(&str, &str)> = a
+        .details
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     let path = bin.to_string_lossy();
     assert_eq!(
         details,
@@ -304,7 +348,11 @@ fn matching_and_unlisted_binaries_raise_no_alert() {
     handle_tap_record(&mut p, &stream, exec(2, &unlisted, 2 * SEC));
     // A binary that cannot be hashed at all (gone, or a pseudo-path) cannot mismatch either.
     handle_tap_record(&mut p, &stream, exec(3, &s.path("gone"), 3 * SEC));
-    handle_tap_record(&mut p, &stream, exec(4, Path::new("/proc/self/fd/3"), 4 * SEC));
+    handle_tap_record(
+        &mut p,
+        &stream,
+        exec(4, Path::new("/proc/self/fd/3"), 4 * SEC),
+    );
 
     let frames = frames_of(&segment);
     assert!(alerts(&frames).is_empty(), "{frames:?}");
@@ -315,7 +363,10 @@ fn matching_and_unlisted_binaries_raise_no_alert() {
 fn the_same_mismatch_is_alerted_once_per_window() {
     let s = Scratch::new("dedup");
     let bin = s.file("tool", "payload-A");
-    let manifest = s.file("manifest.b3", &format!("{}  {}\n", hex("cd"), bin.display()));
+    let manifest = s.file(
+        "manifest.b3",
+        &format!("{}  {}\n", hex("cd"), bin.display()),
+    );
     let c = coordinator(Some(&rules_toml(&s, &manifest)), None);
     let (stream, segment) = binary_stream(&s);
     let mut p = processor(&c);
@@ -327,10 +378,18 @@ fn the_same_mismatch_is_alerted_once_per_window() {
 
     let frames = frames_of(&segment);
     let found = alerts(&frames);
-    assert_eq!(found.len(), 2, "suppressed one nanosecond before the window ends, reported at its end");
+    assert_eq!(
+        found.len(),
+        2,
+        "suppressed one nanosecond before the window ends, reported at its end"
+    );
     assert_eq!(found[0].pid, Some(1));
     assert_eq!(found[1].pid, Some(3));
-    assert_eq!(records(&frames).len(), 3, "dedup only affects alerts, never the records");
+    assert_eq!(
+        records(&frames).len(),
+        3,
+        "dedup only affects alerts, never the records"
+    );
 }
 
 #[test]
@@ -340,7 +399,10 @@ fn whitelisted_binary_is_hidden_but_a_mismatch_still_alerts() {
     let c0 = coordinator(None, None);
     let actual = digest_of(&c0, &bin);
     let whitelist = s.file("whitelist", &format!("{actual}  {}\n", bin.display()));
-    let manifest = s.file("manifest.b3", &format!("{}  {}\n", hex("ee"), bin.display()));
+    let manifest = s.file(
+        "manifest.b3",
+        &format!("{}  {}\n", hex("ee"), bin.display()),
+    );
     let c = coordinator(Some(&rules_toml(&s, &manifest)), Some(&whitelist));
     let (stream, segment) = binary_stream(&s);
     let mut p = processor(&c);
@@ -349,7 +411,10 @@ fn whitelisted_binary_is_hidden_but_a_mismatch_still_alerts() {
     handle_tap_record(&mut p, &stream, exit(7, 2 * SEC));
 
     let frames = frames_of(&segment);
-    assert!(records(&frames).is_empty(), "trusted exec and its exit are suppressed: {frames:?}");
+    assert!(
+        records(&frames).is_empty(),
+        "trusted exec and its exit are suppressed: {frames:?}"
+    );
     assert_eq!(alerts(&frames).len(), 1);
 }
 
@@ -384,14 +449,21 @@ fn processor_notices_and_derived_records_are_forwarded() {
             _ => "other",
         })
         .collect();
-    assert_eq!(kinds, ["socket", "encrypted_dns"], "the record, then what was derived from it");
+    assert_eq!(
+        kinds,
+        ["socket", "encrypted_dns"],
+        "the record, then what was derived from it"
+    );
 }
 
 #[test]
 fn reload_swaps_the_rules_a_running_processor_uses() {
     let s = Scratch::new("reload");
     let bin = s.file("tool", "payload-A");
-    let manifest = s.file("manifest.b3", &format!("{}  {}\n", hex("ab"), bin.display()));
+    let manifest = s.file(
+        "manifest.b3",
+        &format!("{}  {}\n", hex("ab"), bin.display()),
+    );
     let rules = rules_toml(&s, &manifest);
     let c = coordinator(Some(&rules), None);
     let actual = digest_of(&c, &bin);
@@ -399,12 +471,24 @@ fn reload_swaps_the_rules_a_running_processor_uses() {
     let mut p = processor(&c);
 
     handle_tap_record(&mut p, &stream, exec(1, &bin, SEC));
-    std::fs::write(&manifest, format!("{actual}  {}\n# second entry\n{}  /usr/bin/other\n", bin.display(), hex("12"))).unwrap();
+    std::fs::write(
+        &manifest,
+        format!(
+            "{actual}  {}\n# second entry\n{}  /usr/bin/other\n",
+            bin.display(),
+            hex("12")
+        ),
+    )
+    .unwrap();
     c.reload(&stream);
     handle_tap_record(&mut p, &stream, exec(2, &bin, SEC + 2 * DEDUP));
 
     let frames = frames_of(&segment);
-    assert_eq!(alerts(&frames).len(), 1, "after the reload the binary matches");
+    assert_eq!(
+        alerts(&frames).len(),
+        1,
+        "after the reload the binary matches"
+    );
     assert_eq!(
         reloads(&frames),
         [
@@ -419,7 +503,10 @@ fn reload_swaps_the_rules_a_running_processor_uses() {
 fn reload_that_cannot_build_the_rules_keeps_the_previous_ones() {
     let s = Scratch::new("reload-broken");
     let bin = s.file("tool", "payload-A");
-    let manifest = s.file("manifest.b3", &format!("{}  {}\n", hex("ab"), bin.display()));
+    let manifest = s.file(
+        "manifest.b3",
+        &format!("{}  {}\n", hex("ab"), bin.display()),
+    );
     let rules = rules_toml(&s, &manifest);
     let c = coordinator(Some(&rules), None);
     let (stream, segment) = binary_stream(&s);
@@ -448,7 +535,10 @@ fn reload_that_cannot_build_the_rules_keeps_the_previous_ones() {
     assert!(retained(&c));
 
     let frames = frames_of(&segment);
-    assert!(reloads(&frames).is_empty(), "a failed reload reports no success: {frames:?}");
+    assert!(
+        reloads(&frames).is_empty(),
+        "a failed reload reports no success: {frames:?}"
+    );
     let messages = notices(&frames);
     assert_eq!(messages.len(), 4);
     for (message, want) in messages.iter().zip([
@@ -499,16 +589,30 @@ fn reload_rereads_the_whitelist_and_keeps_it_when_unreadable() {
     assert!(trusted(&c, &bin, &h_bin));
     assert!(!trusted(&c, &other, &h_other));
 
-    std::fs::write(&whitelist, format!("{h_bin}  {}\n{h_other}  {}\n", bin.display(), other.display())).unwrap();
+    std::fs::write(
+        &whitelist,
+        format!(
+            "{h_bin}  {}\n{h_other}  {}\n",
+            bin.display(),
+            other.display()
+        ),
+    )
+    .unwrap();
     c.reload(&stream);
     assert!(trusted(&c, &other, &h_other));
 
     std::fs::remove_file(&whitelist).unwrap();
     c.reload(&stream);
-    assert!(trusted(&c, &bin, &h_bin), "an unreadable file keeps the loaded whitelist");
+    assert!(
+        trusted(&c, &bin, &h_bin),
+        "an unreadable file keeps the loaded whitelist"
+    );
 
     let frames = frames_of(&segment);
-    assert_eq!(reloads(&frames), [("whitelist", 2, whitelist.to_str().unwrap())]);
+    assert_eq!(
+        reloads(&frames),
+        [("whitelist", 2, whitelist.to_str().unwrap())]
+    );
 }
 
 #[test]
@@ -516,17 +620,23 @@ fn startup_without_rules_path_has_every_rule_disabled() {
     let c = coordinator(None, None);
     assert_eq!(c.rules.read().enabled_count(), 0);
     assert!(c.startup_notices.is_empty());
-    assert!(c.taps.is_none() && c.exe_helper.is_none() && c.keeper.is_none() && c.capture.is_none());
+    assert!(
+        c.taps.is_none() && c.exe_helper.is_none() && c.keeper.is_none() && c.capture.is_none()
+    );
 }
 
 #[test]
 fn startup_refuses_a_missing_or_malformed_rules_file() {
     let s = Scratch::new("startup-rules");
-    let err = Coordinator::new(quiet_config(Some(&s.path("missing.toml")), None)).err().expect("missing file");
+    let err = Coordinator::new(quiet_config(Some(&s.path("missing.toml")), None))
+        .err()
+        .expect("missing file");
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert!(err.to_string().contains("cannot read rules file"), "{err}");
     let bad = s.file("bad.toml", "[hash_mismatch]\nseverity = \"urgent\"\n");
-    let err = Coordinator::new(quiet_config(Some(&bad), None)).err().expect("bad severity");
+    let err = Coordinator::new(quiet_config(Some(&bad), None))
+        .err()
+        .expect("bad severity");
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert!(err.to_string().contains("invalid rules file"), "{err}");
 }
@@ -534,20 +644,38 @@ fn startup_refuses_a_missing_or_malformed_rules_file() {
 #[test]
 fn startup_with_an_unusable_manifest_disables_only_that_rule_and_says_so() {
     let s = Scratch::new("startup-manifest");
-    let rules = s.file("rules.toml", &format!("[hash_mismatch]\nseverity = \"low\"\nmanifest = \"{}\"\n", s.path("none.b3").display()));
+    let rules = s.file(
+        "rules.toml",
+        &format!(
+            "[hash_mismatch]\nseverity = \"low\"\nmanifest = \"{}\"\n",
+            s.path("none.b3").display()
+        ),
+    );
     let c = coordinator(Some(&rules), None);
     assert_eq!(c.startup_notices.len(), 1);
-    assert!(c.startup_notices[0].starts_with("hash_mismatch rule disabled: cannot read manifest"), "{:?}", c.startup_notices);
+    assert!(
+        c.startup_notices[0].starts_with("hash_mismatch rule disabled: cannot read manifest"),
+        "{:?}",
+        c.startup_notices
+    );
     let r = c.rules.read();
     assert!(!r.hash_mismatch.enabled);
-    assert_eq!(r.hash_mismatch.severity, Severity::Low, "the configured severity survives for a later reload");
+    assert_eq!(
+        r.hash_mismatch.severity,
+        Severity::Low,
+        "the configured severity survives for a later reload"
+    );
     drop(r);
 
     // An empty manifest gets the same treatment.
     let manifest = s.file("empty.b3", "\n");
     let rules = rules_toml(&s, &manifest);
     let c = coordinator(Some(&rules), None);
-    assert!(c.startup_notices[0].contains("has no '<blake3-hash>"), "{:?}", c.startup_notices);
+    assert!(
+        c.startup_notices[0].contains("has no '<blake3-hash>"),
+        "{:?}",
+        c.startup_notices
+    );
     // ...and a reload that now finds a good manifest enables the rule.
     std::fs::write(&manifest, format!("{}  /bin/sh\n", hex("ab"))).unwrap();
     let (stream, _segment) = binary_stream(&s);
@@ -564,7 +692,14 @@ fn load_whitelist_tolerates_a_missing_or_useless_file() {
     assert!(load_whitelist(&config).is_empty());
     config.whitelist_path = Some(s.file("junk", "not a checksum line\n# comment\n"));
     assert!(load_whitelist(&config).is_empty());
-    config.whitelist_path = Some(s.file("ok", &format!("{}  /nonexistent/a\n{}  /nonexistent/b\n", hex("01"), hex("02"))));
+    config.whitelist_path = Some(s.file(
+        "ok",
+        &format!(
+            "{}  /nonexistent/a\n{}  /nonexistent/b\n",
+            hex("01"),
+            hex("02")
+        ),
+    ));
     assert_eq!(load_whitelist(&config).len(), 2);
 }
 
@@ -608,9 +743,18 @@ fn keeper_errors_name_the_directory_and_the_cause() {
         msg(KeeperError::Refused("policy".into())),
         "cannot open a log segment in '/var/log/eyelid': refused: policy"
     );
-    assert_eq!(msg(KeeperError::Timeout), "cannot open a log segment in '/var/log/eyelid': timed out");
-    assert_eq!(msg(KeeperError::Lost), "cannot open a log segment in '/var/log/eyelid': log keeper lost");
-    assert!(msg(KeeperError::Failed(io::Error::from_raw_os_error(libc::ENOSPC))).contains("No space left"));
+    assert_eq!(
+        msg(KeeperError::Timeout),
+        "cannot open a log segment in '/var/log/eyelid': timed out"
+    );
+    assert_eq!(
+        msg(KeeperError::Lost),
+        "cannot open a log segment in '/var/log/eyelid': log keeper lost"
+    );
+    assert!(msg(KeeperError::Failed(io::Error::from_raw_os_error(
+        libc::ENOSPC
+    )))
+    .contains("No space left"));
 }
 
 #[test]
@@ -633,18 +777,33 @@ fn log_services_depend_on_format_and_directory() {
 
     // A log directory that cannot be opened stops startup, before anything is forked.
     config.log.dir = Some(s.path("missing"));
-    let err = open_log_services(&config, &mut notices).err().expect("missing directory");
+    let err = open_log_services(&config, &mut notices)
+        .err()
+        .expect("missing directory");
     assert_eq!(err.kind(), io::ErrorKind::NotFound);
-    assert!(err.to_string().starts_with("cannot open the log directory"), "{err}");
+    assert!(
+        err.to_string().starts_with("cannot open the log directory"),
+        "{err}"
+    );
     let plain_file = s.file("file", "x");
     config.log.dir = Some(plain_file);
-    let err = open_log_services(&config, &mut notices).err().expect("not a directory");
-    assert!(err.to_string().starts_with("cannot open the log directory"), "{err}");
+    let err = open_log_services(&config, &mut notices)
+        .err()
+        .expect("not a directory");
+    assert!(
+        err.to_string().starts_with("cannot open the log directory"),
+        "{err}"
+    );
     std::fs::create_dir(s.path("real")).unwrap();
     std::os::unix::fs::symlink(s.path("real"), s.path("link")).unwrap();
     config.log.dir = Some(s.path("link"));
-    let err = open_log_services(&config, &mut notices).err().expect("symlinked directory");
-    assert!(err.to_string().starts_with("cannot open the log directory"), "{err}");
+    let err = open_log_services(&config, &mut notices)
+        .err()
+        .expect("symlinked directory");
+    assert!(
+        err.to_string().starts_with("cannot open the log directory"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -656,8 +815,14 @@ fn seal_store_states_become_notices_or_startup_errors() {
     config.seal_key = s.path("absent.key");
     assert!(open_seal_store(&config, &mut notices).unwrap().is_none());
     assert_eq!(notices.len(), 1);
-    assert!(notices[0].starts_with("log sealing disabled: no seal key at "), "{notices:?}");
-    assert!(notices[0].ends_with("(run eyelid-log setup-keys)"), "{notices:?}");
+    assert!(
+        notices[0].starts_with("log sealing disabled: no seal key at "),
+        "{notices:?}"
+    );
+    assert!(
+        notices[0].ends_with("(run eyelid-log setup-keys)"),
+        "{notices:?}"
+    );
 
     // A file that is not a seal state only turns sealing off.
     notices.clear();
@@ -667,7 +832,10 @@ fn seal_store_states_become_notices_or_startup_errors() {
     config.seal_key = junk;
     assert!(open_seal_store(&config, &mut notices).unwrap().is_none());
     assert_eq!(notices.len(), 1);
-    assert!(notices[0].starts_with("log sealing disabled: "), "{notices:?}");
+    assert!(
+        notices[0].starts_with("log sealing disabled: "),
+        "{notices:?}"
+    );
 
     // A usable key is returned, unless the heartbeat cannot keep up with its epoch.
     notices.clear();
@@ -676,13 +844,17 @@ fn seal_store_states_become_notices_or_startup_errors() {
     drop(SealStore::create_for_test(&key, &seed, 900, 0));
     config.seal_key = key;
     config.heartbeat_secs = 60;
-    let store = open_seal_store(&config, &mut notices).unwrap().expect("key opens");
+    let store = open_seal_store(&config, &mut notices)
+        .unwrap()
+        .expect("key opens");
     assert_eq!(store.epoch_len_s(), 900);
     drop(store);
     assert!(notices.is_empty());
     for heartbeat in [0, 901] {
         config.heartbeat_secs = heartbeat;
-        let err = open_seal_store(&config, &mut notices).err().expect("sealing needs a working heartbeat");
+        let err = open_seal_store(&config, &mut notices)
+            .err()
+            .expect("sealing needs a working heartbeat");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("daemon.heartbeat_secs"), "{err}");
     }
@@ -694,7 +866,9 @@ fn taps_are_refused_without_root() {
         return;
     }
     let mut notices = Vec::new();
-    let err = load_taps(&quiet_config(None, None), &mut notices).err().expect("not root");
+    let err = load_taps(&quiet_config(None, None), &mut notices)
+        .err()
+        .expect("not root");
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     assert!(err.to_string().contains("--no-bpf"), "{err}");
     let mut config = quiet_config(None, None);
@@ -719,7 +893,11 @@ fn build_ruleset_fills_every_rule_from_the_config() {
     ))
     .unwrap();
     let rs = build_ruleset(&cfg).unwrap().ruleset;
-    assert_eq!(rs.enabled_count(), 6, "hash_mismatch absent, new_listener disabled");
+    assert_eq!(
+        rs.enabled_count(),
+        6,
+        "hash_mismatch absent, new_listener disabled"
+    );
     assert!(!rs.hash_mismatch.enabled && !rs.new_listener.enabled);
     assert!(rs.fileless_exec.enabled);
     assert_eq!(rs.fileless_exec.severity, eyelid_common::Severity::High);
@@ -728,13 +906,19 @@ fn build_ruleset_fills_every_rule_from_the_config() {
     assert!(rs.writable_dir_exec.allow_parents.contains("make"));
     assert_eq!(rs.service_shell.shells.len(), 1);
     assert!(rs.service_shell.services.contains("nginx") && rs.service_shell.services.len() == 1);
-    assert!(rs.privilege_change.allow_parents.contains("sudo") && rs.privilege_change.allow_parents.len() == 1);
+    assert!(
+        rs.privilege_change.allow_parents.contains("sudo")
+            && rs.privilege_change.allow_parents.len() == 1
+    );
     assert!(rs.shell_connect.comms.contains("bash") && rs.shell_connect.ports.contains(&4444));
     assert!(!rs.shell_connect.ignore_loopback);
     assert_eq!(rs.new_listener.severity, eyelid_common::Severity::Low);
     assert_eq!(rs.new_listener.allow_ports.len(), 1);
     assert_eq!(rs.dns_blocklist.severity, eyelid_common::Severity::Critical);
-    assert_eq!(rs.dns_blocklist.blocklist.matches("a.evil.example"), Some("evil.example"));
+    assert_eq!(
+        rs.dns_blocklist.blocklist.matches("a.evil.example"),
+        Some("evil.example")
+    );
 }
 
 #[test]
@@ -743,14 +927,25 @@ fn blocklist_file_missing_disables_the_rule_at_startup_but_empty_is_valid() {
     let missing = s.path("absent.txt");
     let rules = s.file(
         "rules.toml",
-        &format!("[fileless_exec]\n[dns_blocklist]\nblocklist = \"{}\"\n", missing.display()),
+        &format!(
+            "[fileless_exec]\n[dns_blocklist]\nblocklist = \"{}\"\n",
+            missing.display()
+        ),
     );
     let config = quiet_config(Some(&rules), None);
     let mut notices = Vec::new();
     let loaded = load_rules(&config, &mut notices).unwrap();
     assert_eq!(notices.len(), 1);
-    assert!(notices[0].starts_with("dns_blocklist rule disabled: cannot read blocklist '"), "{}", notices[0]);
-    assert!(notices[0].contains(missing.to_str().unwrap()), "{}", notices[0]);
+    assert!(
+        notices[0].starts_with("dns_blocklist rule disabled: cannot read blocklist '"),
+        "{}",
+        notices[0]
+    );
+    assert!(
+        notices[0].contains(missing.to_str().unwrap()),
+        "{}",
+        notices[0]
+    );
     let rs = loaded.read();
     assert!(!rs.dns_blocklist.enabled);
     assert!(rs.fileless_exec.enabled, "other rules stay active");
@@ -783,9 +978,17 @@ fn reload_reports_the_enabled_rule_count_and_keeps_rules_on_a_broken_new_section
     assert!(c.rules.read().dns_blocklist.enabled);
 
     // A bad port in a new section, then a vanished blocklist: the four-rule set survives both.
-    std::fs::write(&rules, "[fileless_exec]\n[new_listener]\nallow_ports = \"99999\"\n").unwrap();
+    std::fs::write(
+        &rules,
+        "[fileless_exec]\n[new_listener]\nallow_ports = \"99999\"\n",
+    )
+    .unwrap();
     c.reload(&stream);
-    std::fs::write(&rules, format!("[dns_blocklist]\nblocklist = \"{}\"\n", blocklist.display())).unwrap();
+    std::fs::write(
+        &rules,
+        format!("[dns_blocklist]\nblocklist = \"{}\"\n", blocklist.display()),
+    )
+    .unwrap();
     std::fs::remove_file(&blocklist).unwrap();
     c.reload(&stream);
     assert_eq!(c.rules.read().enabled_count(), 4);
@@ -794,9 +997,20 @@ fn reload_reports_the_enabled_rule_count_and_keeps_rules_on_a_broken_new_section
     assert_eq!(reloads(&frames), [("rules", 4, rules.to_str().unwrap())]);
     let messages = notices(&frames);
     assert_eq!(messages.len(), 2);
-    assert!(messages[0].contains("new_listener.allow_ports"), "{}", messages[0]);
-    assert!(messages[1].contains("cannot read blocklist"), "{}", messages[1]);
+    assert!(
+        messages[0].contains("new_listener.allow_ports"),
+        "{}",
+        messages[0]
+    );
+    assert!(
+        messages[1].contains("cannot read blocklist"),
+        "{}",
+        messages[1]
+    );
     for m in messages {
-        assert!(m.starts_with("rules reload failed: ") && m.ends_with("; previous rules retained"), "{m}");
+        assert!(
+            m.starts_with("rules reload failed: ") && m.ends_with("; previous rules retained"),
+            "{m}"
+        );
     }
 }

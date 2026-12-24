@@ -1,4 +1,4 @@
-use crate::model::{Proc, Model};
+use crate::model::{Model, Proc};
 use crate::ui::format::format_age;
 use crate::ui::table::{Align, Column, Table, TableCell, TableRow};
 use crate::ui::{Frame, Tab, View};

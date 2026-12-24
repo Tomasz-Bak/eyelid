@@ -46,7 +46,10 @@ fn ipv6(next: u8, plen: Option<u16>, body: &[u8]) -> Vec<u8> {
 fn ipv4_udp_round_trip() {
     let pkt = ipv4(5, IPPROTO_UDP, 0, None, &udp_seg(40000, 53, None, b"hello"));
     let d = decode_udp(&pkt).unwrap();
-    assert_eq!(d.src, SocketAddr::new(IpAddr::V4(Ipv4Addr::from(SRC4)), 40000));
+    assert_eq!(
+        d.src,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::from(SRC4)), 40000)
+    );
     assert_eq!(d.dst, SocketAddr::new(IpAddr::V4(Ipv4Addr::from(DST4)), 53));
     assert_eq!(d.payload, b"hello");
 }
@@ -87,11 +90,26 @@ fn ipv4_rejects_bad_headers() {
 #[test]
 fn ipv4_fragments_are_rejected_but_df_is_not() {
     let seg = udp_seg(1, 53, None, b"q");
-    assert!(decode_udp(&ipv4(5, IPPROTO_UDP, 0x2000, None, &seg)).is_none(), "MF");
-    assert!(decode_udp(&ipv4(5, IPPROTO_UDP, 0x0001, None, &seg)).is_none(), "offset 1");
-    assert!(decode_udp(&ipv4(5, IPPROTO_UDP, 0x1FFF, None, &seg)).is_none(), "offset max");
-    assert!(decode_udp(&ipv4(5, IPPROTO_UDP, 0x4000, None, &seg)).is_some(), "DF");
-    assert!(decode_udp(&ipv4(5, IPPROTO_UDP, 0x8000, None, &seg)).is_some(), "reserved bit");
+    assert!(
+        decode_udp(&ipv4(5, IPPROTO_UDP, 0x2000, None, &seg)).is_none(),
+        "MF"
+    );
+    assert!(
+        decode_udp(&ipv4(5, IPPROTO_UDP, 0x0001, None, &seg)).is_none(),
+        "offset 1"
+    );
+    assert!(
+        decode_udp(&ipv4(5, IPPROTO_UDP, 0x1FFF, None, &seg)).is_none(),
+        "offset max"
+    );
+    assert!(
+        decode_udp(&ipv4(5, IPPROTO_UDP, 0x4000, None, &seg)).is_some(),
+        "DF"
+    );
+    assert!(
+        decode_udp(&ipv4(5, IPPROTO_UDP, 0x8000, None, &seg)).is_some(),
+        "reserved bit"
+    );
 }
 
 #[test]
@@ -125,7 +143,13 @@ fn udp_length_field_edge_cases() {
     let pkt = ipv4(5, IPPROTO_UDP, 0, None, &udp_seg(1, 53, Some(10), b"abcd"));
     assert_eq!(decode_udp(&pkt).unwrap().payload, b"ab");
     // Longer than captured: clamp to what is there.
-    let pkt = ipv4(5, IPPROTO_UDP, 0, None, &udp_seg(1, 53, Some(9000), b"abcd"));
+    let pkt = ipv4(
+        5,
+        IPPROTO_UDP,
+        0,
+        None,
+        &udp_seg(1, 53, Some(9000), b"abcd"),
+    );
     assert_eq!(decode_udp(&pkt).unwrap().payload, b"abcd");
 }
 
@@ -140,10 +164,16 @@ fn ipv4_ports_are_big_endian_full_range() {
 fn ipv6_udp_round_trip() {
     let pkt = ipv6(IPPROTO_UDP, None, &udp_seg(5353, 53, None, b"v6"));
     let d = decode_udp(&pkt).unwrap();
-    assert_eq!(d.src, SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 5353));
+    assert_eq!(
+        d.src,
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 5353)
+    );
     assert_eq!(
         d.dst,
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 53)), 53)
+        SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 53)),
+            53
+        )
     );
     assert_eq!(d.payload, b"v6");
 }
@@ -152,7 +182,10 @@ fn ipv6_udp_round_trip() {
 fn ipv6_rejects_extension_headers_and_other_protocols() {
     let seg = udp_seg(1, 53, None, b"q");
     for next in [0u8, 43, 44, 60, 6, 58] {
-        assert!(decode_udp(&ipv6(next, None, &seg)).is_none(), "next header {next}");
+        assert!(
+            decode_udp(&ipv6(next, None, &seg)).is_none(),
+            "next header {next}"
+        );
     }
     // Too short for IPv6 + UDP headers.
     let p = ipv6(IPPROTO_UDP, None, &seg);
@@ -190,7 +223,10 @@ fn unknown_versions_and_empty_input() {
 #[test]
 fn every_truncation_of_valid_packets_is_safe() {
     let seg = udp_seg(1, 53, None, b"payload");
-    for pkt in [ipv4(5, IPPROTO_UDP, 0, None, &seg), ipv6(IPPROTO_UDP, None, &seg)] {
+    for pkt in [
+        ipv4(5, IPPROTO_UDP, 0, None, &seg),
+        ipv6(IPPROTO_UDP, None, &seg),
+    ] {
         for cut in 0..pkt.len() {
             if let Some(d) = decode_udp(&pkt[..cut]) {
                 assert!(b"payload".starts_with(d.payload), "cut {cut}");

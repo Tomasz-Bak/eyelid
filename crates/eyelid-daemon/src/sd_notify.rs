@@ -24,7 +24,9 @@ impl Notifier {
 
     /// Connects to the raw `NOTIFY_SOCKET` value; inert when absent, empty or unreachable.
     pub fn connect(value: Option<&str>) -> Self {
-        Self { socket: value.filter(|v| !v.is_empty()).and_then(open) }
+        Self {
+            socket: value.filter(|v| !v.is_empty()).and_then(open),
+        }
     }
 
     /// True when notifications go somewhere.
@@ -62,7 +64,9 @@ impl Notifier {
 fn open(value: &str) -> Option<UnixDatagram> {
     let socket = UnixDatagram::unbound().ok()?;
     match value.strip_prefix('@') {
-        Some(name) => socket.connect_addr(&SocketAddr::from_abstract_name(name.as_bytes()).ok()?).ok()?,
+        Some(name) => socket
+            .connect_addr(&SocketAddr::from_abstract_name(name.as_bytes()).ok()?)
+            .ok()?,
         None => socket.connect(value).ok()?,
     }
     Some(socket)
@@ -70,7 +74,10 @@ fn open(value: &str) -> Option<UnixDatagram> {
 
 /// `CLOCK_MONOTONIC` in microseconds.
 fn monotonic_usec() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: `ts` is a valid out-pointer.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1_000
@@ -111,7 +118,11 @@ impl Watchdog {
                 return None;
             }
         }
-        Some(Self { period: Duration::from_micros(usec / 2), last_ping: now, seen: vec![0; workers] })
+        Some(Self {
+            period: Duration::from_micros(usec / 2),
+            last_ping: now,
+            seen: vec![0; workers],
+        })
     }
 
     /// Whether to send a keep-alive now, given every worker's current counter. A stalled worker
@@ -121,7 +132,11 @@ impl Watchdog {
         if now.duration_since(self.last_ping) < self.period {
             return false;
         }
-        if counters.iter().zip(&self.seen).any(|(cur, seen)| cur == seen) {
+        if counters
+            .iter()
+            .zip(&self.seen)
+            .any(|(cur, seen)| cur == seen)
+        {
             return false;
         }
         self.seen.copy_from_slice(counters);
@@ -140,9 +155,20 @@ impl Watchdog {
 
 /// `STATUS=` text naming the active taps and whether the log is sealed.
 pub fn status_line(bpf: bool, dns: bool, sealed: bool) -> String {
-    let taps: Vec<&str> = [(bpf, "bpf"), (dns, "dns")].iter().filter(|t| t.0).map(|t| t.1).collect();
-    let taps = if taps.is_empty() { "none".to_owned() } else { taps.join("+") };
-    format!("taps: {taps}; sealing: {}", if sealed { "on" } else { "off" })
+    let taps: Vec<&str> = [(bpf, "bpf"), (dns, "dns")]
+        .iter()
+        .filter(|t| t.0)
+        .map(|t| t.1)
+        .collect();
+    let taps = if taps.is_empty() {
+        "none".to_owned()
+    } else {
+        taps.join("+")
+    };
+    format!(
+        "taps: {taps}; sealing: {}",
+        if sealed { "on" } else { "off" }
+    )
 }
 
 #[cfg(test)]
@@ -156,7 +182,11 @@ mod tests {
     }
 
     fn bound_in_tempdir() -> (std::path::PathBuf, UnixDatagram) {
-        let dir = std::env::temp_dir().join(format!("eyelid-sdn-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let dir = std::env::temp_dir().join(format!(
+            "eyelid-sdn-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("notify.sock");
         let _ = std::fs::remove_file(&path);
@@ -188,7 +218,9 @@ mod tests {
     #[test]
     fn datagrams_over_abstract_socket() {
         let name = format!("eyelid-sdn-test-{}", std::process::id());
-        let sock = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(name.as_bytes()).unwrap()).unwrap();
+        let sock =
+            UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(name.as_bytes()).unwrap())
+                .unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let n = Notifier::connect(Some(&format!("@{name}")));
         assert!(n.is_active());
@@ -217,7 +249,10 @@ mod tests {
         assert!(make(Some("junk"), None).is_none());
         assert!(make(Some("30000000"), Some("43")).is_none());
         assert!(make(Some("30000000"), Some("junk")).is_none());
-        assert_eq!(make(Some("30000000"), None).unwrap().period, Duration::from_secs(15));
+        assert_eq!(
+            make(Some("30000000"), None).unwrap().period,
+            Duration::from_secs(15)
+        );
         assert!(make(Some("30000000"), Some("42")).is_some());
     }
 

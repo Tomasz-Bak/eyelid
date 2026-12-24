@@ -37,13 +37,15 @@ pub const DEFAULT_SHELLS: &str =
 pub const DEFAULT_SERVICES: &str = "nginx apache2 httpd lighttpd caddy php-fpm php-fpm8.2 php-fpm8.3 node java \
      tomcat postgres mysqld mariadbd redis-server mongod named dnsmasq vsftpd proftpd smbd exim4 postfix dovecot";
 /// Default `privilege_change.allow_parents`.
-pub const DEFAULT_PRIVILEGE_PARENTS: &str = "sudo sudo-rs su doas pkexec login sshd cron crond atd systemd polkitd";
+pub const DEFAULT_PRIVILEGE_PARENTS: &str =
+    "sudo sudo-rs su doas pkexec login sshd cron crond atd systemd polkitd";
 /// Default `shell_connect.comms`.
 pub const DEFAULT_CONNECT_COMMS: &str = "sh bash dash zsh ksh mksh nc ncat netcat socat telnet";
 /// Default `new_listener.allow_ports`.
 pub const DEFAULT_LISTENER_PORTS: &str = "22 53 80 443";
 /// Default `new_listener.allow_comms`.
-pub const DEFAULT_LISTENER_COMMS: &str = "sshd systemd systemd-resolve dnsmasq named nginx apache2 httpd cupsd";
+pub const DEFAULT_LISTENER_COMMS: &str =
+    "sshd systemd systemd-resolve dnsmasq named nginx apache2 httpd cupsd";
 /// Default `dns_blocklist.blocklist`.
 pub const DEFAULT_BLOCKLIST_PATH: &str = "/etc/eyelid/blocklist.txt";
 
@@ -61,7 +63,10 @@ pub struct FilelessExecRule {
 
 impl Default for FilelessExecRule {
     fn default() -> Self {
-        Self { enabled: false, severity: Severity::Critical }
+        Self {
+            enabled: false,
+            severity: Severity::Critical,
+        }
     }
 }
 
@@ -119,7 +124,11 @@ pub struct PrivilegeChangeRule {
 
 impl Default for PrivilegeChangeRule {
     fn default() -> Self {
-        Self { enabled: false, severity: Severity::High, allow_parents: list_items(DEFAULT_PRIVILEGE_PARENTS).collect() }
+        Self {
+            enabled: false,
+            severity: Severity::High,
+            allow_parents: list_items(DEFAULT_PRIVILEGE_PARENTS).collect(),
+        }
     }
 }
 
@@ -162,7 +171,10 @@ impl Default for NewListenerRule {
         Self {
             enabled: false,
             severity: Severity::Medium,
-            allow_ports: DEFAULT_LISTENER_PORTS.split_whitespace().filter_map(|p| p.parse().ok()).collect(),
+            allow_ports: DEFAULT_LISTENER_PORTS
+                .split_whitespace()
+                .filter_map(|p| p.parse().ok())
+                .collect(),
             allow_comms: list_items(DEFAULT_LISTENER_COMMS).collect(),
             ignore_loopback: true,
         }
@@ -179,7 +191,11 @@ pub struct DnsBlocklistRule {
 
 impl Default for DnsBlocklistRule {
     fn default() -> Self {
-        Self { enabled: false, severity: Severity::High, blocklist: Blocklist::default() }
+        Self {
+            enabled: false,
+            severity: Severity::High,
+            blocklist: Blocklist::default(),
+        }
     }
 }
 
@@ -197,7 +213,11 @@ pub struct HashMismatchRule {
 
 impl Default for HashMismatchRule {
     fn default() -> Self {
-        Self { enabled: false, severity: Severity::Critical, manifest: Manifest::default() }
+        Self {
+            enabled: false,
+            severity: Severity::Critical,
+            manifest: Manifest::default(),
+        }
     }
 }
 
@@ -244,7 +264,9 @@ pub struct Rules {
 impl Rules {
     /// Creates a handle holding `ruleset`.
     pub fn new(ruleset: Ruleset) -> Self {
-        Self { inner: RwLock::new(ruleset) }
+        Self {
+            inner: RwLock::new(ruleset),
+        }
     }
 
     /// Atomically replaces the active ruleset.

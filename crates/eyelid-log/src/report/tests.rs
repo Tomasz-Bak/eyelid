@@ -1,8 +1,8 @@
-use super::boot::{BootModel, SysBoot, detect_boots, same_boot};
+use super::boot::{detect_boots, same_boot, BootModel, SysBoot};
 use super::builder::{Life, Session};
 use super::*;
 use crate::fixtures::*;
-use eyelid_common::{TelemetryRecord, proto};
+use eyelid_common::{proto, TelemetryRecord};
 use eyelid_logfmt::body::{Boot, Heartbeat, Shutdown};
 
 /// One input item, fed to the builder in order.
@@ -54,8 +54,14 @@ fn feed(b: &mut ReportBuilder, evs: &[Ev]) {
         match e {
             Ev::Rec(r) => b.add(r),
             Ev::Boot(x) => b.add_boot(x),
-            Ev::Down(t) => b.add_shutdown(&Shutdown { timestamp_ns: s(*t), boot_id: None }),
-            Ev::Beat(t, n) => b.add_heartbeat(&Heartbeat { timestamp_ns: s(*t), beat: *n }),
+            Ev::Down(t) => b.add_shutdown(&Shutdown {
+                timestamp_ns: s(*t),
+                boot_id: None,
+            }),
+            Ev::Beat(t, n) => b.add_heartbeat(&Heartbeat {
+                timestamp_ns: s(*t),
+                beat: *n,
+            }),
         }
     }
 }
@@ -110,7 +116,10 @@ fn live_process_at_t_reports_age_and_exit_details() {
     );
     let t = r.target.as_ref().unwrap();
     assert!(!r.nearest && t.alive_at_t);
-    assert_eq!((t.ppid, t.comm.as_deref(), t.exe.as_deref()), (Some(1), Some("app"), Some("/bin/app")));
+    assert_eq!(
+        (t.ppid, t.comm.as_deref(), t.exe.as_deref()),
+        (Some(1), Some("app"), Some("/bin/app"))
+    );
     assert_eq!((t.start_ns, t.end_ns), (Some(s(10)), Some(s(35))));
     assert_eq!((t.exit_code, t.duration_ms), (Some(7), Some(25_000)));
     assert_eq!(t.age_at_t_ms, Some(10_000));
@@ -148,7 +157,10 @@ fn pid_without_exec_is_built_from_its_other_records() {
         ],
     );
     let t = r.target.as_ref().unwrap();
-    assert_eq!((t.comm.as_deref(), t.ppid, t.start_ns, t.exe.as_deref()), (Some("resolver"), None, None, None));
+    assert_eq!(
+        (t.comm.as_deref(), t.ppid, t.start_ns, t.exe.as_deref()),
+        (Some("resolver"), None, None, None)
+    );
     assert!(t.alive_at_t, "an implicit lifetime has no known bounds");
     assert_eq!(t.age_at_t_ms, None, "age needs a known start");
     assert!(r.ancestry.is_empty());
@@ -161,10 +173,17 @@ fn pid_without_exec_is_built_from_its_other_records() {
 
 #[test]
 fn exit_without_exec_is_a_lifetime_that_predates_the_log() {
-    let r = build(77, 5, &[ex(1, 0, "init", 1), rec(exit_after(77, 2, 9, s(30)))]);
+    let r = build(
+        77,
+        5,
+        &[ex(1, 0, "init", 1), rec(exit_after(77, 2, 9, s(30)))],
+    );
     let t = r.target.as_ref().unwrap();
     assert!(t.alive_at_t);
-    assert_eq!((t.start_ns, t.end_ns, t.exit_code, t.duration_ms), (None, Some(s(30)), Some(2), Some(9)));
+    assert_eq!(
+        (t.start_ns, t.end_ns, t.exit_code, t.duration_ms),
+        (None, Some(s(30)), Some(2), Some(9))
+    );
     let late = build(77, 40, &[rec(exit(77, 2, s(30)))]);
     assert!(late.nearest, "T after the exit of an implicit lifetime");
 }
@@ -181,11 +200,17 @@ fn pid_reuse_without_exit_closes_the_old_lifetime_at_the_new_exec() {
     let evs = [ex(5, 1, "old", 10), ex(5, 2, "new", 30)];
     let at_old = build(5, 20, &evs);
     let t = at_old.target.as_ref().unwrap();
-    assert_eq!((t.comm.as_deref(), t.ppid, t.end_ns), (Some("old"), Some(1), Some(s(30))));
+    assert_eq!(
+        (t.comm.as_deref(), t.ppid, t.end_ns),
+        (Some("old"), Some(1), Some(s(30)))
+    );
     assert!(t.alive_at_t);
     let at_new = build(5, 40, &evs);
     let t = at_new.target.as_ref().unwrap();
-    assert_eq!((t.comm.as_deref(), t.ppid, t.end_ns), (Some("new"), Some(2), None));
+    assert_eq!(
+        (t.comm.as_deref(), t.ppid, t.end_ns),
+        (Some("new"), Some(2), None)
+    );
     assert!(!at_new.nearest);
 }
 
@@ -204,7 +229,11 @@ fn records_after_the_exit_stay_with_that_lifetime_until_the_pid_is_reused() {
     assert_eq!(first.events_after_window, 0);
     let mut b = ReportBuilder::new(5, s(45), s(100));
     feed(&mut b, &evs);
-    assert_eq!(b.finish().events.len(), 2, "second lifetime only: exec and its DNS");
+    assert_eq!(
+        b.finish().events.len(),
+        2,
+        "second lifetime only: exec and its DNS"
+    );
 }
 
 // ---- exec chains -------------------------------------------------------------------------
@@ -222,14 +251,30 @@ fn exec_in_place_builds_an_image_trail() {
         ],
     );
     let t = r.target.as_ref().unwrap();
-    assert_eq!((t.comm.as_deref(), t.exe.as_deref(), t.start_ns), (Some("curl"), Some("/bin/curl"), Some(s(10))));
+    assert_eq!(
+        (t.comm.as_deref(), t.exe.as_deref(), t.start_ns),
+        (Some("curl"), Some("/bin/curl"), Some(s(10)))
+    );
     let hop = r.exec_chain.last().unwrap();
-    assert_eq!((hop.comm.as_deref(), hop.exe.as_deref()), (Some("sh"), Some("/bin/sh")));
+    assert_eq!(
+        (hop.comm.as_deref(), hop.exe.as_deref()),
+        (Some("sh"), Some("/bin/sh"))
+    );
     assert_eq!(hop.execs.len(), 1);
-    assert_eq!((hop.execs[0].comm.as_str(), hop.execs[0].exe.as_str(), hop.execs[0].timestamp_ns), ("curl", "/bin/curl", s(12)));
+    assert_eq!(
+        (
+            hop.execs[0].comm.as_str(),
+            hop.execs[0].exe.as_str(),
+            hop.execs[0].timestamp_ns
+        ),
+        ("curl", "/bin/curl", s(12))
+    );
     assert_eq!(hop.execs_dropped, 0);
     let out = text(&r);
-    assert!(out.contains("      exec -> /bin/curl  curl  1970-01-01T00:00:12.000Z\n"), "{out}");
+    assert!(
+        out.contains("      exec -> /bin/curl  curl  1970-01-01T00:00:12.000Z\n"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -238,7 +283,15 @@ fn exe_path_change_alone_counts_as_a_new_image() {
     p.exe_path = Some("/opt/a/tool".into());
     let mut q = proc_event(9, 1, "tool", "tool", s(3));
     q.exe_path = Some("/opt/b/tool".into());
-    let r = build(9, 5, &[ex(1, 0, "init", 1), rec(TelemetryRecord::ProcessExec(p)), rec(TelemetryRecord::ProcessExec(q))]);
+    let r = build(
+        9,
+        5,
+        &[
+            ex(1, 0, "init", 1),
+            rec(TelemetryRecord::ProcessExec(p)),
+            rec(TelemetryRecord::ProcessExec(q)),
+        ],
+    );
     let hop = r.exec_chain.last().unwrap();
     assert_eq!(hop.exe.as_deref(), Some("/opt/a/tool"));
     assert_eq!(hop.execs.len(), 1);
@@ -257,9 +310,18 @@ fn render_escapes_host_controlled_names() {
         rec(sock_domain(100, "ev\x07il.example", s(5))),
     ];
     let out = text(&build(100, 6, &evs));
-    assert!(out.contains("  pid 100  ppid 1  b\\x9b31m  /tmp/\\x0dz\n"), "{out}");
-    assert!(out.contains("  pid 100  a\\x1b[2J  /tmp/x\\x0ay  ?  "), "{out}");
-    assert!(out.contains("      exec -> /tmp/\\x0dz  b\\x9b31m  "), "{out}");
+    assert!(
+        out.contains("  pid 100  ppid 1  b\\x9b31m  /tmp/\\x0dz\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("  pid 100  a\\x1b[2J  /tmp/x\\x0ay  ?  "),
+        "{out}"
+    );
+    assert!(
+        out.contains("      exec -> /tmp/\\x0dz  b\\x9b31m  "),
+        "{out}"
+    );
     assert!(out.contains("  (ev\\x07il.example)  since"), "{out}");
     assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
 }
@@ -276,9 +338,15 @@ fn exec_trail_is_capped_keeping_first_and_latest_images() {
     assert_eq!(hop.execs.len(), MAX_EXEC_STEPS - 1);
     assert_eq!(hop.execs_dropped, 70 - MAX_EXEC_STEPS as u64);
     assert_eq!(hop.execs.last().unwrap().comm, "img69");
-    assert_eq!(hop.execs[0].comm, "img7", "the oldest middle steps are the ones dropped");
+    assert_eq!(
+        hop.execs[0].comm, "img7",
+        "the oldest middle steps are the ones dropped"
+    );
     let out = text(&r);
-    assert!(out.contains("      ... 6 intermediate execs omitted\n"), "{out}");
+    assert!(
+        out.contains("      ... 6 intermediate execs omitted\n"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -300,23 +368,35 @@ fn exec_in_place_updates_hash_and_keeps_hash_of_first_image_in_hop() {
     let hop = r.exec_chain.last().unwrap();
     assert_eq!(hop.exe_hash, Some(h1));
     assert_eq!(hop.execs[0].exe_hash, Some(h2));
-    assert!(text(&r).contains("  hash 2200000000000000000000000000000000000000000000000000000000000000\n"));
+    assert!(text(&r)
+        .contains("  hash 2200000000000000000000000000000000000000000000000000000000000000\n"));
 }
 
 // ---- ancestry ----------------------------------------------------------------------------
 
 fn chain() -> Vec<Ev> {
-    vec![ex(1, 0, "init", 1), ex(50, 1, "login", 2), ex(60, 50, "bash", 3), ex(70, 60, "vim", 4)]
+    vec![
+        ex(1, 0, "init", 1),
+        ex(50, 1, "login", 2),
+        ex(60, 50, "bash", 3),
+        ex(70, 60, "vim", 4),
+    ]
 }
 
 #[test]
 fn ancestry_walks_to_pid_1_and_orders_the_exec_chain_root_first() {
     let r = build(70, 10, &chain());
-    assert_eq!(r.ancestry.iter().map(|a| a.pid).collect::<Vec<_>>(), [60, 50, 1]);
+    assert_eq!(
+        r.ancestry.iter().map(|a| a.pid).collect::<Vec<_>>(),
+        [60, 50, 1]
+    );
     assert!(!r.ancestry_truncated && r.ancestry.iter().all(|a| !a.unknown));
     assert_eq!(r.ancestry[0].comm.as_deref(), Some("bash"));
     assert_eq!(r.ancestry[0].ppid, Some(50));
-    assert_eq!(r.exec_chain.iter().map(|h| h.pid).collect::<Vec<_>>(), [1, 50, 60, 70]);
+    assert_eq!(
+        r.exec_chain.iter().map(|h| h.pid).collect::<Vec<_>>(),
+        [1, 50, 60, 70]
+    );
 }
 
 #[test]
@@ -324,11 +404,21 @@ fn ancestry_depth_limit_truncates_and_is_clamped() {
     let mut b = ReportBuilder::new(70, s(10), s(10)).with_depth(2);
     feed(&mut b, &chain());
     let r = b.finish();
-    assert_eq!(r.ancestry.iter().map(|a| a.pid).collect::<Vec<_>>(), [60, 50]);
+    assert_eq!(
+        r.ancestry.iter().map(|a| a.pid).collect::<Vec<_>>(),
+        [60, 50]
+    );
     assert!(r.ancestry_truncated);
-    assert_eq!(r.exec_chain.iter().map(|h| h.pid).collect::<Vec<_>>(), [50, 60, 70]);
+    assert_eq!(
+        r.exec_chain.iter().map(|h| h.pid).collect::<Vec<_>>(),
+        [50, 60, 70]
+    );
     let out = text(&r);
-    assert_eq!(out.matches("... (truncated at depth 2)").count(), 2, "ancestry and exec chain: {out}");
+    assert_eq!(
+        out.matches("... (truncated at depth 2)").count(),
+        2,
+        "ancestry and exec chain: {out}"
+    );
 
     // The chain ends exactly at the limit: not truncated.
     let mut b = ReportBuilder::new(70, s(10), s(10)).with_depth(3);
@@ -356,7 +446,11 @@ fn missing_parent_is_listed_as_unknown() {
 
 #[test]
 fn snapshot_process_with_unlisted_parent_is_a_root() {
-    let r = build(70, 10, &[boot_ev(5, None, None), snap(70, 999, "daemonized", 1)]);
+    let r = build(
+        70,
+        10,
+        &[boot_ev(5, None, None), snap(70, 999, "daemonized", 1)],
+    );
     assert!(r.ancestry.is_empty() && !r.ancestry_truncated);
     assert_eq!(r.exec_chain.len(), 1);
     assert!(r.exec_chain[0].snapshot);
@@ -365,7 +459,10 @@ fn snapshot_process_with_unlisted_parent_is_a_root() {
 #[test]
 fn parent_that_started_after_its_child_is_unknown() {
     let r = build(100, 10, &[ex(100, 50, "child", 5), ex(50, 1, "reused", 9)]);
-    assert!(r.ancestry[0].unknown, "pid 50 only exists after the child started");
+    assert!(
+        r.ancestry[0].unknown,
+        "pid 50 only exists after the child started"
+    );
 }
 
 #[test]
@@ -445,19 +542,38 @@ fn siblings_exclude_the_target_and_other_parents_and_report_proc_details() {
     assert_eq!(r.siblings[1].exit_code, None);
     assert_eq!(r.siblings[0].exe.as_deref(), Some("/bin/sib-a"));
     let out = text(&r);
-    assert!(out.contains("  pid 102  sib-a  /bin/sib-a  1970-01-01T00:00:11.000Z  exit 3\n"), "{out}");
-    assert!(out.contains("  pid 101  sib-b  /bin/sib-b  1970-01-01T00:00:12.000Z  exit ?\n"), "{out}");
+    assert!(
+        out.contains("  pid 102  sib-a  /bin/sib-a  1970-01-01T00:00:11.000Z  exit 3\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("  pid 101  sib-b  /bin/sib-b  1970-01-01T00:00:12.000Z  exit ?\n"),
+        "{out}"
+    );
 }
 
 #[test]
 fn target_without_known_parent_has_no_siblings() {
-    let r = build(100, 20, &[rec(dns(Some(100), Some("x"), "a.b", s(10))), ex(101, 1, "other", 11)]);
+    let r = build(
+        100,
+        20,
+        &[
+            rec(dns(Some(100), Some("x"), "a.b", s(10))),
+            ex(101, 1, "other", 11),
+        ],
+    );
     assert!(r.siblings.is_empty());
-    assert_eq!(r.boot_start_ns, Some(s(10)), "falls back to the first record of the log");
+    assert_eq!(
+        r.boot_start_ns,
+        Some(s(10)),
+        "falls back to the first record of the log"
+    );
 }
 
 fn pid_run(first: u32, count: u32, start_s: u64) -> Vec<Ev> {
-    (0..count).map(|i| ex(first + i, 1, "svc", start_s + u64::from(i))).collect()
+    (0..count)
+        .map(|i| ex(first + i, 1, "svc", start_s + u64::from(i)))
+        .collect()
 }
 
 #[test]
@@ -469,26 +585,47 @@ fn siblings_stay_within_the_inferred_boot_when_pids_reset() {
     assert_eq!(r.boot_start_ns, Some(s(100)));
     assert_eq!(pids(&r.siblings), [10, 11, 13, 14, 15]);
     let out = text(&r);
-    assert!(out.contains("  since inferred boot 1970-01-01T00:01:40.000Z  (boot inferred)\n"), "{out}");
+    assert!(
+        out.contains("  since inferred boot 1970-01-01T00:01:40.000Z  (boot inferred)\n"),
+        "{out}"
+    );
 
     // The earlier boot sees only its own processes.
     let r = build(5001, 3, &evs);
-    assert!(!r.boot_inferred && r.boot_start_ns == Some(s(1)), "no reset before this target");
+    assert!(
+        !r.boot_inferred && r.boot_start_ns == Some(s(1)),
+        "no reset before this target"
+    );
     assert_eq!(pids(&r.siblings), [5000, 5002]);
     assert!(text(&r).contains("  since start of log 1970-01-01T00:00:01.000Z\n"));
 }
 
 #[test]
 fn detect_boots_needs_confirmation_and_a_large_drop() {
-    let life = |pid: u32, t: u64| Life { pid, start_ns: Some(s(t)), ..Life::default() };
-    let seq = |pids: &[u32]| -> Vec<Life> { pids.iter().enumerate().map(|(i, &p)| life(p, i as u64 + 1)).collect() };
+    let life = |pid: u32, t: u64| Life {
+        pid,
+        start_ns: Some(s(t)),
+        ..Life::default()
+    };
+    let seq = |pids: &[u32]| -> Vec<Life> {
+        pids.iter()
+            .enumerate()
+            .map(|(i, &p)| life(p, i as u64 + 1))
+            .collect()
+    };
 
     assert_eq!(detect_boots(&seq(&[5000, 5001, 10, 11, 12, 13])), [s(3)]);
     // One old process re-execing is not a boot: the lifetimes after it are high again.
     assert!(detect_boots(&seq(&[5000, 5001, 10, 5002, 5003, 5004])).is_empty());
     // Boundary: needs pid < max/2 and max - pid > 1000.
-    assert!(detect_boots(&seq(&[2000, 1000, 1001, 1002, 1003])).is_empty(), "1000 is not below 2000/2");
-    assert!(detect_boots(&seq(&[1500, 500])).is_empty(), "drop of exactly 1000 is not enough");
+    assert!(
+        detect_boots(&seq(&[2000, 1000, 1001, 1002, 1003])).is_empty(),
+        "1000 is not below 2000/2"
+    );
+    assert!(
+        detect_boots(&seq(&[1500, 500])).is_empty(),
+        "drop of exactly 1000 is not enough"
+    );
     assert_eq!(detect_boots(&seq(&[1501, 500])).len(), 1);
     assert_eq!(detect_boots(&seq(&[1510, 500, 501, 502, 503])).len(), 1);
     assert!(
@@ -501,10 +638,15 @@ fn detect_boots_needs_confirmation_and_a_large_drop() {
     assert_eq!(detect_boots(&seq(&[5000, 5001, 10])).len(), 1);
     // Lifetimes without a known exec are ignored.
     let mut v = seq(&[5000, 5001]);
-    v.push(Life { pid: 10, ..Life::default() });
+    v.push(Life {
+        pid: 10,
+        ..Life::default()
+    });
     assert!(detect_boots(&v).is_empty());
     // Each reset starts a new pid sequence: two boundaries, in time order.
-    let two = detect_boots(&seq(&[9000, 9001, 20, 21, 22, 23, 9000, 9001, 9002, 9003, 9004, 30, 31, 32, 33]));
+    let two = detect_boots(&seq(&[
+        9000, 9001, 20, 21, 22, 23, 9000, 9001, 9002, 9003, 9004, 30, 31, 32, 33,
+    ]));
     assert_eq!(two.len(), 2);
     assert!(two[0] < two[1]);
 }
@@ -529,15 +671,27 @@ fn sockets_at_t_are_the_last_known_open_state_per_connection() {
     ];
     let r = build(100, 20, &evs);
     let remotes: Vec<_> = r.sockets_at_t.iter().map(|x| x.remote.port()).collect();
-    assert_eq!(remotes, [80, 443, 443], "sorted by remote address; closed, TIME_WAIT and future ones dropped");
+    assert_eq!(
+        remotes,
+        [80, 443, 443],
+        "sorted by remote address; closed, TIME_WAIT and future ones dropped"
+    );
     assert_eq!(r.sockets_at_t[0].state, "SYN_SENT");
     assert_eq!(r.sockets_at_t[0].since_ns, s(11));
     assert_eq!(r.sockets_at_t[0].protocol, "TCP");
     assert_eq!(r.sockets_at_t[1].local.port(), 1000);
-    assert_eq!(r.sockets_at_t[1].remote_domain.as_deref(), Some("example.com"));
+    assert_eq!(
+        r.sockets_at_t[1].remote_domain.as_deref(),
+        Some("example.com")
+    );
     assert_eq!(r.sockets_at_t[2].local.port(), 5000);
     let out = text(&r);
-    assert!(out.contains("  TCP  10.0.0.1:5001 -> 10.0.0.2:80  SYN_SENT  since 1970-01-01T00:00:11.000Z\n"), "{out}");
+    assert!(
+        out.contains(
+            "  TCP  10.0.0.1:5001 -> 10.0.0.2:80  SYN_SENT  since 1970-01-01T00:00:11.000Z\n"
+        ),
+        "{out}"
+    );
     assert!(out.contains("  (example.com)  since"), "{out}");
     assert!(out.contains("  (unattributed pid 0 sockets are not included)\n"));
 
@@ -549,7 +703,15 @@ fn sockets_at_t_are_the_last_known_open_state_per_connection() {
 
 #[test]
 fn dead_process_has_no_sockets_at_t() {
-    let r = build(100, 50, &[ex(100, 1, "app", 1), sk(5000, 443, proto::TCP_ESTABLISHED, 10), xt(100, 0, 20)]);
+    let r = build(
+        100,
+        50,
+        &[
+            ex(100, 1, "app", 1),
+            sk(5000, 443, proto::TCP_ESTABLISHED, 10),
+            xt(100, 0, 20),
+        ],
+    );
     assert!(r.nearest);
     assert!(r.sockets_at_t.is_empty());
     assert!(text(&r).contains("Sockets at T\n  (none)\n"));
@@ -567,13 +729,18 @@ fn events_are_windowed_sorted_and_the_rest_counted() {
         rec(dns(Some(100), None, "inside-a.example", s(45))),
         rec(dns(Some(100), None, "edge-lo.example", s(40))),
         rec(dns(Some(100), None, "edge-hi.example", s(60))),
-                rec(dns(Some(101), None, "other.example", s(50))),
+        rec(dns(Some(101), None, "other.example", s(50))),
     ];
     let r = build(100, 50, &evs);
     let stamps: Vec<u64> = r.events.iter().map(TelemetryRecord::timestamp_ns).collect();
-    assert_eq!(stamps, [s(40), s(45), s(52), s(60), s(60)], "window is inclusive at both ends");
+    assert_eq!(
+        stamps,
+        [s(40), s(45), s(52), s(60), s(60)],
+        "window is inclusive at both ends"
+    );
     assert_eq!((r.events_before_window, r.events_after_window), (2, 0));
-    assert!(text(&r).contains("  (2 earlier and 0 later events of this instance are outside the window)\n"));
+    assert!(text(&r)
+        .contains("  (2 earlier and 0 later events of this instance are outside the window)\n"));
 }
 
 #[test]
@@ -595,7 +762,13 @@ fn zero_window_keeps_only_records_at_t() {
 #[test]
 fn huge_window_does_not_overflow() {
     let mut b = ReportBuilder::new(100, s(50), u64::MAX);
-    feed(&mut b, &[ex(100, 1, "app", 1), rec(dns(Some(100), None, "a.example", s(500)))]);
+    feed(
+        &mut b,
+        &[
+            ex(100, 1, "app", 1),
+            rec(dns(Some(100), None, "a.example", s(500))),
+        ],
+    );
     let r = b.finish();
     assert_eq!(r.events.len(), 2);
 }
@@ -620,7 +793,11 @@ fn time_marker_is_placed_between_events_around_t() {
     feed(&mut b, &evs);
     let out = text(&b.finish());
     let tail = out.split("Events\n").nth(1).unwrap();
-    assert!(tail.trim_end().ends_with("---- T = 1970-01-01T00:00:30.000Z ----"), "{tail}");
+    assert!(
+        tail.trim_end()
+            .ends_with("---- T = 1970-01-01T00:00:30.000Z ----"),
+        "{tail}"
+    );
 
     let out = text(&build(100, 12, &evs[..1]));
     assert!(out.contains("Events\n  ["), "{out}");
@@ -667,7 +844,10 @@ fn boot_info_groups_daemon_restarts_by_boot_id() {
     assert!(!b.daemon_down_at_t);
     assert_eq!(b.gaps_total, 2);
     let (g0, g1) = (&b.gaps[0], &b.gaps[1]);
-    assert_eq!((g0.from_ns, g0.to_ns, g0.unclean), (s(200), Some(s(300)), false));
+    assert_eq!(
+        (g0.from_ns, g0.to_ns, g0.unclean),
+        (s(200), Some(s(300)), false)
+    );
     assert_eq!(
         (g1.from_ns, g1.to_ns, g1.unclean),
         (s(310), Some(s(1000)), true),
@@ -675,14 +855,21 @@ fn boot_info_groups_daemon_restarts_by_boot_id() {
     );
     assert_eq!(r.boot_start_ns, Some(s(90)));
     assert!(!r.boot_inferred);
-    assert_eq!(pids(&r.siblings), [101], "pid 200 belongs to the next system boot");
+    assert_eq!(
+        pids(&r.siblings),
+        [101],
+        "pid 200 belongs to the next system boot"
+    );
 }
 
 #[test]
 fn target_in_the_second_boot_does_not_see_earlier_gaps_or_siblings() {
     let r = build(200, 1020, &multi_boot());
     let b = r.boot.as_ref().unwrap();
-    assert_eq!((b.system_boot_ns, b.boot_id.as_deref(), b.daemon_starts), (Some(s(950)), Some(ID_B), 1));
+    assert_eq!(
+        (b.system_boot_ns, b.boot_id.as_deref(), b.daemon_starts),
+        (Some(s(950)), Some(ID_B), 1)
+    );
     assert_eq!(b.gaps_total, 0);
     assert!(r.siblings.is_empty());
     assert_eq!(r.boot_start_ns, Some(s(950)));
@@ -696,8 +883,14 @@ fn t_inside_a_daemon_down_period_is_flagged_even_for_a_short_lived_target() {
     assert!(b.daemon_down_at_t);
     let out = text(&r);
     assert!(out.contains("  note: daemon not running at T (1970-01-01T00:04:10.000Z); activity around T may be missing\n"), "{out}");
-    assert!(out.contains("  daemon down 1970-01-01T00:03:20.000Z .. 1970-01-01T00:05:00.000Z\n"), "{out}");
-    assert!(out.contains("(unclean stop; start of gap is the last record seen)"), "{out}");
+    assert!(
+        out.contains("  daemon down 1970-01-01T00:03:20.000Z .. 1970-01-01T00:05:00.000Z\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("(unclean stop; start of gap is the last record seen)"),
+        "{out}"
+    );
     // Gap end is exclusive.
     assert!(!build(100, 300, &evs).boot.unwrap().daemon_down_at_t);
     assert!(build(100, 200, &evs).boot.unwrap().daemon_down_at_t);
@@ -716,7 +909,10 @@ fn snapshot_process_reports_its_origin_and_boot_from_the_scanning_run() {
     assert_eq!(later.boot.as_ref().unwrap().system_boot_ns, Some(s(950)));
     assert_eq!(later.target.as_ref().unwrap().start_ns, Some(s(950)));
     let out = text(&r);
-    assert!(out.contains("  started before daemon (snapshot)\n"), "{out}");
+    assert!(
+        out.contains("  started before daemon (snapshot)\n"),
+        "{out}"
+    );
     assert!(out.contains("[snapshot]\n"), "{out}");
 }
 
@@ -724,46 +920,90 @@ fn snapshot_process_reports_its_origin_and_boot_from_the_scanning_run() {
 fn target_before_the_first_marker_has_no_system_boot() {
     let r = build(5, 15, &multi_boot());
     let b = r.boot.as_ref().unwrap();
-    assert_eq!((b.system_boot_ns, b.boot_id.as_deref(), b.daemon_starts), (None, None, 0));
+    assert_eq!(
+        (b.system_boot_ns, b.boot_id.as_deref(), b.daemon_starts),
+        (None, None, 0)
+    );
     assert_eq!(b.origin, Some(TargetOrigin::Live));
     assert_eq!(r.boot_start_ns, Some(s(10)), "start of the log");
-    assert_eq!(pids(&r.siblings), [6], "only processes before the first boot");
+    assert_eq!(
+        pids(&r.siblings),
+        [6],
+        "only processes before the first boot"
+    );
     let out = text(&r);
-    assert!(out.contains("  boot: before the first daemon boot marker\n"), "{out}");
+    assert!(
+        out.contains("  boot: before the first daemon boot marker\n"),
+        "{out}"
+    );
     assert!(!out.contains("started after daemon start"), "{out}");
-    assert!(out.contains("  since start of log 1970-01-01T00:00:10.000Z\n"), "{out}");
+    assert!(
+        out.contains("  since start of log 1970-01-01T00:00:10.000Z\n"),
+        "{out}"
+    );
 }
 
 #[test]
 fn live_target_after_a_marker_renders_boot_lines() {
     let out = text(&build(100, 150, &multi_boot()));
-    assert!(out.contains("  boot 1970-01-01T00:01:30.000Z  id aaaaaaaa  2 daemon start(s) in this boot\n"), "{out}");
+    assert!(
+        out.contains(
+            "  boot 1970-01-01T00:01:30.000Z  id aaaaaaaa  2 daemon start(s) in this boot\n"
+        ),
+        "{out}"
+    );
     assert!(out.contains("  started after daemon start\n"), "{out}");
-    assert!(out.contains("  since system boot 1970-01-01T00:01:30.000Z  (boot aaaaaaaa)\n"), "{out}");
+    assert!(
+        out.contains("  since system boot 1970-01-01T00:01:30.000Z  (boot aaaaaaaa)\n"),
+        "{out}"
+    );
 }
 
 #[test]
 fn shutdown_at_the_end_leaves_an_open_ended_gap() {
-    let evs = [boot_ev(100, None, None), ex(100, 1, "app", 110), Ev::Down(200)];
+    let evs = [
+        boot_ev(100, None, None),
+        ex(100, 1, "app", 110),
+        Ev::Down(200),
+    ];
     let r = build(100, 300, &evs);
     let b = r.boot.as_ref().unwrap();
     assert!(b.daemon_down_at_t);
-    assert_eq!((b.gaps[0].from_ns, b.gaps[0].to_ns, b.gaps[0].unclean), (s(200), None, false));
+    assert_eq!(
+        (b.gaps[0].from_ns, b.gaps[0].to_ns, b.gaps[0].unclean),
+        (s(200), None, false)
+    );
     assert!(text(&r).contains("  daemon down 1970-01-01T00:03:20.000Z .. end of log\n"));
     assert!(!build(100, 150, &evs).boot.unwrap().daemon_down_at_t);
 }
 
 #[test]
 fn running_daemon_at_end_of_log_has_no_gap() {
-    let r = build(100, 150, &[boot_ev(100, None, None), ex(100, 1, "app", 110)]);
+    let r = build(
+        100,
+        150,
+        &[boot_ev(100, None, None), ex(100, 1, "app", 110)],
+    );
     let b = r.boot.unwrap();
     assert_eq!(b.gaps_total, 0);
-    assert_eq!(b.system_boot_ns, Some(s(100)), "without a boot time the marker is the boot");
+    assert_eq!(
+        b.system_boot_ns,
+        Some(s(100)),
+        "without a boot time the marker is the boot"
+    );
 }
 
 #[test]
 fn snapshot_start_times_can_pull_the_system_boot_earlier() {
-    let r = build(7, 150, &[boot_ev(100, None, None), snap(7, 1, "old", 40), snap(8, 1, "older", 20)]);
+    let r = build(
+        7,
+        150,
+        &[
+            boot_ev(100, None, None),
+            snap(7, 1, "old", 40),
+            snap(8, 1, "older", 20),
+        ],
+    );
     assert_eq!(r.boot.unwrap().system_boot_ns, Some(s(20)));
 }
 
@@ -786,9 +1026,17 @@ fn daemon_down_periods_are_listed_up_to_the_cap() {
 #[test]
 fn restart_without_shutdown_closes_the_run_at_the_last_record() {
     // Boot marker earlier than the previous run's last record can never produce a negative gap.
-    let evs = [boot_ev(100, None, Some(50)), ex(100, 1, "app", 110), boot_ev(105, None, Some(50))];
+    let evs = [
+        boot_ev(100, None, Some(50)),
+        ex(100, 1, "app", 110),
+        boot_ev(105, None, Some(50)),
+    ];
     let r = build(100, 110, &evs);
-    assert_eq!(r.boot.unwrap().gaps_total, 0, "end is clamped to the next start; no gap");
+    assert_eq!(
+        r.boot.unwrap().gaps_total,
+        0,
+        "end is clamped to the next start; no gap"
+    );
 }
 
 // ---- boot model --------------------------------------------------------------------------
@@ -806,29 +1054,67 @@ fn session(start: u64, id: Option<&str>, boot_time: Option<u64>) -> Session {
 
 #[test]
 fn same_boot_prefers_ids_and_falls_back_to_boot_time_tolerance() {
-    assert!(same_boot(&session(0, Some("x"), None), &session(1, Some("x"), Some(999))));
-    assert!(!same_boot(&session(0, Some("x"), Some(5)), &session(1, Some("y"), Some(5))), "differing ids win over equal times");
-    assert!(same_boot(&session(0, Some("x"), Some(100)), &session(1, None, Some(102))), "2 s apart");
-    assert!(!same_boot(&session(0, None, Some(100)), &session(1, Some("x"), Some(103))), "3 s apart");
+    assert!(same_boot(
+        &session(0, Some("x"), None),
+        &session(1, Some("x"), Some(999))
+    ));
+    assert!(
+        !same_boot(
+            &session(0, Some("x"), Some(5)),
+            &session(1, Some("y"), Some(5))
+        ),
+        "differing ids win over equal times"
+    );
+    assert!(
+        same_boot(
+            &session(0, Some("x"), Some(100)),
+            &session(1, None, Some(102))
+        ),
+        "2 s apart"
+    );
+    assert!(
+        !same_boot(
+            &session(0, None, Some(100)),
+            &session(1, Some("x"), Some(103))
+        ),
+        "3 s apart"
+    );
     let mut a = session(0, None, None);
     a.boot_time_ns = Some(1_000_000_000_000);
     let mut b = session(1, None, None);
     b.boot_time_ns = Some(1_000_000_000_000 + 2_000_000_001);
     assert!(!same_boot(&a, &b), "just past the tolerance");
     b.boot_time_ns = Some(1_000_000_000_000 - 2_000_000_000);
-    assert!(same_boot(&a, &b), "exactly at the tolerance, in either direction");
-    assert!(!same_boot(&session(0, None, None), &session(1, None, None)), "nothing to tie them together");
-    assert!(!same_boot(&session(0, None, Some(1)), &session(1, None, None)));
+    assert!(
+        same_boot(&a, &b),
+        "exactly at the tolerance, in either direction"
+    );
+    assert!(
+        !same_boot(&session(0, None, None), &session(1, None, None)),
+        "nothing to tie them together"
+    );
+    assert!(!same_boot(
+        &session(0, None, Some(1)),
+        &session(1, None, None)
+    ));
 }
 
 #[test]
 fn boot_model_orders_boots_by_time_and_maps_sessions() {
     let mut late_snap = session(500, Some("c"), None);
     late_snap.snapshot_min_ns = Some(s(100));
-    let sessions = [session(10, Some("a"), Some(5000)), session(20, Some("b"), Some(1000)), late_snap];
+    let sessions = [
+        session(10, Some("a"), Some(5000)),
+        session(20, Some("b"), Some(1000)),
+        late_snap,
+    ];
     let m = BootModel::new(&sessions);
     let starts: Vec<u64> = m.sys.iter().map(|b: &SysBoot| b.start_ns).collect();
-    assert_eq!(starts, [s(100), s(1000), s(5000)], "no boot time: earliest snapshot; sorted ascending");
+    assert_eq!(
+        starts,
+        [s(100), s(1000), s(5000)],
+        "no boot time: earliest snapshot; sorted ascending"
+    );
     assert_eq!(m.session_boot, [2, 1, 0]);
     assert_eq!(m.boot_at(s(99)), None);
     assert_eq!(m.boot_at(s(100)), Some(0));
@@ -840,10 +1126,23 @@ fn boot_model_orders_boots_by_time_and_maps_sessions() {
 fn boot_model_merges_restarts_and_fills_in_missing_boot_data() {
     let mut s2 = session(60, None, Some(1));
     s2.snapshot_min_ns = Some(s(3));
-    let sessions = [session(50, Some("a"), None), s2, session(70, Some("a"), Some(2)), session(80, Some("z"), None)];
+    let sessions = [
+        session(50, Some("a"), None),
+        s2,
+        session(70, Some("a"), Some(2)),
+        session(80, Some("z"), None),
+    ];
     let m = BootModel::new(&sessions);
-    assert_eq!(m.sys.len(), 3, "second run has no id but no boot time on the first: not the same boot");
-    let sessions = [session(50, Some("a"), Some(1)), session(60, None, Some(1)), session(70, Some("a"), Some(2))];
+    assert_eq!(
+        m.sys.len(),
+        3,
+        "second run has no id but no boot time on the first: not the same boot"
+    );
+    let sessions = [
+        session(50, Some("a"), Some(1)),
+        session(60, None, Some(1)),
+        session(70, Some("a"), Some(2)),
+    ];
     let m = BootModel::new(&sessions);
     assert_eq!(m.sys.len(), 1);
     assert_eq!((m.sys[0].daemon_starts, m.sys[0].start_ns), (3, s(1)));
@@ -861,10 +1160,22 @@ fn boot_model_gaps_distinguish_clean_unclean_and_open_ends() {
     c.end_ns = Some(s(50));
     c.clean = true;
     let m = BootModel::new(&[a, b, c]);
-    assert_eq!(m.gaps.len(), 2, "b ends exactly when c starts: no gap; c is the last and ends the log");
-    assert_eq!((m.gaps[0].from_ns, m.gaps[0].to_ns, m.gaps[0].unclean), (s(20), Some(s(30)), false));
-    assert_eq!((m.gaps[1].from_ns, m.gaps[1].to_ns, m.gaps[1].unclean), (s(50), None, false));
-    assert!(m.gaps[0].contains(s(20)) && !m.gaps[0].contains(s(30)) && m.gaps[1].contains(u64::MAX));
+    assert_eq!(
+        m.gaps.len(),
+        2,
+        "b ends exactly when c starts: no gap; c is the last and ends the log"
+    );
+    assert_eq!(
+        (m.gaps[0].from_ns, m.gaps[0].to_ns, m.gaps[0].unclean),
+        (s(20), Some(s(30)), false)
+    );
+    assert_eq!(
+        (m.gaps[1].from_ns, m.gaps[1].to_ns, m.gaps[1].unclean),
+        (s(50), None, false)
+    );
+    assert!(
+        m.gaps[0].contains(s(20)) && !m.gaps[0].contains(s(30)) && m.gaps[1].contains(u64::MAX)
+    );
 }
 
 // ---- snapshot re-scans -------------------------------------------------------------------
@@ -952,7 +1263,10 @@ fn heartbeat_silence_over_t_is_reported_as_a_coverage_gap() {
     let r = build(100, 50, &beats_with_silence());
     assert_eq!(r.coverage_gaps_at_t.len(), 1);
     let g = &r.coverage_gaps_at_t[0];
-    assert_eq!((g.kind.as_str(), g.start_ns, g.end_ns), ("heartbeat_gap", s(30), s(100)));
+    assert_eq!(
+        (g.kind.as_str(), g.start_ns, g.end_ns),
+        ("heartbeat_gap", s(30), s(100))
+    );
     assert_eq!((r.coverage_gaps_total, r.coverage_gaps.len()), (1, 1));
     let out = text(&r);
     assert!(
@@ -966,7 +1280,10 @@ fn heartbeat_silence_over_t_is_reported_as_a_coverage_gap() {
 fn coverage_gap_overlapping_the_lifetime_is_listed_but_not_at_t() {
     let r = build(100, 15, &beats_with_silence());
     assert!(r.coverage_gaps_at_t.is_empty());
-    assert_eq!(r.coverage_gaps_total, 1, "the process (still running) lived through the gap");
+    assert_eq!(
+        r.coverage_gaps_total, 1,
+        "the process (still running) lived through the gap"
+    );
     let out = text(&r);
     assert!(!out.contains("note: log coverage gap at T"));
     assert!(out.contains("  coverage gap "));
@@ -1009,8 +1326,18 @@ fn render_sections_appear_in_order() {
     let r = build(70, 10, &chain());
     let out = text(&r);
     let mut at = 0;
-    for h in ["Process\n", "\nAncestry\n", "\nExec chain\n", "\nChildren\n", "\nSiblings\n", "\nSockets at T\n", "\nEvents\n"] {
-        let i = out[at..].find(h).unwrap_or_else(|| panic!("missing {h:?} in {out}"));
+    for h in [
+        "Process\n",
+        "\nAncestry\n",
+        "\nExec chain\n",
+        "\nChildren\n",
+        "\nSiblings\n",
+        "\nSockets at T\n",
+        "\nEvents\n",
+    ] {
+        let i = out[at..]
+            .find(h)
+            .unwrap_or_else(|| panic!("missing {h:?} in {out}"));
         at += i + h.len();
     }
     assert!(out.contains("  pid 70  ppid 60  vim  /bin/vim\n"));
@@ -1030,21 +1357,32 @@ fn render_exec_chain_shows_short_hash_and_unknown_fields_as_placeholders() {
     h[4] = 0x01;
     let r = build(9, 10, &[rec(exec_hashed(9, "x", "/bin/x", h, s(2)))]);
     let out = text(&r);
-    assert!(out.contains("  pid 9  x  /bin/x  deadbeef  1970-01-01T00:00:02.000Z\n"), "{out}");
+    assert!(
+        out.contains("  pid 9  x  /bin/x  deadbeef  1970-01-01T00:00:02.000Z\n"),
+        "{out}"
+    );
     let r = build(9, 10, &[ex(9, 1, "x", 2)]);
-    assert!(text(&r).contains("  pid 9  x  /bin/x  ?  1970-01-01T00:00:02.000Z"), "no hash shows ?");
+    assert!(
+        text(&r).contains("  pid 9  x  /bin/x  ?  1970-01-01T00:00:02.000Z"),
+        "no hash shows ?"
+    );
 }
 
 #[test]
 fn render_event_lines_use_the_plain_record_format() {
-    let evs = [ex(100, 1, "app", 1), rec(dns(Some(100), Some("app"), "x.example", s(5)))];
+    let evs = [
+        ex(100, 1, "app", 1),
+        rec(dns(Some(100), Some("app"), "x.example", s(5))),
+    ];
     let r = build(100, 5, &evs);
     assert_eq!(r.events.len(), 2);
     let out = text(&r);
     let mut at = 0;
     for e in &r.events {
         let line = format!("  {}\n", e.format_plain());
-        let i = out[at..].find(&line).unwrap_or_else(|| panic!("missing {line:?} in {out}"));
+        let i = out[at..]
+            .find(&line)
+            .unwrap_or_else(|| panic!("missing {line:?} in {out}"));
         at += i + line.len();
     }
     assert!(out[..at].contains("x.example"), "{out}");

@@ -2,8 +2,10 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use eyelid_common::events::{DnsAction, DnsEvent, EncryptedDnsBasis, EncryptedDnsEvent, EncryptedDnsKind};
-use eyelid_common::{ProcessEvent, ProcessExitEvent, SocketEvent, TelemetryRecord, proto};
+use eyelid_common::events::{
+    DnsAction, DnsEvent, EncryptedDnsBasis, EncryptedDnsEvent, EncryptedDnsKind,
+};
+use eyelid_common::{proto, ProcessEvent, ProcessExitEvent, SocketEvent, TelemetryRecord};
 
 pub(crate) const SEC: u64 = 1_000_000_000;
 
@@ -33,7 +35,13 @@ pub(crate) fn snapshot(pid: u32, ppid: u32, comm: &str, path: &str, ts: u64) -> 
     TelemetryRecord::ProcessExec(p)
 }
 
-pub(crate) fn exec_hashed(pid: u32, comm: &str, path: &str, hash: [u8; 32], ts: u64) -> TelemetryRecord {
+pub(crate) fn exec_hashed(
+    pid: u32,
+    comm: &str,
+    path: &str,
+    hash: [u8; 32],
+    ts: u64,
+) -> TelemetryRecord {
     let mut p = proc_event(pid, 1, comm, path, ts);
     p.exe_hash = Some(hash);
     TelemetryRecord::ProcessExec(p)
@@ -67,7 +75,8 @@ pub(crate) fn sock(pid: u32, sport: u16, dport: u16, old: u8, new: u8, ts: u64) 
 }
 
 pub(crate) fn sock_domain(pid: u32, domain: &str, ts: u64) -> TelemetryRecord {
-    let TelemetryRecord::SocketState(mut s) = sock(pid, 1000, 443, 0, proto::TCP_ESTABLISHED, ts) else {
+    let TelemetryRecord::SocketState(mut s) = sock(pid, 1000, 443, 0, proto::TCP_ESTABLISHED, ts)
+    else {
         unreachable!()
     };
     s.remote_domain = Some(domain.to_owned());
@@ -92,7 +101,12 @@ pub(crate) fn dns(pid: Option<u32>, comm: Option<&str>, domain: &str, ts: u64) -
     })
 }
 
-pub(crate) fn enc_dns(pid: u32, comm: Option<&str>, domain: Option<&str>, ts: u64) -> TelemetryRecord {
+pub(crate) fn enc_dns(
+    pid: u32,
+    comm: Option<&str>,
+    domain: Option<&str>,
+    ts: u64,
+) -> TelemetryRecord {
     TelemetryRecord::EncryptedDns(EncryptedDnsEvent {
         pid,
         comm: comm.map(str::to_owned),

@@ -20,8 +20,7 @@ pub use config::{ConfigError, DaemonConfig, OutputFormat, DEFAULT_STALE_SOCKET_T
 pub use coordinator::Coordinator;
 pub use pidfile::PidFile;
 pub use privileges::{
-    check_capabilities, drop_capabilities, drop_privileges, is_root, CapabilityReport,
-    CAP_NET_RAW,
+    check_capabilities, drop_capabilities, drop_privileges, is_root, CapabilityReport, CAP_NET_RAW,
 };
 pub use signals::{
     check_and_clear_reload_requested, install_handlers, is_shutdown_requested,

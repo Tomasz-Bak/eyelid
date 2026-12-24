@@ -76,7 +76,12 @@ impl SocketTable {
         let mut inner = self.write();
 
         // An endpoint previously registered to a different PID leaves that PID's index.
-        if let Some(old_pid) = inner.by_endpoint.get(&key).map(|e| e.pid).filter(|&p| p != event.pid) {
+        if let Some(old_pid) = inner
+            .by_endpoint
+            .get(&key)
+            .map(|e| e.pid)
+            .filter(|&p| p != event.pid)
+        {
             inner.unindex(old_pid, key);
         }
 
@@ -178,7 +183,11 @@ impl eyelid_dns::PidResolver for SocketTable {
     /// recorded by the tap thread when the socket was inserted (from the exec event, or a
     /// `/proc` read made there). A `/proc` fallback here would block the DNS path and, once the
     /// process has exited, could return the comm of an unrelated process that reused the PID.
-    fn resolve_udp_client(&self, client_port: u16, server: IpAddr) -> Option<(u32, Option<String>)> {
+    fn resolve_udp_client(
+        &self,
+        client_port: u16,
+        server: IpAddr,
+    ) -> Option<(u32, Option<String>)> {
         let entry = self.get(IPPROTO_UDP, client_port)?;
         (entry.remote_addr == server).then_some((entry.pid, entry.comm))
     }
@@ -232,7 +241,11 @@ mod tests {
             }
         );
         assert_eq!(t.len(), 1);
-        assert_eq!(t.get(IPPROTO_TCP, 4000), None, "protocol is part of the key");
+        assert_eq!(
+            t.get(IPPROTO_TCP, 4000),
+            None,
+            "protocol is part of the key"
+        );
         assert_eq!(t.get(IPPROTO_UDP, 4001), None);
     }
 
@@ -257,7 +270,10 @@ mod tests {
         t.insert(&ev(1, IPPROTO_UDP, 4000, "8.8.8.8", 2), Some("x".into()));
         assert_eq!(t.len(), 1);
         let e = t.get(IPPROTO_UDP, 4000).unwrap();
-        assert_eq!((e.remote_addr, e.comm.as_deref(), e.updated_ns), (ip("8.8.8.8"), Some("x"), 2));
+        assert_eq!(
+            (e.remote_addr, e.comm.as_deref(), e.updated_ns),
+            (ip("8.8.8.8"), Some("x"), 2)
+        );
         assert_eq!(t.remove_pid(1), 1);
     }
 
@@ -304,9 +320,20 @@ mod tests {
         let t = SocketTable::new();
         t.insert(&ev(8, IPPROTO_UDP, 4000, "9.9.9.9", 1), Some("dig".into()));
         t.insert(&ev(9, IPPROTO_TCP, 4001, "9.9.9.9", 1), Some("curl".into()));
-        assert_eq!(t.resolve_udp_client(4000, ip("9.9.9.9")), Some((8, Some("dig".into()))));
-        assert_eq!(t.resolve_udp_client(4000, ip("8.8.8.8")), None, "last datagram went elsewhere");
-        assert_eq!(t.resolve_udp_client(4001, ip("9.9.9.9")), None, "TCP sockets are not UDP clients");
+        assert_eq!(
+            t.resolve_udp_client(4000, ip("9.9.9.9")),
+            Some((8, Some("dig".into())))
+        );
+        assert_eq!(
+            t.resolve_udp_client(4000, ip("8.8.8.8")),
+            None,
+            "last datagram went elsewhere"
+        );
+        assert_eq!(
+            t.resolve_udp_client(4001, ip("9.9.9.9")),
+            None,
+            "TCP sockets are not UDP clients"
+        );
         assert_eq!(t.resolve_udp_client(1, ip("9.9.9.9")), None);
     }
 }

@@ -60,7 +60,9 @@ impl FromStr for Severity {
         Self::ALL
             .into_iter()
             .find(|v| v.as_str() == s)
-            .ok_or_else(|| format!("unknown severity '{s}' (expected low, medium, high or critical)"))
+            .ok_or_else(|| {
+                format!("unknown severity '{s}' (expected low, medium, high or critical)")
+            })
     }
 }
 
@@ -83,7 +85,11 @@ pub struct Alert {
 impl Alert {
     /// One line: time, badge, severity, rule, process and summary.
     pub fn format_line(&self, ansi: bool) -> String {
-        let badge = if ansi { "\x1b[1;31m[ALERT]\x1b[0m" } else { "[ALERT]" };
+        let badge = if ansi {
+            "\x1b[1;31m[ALERT]\x1b[0m"
+        } else {
+            "[ALERT]"
+        };
         let pid = self.pid.map_or_else(|| "-".to_string(), |p| p.to_string());
         let comm = self.comm.as_deref().unwrap_or("-");
         format!(
@@ -100,7 +106,10 @@ impl Alert {
 
     /// The value of detail `key`, if present.
     pub fn detail(&self, key: &str) -> Option<&str> {
-        self.details.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        self.details
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -119,7 +128,10 @@ mod tests {
             "urgent".parse::<Severity>(),
             Err("unknown severity 'urgent' (expected low, medium, high or critical)".to_string())
         );
-        assert!("High".parse::<Severity>().is_err(), "names are case-sensitive");
+        assert!(
+            "High".parse::<Severity>().is_err(),
+            "names are case-sensitive"
+        );
         assert_eq!(Severity::from_u8(0), None);
         assert_eq!(Severity::from_u8(5), None);
     }

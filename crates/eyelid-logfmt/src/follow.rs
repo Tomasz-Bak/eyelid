@@ -394,7 +394,8 @@ impl LogSource {
                 let mut buf = [0u8; READ_BUF_BYTES];
                 while total_consumed < max_bytes {
                     let to_read = (max_bytes - total_consumed).min(buf.len());
-                    let n = unsafe { libc::read(*fd, buf.as_mut_ptr() as *mut libc::c_void, to_read) };
+                    let n =
+                        unsafe { libc::read(*fd, buf.as_mut_ptr() as *mut libc::c_void, to_read) };
                     if n < 0 {
                         let err = io::Error::last_os_error();
                         if err.kind() == io::ErrorKind::Interrupted {

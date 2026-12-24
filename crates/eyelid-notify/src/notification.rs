@@ -75,9 +75,16 @@ impl Notification {
                 timestamp_ns: t.timestamp_ns,
                 pid: Some(t.pid),
                 comm: t.comm.clone(),
-                summary: format!("log directory modified: {} ({})", t.path, t.ops.names().collect::<Vec<_>>().join(",")),
+                summary: format!(
+                    "log directory modified: {} ({})",
+                    t.path,
+                    t.ops.names().collect::<Vec<_>>().join(",")
+                ),
                 details: vec![
-                    ("ops".to_owned(), t.ops.names().collect::<Vec<_>>().join(",")),
+                    (
+                        "ops".to_owned(),
+                        t.ops.names().collect::<Vec<_>>().join(","),
+                    ),
                     ("path".to_owned(), t.path.clone()),
                 ],
             }),
@@ -240,7 +247,10 @@ mod tests {
             pid: Some(42),
             comm: Some("true".into()),
             summary: "binary /tmp/x does not match the manifest".into(),
-            details: vec![("path".into(), "/tmp/x".into()), ("expected".into(), "aa".into())],
+            details: vec![
+                ("path".into(), "/tmp/x".into()),
+                ("expected".into(), "aa".into()),
+            ],
         });
         let n = Notification::from_body(&body).unwrap();
         assert_eq!(n.kind, Kind::Alert);
@@ -271,11 +281,19 @@ mod tests {
             path: "/var/log/eyelid/x".into(),
         }))
         .unwrap();
-        assert_eq!((t.kind, t.rule.as_str(), t.severity), (Kind::LogTamper, "log_tamper", Severity::High));
+        assert_eq!(
+            (t.kind, t.rule.as_str(), t.severity),
+            (Kind::LogTamper, "log_tamper", Severity::High)
+        );
         assert_eq!(t.pid, Some(7));
         assert_eq!(t.details[0], ("ops".to_owned(), "attrib,delete".to_owned()));
-        assert_eq!(t.details[1], ("path".to_owned(), "/var/log/eyelid/x".to_owned()));
-        assert!(t.to_json("h").contains("\"type\":\"log_tamper\",\"rule\":\"log_tamper\",\"severity\":\"high\""));
+        assert_eq!(
+            t.details[1],
+            ("path".to_owned(), "/var/log/eyelid/x".to_owned())
+        );
+        assert!(t
+            .to_json("h")
+            .contains("\"type\":\"log_tamper\",\"rule\":\"log_tamper\",\"severity\":\"high\""));
         assert!(t.to_json("h").contains("\"pid\":7,\"comm\":null"));
 
         let n = Notification::from_body(&Body::Notice(Notice {
@@ -284,20 +302,36 @@ mod tests {
             message: "queue overflow".into(),
         }))
         .unwrap();
-        assert_eq!((n.kind, n.rule.as_str(), n.severity), (Kind::Notice, "daemon_notice", Severity::Medium));
+        assert_eq!(
+            (n.kind, n.rule.as_str(), n.severity),
+            (Kind::Notice, "daemon_notice", Severity::Medium)
+        );
         assert_eq!(n.summary, "queue overflow");
-        assert!(n.to_json("h").contains("\"pid\":null,\"comm\":null,\"summary\":\"queue overflow\",\"details\":{}}"));
+        assert!(n
+            .to_json("h")
+            .contains("\"pid\":null,\"comm\":null,\"summary\":\"queue overflow\",\"details\":{}}"));
     }
 
     #[test]
     fn anomaly_mapping() {
-        let a = Anomaly::ChainBreak { offset: 128, seq: 3 };
+        let a = Anomaly::ChainBreak {
+            offset: 128,
+            seq: 3,
+        };
         let n = Notification::from_anomaly(&a, "/l/current.elog", 1_000_000_000);
-        assert_eq!((n.kind, n.rule.as_str(), n.severity), (Kind::Anomaly, "log_integrity", Severity::High));
+        assert_eq!(
+            (n.kind, n.rule.as_str(), n.severity),
+            (Kind::Anomaly, "log_integrity", Severity::High)
+        );
         assert_eq!(n.summary, a.to_string());
-        assert_eq!(n.details[0], ("source".to_owned(), "/l/current.elog".to_owned()));
+        assert_eq!(
+            n.details[0],
+            ("source".to_owned(), "/l/current.elog".to_owned())
+        );
         assert_eq!(n.details[1], ("offset".to_owned(), "128".to_owned()));
-        assert!(n.to_json("h").contains("\"time\":\"1970-01-01T00:00:01.000Z\""));
+        assert!(n
+            .to_json("h")
+            .contains("\"time\":\"1970-01-01T00:00:01.000Z\""));
     }
 
     #[test]

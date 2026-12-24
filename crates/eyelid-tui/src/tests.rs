@@ -7,7 +7,10 @@ fn args(a: &[&str]) -> Result<Cli, UsageError> {
 }
 
 fn run(path: &str, replay_mb: u64) -> Result<Cli, UsageError> {
-    Ok(Cli::Run { path: path.into(), replay_mb })
+    Ok(Cli::Run {
+        path: path.into(),
+        replay_mb,
+    })
 }
 
 #[test]
@@ -16,7 +19,10 @@ fn parse_args_path_and_replay() {
     assert_eq!(args(&["-"]), run("-", 16));
     assert_eq!(args(&["--replay-mb", "0", "/x"]), run("/x", 0));
     assert_eq!(args(&["/x", "--replay-mb=5"]), run("/x", 5));
-    assert_eq!(args(&["--replay-mb=1", "--replay-mb", "2", "/x"]), run("/x", 2));
+    assert_eq!(
+        args(&["--replay-mb=1", "--replay-mb", "2", "/x"]),
+        run("/x", 2)
+    );
 }
 
 #[test]
@@ -57,7 +63,12 @@ fn quit_keys() {
 #[test]
 fn tab_switching_keys() {
     let mut v = View::default();
-    for (k, t) in [('2', Tab::Connections), ('3', Tab::Dns), ('4', Tab::Events), ('1', Tab::Processes)] {
+    for (k, t) in [
+        ('2', Tab::Connections),
+        ('3', Tab::Dns),
+        ('4', Tab::Events),
+        ('1', Tab::Processes),
+    ] {
         handle_key(&mut v, Key::Char(k), 5);
         assert_eq!(v.tab, t);
     }
@@ -115,14 +126,25 @@ fn filter_editing_lifecycle() {
     handle_key(&mut v, Key::Char('/'), 5);
     assert!(v.editing_filter);
     // While editing, view keys are literal text and do not switch tabs or quit.
-    assert!(!press(&mut v, &[Key::Char('q'), Key::Char('2'), Key::Char('p'), Key::Char('/')]));
+    assert!(!press(
+        &mut v,
+        &[
+            Key::Char('q'),
+            Key::Char('2'),
+            Key::Char('p'),
+            Key::Char('/')
+        ]
+    ));
     assert_eq!(v.filter, "q2p/");
     assert_eq!((v.tab, v.paused), (Tab::Processes, false));
     assert_eq!(v.scroll[0], 0);
     handle_key(&mut v, Key::Backspace, 5);
     assert_eq!(v.filter, "q2p");
     // Navigation keys are ignored in edit mode.
-    press(&mut v, &[Key::Tab, Key::Up, Key::Down, Key::End, Key::PageDown]);
+    press(
+        &mut v,
+        &[Key::Tab, Key::Up, Key::Down, Key::End, Key::PageDown],
+    );
     assert_eq!((v.tab, v.scroll[0]), (Tab::Processes, 0));
     handle_key(&mut v, Key::Enter, 5);
     assert!(!v.editing_filter);
@@ -138,7 +160,10 @@ fn esc_in_edit_clears_filter_and_exits_edit() {
 
 #[test]
 fn esc_outside_edit_clears_active_filter_and_scroll_only() {
-    let mut v = View { filter: "x".into(), ..View::default() };
+    let mut v = View {
+        filter: "x".into(),
+        ..View::default()
+    };
     v.scroll[0] = 4;
     v.scroll[1] = 6;
     handle_key(&mut v, Key::Esc, 5);

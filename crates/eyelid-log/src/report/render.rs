@@ -83,7 +83,9 @@ impl Report {
                 (None, _) => writeln!(out, "  boot: before the first daemon boot marker")?,
             }
             match b.origin {
-                Some(TargetOrigin::Snapshot) => writeln!(out, "  started before daemon (snapshot)")?,
+                Some(TargetOrigin::Snapshot) => {
+                    writeln!(out, "  started before daemon (snapshot)")?
+                }
                 Some(TargetOrigin::Live) if b.system_boot_ns.is_some() => {
                     writeln!(out, "  started after daemon start")?
                 }
@@ -102,11 +104,19 @@ impl Report {
                     "  daemon down {} .. {}{}",
                     format_utc(g.from_ns),
                     g.to_ns.map_or_else(|| "end of log".to_owned(), format_utc),
-                    if g.unclean { "  (unclean stop; start of gap is the last record seen)" } else { "" },
+                    if g.unclean {
+                        "  (unclean stop; start of gap is the last record seen)"
+                    } else {
+                        ""
+                    },
                 )?;
             }
             if b.gaps_total > b.gaps.len() {
-                writeln!(out, "  ... and {} more daemon-down periods", b.gaps_total - b.gaps.len())?;
+                writeln!(
+                    out,
+                    "  ... and {} more daemon-down periods",
+                    b.gaps_total - b.gaps.len()
+                )?;
             }
         }
         for g in &self.coverage_gaps_at_t {
@@ -129,7 +139,11 @@ impl Report {
             )?;
         }
         if self.coverage_gaps_total > self.coverage_gaps.len() {
-            writeln!(out, "  ... and {} more coverage gaps", self.coverage_gaps_total - self.coverage_gaps.len())?;
+            writeln!(
+                out,
+                "  ... and {} more coverage gaps",
+                self.coverage_gaps_total - self.coverage_gaps.len()
+            )?;
         }
 
         writeln!(out, "\nAncestry")?;
@@ -161,7 +175,11 @@ impl Report {
         }
         for h in &self.exec_chain {
             if h.unknown {
-                writeln!(out, "  pid {}  ?  ?  ?  (no exec/exit record in log)", h.pid)?;
+                writeln!(
+                    out,
+                    "  pid {}  ?  ?  ?  (no exec/exit record in log)",
+                    h.pid
+                )?;
                 continue;
             }
             let hash = h.exe_hash.as_ref().map(util::hex_encode_32);
@@ -179,7 +197,11 @@ impl Report {
             }
             writeln!(out)?;
             if h.execs_dropped > 0 {
-                writeln!(out, "      ... {} intermediate execs omitted", h.execs_dropped)?;
+                writeln!(
+                    out,
+                    "      ... {} intermediate execs omitted",
+                    h.execs_dropped
+                )?;
             }
             for s in &h.execs {
                 writeln!(
@@ -197,13 +219,25 @@ impl Report {
         writeln!(out, "\nSiblings")?;
         write_proc_refs(out, self.siblings_total, &self.siblings)?;
         match (&self.boot, self.boot_start_ns, self.boot_inferred) {
-            (Some(BootInfo { system_boot_ns: Some(b), boot_id, .. }), _, _) => writeln!(
+            (
+                Some(BootInfo {
+                    system_boot_ns: Some(b),
+                    boot_id,
+                    ..
+                }),
+                _,
+                _,
+            ) => writeln!(
                 out,
                 "  since system boot {}  (boot {})",
                 format_utc(*b),
                 short_id(boot_id.as_deref())
             )?,
-            (_, Some(b), true) => writeln!(out, "  since inferred boot {}  (boot inferred)", format_utc(b))?,
+            (_, Some(b), true) => writeln!(
+                out,
+                "  since inferred boot {}  (boot inferred)",
+                format_utc(b)
+            )?,
             (_, Some(b), false) => writeln!(out, "  since start of log {}", format_utc(b))?,
             (_, None, _) => writeln!(out, "  since start of log")?,
         }
@@ -213,7 +247,11 @@ impl Report {
             writeln!(out, "  (none)")?;
         }
         for s in &self.sockets_at_t {
-            write!(out, "  {}  {} -> {}  {}", s.protocol, s.local, s.remote, s.state)?;
+            write!(
+                out,
+                "  {}  {} -> {}  {}",
+                s.protocol, s.local, s.remote, s.state
+            )?;
             if let Some(d) = &s.remote_domain {
                 write!(out, "  ({})", escape_control(d))?;
             }
@@ -249,4 +287,3 @@ impl Report {
         Ok(())
     }
 }
-

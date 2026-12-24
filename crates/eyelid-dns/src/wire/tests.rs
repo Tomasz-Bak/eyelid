@@ -67,7 +67,14 @@ fn header_fields_are_decoded() {
     let h = parse_header(&p).unwrap();
     assert_eq!(
         h,
-        DnsHeader { id: 0x1234, qr: true, tc: true, rcode: 3, qdcount: 1, ancount: 258 }
+        DnsHeader {
+            id: 0x1234,
+            qr: true,
+            tc: true,
+            rcode: 3,
+            qdcount: 1,
+            ancount: 258
+        }
     );
 }
 
@@ -87,7 +94,14 @@ fn header_length_boundary() {
     assert_eq!(parse_header(&[0; 11]), Err(DnsWireError::PacketTooShort));
     assert_eq!(
         parse_header(&[0; 12]),
-        Ok(DnsHeader { id: 0, qr: false, tc: false, rcode: 0, qdcount: 0, ancount: 0 })
+        Ok(DnsHeader {
+            id: 0,
+            qr: false,
+            tc: false,
+            rcode: 0,
+            qdcount: 0,
+            ancount: 0
+        })
     );
 }
 
@@ -97,7 +111,13 @@ fn header_length_boundary() {
 fn question_lowercases_and_reads_qtype() {
     let p = query("WwW.Example.COM", QTYPE_AAAA);
     let q = parse_question(&p, DNS_HEADER_LEN).unwrap();
-    assert_eq!(q, DnsQuestion { domain: "www.example.com".into(), qtype: QTYPE_AAAA });
+    assert_eq!(
+        q,
+        DnsQuestion {
+            domain: "www.example.com".into(),
+            qtype: QTYPE_AAAA
+        }
+    );
 }
 
 #[test]
@@ -117,21 +137,32 @@ fn question_honours_offset() {
 #[test]
 fn question_label_length_limits() {
     let ok = "a".repeat(MAX_LABEL_LEN);
-    assert_eq!(parse_question(&query(&ok, 1), DNS_HEADER_LEN).unwrap().domain, ok);
+    assert_eq!(
+        parse_question(&query(&ok, 1), DNS_HEADER_LEN)
+            .unwrap()
+            .domain,
+        ok
+    );
 
     // 64 is neither a valid label nor a pointer (0x40 prefix is reserved).
     let mut p = header(1, 0, 1, 0);
     p.push(64);
     p.extend(vec![b'a'; 64]);
     p.extend_from_slice(&[0, 0, 1, 0, 1]);
-    assert_eq!(parse_question(&p, DNS_HEADER_LEN), Err(DnsWireError::LabelTooLong));
+    assert_eq!(
+        parse_question(&p, DNS_HEADER_LEN),
+        Err(DnsWireError::LabelTooLong)
+    );
 
     // 0xBF is the largest non-pointer length byte.
     let mut p = header(1, 0, 1, 0);
     p.push(0xBF);
     p.extend(vec![b'a'; 0xBF]);
     p.extend_from_slice(&[0, 0, 1, 0, 1]);
-    assert_eq!(parse_question(&p, DNS_HEADER_LEN), Err(DnsWireError::LabelTooLong));
+    assert_eq!(
+        parse_question(&p, DNS_HEADER_LEN),
+        Err(DnsWireError::LabelTooLong)
+    );
 }
 
 #[test]
@@ -140,10 +171,18 @@ fn question_domain_length_boundary() {
     let l = |n| "a".repeat(n);
     let ok = format!("{}.{}.{}.{}", l(63), l(63), l(63), l(61));
     assert_eq!(ok.len(), MAX_DOMAIN_LEN);
-    assert_eq!(parse_question(&query(&ok, 1), DNS_HEADER_LEN).unwrap().domain, ok);
+    assert_eq!(
+        parse_question(&query(&ok, 1), DNS_HEADER_LEN)
+            .unwrap()
+            .domain,
+        ok
+    );
 
     let long = format!("{}.{}.{}.{}", l(63), l(63), l(63), l(62));
-    assert_eq!(parse_question(&query(&long, 1), DNS_HEADER_LEN), Err(DnsWireError::DomainTooLong));
+    assert_eq!(
+        parse_question(&query(&long, 1), DNS_HEADER_LEN),
+        Err(DnsWireError::DomainTooLong)
+    );
 }
 
 #[test]
@@ -151,19 +190,28 @@ fn question_rejects_compression_pointer() {
     for first in [0xC0u8, 0xC1, 0xFF] {
         let mut p = header(1, 0, 1, 0);
         p.extend_from_slice(&[first, 0x0C, 0, 1, 0, 1]);
-        assert_eq!(parse_question(&p, DNS_HEADER_LEN), Err(DnsWireError::CompressionInQuestion));
+        assert_eq!(
+            parse_question(&p, DNS_HEADER_LEN),
+            Err(DnsWireError::CompressionInQuestion)
+        );
     }
     // Pointer after a normal label is rejected too.
     let mut p = header(1, 0, 1, 0);
     p.extend_from_slice(&[1, b'a', 0xC0, 0x0C, 0, 1, 0, 1]);
-    assert_eq!(parse_question(&p, DNS_HEADER_LEN), Err(DnsWireError::CompressionInQuestion));
+    assert_eq!(
+        parse_question(&p, DNS_HEADER_LEN),
+        Err(DnsWireError::CompressionInQuestion)
+    );
 }
 
 #[test]
 fn question_rejects_non_utf8_label() {
     let mut p = header(1, 0, 1, 0);
     p.extend_from_slice(&[2, 0xFF, 0xFE, 0, 0, 1, 0, 1]);
-    assert_eq!(parse_question(&p, DNS_HEADER_LEN), Err(DnsWireError::InvalidLabelEncoding));
+    assert_eq!(
+        parse_question(&p, DNS_HEADER_LEN),
+        Err(DnsWireError::InvalidLabelEncoding)
+    );
 }
 
 #[test]
@@ -179,11 +227,17 @@ fn question_truncation_points() {
     }
     assert!(parse_question(&full, DNS_HEADER_LEN).is_ok());
     // Offset past the end of the packet.
-    assert_eq!(parse_question(&full, full.len() + 10), Err(DnsWireError::TruncatedPacket));
+    assert_eq!(
+        parse_question(&full, full.len() + 10),
+        Err(DnsWireError::TruncatedPacket)
+    );
     // Label claims more bytes than remain.
     let mut p = header(1, 0, 1, 0);
     p.extend_from_slice(&[10, b'a', b'b']);
-    assert_eq!(parse_question(&p, DNS_HEADER_LEN), Err(DnsWireError::TruncatedPacket));
+    assert_eq!(
+        parse_question(&p, DNS_HEADER_LEN),
+        Err(DnsWireError::TruncatedPacket)
+    );
 }
 
 #[test]
@@ -218,15 +272,24 @@ fn query_rejection_order() {
 
     let mut two = query("a.b", 1);
     two[5] = 2;
-    assert_eq!(parse_query(&two), Err(DnsWireError::MultipleQuestionsNotSupported));
+    assert_eq!(
+        parse_query(&two),
+        Err(DnsWireError::MultipleQuestionsNotSupported)
+    );
 
     assert_eq!(parse_query(&[0; 5]), Err(DnsWireError::PacketTooShort));
 
     // qdcount=1 but nothing follows the header.
-    assert_eq!(parse_query(&header(1, 0, 1, 0)), Err(DnsWireError::TruncatedPacket));
+    assert_eq!(
+        parse_query(&header(1, 0, 1, 0)),
+        Err(DnsWireError::TruncatedPacket)
+    );
 
     // A response with qdcount 0 reports NotAQuery before NoQuestions.
-    assert_eq!(parse_query(&header(1, 0x8000, 0, 0)), Err(DnsWireError::NotAQuery));
+    assert_eq!(
+        parse_query(&header(1, 0x8000, 0, 0)),
+        Err(DnsWireError::NotAQuery)
+    );
 }
 
 #[test]
@@ -257,7 +320,10 @@ fn answers_a_and_aaaa() {
         "example.com",
         0x8180,
         2,
-        &[a_rr([93, 184, 216, 34]), rr(&PTR_TO_QNAME, QTYPE_AAAA, QCLASS_IN, &v6)],
+        &[
+            a_rr([93, 184, 216, 34]),
+            rr(&PTR_TO_QNAME, QTYPE_AAAA, QCLASS_IN, &v6),
+        ],
     );
     assert_eq!(
         parse_answer_addrs(&p),
@@ -270,9 +336,17 @@ fn answers_a_and_aaaa() {
 
 #[test]
 fn answers_skip_cname_and_keep_following_addresses() {
-    let cname = rr(&PTR_TO_QNAME, QTYPE_CNAME, QCLASS_IN, &name("real.example.com"));
+    let cname = rr(
+        &PTR_TO_QNAME,
+        QTYPE_CNAME,
+        QCLASS_IN,
+        &name("real.example.com"),
+    );
     let p = response("example.com", 0x8180, 2, &[cname, a_rr([1, 2, 3, 4])]);
-    assert_eq!(parse_answer_addrs(&p), vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]);
+    assert_eq!(
+        parse_answer_addrs(&p),
+        vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]
+    );
 }
 
 #[test]
@@ -284,7 +358,10 @@ fn answers_with_uncompressed_and_chained_owner_names() {
     let p = response("example.com", 0x8180, 2, &[r1, r2]);
     assert_eq!(
         parse_answer_addrs(&p),
-        vec![IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), IpAddr::V4(Ipv4Addr::new(5, 6, 7, 8))]
+        vec![
+            IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
+            IpAddr::V4(Ipv4Addr::new(5, 6, 7, 8))
+        ]
     );
 }
 
@@ -295,8 +372,16 @@ fn answers_ignore_wrong_class_and_wrong_rdlength() {
     let long_a = rr(&PTR_TO_QNAME, QTYPE_A, QCLASS_IN, &[1, 1, 1, 1, 1]);
     let short_aaaa = rr(&PTR_TO_QNAME, QTYPE_AAAA, QCLASS_IN, &[0; 4]);
     let good = a_rr([8, 8, 8, 8]);
-    let p = response("example.com", 0x8180, 5, &[ch, short_a, long_a, short_aaaa, good]);
-    assert_eq!(parse_answer_addrs(&p), vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))]);
+    let p = response(
+        "example.com",
+        0x8180,
+        5,
+        &[ch, short_a, long_a, short_aaaa, good],
+    );
+    assert_eq!(
+        parse_answer_addrs(&p),
+        vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))]
+    );
 }
 
 #[test]
@@ -315,7 +400,10 @@ fn answers_empty_unless_successful_response() {
 #[test]
 fn answers_count_larger_than_payload_keeps_parsed_prefix() {
     let p = response("example.com", 0x8180, 50, &[a_rr([1, 2, 3, 4])]);
-    assert_eq!(parse_answer_addrs(&p), vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]);
+    assert_eq!(
+        parse_answer_addrs(&p),
+        vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]
+    );
     // ancount = 65535 with no records at all.
     assert!(parse_answer_addrs(&response("example.com", 0x8180, u16::MAX, &[])).is_empty());
 }
@@ -327,7 +415,10 @@ fn answers_truncated_everywhere_never_panic_and_never_invent() {
         "example.com",
         0x8180,
         2,
-        &[a_rr([1, 2, 3, 4]), rr(&PTR_TO_QNAME, QTYPE_AAAA, QCLASS_IN, &v6)],
+        &[
+            a_rr([1, 2, 3, 4]),
+            rr(&PTR_TO_QNAME, QTYPE_AAAA, QCLASS_IN, &v6),
+        ],
     );
     let complete = parse_answer_addrs(&full);
     assert_eq!(complete.len(), 2);
@@ -361,20 +452,39 @@ fn answers_skip_multiple_questions() {
     }
     // Owner pointer to the first question name.
     p.extend(rr(&PTR_TO_QNAME, QTYPE_A, QCLASS_IN, &[4, 3, 2, 1]));
-    assert_eq!(parse_answer_addrs(&p), vec![IpAddr::V4(Ipv4Addr::new(4, 3, 2, 1))]);
+    assert_eq!(
+        parse_answer_addrs(&p),
+        vec![IpAddr::V4(Ipv4Addr::new(4, 3, 2, 1))]
+    );
 }
 
 #[test]
 fn answers_hostile_names_terminate() {
     // Self-referential pointer as owner name: never followed, so it just ends the name.
     let loop_ptr = [0xC0, 12 + 17 + 4]; // points at itself
-    let p = response("example.com", 0x8180, 1, &[rr(&loop_ptr, QTYPE_A, QCLASS_IN, &[1, 2, 3, 4])]);
-    assert_eq!(parse_answer_addrs(&p), vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]);
+    let p = response(
+        "example.com",
+        0x8180,
+        1,
+        &[rr(&loop_ptr, QTYPE_A, QCLASS_IN, &[1, 2, 3, 4])],
+    );
+    assert_eq!(
+        parse_answer_addrs(&p),
+        vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]
+    );
 
     // Out-of-range pointer target is irrelevant: pointers are skipped, not resolved.
     let far = [0xC0, 0xFF];
-    let p = response("example.com", 0x8180, 1, &[rr(&far, QTYPE_A, QCLASS_IN, &[1, 2, 3, 4])]);
-    assert_eq!(parse_answer_addrs(&p), vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]);
+    let p = response(
+        "example.com",
+        0x8180,
+        1,
+        &[rr(&far, QTYPE_A, QCLASS_IN, &[1, 2, 3, 4])],
+    );
+    assert_eq!(
+        parse_answer_addrs(&p),
+        vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]
+    );
 
     // Reserved label types 0x40/0x80 abort parsing.
     for bad in [0x40u8, 0x80, 0xBF] {

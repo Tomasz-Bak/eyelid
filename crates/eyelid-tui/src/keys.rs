@@ -72,7 +72,9 @@ pub fn decode_partial(buf: &[u8], flush: bool) -> (Vec<Key>, usize) {
                     i += 1;
                 } else if buf[i + 1] == b'[' || buf[i + 1] == b'O' {
                     let rest = &buf[i..];
-                    if let Some((seq, key)) = SEQUENCES.iter().find(|(seq, _)| rest.starts_with(seq)) {
+                    if let Some((seq, key)) =
+                        SEQUENCES.iter().find(|(seq, _)| rest.starts_with(seq))
+                    {
                         keys.push(*key);
                         i += seq.len();
                     } else if buf[i + 1] == b'[' {
@@ -123,7 +125,8 @@ pub fn decode_partial(buf: &[u8], flush: bool) -> (Vec<Key>, usize) {
                     Err(e) => {
                         let valid = e.valid_up_to();
                         if valid > 0 {
-                            let s = std::str::from_utf8(&chunk[..valid]).expect("valid UTF-8 prefix");
+                            let s =
+                                std::str::from_utf8(&chunk[..valid]).expect("valid UTF-8 prefix");
                             for c in s.chars() {
                                 keys.push(Key::Char(c));
                             }
@@ -138,7 +141,10 @@ pub fn decode_partial(buf: &[u8], flush: bool) -> (Vec<Key>, usize) {
                 }
             }
         }
-        debug_assert!(i > prev, "decode must consume at least one byte per iteration");
+        debug_assert!(
+            i > prev,
+            "decode must consume at least one byte per iteration"
+        );
     }
 
     (keys, i)

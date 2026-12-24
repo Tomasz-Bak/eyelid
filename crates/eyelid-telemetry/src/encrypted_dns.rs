@@ -76,8 +76,12 @@ pub fn classify(
     remote_domain: Option<&str>,
 ) -> Option<(EncryptedDnsKind, EncryptedDnsBasis)> {
     match (protocol, dport) {
-        (proto::IPPROTO_TCP, ENCRYPTED_DNS_PORT) => Some((EncryptedDnsKind::Dot, EncryptedDnsBasis::Port)),
-        (proto::IPPROTO_UDP, ENCRYPTED_DNS_PORT) => Some((EncryptedDnsKind::Doq, EncryptedDnsBasis::Port)),
+        (proto::IPPROTO_TCP, ENCRYPTED_DNS_PORT) => {
+            Some((EncryptedDnsKind::Dot, EncryptedDnsBasis::Port))
+        }
+        (proto::IPPROTO_UDP, ENCRYPTED_DNS_PORT) => {
+            Some((EncryptedDnsKind::Doq, EncryptedDnsBasis::Port))
+        }
         (proto::IPPROTO_TCP, HTTPS_PORT) => {
             if is_known_addr(daddr) {
                 Some((EncryptedDnsKind::Doh, EncryptedDnsBasis::KnownAddress))
@@ -121,7 +125,14 @@ mod tests {
 
     #[test]
     fn doh_by_known_v4_and_v6_address() {
-        for a in ["1.1.1.1", "1.0.0.1", "8.8.8.8", "9.9.9.9", "149.112.112.112", "94.140.15.15"] {
+        for a in [
+            "1.1.1.1",
+            "1.0.0.1",
+            "8.8.8.8",
+            "9.9.9.9",
+            "149.112.112.112",
+            "94.140.15.15",
+        ] {
             assert_eq!(
                 classify(IPPROTO_TCP, ip(a), 443, None),
                 Some((EncryptedDnsKind::Doh, EncryptedDnsBasis::KnownAddress)),
@@ -148,18 +159,27 @@ mod tests {
     #[test]
     fn doh_by_hostname_matches_name_and_subdomains_only() {
         let hit = Some((EncryptedDnsKind::Doh, EncryptedDnsBasis::KnownHostname));
-        for d in ["dns.google", "mozilla.cloudflare-dns.com", "a.b.dns.quad9.net", "doh.dns.sb"] {
+        for d in [
+            "dns.google",
+            "mozilla.cloudflare-dns.com",
+            "a.b.dns.quad9.net",
+            "doh.dns.sb",
+        ] {
             assert_eq!(classify(IPPROTO_TCP, ip(OTHER), 443, Some(d)), hit, "{d}");
         }
         for d in [
-            "evildns.google",          // suffix without a label boundary
-            "dns.google.evil.com",     // known name is not the suffix
-            "google",                  // parent of a known name
+            "evildns.google",      // suffix without a label boundary
+            "dns.google.evil.com", // known name is not the suffix
+            "google",              // parent of a known name
             "notcloudflare-dns.com",
             "",
-            "dns.google.",             // trailing dot is not normalized
+            "dns.google.", // trailing dot is not normalized
         ] {
-            assert_eq!(classify(IPPROTO_TCP, ip(OTHER), 443, Some(d)), None, "{d:?}");
+            assert_eq!(
+                classify(IPPROTO_TCP, ip(OTHER), 443, Some(d)),
+                None,
+                "{d:?}"
+            );
         }
         assert_eq!(classify(IPPROTO_TCP, ip(OTHER), 443, None), None);
     }
@@ -180,7 +200,13 @@ mod tests {
 
     #[test]
     fn known_hostname_on_non_443_or_udp_is_ignored() {
-        assert_eq!(classify(IPPROTO_TCP, ip(OTHER), 8443, Some("dns.google")), None);
-        assert_eq!(classify(IPPROTO_UDP, ip(OTHER), 443, Some("dns.google")), None);
+        assert_eq!(
+            classify(IPPROTO_TCP, ip(OTHER), 8443, Some("dns.google")),
+            None
+        );
+        assert_eq!(
+            classify(IPPROTO_UDP, ip(OTHER), 443, Some("dns.google")),
+            None
+        );
     }
 }

@@ -143,19 +143,36 @@ mod tests {
         assert_eq!(ok("30m"), NOW - 1_800 * NS_PER_SEC);
         assert_eq!(ok("2h"), NOW - 7_200 * NS_PER_SEC);
         assert_eq!(ok("0d"), NOW);
-        assert_eq!(parse_time("1d", 100_000 * NS_PER_SEC), Ok(13_600 * NS_PER_SEC));
+        assert_eq!(
+            parse_time("1d", 100_000 * NS_PER_SEC),
+            Ok(13_600 * NS_PER_SEC)
+        );
     }
 
     #[test]
     fn relative_saturates_instead_of_wrapping() {
         assert_eq!(ok("1d"), 0, "older than now clamps to the epoch");
-        assert_eq!(ok("18446744073709551615d"), 0, "multiplication overflow saturates");
+        assert_eq!(
+            ok("18446744073709551615d"),
+            0,
+            "multiplication overflow saturates"
+        );
         assert_eq!(parse_time("1s", 0), Ok(0));
     }
 
     #[test]
     fn relative_rejects_malformed_input() {
-        for s in ["m", "s", "-5m", "+5m", "5x", "1.5h", "5 m", "5mm", "99999999999999999999999s"] {
+        for s in [
+            "m",
+            "s",
+            "-5m",
+            "+5m",
+            "5x",
+            "1.5h",
+            "5 m",
+            "5mm",
+            "99999999999999999999999s",
+        ] {
             bad(s);
         }
     }
@@ -179,7 +196,17 @@ mod tests {
 
     #[test]
     fn epoch_rejects_overflow_and_bad_fractions() {
-        for s in ["18446744074", "99999999999999999999", ".5", "1.", "1.1234567890", "1.5.5", "1.-5", "1.x", "-1"] {
+        for s in [
+            "18446744074",
+            "99999999999999999999",
+            ".5",
+            "1.",
+            "1.1234567890",
+            "1.5.5",
+            "1.-5",
+            "1.x",
+            "-1",
+        ] {
             bad(s);
         }
         // Seconds fit but the fraction pushes past u64::MAX nanoseconds.
@@ -204,7 +231,10 @@ mod tests {
     #[test]
     fn civil_time_of_day_forms() {
         let day = 1_704_153_600;
-        assert_eq!(ok("2024-01-02T03:04"), (day + 3 * 3600 + 4 * 60) * NS_PER_SEC);
+        assert_eq!(
+            ok("2024-01-02T03:04"),
+            (day + 3 * 3600 + 4 * 60) * NS_PER_SEC
+        );
         assert_eq!(ok("2024-01-02T03:04:05"), (day + 11_045) * NS_PER_SEC);
         assert_eq!(ok("2024-01-02 03:04:05"), (day + 11_045) * NS_PER_SEC);
         assert_eq!(ok("2024-01-02T23:59:59"), (day + 86_399) * NS_PER_SEC);
@@ -244,11 +274,31 @@ mod tests {
     #[test]
     fn civil_rejects_out_of_range_and_misshapen_fields() {
         for s in [
-            "2024-13-01", "2024-00-10", "2024-01-00", "2024-01-32", "2024-04-31", "2024-1-02",
-            "2024-01-2", "24-01-02", "20240-01-02", "2024-01-02-03", "2024/01/02", "2024-01",
-            "2024-01-02T", "2024-01-02T10", "2024-01-02T1:00", "2024-01-02T10:0", "2024-01-02T10:00:0",
-            "2024-01-02T10:00:00:00", "2024-01-02T24:00", "2024-01-02T23:60", "2024-01-02T23:59:60",
-            "2024-01-02Tab:cd", "2024-0a-02", "+024-01-02", "abc",
+            "2024-13-01",
+            "2024-00-10",
+            "2024-01-00",
+            "2024-01-32",
+            "2024-04-31",
+            "2024-1-02",
+            "2024-01-2",
+            "24-01-02",
+            "20240-01-02",
+            "2024-01-02-03",
+            "2024/01/02",
+            "2024-01",
+            "2024-01-02T",
+            "2024-01-02T10",
+            "2024-01-02T1:00",
+            "2024-01-02T10:0",
+            "2024-01-02T10:00:0",
+            "2024-01-02T10:00:00:00",
+            "2024-01-02T24:00",
+            "2024-01-02T23:60",
+            "2024-01-02T23:59:60",
+            "2024-01-02Tab:cd",
+            "2024-0a-02",
+            "+024-01-02",
+            "abc",
         ] {
             bad(s);
         }
@@ -266,6 +316,10 @@ mod tests {
     fn error_message_lists_the_accepted_forms() {
         let err = parse_time("garbage", NOW).unwrap_err();
         assert!(err.starts_with("invalid time 'garbage'"));
-        assert!(err.contains("epoch seconds") && err.contains("30m/2h/1d") && err.contains("YYYY-MM-DD"));
+        assert!(
+            err.contains("epoch seconds")
+                && err.contains("30m/2h/1d")
+                && err.contains("YYYY-MM-DD")
+        );
     }
 }

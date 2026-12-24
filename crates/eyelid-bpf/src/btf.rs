@@ -65,10 +65,13 @@ fn find_member(
             // Anonymous member
             if m_type > 0 && m_type <= type_offsets.len() {
                 let anon_off = type_offsets[m_type - 1];
-                let anon_info = u32::from_le_bytes(types[anon_off + 4..anon_off + 8].try_into().unwrap());
+                let anon_info =
+                    u32::from_le_bytes(types[anon_off + 4..anon_off + 8].try_into().unwrap());
                 let anon_kind = (anon_info >> 24) & 0x1f;
                 if anon_kind == BTF_KIND_STRUCT || anon_kind == BTF_KIND_UNION {
-                    if let Some(sub_off) = find_member(types, strings, type_offsets, m_type, member, depth + 1)? {
+                    if let Some(sub_off) =
+                        find_member(types, strings, type_offsets, m_type, member, depth + 1)?
+                    {
                         if bit_off % 8 != 0 {
                             return Err(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
@@ -85,7 +88,11 @@ fn find_member(
     Ok(None)
 }
 
-pub(crate) fn member_byte_offset(btf: &[u8], struct_name: &str, member: &str) -> std::io::Result<u32> {
+pub(crate) fn member_byte_offset(
+    btf: &[u8],
+    struct_name: &str,
+    member: &str,
+) -> std::io::Result<u32> {
     if btf.len() < 24 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -114,10 +121,18 @@ pub(crate) fn member_byte_offset(btf: &[u8], struct_name: &str, member: &str) ->
     let overflow = |what: &str| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{what} overflow"))
     };
-    let type_start = hdr_len.checked_add(type_off).ok_or_else(|| overflow("type_start"))?;
-    let type_end = type_start.checked_add(type_len).ok_or_else(|| overflow("type_end"))?;
-    let str_start = hdr_len.checked_add(str_off).ok_or_else(|| overflow("str_start"))?;
-    let str_end = str_start.checked_add(str_len).ok_or_else(|| overflow("str_end"))?;
+    let type_start = hdr_len
+        .checked_add(type_off)
+        .ok_or_else(|| overflow("type_start"))?;
+    let type_end = type_start
+        .checked_add(type_len)
+        .ok_or_else(|| overflow("type_end"))?;
+    let str_start = hdr_len
+        .checked_add(str_off)
+        .ok_or_else(|| overflow("str_start"))?;
+    let str_end = str_start
+        .checked_add(str_len)
+        .ok_or_else(|| overflow("str_end"))?;
 
     if type_end > btf.len() || str_end > btf.len() {
         return Err(std::io::Error::new(
@@ -144,21 +159,21 @@ pub(crate) fn member_byte_offset(btf: &[u8], struct_name: &str, member: &str) ->
         let vlen = (info & 0xffff) as usize;
 
         let extra = match kind {
-            1 => 4,                      // INT
-            2 => 0,                      // PTR
-            3 => 12,                     // ARRAY
+            1 => 4,                       // INT
+            2 => 0,                       // PTR
+            3 => 12,                      // ARRAY
             BTF_KIND_STRUCT => 12 * vlen, // STRUCT
             BTF_KIND_UNION => 12 * vlen,  // UNION
-            6 => 8 * vlen,               // ENUM
-            7 => 0,                      // FWD
-            8..=12 => 0,                 // TYPEDEF, VOLATILE, CONST, RESTRICT, FUNC
-            13 => 8 * vlen,              // FUNC_PROTO
-            14 => 4,                     // VAR
-            15 => 12 * vlen,             // DATASEC
-            16 => 0,                     // FLOAT
-            17 => 4,                     // DECL_TAG
-            18 => 0,                     // TYPE_TAG
-            19 => 12 * vlen,             // ENUM64
+            6 => 8 * vlen,                // ENUM
+            7 => 0,                       // FWD
+            8..=12 => 0,                  // TYPEDEF, VOLATILE, CONST, RESTRICT, FUNC
+            13 => 8 * vlen,               // FUNC_PROTO
+            14 => 4,                      // VAR
+            15 => 12 * vlen,              // DATASEC
+            16 => 0,                      // FLOAT
+            17 => 4,                      // DECL_TAG
+            18 => 0,                      // TYPE_TAG
+            19 => 12 * vlen,              // ENUM64
             _ => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -168,7 +183,10 @@ pub(crate) fn member_byte_offset(btf: &[u8], struct_name: &str, member: &str) ->
         };
 
         curr = curr.checked_add(12 + extra).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "overflow advancing BTF type")
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "overflow advancing BTF type",
+            )
         })?;
     }
     if curr != types_slice.len() {
@@ -183,14 +201,13 @@ pub(crate) fn member_byte_offset(btf: &[u8], struct_name: &str, member: &str) ->
         let name_off = u32::from_le_bytes(types_slice[off..off + 4].try_into().unwrap()) as usize;
         let info = u32::from_le_bytes(types_slice[off + 4..off + 8].try_into().unwrap());
         let kind = (info >> 24) & 0x1f;
-        if kind == BTF_KIND_STRUCT
-            && name_off != 0 {
-                let name = crate::elf::read_cstr(strings_slice, name_off, "BTF strtab")?;
-                if name == struct_name {
-                    target_struct_id = Some(idx + 1);
-                    break;
-                }
+        if kind == BTF_KIND_STRUCT && name_off != 0 {
+            let name = crate::elf::read_cstr(strings_slice, name_off, "BTF strtab")?;
+            if name == struct_name {
+                target_struct_id = Some(idx + 1);
+                break;
             }
+        }
     }
 
     let root_id = match target_struct_id {
@@ -203,7 +220,14 @@ pub(crate) fn member_byte_offset(btf: &[u8], struct_name: &str, member: &str) ->
         }
     };
 
-    match find_member(types_slice, strings_slice, &type_offsets, root_id, member, 0)? {
+    match find_member(
+        types_slice,
+        strings_slice,
+        &type_offsets,
+        root_id,
+        member,
+        0,
+    )? {
         Some(byte_off) => Ok(byte_off),
         None => Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,

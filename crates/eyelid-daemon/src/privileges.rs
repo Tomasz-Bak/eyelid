@@ -15,7 +15,14 @@ pub const CAP_LINUX_IMMUTABLE: u8 = 9;
 /// this once at start and again after confining.
 pub(crate) fn arm_parent_death(parent: libc::pid_t) -> std::io::Result<bool> {
     unsafe {
-        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) != 0 {
+        if libc::prctl(
+            libc::PR_SET_PDEATHSIG,
+            libc::SIGKILL as libc::c_ulong,
+            0,
+            0,
+            0,
+        ) != 0
+        {
             return Err(std::io::Error::last_os_error());
         }
         Ok(libc::getppid() == parent)
@@ -28,7 +35,13 @@ pub(crate) fn reduce_capabilities(keep_mask: u64) -> std::io::Result<()> {
     let current = check_capabilities().prm;
     set_effective_permitted(current & keep_mask)?;
     let rc = unsafe {
-        libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong, 0, 0, 0)
+        libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong,
+            0,
+            0,
+            0,
+        )
     };
     if rc != 0 {
         let err = std::io::Error::last_os_error();
@@ -152,7 +165,13 @@ pub fn drop_capabilities() -> std::io::Result<()> {
     // Ambient capabilities would otherwise survive an exec. EINVAL means the kernel has no
     // ambient set, so there is nothing to clear.
     let rc = unsafe {
-        libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong, 0, 0, 0)
+        libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong,
+            0,
+            0,
+            0,
+        )
     };
     if rc != 0 {
         let err = std::io::Error::last_os_error();
@@ -189,12 +208,23 @@ pub(crate) fn last_cap() -> u32 {
 /// Sets the effective and permitted capability sets to exactly `mask` (inheritable empty).
 /// Raising bits that are not currently permitted fails with `EPERM`.
 pub(crate) fn set_effective_permitted(mask: u64) -> std::io::Result<()> {
-    let header = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+    let header = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
     let lo = mask as u32;
     let hi = (mask >> 32) as u32;
     let data = [
-        CapData { effective: lo, permitted: lo, inheritable: 0 },
-        CapData { effective: hi, permitted: hi, inheritable: 0 },
+        CapData {
+            effective: lo,
+            permitted: lo,
+            inheritable: 0,
+        },
+        CapData {
+            effective: hi,
+            permitted: hi,
+            inheritable: 0,
+        },
     ];
     let rc = unsafe { libc::syscall(libc::SYS_capset, &header as *const CapHeader, data.as_ptr()) };
     if rc == 0 {
@@ -207,9 +237,19 @@ pub(crate) fn set_effective_permitted(mask: u64) -> std::io::Result<()> {
 /// Drops to `uid`/`gid` keeping exactly the capabilities in `keep_mask` (effective and
 /// permitted; inheritable, bounding and ambient hold nothing else), sets `NO_NEW_PRIVS`, marks
 /// the process non-dumpable, then verifies the outcome from `/proc/self/status`.
-pub(crate) fn confine_with_caps(uid: libc::uid_t, gid: libc::gid_t, keep_mask: u64) -> std::io::Result<()> {
+pub(crate) fn confine_with_caps(
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    keep_mask: u64,
+) -> std::io::Result<()> {
     use std::io;
-    let check = |rc: libc::c_long| if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
+    let check = |rc: libc::c_long| {
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
     unsafe {
         // Bounding set first: shrinking it needs CAP_SETPCAP, which setuid will remove.
         for cap in 0..=last_cap() {
@@ -225,12 +265,21 @@ pub(crate) fn confine_with_caps(uid: libc::uid_t, gid: libc::gid_t, keep_mask: u
         // setuid cleared the effective set; KEEPCAPS preserved permitted. Re-raise exactly ours.
         set_effective_permitted(keep_mask)?;
 
-        check(libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong, 0, 0, 0) as libc::c_long)?;
+        check(libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL as libc::c_ulong,
+            0,
+            0,
+            0,
+        ) as libc::c_long)?;
         check(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) as libc::c_long)?;
         check(libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) as libc::c_long)?;
 
         if libc::geteuid() == 0 || libc::getegid() == 0 {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "confined process still has uid or gid 0"));
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "confined process still has uid or gid 0",
+            ));
         }
     }
     let caps = check_capabilities();
@@ -257,7 +306,10 @@ fn c_name(name: &str) -> std::io::Result<CString> {
 /// without an account literally named "1000". The ID must still exist in the database.
 ///
 /// Rejects root (UID or GID 0) as a target.
-pub(crate) fn resolve_target(user: &str, group: &str) -> std::io::Result<(libc::uid_t, libc::gid_t)> {
+pub(crate) fn resolve_target(
+    user: &str,
+    group: &str,
+) -> std::io::Result<(libc::uid_t, libc::gid_t)> {
     let c_user = c_name(user)?;
     let c_group = c_name(group)?;
     let (uid, gid) = unsafe {

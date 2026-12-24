@@ -57,9 +57,11 @@ pub fn dns_filter() -> Vec<libc::sock_filter> {
         /* 10 */ insn(LD_H_IND, 0, 0, 2), // destination port
         /* 11 */ insn(JMP_JEQ_K, 7, 8, port), // 53 ? accept : drop
         // IPv6 (A still holds the version)
-        /* 12 */ insn(JMP_JEQ_K, 0, 7, 6), // v6 ? continue : drop
+        /* 12 */
+        insn(JMP_JEQ_K, 0, 7, 6), // v6 ? continue : drop
         /* 13 */ insn(LD_B_ABS, 0, 0, 6), // next header
-        /* 14 */ insn(JMP_JEQ_K, 0, 5, 17), // UDP (no extension headers) ? continue : drop
+        /* 14 */
+        insn(JMP_JEQ_K, 0, 5, 17), // UDP (no extension headers) ? continue : drop
         /* 15 */ insn(LD_H_ABS, 0, 0, 40), // source port
         /* 16 */ insn(JMP_JEQ_K, 2, 0, port), // 53 ? accept
         /* 17 */ insn(LD_H_ABS, 0, 0, 42), // destination port
@@ -94,7 +96,13 @@ fn check(rc: libc::c_int) -> io::Result<()> {
 
 fn setsockopt<T>(fd: RawFd, level: libc::c_int, name: libc::c_int, value: &T) -> io::Result<()> {
     check(unsafe {
-        libc::setsockopt(fd, level, name, (value as *const T).cast(), mem::size_of::<T>() as libc::socklen_t)
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            (value as *const T).cast(),
+            mem::size_of::<T>() as libc::socklen_t,
+        )
     })
 }
 
@@ -108,10 +116,15 @@ fn kernel_timestamp_ns(msg: &libc::msghdr) -> Option<u64> {
             let c = &*cmsg;
             if c.cmsg_level == libc::SOL_SOCKET
                 && c.cmsg_type == libc::SCM_TIMESTAMPNS
-                && c.cmsg_len as usize >= libc::CMSG_LEN(mem::size_of::<libc::timespec>() as u32) as usize
+                && c.cmsg_len as usize
+                    >= libc::CMSG_LEN(mem::size_of::<libc::timespec>() as u32) as usize
             {
                 let ts = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::timespec>());
-                return Some((ts.tv_sec as u64).saturating_mul(NANOS_PER_SEC).saturating_add(ts.tv_nsec as u64));
+                return Some(
+                    (ts.tv_sec as u64)
+                        .saturating_mul(NANOS_PER_SEC)
+                        .saturating_add(ts.tv_nsec as u64),
+                );
             }
             cmsg = libc::CMSG_NXTHDR(msg, cmsg);
         }
@@ -123,7 +136,13 @@ impl PacketSocket {
     /// Opens, filters, locks and binds the capture socket. Needs `CAP_NET_RAW`.
     pub fn open() -> io::Result<Self> {
         // Protocol 0: nothing is delivered until bind, so no unfiltered packet can be queued.
-        let raw = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) };
+        let raw = unsafe {
+            libc::socket(
+                libc::AF_PACKET,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                0,
+            )
+        };
         if raw < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -131,12 +150,25 @@ impl PacketSocket {
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
 
         let mut program = dns_filter();
-        let prog = libc::sock_fprog { len: program.len() as u16, filter: program.as_mut_ptr() };
+        let prog = libc::sock_fprog {
+            len: program.len() as u16,
+            filter: program.as_mut_ptr(),
+        };
         setsockopt(raw, libc::SOL_SOCKET, libc::SO_ATTACH_FILTER, &prog)?;
-        setsockopt(raw, libc::SOL_SOCKET, libc::SO_LOCK_FILTER, &1 as &libc::c_int)?;
+        setsockopt(
+            raw,
+            libc::SOL_SOCKET,
+            libc::SO_LOCK_FILTER,
+            &1 as &libc::c_int,
+        )?;
         // Receive time is taken by the kernel when the packet arrives, so batching in
         // userspace does not distort latencies.
-        setsockopt(raw, libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, &1 as &libc::c_int)?;
+        setsockopt(
+            raw,
+            libc::SOL_SOCKET,
+            libc::SO_TIMESTAMPNS,
+            &1 as &libc::c_int,
+        )?;
         // Best effort: a smaller buffer only means more drops under load, which are reported.
         let _ = setsockopt(raw, libc::SOL_SOCKET, libc::SO_RCVBUF, &RCVBUF_BYTES);
 
@@ -144,7 +176,11 @@ impl PacketSocket {
         addr.sll_family = libc::AF_PACKET as u16;
         addr.sll_protocol = (libc::ETH_P_ALL as u16).to_be();
         check(unsafe {
-            libc::bind(raw, (&addr as *const libc::sockaddr_ll).cast(), mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t)
+            libc::bind(
+                raw,
+                (&addr as *const libc::sockaddr_ll).cast(),
+                mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+            )
         })?;
 
         let lo = CString::new("lo").expect("no NUL in literal");
@@ -162,7 +198,10 @@ impl PacketSocket {
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<Option<Captured>> {
         loop {
             let mut from: libc::sockaddr_ll = unsafe { mem::zeroed() };
-            let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.len(),
+            };
             // u64 elements keep the control buffer aligned for `cmsghdr`.
             let mut control = [0u64; CONTROL_BYTES / 8];
             let mut msg: libc::msghdr = unsafe { mem::zeroed() };
@@ -185,14 +224,21 @@ impl PacketSocket {
                 continue;
             }
             let timestamp_ns = kernel_timestamp_ns(&msg).unwrap_or_else(now_epoch_ns);
-            return Ok(Some(Captured { len: (n as usize).min(buf.len()), ifindex: from.sll_ifindex, timestamp_ns }));
+            return Ok(Some(Captured {
+                len: (n as usize).min(buf.len()),
+                ifindex: from.sll_ifindex,
+                timestamp_ns,
+            }));
         }
     }
 
     /// Packets the kernel dropped because this process did not read fast enough since the last
     /// call (the kernel resets the counter on read).
     pub fn take_drops(&self) -> io::Result<u32> {
-        let mut stats = libc::tpacket_stats { tp_packets: 0, tp_drops: 0 };
+        let mut stats = libc::tpacket_stats {
+            tp_packets: 0,
+            tp_drops: 0,
+        };
         let mut len = mem::size_of::<libc::tpacket_stats>() as libc::socklen_t;
         check(unsafe {
             libc::getsockopt(

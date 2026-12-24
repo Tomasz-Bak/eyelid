@@ -9,8 +9,9 @@ use std::time::Duration;
 use eyelid_common::conf::{strip_inline_comment, unquote};
 use eyelid_common::Severity;
 use eyelid_telemetry::rules::{
-    list_items, DEFAULT_BLOCKLIST_PATH, DEFAULT_CONNECT_COMMS, DEFAULT_LISTENER_COMMS, DEFAULT_LISTENER_PORTS,
-    DEFAULT_PRIVILEGE_PARENTS, DEFAULT_SERVICES, DEFAULT_SHELLS, DEFAULT_WRITABLE_DIRS,
+    list_items, DEFAULT_BLOCKLIST_PATH, DEFAULT_CONNECT_COMMS, DEFAULT_LISTENER_COMMS,
+    DEFAULT_LISTENER_PORTS, DEFAULT_PRIVILEGE_PARENTS, DEFAULT_SERVICES, DEFAULT_SHELLS,
+    DEFAULT_WRITABLE_DIRS,
 };
 
 /// Telemetry and log output formatting style.
@@ -214,7 +215,10 @@ impl LogConfig {
         }
         let age = self.segment_max_age.as_secs();
         if !(MINUTE..=30 * DAY).contains(&age) {
-            return Err(invalid("segment_max_age", "must be between 1m and 30d".to_string()));
+            return Err(invalid(
+                "segment_max_age",
+                "must be between 1m and 30d".to_string(),
+            ));
         }
         if self.retain_bytes < self.segment_max_bytes.saturating_mul(2) {
             return Err(invalid(
@@ -226,7 +230,10 @@ impl LogConfig {
             ));
         }
         if self.retain_min_age.as_secs() > 365 * DAY {
-            return Err(invalid("retain_min_age", "must be at most 365d".to_string()));
+            return Err(invalid(
+                "retain_min_age",
+                "must be at most 365d".to_string(),
+            ));
         }
         if self.retain_age.is_some_and(|age| age < self.retain_min_age) {
             return Err(invalid(
@@ -285,10 +292,11 @@ fn scaled(key: &str, val: &str, digits: &str, mult: u64) -> Result<u64, ConfigEr
         key: key.to_string(),
         message: format!("invalid number in '{val}'"),
     })?;
-    n.checked_mul(mult).ok_or_else(|| ConfigError::InvalidValue {
-        key: key.to_string(),
-        message: format!("'{val}' is too large"),
-    })
+    n.checked_mul(mult)
+        .ok_or_else(|| ConfigError::InvalidValue {
+            key: key.to_string(),
+            message: format!("'{val}' is too large"),
+        })
 }
 
 /// Default timeout in seconds before unrefreshed sockets are purged from tracking.
@@ -349,7 +357,9 @@ struct RawCli {
 }
 
 impl RawCli {
-    fn parse<I: Iterator<Item = String>>(mut args: std::iter::Peekable<I>) -> Result<Self, ConfigError> {
+    fn parse<I: Iterator<Item = String>>(
+        mut args: std::iter::Peekable<I>,
+    ) -> Result<Self, ConfigError> {
         // Skip binary invocation argument if present (any non-option first argument)
         if args.peek().is_some_and(|first| !first.starts_with('-')) {
             args.next();
@@ -373,7 +383,9 @@ impl RawCli {
                 "-c" | "--config" => {
                     cli.config_path = Some(take_value(&flag, inline, &mut args)?.into());
                 }
-                "--hash" => cli.hash_paths.push(take_value(&flag, inline, &mut args)?.into()),
+                "--hash" => cli
+                    .hash_paths
+                    .push(take_value(&flag, inline, &mut args)?.into()),
                 "-w" | "--whitelist" => {
                     cli.whitelist_path = Some(take_value(&flag, inline, &mut args)?.into());
                 }
@@ -440,7 +452,9 @@ impl RawCli {
 impl DaemonConfig {
     /// Loads configuration by combining default values, optional TOML configuration file,
     /// and CLI arguments (which take precedence over config file values).
-    pub fn from_args_and_file<I: IntoIterator<Item = String>>(args: I) -> Result<Self, ConfigError> {
+    pub fn from_args_and_file<I: IntoIterator<Item = String>>(
+        args: I,
+    ) -> Result<Self, ConfigError> {
         let cli = RawCli::parse(args.into_iter().peekable())?;
         let mut config = DaemonConfig::default();
 
@@ -496,7 +510,9 @@ impl DaemonConfig {
                         if secs > MAX_HEARTBEAT_SECS {
                             return Err(ConfigError::InvalidValue {
                                 key: "daemon.heartbeat_secs".to_string(),
-                                message: format!("must be at most {MAX_HEARTBEAT_SECS} (0 disables)"),
+                                message: format!(
+                                    "must be at most {MAX_HEARTBEAT_SECS} (0 disables)"
+                                ),
                             });
                         }
                         self.heartbeat_secs = secs;
@@ -544,8 +560,7 @@ impl DaemonConfig {
                         self.response_timeout_ms = timeout;
                     }
                     ("telemetry", "hash_cache_capacity") => {
-                        self.hash_cache_capacity =
-                            parse_num("telemetry.hash_cache_capacity", val)?;
+                        self.hash_cache_capacity = parse_num("telemetry.hash_cache_capacity", val)?;
                     }
                     ("telemetry", "stale_socket_timeout_secs") => {
                         self.stale_socket_timeout_secs =
@@ -577,7 +592,9 @@ impl DaemonConfig {
             message,
         };
         if self.heartbeat_secs == 0 {
-            return Err(invalid("must be non-zero while log sealing is enabled".to_string()));
+            return Err(invalid(
+                "must be non-zero while log sealing is enabled".to_string(),
+            ));
         }
         if self.heartbeat_secs > u64::from(epoch_len_s) {
             return Err(invalid(format!(
@@ -645,7 +662,10 @@ pub struct FilelessExecConfig {
 
 impl Default for FilelessExecConfig {
     fn default() -> Self {
-        Self { enabled: true, severity: Severity::Critical }
+        Self {
+            enabled: true,
+            severity: Severity::Critical,
+        }
     }
 }
 
@@ -704,7 +724,11 @@ pub struct PrivilegeChangeConfig {
 
 impl Default for PrivilegeChangeConfig {
     fn default() -> Self {
-        Self { enabled: true, severity: Severity::High, allow_parents: list_items(DEFAULT_PRIVILEGE_PARENTS).collect() }
+        Self {
+            enabled: true,
+            severity: Severity::High,
+            allow_parents: list_items(DEFAULT_PRIVILEGE_PARENTS).collect(),
+        }
     }
 }
 
@@ -746,7 +770,10 @@ impl Default for NewListenerConfig {
         Self {
             enabled: true,
             severity: Severity::Medium,
-            allow_ports: DEFAULT_LISTENER_PORTS.split_whitespace().filter_map(|p| p.parse().ok()).collect(),
+            allow_ports: DEFAULT_LISTENER_PORTS
+                .split_whitespace()
+                .filter_map(|p| p.parse().ok())
+                .collect(),
             allow_comms: list_items(DEFAULT_LISTENER_COMMS).collect(),
             ignore_loopback: true,
         }
@@ -764,7 +791,11 @@ pub struct DnsBlocklistConfig {
 
 impl Default for DnsBlocklistConfig {
     fn default() -> Self {
-        Self { enabled: true, severity: Severity::High, blocklist: PathBuf::from(DEFAULT_BLOCKLIST_PATH) }
+        Self {
+            enabled: true,
+            severity: Severity::High,
+            blocklist: PathBuf::from(DEFAULT_BLOCKLIST_PATH),
+        }
     }
 }
 
@@ -829,21 +860,28 @@ impl RulesConfig {
                         rules.dns_blocklist.get_or_insert_with(Default::default);
                     }
                     other => {
-                        return Err(ConfigError::Parse(format!("line {lineno}: unknown section [{other}]")));
+                        return Err(ConfigError::Parse(format!(
+                            "line {lineno}: unknown section [{other}]"
+                        )));
                     }
                 }
                 section = Some(name);
                 continue;
             }
             let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
-                return Err(ConfigError::Parse(format!("syntax error on line {lineno}: '{line}'")));
+                return Err(ConfigError::Parse(format!(
+                    "syntax error on line {lineno}: '{line}'"
+                )));
             };
             let key = raw_key.trim();
             let val = unquote(raw_val.trim());
             let Some(name) = section else {
-                return Err(ConfigError::Parse(format!("line {lineno}: key '{key}' outside any section")));
+                return Err(ConfigError::Parse(format!(
+                    "line {lineno}: key '{key}' outside any section"
+                )));
             };
-            let unknown = || ConfigError::Parse(format!("line {lineno}: unknown key '{key}' in [{name}]"));
+            let unknown =
+                || ConfigError::Parse(format!("line {lineno}: unknown key '{key}' in [{name}]"));
             let qualified = format!("{name}.{key}");
             // The section header created the entry, so each `get_or_insert_with` below only reads it.
             match name {
@@ -898,7 +936,9 @@ impl RulesConfig {
                         match key {
                             "comms" => rule.comms = list_items(val).collect(),
                             "ports" => rule.ports = parse_ports(&qualified, val)?,
-                            "ignore_loopback" => rule.ignore_loopback = parse_bool(&qualified, val)?,
+                            "ignore_loopback" => {
+                                rule.ignore_loopback = parse_bool(&qualified, val)?
+                            }
                             _ => return Err(unknown()),
                         }
                     }
@@ -909,7 +949,9 @@ impl RulesConfig {
                         match key {
                             "allow_ports" => rule.allow_ports = parse_ports(&qualified, val)?,
                             "allow_comms" => rule.allow_comms = list_items(val).collect(),
-                            "ignore_loopback" => rule.ignore_loopback = parse_bool(&qualified, val)?,
+                            "ignore_loopback" => {
+                                rule.ignore_loopback = parse_bool(&qualified, val)?
+                            }
                             _ => return Err(unknown()),
                         }
                     }
@@ -931,7 +973,10 @@ impl RulesConfig {
 }
 
 fn invalid(key: &str, message: String) -> ConfigError {
-    ConfigError::InvalidValue { key: key.to_string(), message }
+    ConfigError::InvalidValue {
+        key: key.to_string(),
+        message,
+    }
 }
 
 /// Handles the `enabled` and `severity` keys every rule section accepts. Returns false for
@@ -947,7 +992,10 @@ fn common_key(
         "enabled" => *enabled = parse_bool(qualified, val)?,
         "severity" => {
             *severity = val.parse().map_err(|_| {
-                invalid(qualified, format!("unknown severity '{val}', expected low, medium, high or critical"))
+                invalid(
+                    qualified,
+                    format!("unknown severity '{val}', expected low, medium, high or critical"),
+                )
             })?;
         }
         _ => return Ok(false),
@@ -971,7 +1019,10 @@ fn parse_abs_paths(key: &str, val: &str) -> Result<Vec<String>, ConfigError> {
             }
             let trimmed = item.trim_end_matches('/');
             if trimmed.is_empty() {
-                return Err(invalid(key, "the root directory '/' is not allowed".to_string()));
+                return Err(invalid(
+                    key,
+                    "the root directory '/' is not allowed".to_string(),
+                ));
             }
             Ok(trimmed.to_string())
         })
@@ -981,7 +1032,10 @@ fn parse_abs_paths(key: &str, val: &str) -> Result<Vec<String>, ConfigError> {
 /// Parses a space-separated list of TCP ports.
 fn parse_ports(key: &str, val: &str) -> Result<HashSet<u16>, ConfigError> {
     val.split_whitespace()
-        .map(|item| item.parse::<u16>().map_err(|e| invalid(key, format!("invalid port '{item}': {e}"))))
+        .map(|item| {
+            item.parse::<u16>()
+                .map_err(|e| invalid(key, format!("invalid port '{item}': {e}")))
+        })
         .collect()
 }
 

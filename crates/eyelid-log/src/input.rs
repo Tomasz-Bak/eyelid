@@ -177,7 +177,10 @@ fn seed_verifies(reader: impl Read, keys: SeedKeys) -> (bool, SeedKeys) {
         }
     }
     let keys = frames.into_decoder().take_seed_keys();
-    (verified, keys.expect("trial decoder holds the cache it was given"))
+    (
+        verified,
+        keys.expect("trial decoder holds the cache it was given"),
+    )
 }
 
 /// Index into `keys` of the seed for a file: the one matching the fingerprint of the file's
@@ -189,7 +192,8 @@ fn choose_seed<'a>(
     mut reopen: impl FnMut() -> io::Result<Box<dyn Read + 'a>>,
 ) -> io::Result<usize> {
     let by_fingerprint = |keys: &[Option<SeedKeys>], fp: [u8; 16]| {
-        keys.iter().position(|k| k.as_ref().is_some_and(|k| k.fingerprint() == fp))
+        keys.iter()
+            .position(|k| k.as_ref().is_some_and(|k| k.fingerprint() == fp))
     };
     Ok(match boot_head(reopen()?) {
         Head::Boot(fp) => fp.and_then(|fp| by_fingerprint(keys, fp)).unwrap_or(0),

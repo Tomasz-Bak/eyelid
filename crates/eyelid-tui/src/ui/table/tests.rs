@@ -96,13 +96,20 @@ fn zero_height_body_returns_only_header() {
 
 #[test]
 fn filter_is_case_insensitive_substring_over_all_cells() {
-    let mut t = Table::new(vec![Column::fixed("A", 5, Align::Left), Column::flex("B", Align::Left)]);
+    let mut t = Table::new(vec![
+        Column::fixed("A", 5, Align::Left),
+        Column::flex("B", Align::Left),
+    ]);
     t.add_row(row(&["Alpha", "one"]));
     t.add_row(row(&["beta", "ALPHA-two"]));
     t.add_row(row(&["gamma", "three"]));
     let (lines, max) = t.render(30, 5, 0, "alpha");
     assert_eq!(max, 0);
-    let body: Vec<String> = lines[1..].iter().map(|l| strip(l)).filter(|l| !l.trim().is_empty()).collect();
+    let body: Vec<String> = lines[1..]
+        .iter()
+        .map(|l| strip(l))
+        .filter(|l| !l.trim().is_empty())
+        .collect();
     assert_eq!(body.len(), 2);
     assert!(body[0].starts_with("Alpha"));
     assert!(body[1].starts_with("beta"));
@@ -126,7 +133,10 @@ fn filter_changes_max_scroll() {
 
 #[test]
 fn right_aligned_and_truncated_cells() {
-    let mut t = Table::new(vec![Column::fixed("N", 4, Align::Right), Column::fixed("S", 4, Align::Left)]);
+    let mut t = Table::new(vec![
+        Column::fixed("N", 4, Align::Right),
+        Column::fixed("S", 4, Align::Left),
+    ]);
     t.add_row(row(&["123456", "abcdefgh"]));
     t.add_row(row(&["7", "x"]));
     let (lines, _) = t.render(9, 2, 0, "");
@@ -136,7 +146,10 @@ fn right_aligned_and_truncated_cells() {
 
 #[test]
 fn short_rows_render_missing_cells_empty_and_extra_cells_are_ignored() {
-    let mut t = Table::new(vec![Column::fixed("A", 3, Align::Left), Column::fixed("B", 3, Align::Left)]);
+    let mut t = Table::new(vec![
+        Column::fixed("A", 3, Align::Left),
+        Column::fixed("B", 3, Align::Left),
+    ]);
     t.add_row(row(&["x"]));
     t.add_row(row(&["p", "q", "extra"]));
     let (lines, _) = t.render(7, 2, 0, "");
@@ -155,21 +168,30 @@ fn styled_cells_wrap_in_style_and_reset() {
 #[test]
 fn styled_cell_cut_by_table_edge_still_strips_to_cols() {
     let mut t = Table::new(vec![Column::fixed("A", 10, Align::Left)]);
-    t.add_row(TableRow::new(vec![TableCell::styled("abcdefghij", "\x1b[32m")]));
+    t.add_row(TableRow::new(vec![TableCell::styled(
+        "abcdefghij",
+        "\x1b[32m",
+    )]));
     let (lines, _) = t.render(4, 1, 0, "");
     assert_eq!(strip(&lines[1]), "abcd");
 }
 
 #[test]
 fn narrower_than_fixed_columns_gives_zero_flex_width() {
-    let t = Table::new(vec![Column::fixed("AAAA", 8, Align::Left), Column::flex("FLEX", Align::Left)]);
+    let t = Table::new(vec![
+        Column::fixed("AAAA", 8, Align::Left),
+        Column::flex("FLEX", Align::Left),
+    ]);
     let (lines, _) = t.render(5, 1, 0, "");
     assert_eq!(strip(&lines[0]), "AAAA ");
 }
 
 #[test]
 fn multiple_flex_columns_split_remaining_width_evenly() {
-    let t = Table::new(vec![Column::flex("L", Align::Left), Column::flex("R", Align::Right)]);
+    let t = Table::new(vec![
+        Column::flex("L", Align::Left),
+        Column::flex("R", Align::Right),
+    ]);
     let (lines, _) = t.render(11, 0, 0, "");
     assert_eq!(strip(&lines[0]), "L         R");
 }

@@ -1,9 +1,9 @@
+use crate::sys;
+use eyelid_common::proto;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::fd::RawFd;
-use eyelid_common::proto;
-use crate::sys;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SeedStats {
@@ -15,12 +15,12 @@ pub struct SeedStats {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProcSock {
-    pub family: u8,          // 2 for /proc/net/tcp, 10 for /proc/net/tcp6
-    pub local: [u8; 16],     // network-order bytes; IPv4 in [0..4], rest zero
+    pub family: u8,      // 2 for /proc/net/tcp, 10 for /proc/net/tcp6
+    pub local: [u8; 16], // network-order bytes; IPv4 in [0..4], rest zero
     pub local_port: u16,
     pub remote: [u8; 16],
     pub remote_port: u16,
-    pub state: u8,           // kernel TCP state; proto::TCP_LISTEN = LISTEN
+    pub state: u8, // kernel TCP state; proto::TCP_LISTEN = LISTEN
     pub inode: u64,
 }
 
@@ -138,8 +138,7 @@ pub(crate) fn seed_socket_owners(seed_fd: RawFd, listen_fd: RawFd) -> io::Result
     let mut sockets = Vec::new();
     let mut wanted = HashSet::new();
 
-    let tcp4 = fs::read_to_string("/proc/net/tcp")
-        .map_err(sys::context("read /proc/net/tcp"))?;
+    let tcp4 = fs::read_to_string("/proc/net/tcp").map_err(sys::context("read /proc/net/tcp"))?;
     for line in tcp4.lines() {
         if let Some(sock) = parse_proc_net_line(line, proto::AF_INET) {
             wanted.insert(sock.inode);
@@ -172,9 +171,14 @@ pub(crate) fn seed_socket_owners(seed_fd: RawFd, listen_fd: RawFd) -> io::Result
 
             if sock.state == proto::TCP_LISTEN {
                 let lkey = listen_key(proto::IPPROTO_TCP, sock.local_port);
-                match sys::bpf_map_update_elem(listen_fd, lkey.as_ptr(), pid_bytes.as_ptr(), sys::BPF_NOEXIST) {
+                match sys::bpf_map_update_elem(
+                    listen_fd,
+                    lkey.as_ptr(),
+                    pid_bytes.as_ptr(),
+                    sys::BPF_NOEXIST,
+                ) {
                     Ok(_) => stats.listeners += 1,
-                    Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {},
+                    Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
                     Err(e) => return Err(sys::context("seed map update")(e)),
                 }
             }

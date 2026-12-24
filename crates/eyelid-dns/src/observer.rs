@@ -90,7 +90,11 @@ struct Exchange {
 enum Match {
     /// Pairs with `pending`, stored under `key`. `alias` is the response's own key when it
     /// differs from the query's (NAT).
-    Paired { key: Key, alias: Option<Key>, pending: Pending },
+    Paired {
+        key: Key,
+        alias: Option<Key>,
+        pending: Pending,
+    },
     /// Another copy of a response already handled.
     Duplicate,
     /// No query seen for this question.
@@ -168,18 +172,34 @@ impl<R: PidResolver> Observer<R> {
         out
     }
 
-    fn on_query(&mut self, d: &Datagram<'_>, id: u16, now: Instant, now_ns: u64, out: &mut Vec<DnsEvent>) {
+    fn on_query(
+        &mut self,
+        d: &Datagram<'_>,
+        id: u16,
+        now: Instant,
+        now_ns: u64,
+        out: &mut Vec<DnsEvent>,
+    ) {
         let Ok((_, question)) = wire::parse_query(d.payload) else {
             out.extend(self.malformed(d, now, now_ns));
             return;
         };
-        let key = Key { client: d.src, server: d.dst, id };
+        let key = Key {
+            client: d.src,
+            server: d.dst,
+            id,
+        };
         // A retransmission keeps the first sighting so latency covers the whole wait; a copy of
         // an answered query is a duplicate capture of the same packet.
         if self.pending.contains_key(&key) || self.is_recent(&key, now, true) {
             return;
         }
-        let question = QuestionKey { server: d.dst, id, domain: question.domain, qtype: question.qtype };
+        let question = QuestionKey {
+            server: d.dst,
+            id,
+            domain: question.domain,
+            qtype: question.qtype,
+        };
         // The same question moments after another client's: NAT/bridge copy of one query. Its
         // client address is remembered so the NAT'd response can be paired (and only that one).
         if let Some(original) = self.by_question.get(&question) {
@@ -198,40 +218,83 @@ impl<R: PidResolver> Observer<R> {
             }
         }
         self.order.push_back((key.clone(), now));
-        self.by_question.insert(QuestionKey { domain: question.domain.clone(), ..question }, key.clone());
-        self.pending.insert(key, Pending { question, seen_at: now, timestamp_ns: now_ns, aliases: Vec::new() });
+        self.by_question.insert(
+            QuestionKey {
+                domain: question.domain.clone(),
+                ..question
+            },
+            key.clone(),
+        );
+        self.pending.insert(
+            key,
+            Pending {
+                question,
+                seen_at: now,
+                timestamp_ns: now_ns,
+                aliases: Vec::new(),
+            },
+        );
     }
 
-    fn on_response(&mut self, d: &Datagram<'_>, header: &DnsHeader, now: Instant, now_ns: u64, out: &mut Vec<DnsEvent>) {
+    fn on_response(
+        &mut self,
+        d: &Datagram<'_>,
+        header: &DnsHeader,
+        now: Instant,
+        now_ns: u64,
+        out: &mut Vec<DnsEvent>,
+    ) {
         let answers = wire::parse_answer_addrs(d.payload);
-        let exchange = |client, server, domain, qtype, latency_us, timestamp_ns, answers, unsolicited| Exchange {
-            client,
-            server,
-            domain,
-            qtype,
-            rcode: Some(header.rcode),
-            latency_us,
-            timestamp_ns,
-            answers,
-            truncated: header.tc,
-            unsolicited,
-        };
+        let exchange =
+            |client, server, domain, qtype, latency_us, timestamp_ns, answers, unsolicited| {
+                Exchange {
+                    client,
+                    server,
+                    domain,
+                    qtype,
+                    rcode: Some(header.rcode),
+                    latency_us,
+                    timestamp_ns,
+                    answers,
+                    truncated: header.tc,
+                    unsolicited,
+                }
+            };
         let x = match self.match_response(d, header.id, now) {
-            Match::Paired { key, alias, pending } => {
+            Match::Paired {
+                key,
+                alias,
+                pending,
+            } => {
                 self.remember(key.clone(), now, true);
                 if let Some(alias) = alias {
                     self.remember(alias, now, true);
                 }
                 if !answers.is_empty() {
-                    self.fresh_answers.push((pending.question.domain.clone(), answers.clone(), pending.timestamp_ns));
+                    self.fresh_answers.push((
+                        pending.question.domain.clone(),
+                        answers.clone(),
+                        pending.timestamp_ns,
+                    ));
                 }
                 let QuestionKey { domain, qtype, .. } = pending.question;
                 let latency_us = now_ns.saturating_sub(pending.timestamp_ns) / 1000;
-                exchange(key.client, key.server, domain, qtype, latency_us, pending.timestamp_ns, answers, false)
+                exchange(
+                    key.client,
+                    key.server,
+                    domain,
+                    qtype,
+                    latency_us,
+                    pending.timestamp_ns,
+                    answers,
+                    false,
+                )
             }
             // Query not seen (started before capture, lost, or forged): the response repeats the
             // question, so it still yields an event. Latency is unknown.
-            Match::Unsolicited(q) => exchange(d.dst, d.src, q.domain, q.qtype, 0, now_ns, answers, true),
+            Match::Unsolicited(q) => {
+                exchange(d.dst, d.src, q.domain, q.qtype, 0, now_ns, answers, true)
+            }
             Match::Duplicate | Match::Unusable => return,
         };
         out.extend(self.finish(x, now));
@@ -240,9 +303,17 @@ impl<R: PidResolver> Observer<R> {
     /// Finds the query a response answers: the exact (client, server, id) one, else, for a copy
     /// seen after NAT, the pending query with the same (server, id, name, type).
     fn match_response(&mut self, d: &Datagram<'_>, id: u16, now: Instant) -> Match {
-        let key = Key { client: d.dst, server: d.src, id };
+        let key = Key {
+            client: d.dst,
+            server: d.src,
+            id,
+        };
         if let Some(pending) = self.remove_pending(&key) {
-            return Match::Paired { key, alias: None, pending };
+            return Match::Paired {
+                key,
+                alias: None,
+                pending,
+            };
         }
         if self.is_recent(&key, now, false) {
             return Match::Duplicate;
@@ -250,17 +321,30 @@ impl<R: PidResolver> Observer<R> {
         let Ok(q) = wire::parse_question(d.payload, wire::DNS_HEADER_LEN) else {
             return Match::Unusable;
         };
-        let question = QuestionKey { server: d.src, id, domain: q.domain, qtype: q.qtype };
+        let question = QuestionKey {
+            server: d.src,
+            id,
+            domain: q.domain,
+            qtype: q.qtype,
+        };
         // Only a response addressed to a recorded NAT copy of the query pairs here: matching on
         // (server, id, name, type) alone would let an off-path host guess the 16-bit id.
         let original = self
             .by_question
             .get(&question)
-            .filter(|k| self.pending.get(*k).is_some_and(|p| p.aliases.contains(&d.dst)))
+            .filter(|k| {
+                self.pending
+                    .get(*k)
+                    .is_some_and(|p| p.aliases.contains(&d.dst))
+            })
             .cloned();
         if let Some(original) = original {
             if let Some(pending) = self.remove_pending(&original) {
-                return Match::Paired { key: original, alias: Some(key), pending };
+                return Match::Paired {
+                    key: original,
+                    alias: Some(key),
+                    pending,
+                };
             }
         }
         self.remember(key, now, false);
@@ -279,9 +363,9 @@ impl<R: PidResolver> Observer<R> {
     /// Whether `key` completed an exchange less than `timeout` ago.
     /// With `solicited_only`, entries left by unsolicited responses do not count.
     fn is_recent(&self, key: &Key, now: Instant, solicited_only: bool) -> bool {
-        self.recent
-            .get(key)
-            .is_some_and(|(at, solicited)| (*solicited || !solicited_only) && now.saturating_duration_since(*at) < self.timeout)
+        self.recent.get(key).is_some_and(|(at, solicited)| {
+            (*solicited || !solicited_only) && now.saturating_duration_since(*at) < self.timeout
+        })
     }
 
     fn remember(&mut self, key: Key, now: Instant, solicited: bool) {
@@ -355,7 +439,13 @@ impl<R: PidResolver> Observer<R> {
     /// Removes the pending query for `key` if it is still the one first seen at `seen` (an
     /// answered query leaves a stale order entry behind) and reports it as unanswered.
     /// Returns whether it was.
-    fn unanswered(&mut self, key: &Key, seen: Instant, now: Instant, out: &mut Vec<DnsEvent>) -> bool {
+    fn unanswered(
+        &mut self,
+        key: &Key,
+        seen: Instant,
+        now: Instant,
+        out: &mut Vec<DnsEvent>,
+    ) -> bool {
         if self.pending.get(key).map(|p| p.seen_at) != Some(seen) {
             return false;
         }
@@ -383,7 +473,10 @@ impl<R: PidResolver> Observer<R> {
 
     /// Fills in the client process if the resolver knows it; returns whether it did.
     fn attribute(&self, ev: &mut DnsEvent) -> bool {
-        match self.resolver.resolve_udp_client(ev.client_addr.port(), ev.server_addr.ip()) {
+        match self
+            .resolver
+            .resolve_udp_client(ev.client_addr.port(), ev.server_addr.ip())
+        {
             Some((pid, comm)) => {
                 ev.client_pid = Some(pid);
                 ev.client_comm = comm;
@@ -410,7 +503,10 @@ impl<R: PidResolver> Observer<R> {
             truncated: x.truncated,
             unsolicited: x.unsolicited,
         };
-        if !self.attribute(&mut ev) && !self.attribution_grace.is_zero() && self.parked.len() < MAX_PENDING {
+        if !self.attribute(&mut ev)
+            && !self.attribution_grace.is_zero()
+            && self.parked.len() < MAX_PENDING
+        {
             self.parked.push_back((ev, now + self.attribution_grace));
             return None;
         }
@@ -427,7 +523,11 @@ impl<R: PidResolver> Observer<R> {
             (d.src, d.dst)
         };
         let flow = (client, server);
-        if self.malformed_last.get(&flow).is_some_and(|last| now.saturating_duration_since(*last) < MALFORMED_INTERVAL) {
+        if self
+            .malformed_last
+            .get(&flow)
+            .is_some_and(|last| now.saturating_duration_since(*last) < MALFORMED_INTERVAL)
+        {
             self.malformed_suppressed += 1;
             return None;
         }
@@ -456,7 +556,11 @@ impl<R: PidResolver> Observer<R> {
 }
 
 fn wait_readable(fd: RawFd, timeout_ms: i32) {
-    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
     // Interrupted or failed polls just fall through to a read attempt.
     unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
 }
@@ -500,7 +604,9 @@ pub fn run<R: PidResolver>(
             last_stats = now;
             let drops = socket.take_drops()?;
             if drops > 0 {
-                on_notice(format!("DNS capture dropped {drops} packets: the observer is not keeping up"));
+                on_notice(format!(
+                    "DNS capture dropped {drops} packets: the observer is not keeping up"
+                ));
             }
             let suppressed = observer.take_malformed_suppressed();
             if suppressed > 0 {

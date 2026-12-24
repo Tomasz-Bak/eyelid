@@ -126,9 +126,18 @@ mod tests {
 
     #[test]
     fn escape_control_escapes_c0_del_and_c1_only() {
-        assert!(matches!(escape_control("/usr/bin/zé ✓"), Cow::Borrowed("/usr/bin/zé ✓")));
-        assert_eq!(escape_control("a\x1b[2J\nb\0\t\r"), "a\\x1b[2J\\x0ab\\x00\\x09\\x0d");
-        assert_eq!(escape_control("\x7f\u{85}\u{9b}\u{a0}"), "\\x7f\\x85\\x9b\u{a0}");
+        assert!(matches!(
+            escape_control("/usr/bin/zé ✓"),
+            Cow::Borrowed("/usr/bin/zé ✓")
+        ));
+        assert_eq!(
+            escape_control("a\x1b[2J\nb\0\t\r"),
+            "a\\x1b[2J\\x0ab\\x00\\x09\\x0d"
+        );
+        assert_eq!(
+            escape_control("\x7f\u{85}\u{9b}\u{a0}"),
+            "\\x7f\\x85\\x9b\u{a0}"
+        );
         assert_eq!(escape_control(""), "");
     }
 

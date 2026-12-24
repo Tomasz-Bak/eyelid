@@ -31,7 +31,6 @@
 //! far (refreshed on every delta for the first 8 and every 64 deltas after) and confirmed at the
 //! end of the run; pending findings beyond [`MAX_PENDING`] in one run are counted but not listed.
 
-
 use eyelid_logfmt::body::Heartbeat;
 
 const NS_PER_SEC: u64 = 1_000_000_000;
@@ -318,7 +317,11 @@ impl CoverageTracker {
     /// Ends the open run at the newest timestamp seen and returns the result.
     pub fn finish(mut self) -> Coverage {
         self.end_run(self.last_seen_ns);
-        Coverage { heartbeats: self.heartbeats, gaps: self.gaps, gaps_total: self.gaps_total }
+        Coverage {
+            heartbeats: self.heartbeats,
+            gaps: self.gaps,
+            gaps_total: self.gaps_total,
+        }
     }
 }
 
@@ -327,7 +330,11 @@ fn silence(start: u64, end: u64, interval: u64) -> CoverageGap {
         kind: KIND_GAP.to_owned(),
         start_ns: start,
         end_ns: end,
-        detail: format!("no heartbeat for {} (expected every {})", fmt_dur(end - start), fmt_dur(interval)),
+        detail: format!(
+            "no heartbeat for {} (expected every {})",
+            fmt_dur(end - start),
+            fmt_dur(interval)
+        ),
     }
 }
 
@@ -338,7 +345,10 @@ mod tests {
     const SEC: u64 = 1_000_000_000;
 
     fn hb(ts: u64, beat: u64) -> Heartbeat {
-        Heartbeat { timestamp_ns: ts, beat }
+        Heartbeat {
+            timestamp_ns: ts,
+            beat,
+        }
     }
 
     #[test]
@@ -368,7 +378,10 @@ mod tests {
         let cov = c.finish();
         assert_eq!(cov.gaps_total, 1);
         let g = &cov.gaps[0];
-        assert_eq!((g.kind.as_str(), g.start_ns, g.end_ns), (KIND_GAP, 50 * SEC, 100 * SEC));
+        assert_eq!(
+            (g.kind.as_str(), g.start_ns, g.end_ns),
+            (KIND_GAP, 50 * SEC, 100 * SEC)
+        );
         assert_eq!(g.detail, "no heartbeat for 50s (expected every 10s)");
     }
 
@@ -383,7 +396,10 @@ mod tests {
         let cov = c.finish();
         assert_eq!(cov.gaps_total, 1);
         let g = &cov.gaps[0];
-        assert_eq!((g.kind.as_str(), g.start_ns, g.end_ns), (KIND_GAP, 30 * SEC, 100 * SEC));
+        assert_eq!(
+            (g.kind.as_str(), g.start_ns, g.end_ns),
+            (KIND_GAP, 30 * SEC, 100 * SEC)
+        );
         assert_eq!(g.detail, "no heartbeat for 1m10s (expected every 10s)");
     }
 
@@ -398,8 +414,15 @@ mod tests {
         let cov = c.finish();
         assert_eq!(cov.gaps_total, 1, "{:?}", cov.gaps);
         let g = &cov.gaps[0];
-        assert_eq!((g.kind.as_str(), g.start_ns, g.end_ns), (KIND_SEQ_JUMP, 20 * SEC, 40 * SEC));
-        assert!(g.detail.starts_with("1 heartbeat missing (seq 2 -> 4)"), "{}", g.detail);
+        assert_eq!(
+            (g.kind.as_str(), g.start_ns, g.end_ns),
+            (KIND_SEQ_JUMP, 20 * SEC, 40 * SEC)
+        );
+        assert!(
+            g.detail.starts_with("1 heartbeat missing (seq 2 -> 4)"),
+            "{}",
+            g.detail
+        );
     }
 
     #[test]
@@ -412,7 +435,14 @@ mod tests {
         let cov = c.finish();
         assert_eq!(cov.gaps_total, 1, "{:?}", cov.gaps);
         let g = &cov.gaps[0];
-        assert_eq!((g.kind.as_str(), g.start_ns, g.end_ns), (KIND_SEQ_RESET, 10 * SEC, 20 * SEC));
-        assert!(g.detail.starts_with("seq went from 5 to 1;"), "{}", g.detail);
+        assert_eq!(
+            (g.kind.as_str(), g.start_ns, g.end_ns),
+            (KIND_SEQ_RESET, 10 * SEC, 20 * SEC)
+        );
+        assert!(
+            g.detail.starts_with("seq went from 5 to 1;"),
+            "{}",
+            g.detail
+        );
     }
 }

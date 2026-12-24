@@ -41,13 +41,17 @@ impl Manifest {
 
     /// Looks `path` up verbatim. Returns the stored path and its expected digest.
     pub fn get(&self, path: &str) -> Option<(&Path, &[u8; 32])> {
-        self.by_path.get_key_value(Path::new(path)).map(|(p, h)| (p.as_path(), h))
+        self.by_path
+            .get_key_value(Path::new(path))
+            .map(|(p, h)| (p.as_path(), h))
     }
 
     /// Looks `path` up after resolving symlinks. Costs a syscall; call only after [`get`](Self::get) missed.
     pub fn get_canonical(&self, path: &str) -> Option<(&Path, &[u8; 32])> {
         let canonical = fs::canonicalize(path).ok()?;
-        self.by_path.get_key_value(&canonical).map(|(p, h)| (p.as_path(), h))
+        self.by_path
+            .get_key_value(&canonical)
+            .map(|(p, h)| (p.as_path(), h))
     }
 
     /// Number of manifest lines parsed.
@@ -69,7 +73,8 @@ mod tests {
     const H2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("eyelid-manifest-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("eyelid-manifest-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -77,7 +82,9 @@ mod tests {
 
     #[test]
     fn parses_lines_and_skips_junk() {
-        let m = Manifest::parse(&format!("# header\n{H1}  /usr/bin/a\n{H2} */usr/bin/b # c\nnot a line\n"));
+        let m = Manifest::parse(&format!(
+            "# header\n{H1}  /usr/bin/a\n{H2} */usr/bin/b # c\nnot a line\n"
+        ));
         assert_eq!(m.len(), 2);
         assert_eq!(m.get("/usr/bin/a").unwrap().1, &[0x11; 32]);
         assert_eq!(m.get("/usr/bin/b").unwrap().1, &[0x22; 32]);

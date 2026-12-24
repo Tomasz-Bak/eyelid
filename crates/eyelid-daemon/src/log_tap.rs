@@ -72,7 +72,10 @@ const OP_BITS: [(TamperOps, u64); 7] = [
     (TamperOps::DELETE, libc::FAN_DELETE),
     (TamperOps::MOVED_FROM, libc::FAN_MOVED_FROM),
     (TamperOps::MOVED_TO, libc::FAN_MOVED_TO),
-    (TamperOps::DIR_GONE, libc::FAN_DELETE_SELF | libc::FAN_MOVE_SELF),
+    (
+        TamperOps::DIR_GONE,
+        libc::FAN_DELETE_SELF | libc::FAN_MOVE_SELF,
+    ),
 ];
 
 /// Size of `struct fanotify_event_metadata`: `event_len u32, vers u8, reserved u8,
@@ -116,7 +119,11 @@ fn parse_info_name(mut info: &[u8]) -> Option<String> {
             let handle_bytes = u32::from_ne_bytes(handle.get(0..4)?.try_into().ok()?) as usize;
             let name_at = 8usize.checked_add(handle_bytes)?;
             let raw = handle.get(name_at..)?;
-            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len()).min(NAME_CAP);
+            let end = raw
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(raw.len())
+                .min(NAME_CAP);
             let name = String::from_utf8_lossy(&raw[..end]).into_owned();
             // A directory's own events carry "." (or nothing): the subject is the directory.
             return (!name.is_empty() && name != ".").then_some(name);
@@ -206,8 +213,13 @@ impl Coalescer {
     /// the rest are dropped and counted, and are not remembered, so a later one can still be
     /// reported.
     pub fn admit(&mut self, now: Instant, pid: u32, ops: TamperOps, path: &str) -> bool {
-        self.recent.retain(|(_, _, _, t)| now.saturating_duration_since(*t) < COALESCE_WINDOW);
-        if self.recent.iter().any(|(p, o, q, _)| *p == pid && *o == ops && q == path) {
+        self.recent
+            .retain(|(_, _, _, t)| now.saturating_duration_since(*t) < COALESCE_WINDOW);
+        if self
+            .recent
+            .iter()
+            .any(|(p, o, q, _)| *p == pid && *o == ops && q == path)
+        {
             self.coalesced += 1;
             return false;
         }
@@ -250,7 +262,12 @@ pub struct Pipeline {
 
 impl Pipeline {
     pub fn new(skip_pids: &[u32], dir: &Path) -> Self {
-        Self { skip_pids: skip_pids.to_vec(), dir: dir.to_owned(), coalescer: Coalescer::new(), emitted: 0 }
+        Self {
+            skip_pids: skip_pids.to_vec(),
+            dir: dir.to_owned(),
+            coalescer: Coalescer::new(),
+            emitted: 0,
+        }
     }
 
     /// Turns one raw event into a report, or `None` when it comes from a skipped pid, carries
@@ -264,7 +281,11 @@ impl Pipeline {
     ) -> Option<Tamper> {
         let ops = ops_for_mask(ev.mask);
         let overflow = ev.mask & libc::FAN_Q_OVERFLOW != 0;
-        let pid = if overflow { 0 } else { u32::try_from(ev.pid).unwrap_or(0) };
+        let pid = if overflow {
+            0
+        } else {
+            u32::try_from(ev.pid).unwrap_or(0)
+        };
         if ops.is_empty() || (!overflow && self.skip_pids.contains(&pid)) {
             return None;
         }
@@ -277,15 +298,26 @@ impl Pipeline {
             return None;
         }
         self.emitted += 1;
-        let comm = if overflow || pid == 0 { None } else { comm_of(pid) };
-        Some(Tamper { pid, comm, ops, path })
+        let comm = if overflow || pid == 0 {
+            None
+        } else {
+            comm_of(pid)
+        };
+        Some(Tamper {
+            pid,
+            comm,
+            ops,
+            path,
+        })
     }
 }
 
 /// Replaces control characters (terminal escapes in a hostile `comm` or file name) for
 /// human-readable output.
 fn printable(s: &str) -> String {
-    s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+    s.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
 }
 
 /// One-line human description: `pid <n> <comm or ?>: <ops joined by ,>`.
@@ -335,7 +367,9 @@ pub fn unavailable_reason(err: &io::Error, dir: &Path) -> Option<String> {
         Some(libc::EPERM | libc::EACCES) => {
             "not permitted (fanotify needs CAP_SYS_ADMIN; start eyelidd as root)".to_owned()
         }
-        Some(libc::ENOENT | libc::ENOTDIR) => format!("log directory '{}' does not exist", dir.display()),
+        Some(libc::ENOENT | libc::ENOTDIR) => {
+            format!("log directory '{}' does not exist", dir.display())
+        }
         _ => format!("not supported by this kernel or filesystem: {err}"),
     })
 }
@@ -356,7 +390,10 @@ impl LogTap {
         // SAFETY: plain syscall wrapper; the returned descriptor is owned right below.
         let raw = unsafe {
             libc::fanotify_init(
-                libc::FAN_CLASS_NOTIF | libc::FAN_REPORT_DFID_NAME | libc::FAN_CLOEXEC | libc::FAN_NONBLOCK,
+                libc::FAN_CLASS_NOTIF
+                    | libc::FAN_REPORT_DFID_NAME
+                    | libc::FAN_CLOEXEC
+                    | libc::FAN_NONBLOCK,
                 (libc::O_RDONLY | libc::O_CLOEXEC) as libc::c_uint,
             )
         };
@@ -368,23 +405,40 @@ impl LogTap {
         // SAFETY: with a NULL pathname `dirfd` itself is the object to mark: the directory inode
         // (no FAN_MARK_MOUNT / FAN_MARK_FILESYSTEM). The descriptor is borrowed for the call.
         let rc = unsafe {
-            libc::fanotify_mark(fd.as_raw_fd(), libc::FAN_MARK_ADD, MARK_MASK, dirfd.as_raw_fd(), std::ptr::null())
+            libc::fanotify_mark(
+                fd.as_raw_fd(),
+                libc::FAN_MARK_ADD,
+                MARK_MASK,
+                dirfd.as_raw_fd(),
+                std::ptr::null(),
+            )
         };
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(LogTap { fd, dir: dir.to_owned() })
+        Ok(LogTap {
+            fd,
+            dir: dir.to_owned(),
+        })
     }
 
     /// Waits up to `timeout_ms` for events and returns the parsed batch (empty on timeout, a
     /// signal or a spurious wakeup). Any event descriptor the kernel passed is closed.
     pub fn poll(&self, timeout_ms: i32) -> io::Result<Vec<RawEvent>> {
-        let mut pfd = libc::pollfd { fd: self.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let mut pfd = libc::pollfd {
+            fd: self.fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
         // SAFETY: one valid `pollfd` on the stack.
         let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
-            return if err.kind() == io::ErrorKind::Interrupted { Ok(Vec::new()) } else { Err(err) };
+            return if err.kind() == io::ErrorKind::Interrupted {
+                Ok(Vec::new())
+            } else {
+                Err(err)
+            };
         }
         if rc == 0 {
             return Ok(Vec::new());
@@ -394,7 +448,10 @@ impl LogTap {
         let n = unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
         if n < 0 {
             let err = io::Error::last_os_error();
-            return if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) {
+            return if matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) {
                 Ok(Vec::new())
             } else {
                 Err(err)

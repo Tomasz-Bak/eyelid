@@ -3,8 +3,8 @@ mod model;
 mod term;
 mod ui;
 
-use std::io;
 use eyelid_logfmt::follow;
+use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -41,10 +41,16 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, UsageError
             "-h" | "--help" => return Ok(Cli::Help),
             "-V" | "--version" => return Ok(Cli::Version),
             "--replay-mb" => {
-                replay_mb = iter.next().ok_or(UsageError)?.parse().map_err(|_| UsageError)?;
+                replay_mb = iter
+                    .next()
+                    .ok_or(UsageError)?
+                    .parse()
+                    .map_err(|_| UsageError)?;
             }
             arg if arg.starts_with("--replay-mb=") => {
-                replay_mb = arg["--replay-mb=".len()..].parse().map_err(|_| UsageError)?;
+                replay_mb = arg["--replay-mb=".len()..]
+                    .parse()
+                    .map_err(|_| UsageError)?;
             }
             arg if arg.starts_with('-') && arg != "-" => return Err(UsageError),
             path => {
@@ -173,7 +179,8 @@ fn main() {
         }
     }
 
-    let mut term = term::Terminal::open().unwrap_or_else(|err| die(format_args!("no terminal: {err}")));
+    let mut term =
+        term::Terminal::open().unwrap_or_else(|err| die(format_args!("no terminal: {err}")));
 
     let mut view = ui::View::default();
     let mut dirty = true;
@@ -215,7 +222,8 @@ fn main() {
 
         // 4. Ingest lines if not paused
         let last_read_was_max = if !view.paused {
-            let n = match source.read_items(follow::READ_CHUNK_MAX, &mut |item| model.ingest(item)) {
+            let n = match source.read_items(follow::READ_CHUNK_MAX, &mut |item| model.ingest(item))
+            {
                 Ok(n) => n,
                 Err(err) => die_in_ui(term, format_args!("read error: {err}")),
             };

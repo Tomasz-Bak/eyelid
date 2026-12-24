@@ -7,26 +7,26 @@
 //! - [`Whitelist`]: Cryptographic trusted binary whitelist for suppressing high-frequency trusted utilities.
 
 pub mod blocklist;
-pub mod dns_rules;
 mod checksum;
-pub mod hasher;
-pub mod manifest;
-pub mod rules;
+pub mod dns_rules;
 pub mod domain_cache;
 pub mod encrypted_dns;
-pub mod processor;
+pub mod hasher;
 pub mod helper;
+pub mod manifest;
+pub mod processor;
+pub mod rules;
 pub mod socket_table;
 pub mod whitelist;
 
-pub use hasher::{Blake3Hasher, DEFAULT_HASH_CACHE_CAPACITY};
-pub use domain_cache::{DomainCache, DEFAULT_DOMAIN_CACHE_CAPACITY};
-pub use processor::TapProcessor;
-pub use socket_table::{SocketEntry, SocketTable};
-pub use manifest::Manifest;
 pub use blocklist::Blocklist;
 pub use dns_rules::DnsRuleChecker;
+pub use domain_cache::{DomainCache, DEFAULT_DOMAIN_CACHE_CAPACITY};
+pub use hasher::{Blake3Hasher, DEFAULT_HASH_CACHE_CAPACITY};
+pub use manifest::Manifest;
+pub use processor::TapProcessor;
 pub use rules::{HashMismatchRule, Rules, Ruleset, RULE_HASH_MISMATCH};
+pub use socket_table::{SocketEntry, SocketTable};
 pub use whitelist::Whitelist;
 
 /// Reads and trims the process comm name from `/proc/{pid}/comm`, returning `None` if absent or empty.

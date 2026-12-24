@@ -14,13 +14,14 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eyelid_common::events::{DnsEvent, TelemetryRecord};
-use eyelid_logfmt::body::{Retire, SealInfo};
 use eyelid_dns::{Observer, PacketSocket, ATTRIBUTION_GRACE_MS};
+use eyelid_logfmt::body::{Retire, SealInfo};
 use eyelid_telemetry::helper::HelperClient;
-use eyelid_telemetry::{
-    Blocklist, DomainCache, Manifest, Rules, Ruleset, SocketTable, TapProcessor, Whitelist, DEFAULT_DOMAIN_CACHE_CAPACITY,
-};
 use eyelid_telemetry::rules::{RULE_DNS_BLOCKLIST, RULE_HASH_MISMATCH};
+use eyelid_telemetry::{
+    Blocklist, DomainCache, Manifest, Rules, Ruleset, SocketTable, TapProcessor, Whitelist,
+    DEFAULT_DOMAIN_CACHE_CAPACITY,
+};
 
 use crate::config::{DaemonConfig, OutputFormat, RulesConfig};
 use crate::exe_helper::{self, HelperProcess};
@@ -90,7 +91,11 @@ impl Coordinator {
     /// is denied, a diagnostic remediation hint is printed.
     pub fn new(config: DaemonConfig) -> io::Result<Self> {
         let notifier = Notifier::from_env();
-        let capture = if config.observe { Some(open_capture()?) } else { None };
+        let capture = if config.observe {
+            Some(open_capture()?)
+        } else {
+            None
+        };
         let socket_table = Arc::new(SocketTable::new());
         let domain_cache = Arc::new(DomainCache::new(DEFAULT_DOMAIN_CACHE_CAPACITY));
         let whitelist = load_whitelist(&config);
@@ -151,7 +156,12 @@ impl Coordinator {
             std::mem::take(&mut self.startup_notices),
         );
         let mut heartbeat = (format == OutputFormat::Binary)
-            .then(|| Heartbeat::new(Duration::from_secs(self.config.heartbeat_secs), Instant::now()))
+            .then(|| {
+                Heartbeat::new(
+                    Duration::from_secs(self.config.heartbeat_secs),
+                    Instant::now(),
+                )
+            })
             .flatten();
         let mut log_guard = log_guard::LogGuard::new();
         let mut last_guard_check = Instant::now();
@@ -165,10 +175,9 @@ impl Coordinator {
 
         let observer_live = Arc::new(AtomicU64::new(0));
         let tap_live = Arc::new(AtomicU64::new(0));
-        let observer_handle = self
-            .capture
-            .take()
-            .map(|socket| self.spawn_observer(socket, snapshot_gate, &shutdown, &stream, &observer_live));
+        let observer_handle = self.capture.take().map(|socket| {
+            self.spawn_observer(socket, snapshot_gate, &shutdown, &stream, &observer_live)
+        });
         let (tap_handle, mut helper_proc) = self.spawn_tap_thread(
             snapshot_done_tx,
             (boot.boot_time_ns, boot.timestamp_ns),
@@ -190,7 +199,11 @@ impl Coordinator {
         .flatten()
         .collect();
         let mut watchdog = Watchdog::from_env(Instant::now(), live.len());
-        let status = sd_notify::status_line(self.config.bpf, self.config.observe, self.seal_info.is_some());
+        let status = sd_notify::status_line(
+            self.config.bpf,
+            self.config.observe,
+            self.seal_info.is_some(),
+        );
         self.notifier.ready(&status);
 
         let mut last_cleanup = Instant::now();
@@ -275,7 +288,9 @@ impl Coordinator {
             .dir
             .clone()
             .ok_or_else(|| io::Error::other("log keeper running without a log directory"))?;
-        let opened = client.open(OpenReason::Start).map_err(|err| keeper_error(&dir, err))?;
+        let opened = client
+            .open(OpenReason::Start)
+            .map_err(|err| keeper_error(&dir, err))?;
         // The segment's start frame is written before the run is recorded in the seal state; a
         // seal state that cannot be saved turns sealing off for this run instead of stopping it.
         let started = Stream::binary_segments(
@@ -345,7 +360,8 @@ impl Coordinator {
             if let Some(gate) = snapshot_gate {
                 // Returns on the tap thread's drop of the sender (also if it died early); the
                 // wait is sliced so the watchdog counter keeps advancing during a long scan.
-                while let Err(mpsc::RecvTimeoutError::Timeout) = gate.recv_timeout(TAP_POLL_TIMEOUT) {
+                while let Err(mpsc::RecvTimeoutError::Timeout) = gate.recv_timeout(TAP_POLL_TIMEOUT)
+                {
                     liveness.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -409,7 +425,11 @@ impl Coordinator {
         let handle = thread::spawn(move || {
             // Processes that predate the taps (their exec is not in the ring buffer): same path
             // as live execs. With adopted taps the backlog that follows covers the rest.
-            let clock = snapshot::ScanClock::system(snapshot_clock.0, snapshot_clock.1, taps.attached_at_boot_ns());
+            let clock = snapshot::ScanClock::system(
+                snapshot_clock.0,
+                snapshot_clock.1,
+                taps.attached_at_boot_ns(),
+            );
             for rec in snapshot::scan(Path::new("/proc"), &clock) {
                 liveness.fetch_add(1, Ordering::Relaxed);
                 handle_tap_record(&mut processor, &stream, rec);
@@ -428,7 +448,9 @@ impl Coordinator {
                     return Err(e);
                 }
                 // First check right after the backlog: losses from before the daemon started.
-                if drops_readable && last_drop_check.is_none_or(|t| t.elapsed() >= DROP_CHECK_INTERVAL) {
+                if drops_readable
+                    && last_drop_check.is_none_or(|t| t.elapsed() >= DROP_CHECK_INTERVAL)
+                {
                     last_drop_check = Some(Instant::now());
                     drops_readable = report_drops(&mut taps, &stream);
                 }
@@ -458,7 +480,9 @@ impl Coordinator {
             .spawn(move || {
                 tap.run(&shutdown, &skip_pids, |ts, t| stream.tamper(ts, t));
             })
-            .map_err(|err| eyelid_common::warn!("eyelidd: log tap disabled: cannot start thread: {err}"))
+            .map_err(|err| {
+                eyelid_common::warn!("eyelidd: log tap disabled: cannot start thread: {err}")
+            })
             .ok()
     }
 
@@ -467,7 +491,9 @@ impl Coordinator {
     fn reload(&self, stream: &Stream) {
         let start = Instant::now();
         if self.config.whitelist_path.is_none() {
-            eyelid_common::warn!("Warning: Reload requested via SIGHUP, but no whitelist path configured.");
+            eyelid_common::warn!(
+                "Warning: Reload requested via SIGHUP, but no whitelist path configured."
+            );
         }
         if let Some(path) = &self.config.whitelist_path {
             match self.whitelist.load_from_file(path) {
@@ -488,7 +514,9 @@ impl Coordinator {
     /// Re-reads `rules.toml` and its manifest. Any failure keeps the previous ruleset and is
     /// reported as a notice: a silently dropped rule would be an unmonitored gap.
     fn reload_rules(&self, stream: &Stream) {
-        let Some(path) = &self.config.rules_path else { return };
+        let Some(path) = &self.config.rules_path else {
+            return;
+        };
         let start = Instant::now();
         let loaded = read_rules_config(path).and_then(|cfg| build_ruleset(&cfg));
         match loaded {
@@ -501,7 +529,9 @@ impl Coordinator {
                     stream.reload("manifest", "Manifest", entries, &manifest_path, elapsed_ms);
                 }
             }
-            Err(err) => stream.notice(&format!("rules reload failed: {err}; previous rules retained")),
+            Err(err) => stream.notice(&format!(
+                "rules reload failed: {err}; previous rules retained"
+            )),
         }
     }
 
@@ -526,7 +556,10 @@ fn keeper_error(dir: &Path, err: KeeperError) -> io::Error {
         KeeperError::Timeout => "timed out".to_owned(),
         KeeperError::Lost => "log keeper lost".to_owned(),
     };
-    io::Error::other(format!("cannot open a log segment in '{}': {why}", dir.display()))
+    io::Error::other(format!(
+        "cannot open a log segment in '{}': {why}",
+        dir.display()
+    ))
 }
 
 /// Log directory, keeper, tamper tap and seal state, all opened while still root. Only for the
@@ -540,7 +573,11 @@ fn keeper_error(dir: &Path, err: KeeperError) -> io::Error {
 fn open_log_services(
     config: &DaemonConfig,
     notices: &mut Vec<String>,
-) -> io::Result<(Option<(KeeperClient, KeeperProcess)>, Option<LogTap>, Option<SealStore>)> {
+) -> io::Result<(
+    Option<(KeeperClient, KeeperProcess)>,
+    Option<LogTap>,
+    Option<SealStore>,
+)> {
     if config.format != OutputFormat::Binary {
         return Ok((None, None, None));
     }
@@ -553,7 +590,10 @@ fn open_log_services(
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(dir)
         .map_err(|err| {
-            io::Error::new(err.kind(), format!("cannot open the log directory '{}': {err}", dir.display()))
+            io::Error::new(
+                err.kind(),
+                format!("cannot open the log directory '{}': {err}", dir.display()),
+            )
         })?;
     // A duplicate of the keeper's directory descriptor: the tap marks the very inode the keeper
     // works in.
@@ -585,7 +625,10 @@ fn open_log_services(
 
 /// Opens the seal state. A missing or unusable file only turns sealing off (a notice); a seal
 /// state the sealing configuration cannot work with is a startup error.
-fn open_seal_store(config: &DaemonConfig, notices: &mut Vec<String>) -> io::Result<Option<SealStore>> {
+fn open_seal_store(
+    config: &DaemonConfig,
+    notices: &mut Vec<String>,
+) -> io::Result<Option<SealStore>> {
     match SealStore::open(&config.seal_key) {
         Ok(Some(store)) => {
             config
@@ -601,7 +644,11 @@ fn open_seal_store(config: &DaemonConfig, notices: &mut Vec<String>) -> io::Resu
             Ok(None)
         }
         Err(err) => {
-            notices.push(seal_open_notice(&config.seal_key, &err, privileges::is_root()));
+            notices.push(seal_open_notice(
+                &config.seal_key,
+                &err,
+                privileges::is_root(),
+            ));
             Ok(None)
         }
     }
@@ -631,7 +678,10 @@ fn open_capture() -> io::Result<PacketSocket> {
         if err.kind() == io::ErrorKind::PermissionDenied {
             eyelid_common::error!("{}", privileges::check_capabilities().format_remediation());
         }
-        io::Error::new(err.kind(), format!("cannot open the DNS capture socket: {err}"))
+        io::Error::new(
+            err.kind(),
+            format!("cannot open the DNS capture socket: {err}"),
+        )
     })
 }
 
@@ -641,17 +691,27 @@ fn load_whitelist(config: &DaemonConfig) -> Arc<Whitelist> {
     if let Some(path) = &config.whitelist_path {
         match whitelist.load_from_file(path) {
             Ok(count) if count > 0 => {
-                eyelid_common::info!("eyelidd: loaded {} trusted binary rules from '{}'", count, path.display());
+                eyelid_common::info!(
+                    "eyelidd: loaded {} trusted binary rules from '{}'",
+                    count,
+                    path.display()
+                );
             }
             Ok(_) => {
                 eyelid_common::warn!("Warning: whitelist '{}' contains no valid '<blake3-hash>  <path>' lines; nothing will be suppressed", path.display());
             }
             Err(err) => {
-                eyelid_common::warn!("Warning: Failed to load whitelist from '{}': {}", path.display(), err);
+                eyelid_common::warn!(
+                    "Warning: Failed to load whitelist from '{}': {}",
+                    path.display(),
+                    err
+                );
             }
         }
     } else {
-        eyelid_common::info!("eyelidd: no [telemetry] whitelist configured; process events are not filtered");
+        eyelid_common::info!(
+            "eyelidd: no [telemetry] whitelist configured; process events are not filtered"
+        );
     }
     whitelist
 }
@@ -667,7 +727,8 @@ struct BuiltRules {
 fn read_rules_config(path: &Path) -> Result<RulesConfig, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|err| format!("cannot read rules file '{}': {err}", path.display()))?;
-    RulesConfig::parse(&text).map_err(|err| format!("invalid rules file '{}': {err}", path.display()))
+    RulesConfig::parse(&text)
+        .map_err(|err| format!("invalid rules file '{}': {err}", path.display()))
 }
 
 /// Builds the active ruleset from a parsed rules file, loading the manifest and blocklist of
@@ -675,7 +736,10 @@ fn read_rules_config(path: &Path) -> Result<RulesConfig, String> {
 /// `(rule, reason)` list; a manifest with no entries counts as unusable (it could not detect
 /// anything), an empty blocklist does not.
 fn build_ruleset_lenient(cfg: &RulesConfig) -> (BuiltRules, Vec<(&'static str, String)>) {
-    let mut built = BuiltRules { ruleset: Ruleset::default(), manifest: None };
+    let mut built = BuiltRules {
+        ruleset: Ruleset::default(),
+        manifest: None,
+    };
     let mut unusable = Vec::new();
     let rs = &mut built.ruleset;
 
@@ -738,7 +802,10 @@ fn build_ruleset_lenient(cfg: &RulesConfig) -> (BuiltRules, Vec<(&'static str, S
                 }
                 Err(err) => unusable.push((
                     RULE_DNS_BLOCKLIST,
-                    format!("cannot read blocklist '{}': {err}", rule.blocklist.display()),
+                    format!(
+                        "cannot read blocklist '{}': {err}",
+                        rule.blocklist.display()
+                    ),
                 )),
             }
         }
@@ -750,7 +817,10 @@ fn load_manifest(path: &Path) -> Result<Manifest, String> {
     let manifest = Manifest::load_from_file(path)
         .map_err(|err| format!("cannot read manifest '{}': {err}", path.display()))?;
     if manifest.is_empty() {
-        return Err(format!("manifest '{}' has no '<blake3-hash>  <path>' lines", path.display()));
+        return Err(format!(
+            "manifest '{}' has no '<blake3-hash>  <path>' lines",
+            path.display()
+        ));
     }
     Ok(manifest)
 }
@@ -770,12 +840,19 @@ fn build_ruleset(cfg: &RulesConfig) -> Result<BuiltRules, String> {
 /// disables the rule that needs it, with a notice in the log.
 fn load_rules(config: &DaemonConfig, notices: &mut Vec<String>) -> io::Result<Arc<Rules>> {
     let Some(path) = &config.rules_path else {
-        eyelid_common::info!("eyelidd: no [telemetry] rules configured; detection rules are disabled");
+        eyelid_common::info!(
+            "eyelidd: no [telemetry] rules configured; detection rules are disabled"
+        );
         return Ok(Arc::new(Rules::default()));
     };
-    let cfg = read_rules_config(path).map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
+    let cfg =
+        read_rules_config(path).map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
     let (built, unusable) = build_ruleset_lenient(&cfg);
-    notices.extend(unusable.into_iter().map(|(rule, err)| format!("{rule} rule disabled: {err}")));
+    notices.extend(
+        unusable
+            .into_iter()
+            .map(|(rule, err)| format!("{rule} rule disabled: {err}")),
+    );
     eyelid_common::info!(
         "eyelidd: loaded {} detection rule(s) from '{}'",
         built.ruleset.enabled_count(),
@@ -828,9 +905,15 @@ fn load_taps(
             eyelid_bpf::PIN_DIR,
             taps.attached_at_boot_ns() as f64 / 1e9
         ),
-        eyelid_bpf::Origin::Loaded { seed, pinned, discarded } => {
+        eyelid_bpf::Origin::Loaded {
+            seed,
+            pinned,
+            discarded,
+        } => {
             if let Some(reason) = discarded {
-                notices.push(format!("discarded the pinned eBPF taps ({reason}) and loaded new ones"));
+                notices.push(format!(
+                    "discarded the pinned eBPF taps ({reason}) and loaded new ones"
+                ));
             }
             match seed {
                 Ok(s) => eyelid_common::info!("eyelidd: attributed {} pre-existing sockets ({} listening) to their owning processes", s.sockets, s.listeners),

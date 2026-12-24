@@ -7,7 +7,6 @@
 //! Daemon `boot`/`shutdown` markers give the system-boot boundaries (grouped by boot id) and the
 //! periods the daemon was down. Logs without markers fall back to a pid-drop heuristic.
 
-
 const MAX_CHILDREN: usize = 20;
 const MAX_SIBLINGS: usize = 20;
 /// Ancestry depth: default and upper bound for `ReportBuilder::with_depth`.

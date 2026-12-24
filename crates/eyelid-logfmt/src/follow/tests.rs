@@ -53,7 +53,8 @@ fn split(bytes: &[u8], chunk: usize) -> Vec<Item> {
 
 fn drain(src: &mut LogSource) -> Vec<Item> {
     let mut items = Vec::new();
-    src.read_items(READ_CHUNK_MAX, &mut |i| items.push(i)).unwrap();
+    src.read_items(READ_CHUNK_MAX, &mut |i| items.push(i))
+        .unwrap();
     items
 }
 
@@ -113,7 +114,10 @@ fn tail_seek_recovers_at_next_boundary() {
     let items = drain(&mut src);
     let got = seqs(&items);
     assert!(!got.is_empty());
-    assert!(got[0] > 1, "first recovered frame must come from the middle: {got:?}");
+    assert!(
+        got[0] > 1,
+        "first recovered frame must come from the middle: {got:?}"
+    );
     assert_eq!(*got.last().unwrap(), 200);
     assert!(got.windows(2).all(|w| w[1] == w[0] + 1), "{got:?}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -209,7 +213,11 @@ fn retired_next_segment_is_followed_through_the_link() {
 
     // Segment 2 never shows up (retired); the link names segment 3.
     let mut enc3 = FrameEncoder::new(None);
-    std::fs::write(dir.join(segment_name(3)), encode_all(&mut enc3, &[start(3, None), beat(1)])).unwrap();
+    std::fs::write(
+        dir.join(segment_name(3)),
+        encode_all(&mut enc3, &[start(3, None), beat(1)]),
+    )
+    .unwrap();
     std::fs::remove_file(&current).unwrap();
     std::os::unix::fs::symlink(segment_name(3), &current).unwrap();
     assert_eq!(seqs(&drain(&mut src)), vec![0, 1]);
@@ -222,14 +230,22 @@ fn new_run_without_segment_end_does_not_skip_intermediate_segment() {
     let dir = tmp_dir("noskip");
     let current = dir.join(CURRENT_LINK);
     let mut enc = FrameEncoder::new(None);
-    std::fs::write(dir.join(segment_name(1)), encode_all(&mut enc, &[start(1, None), beat(1)])).unwrap();
+    std::fs::write(
+        dir.join(segment_name(1)),
+        encode_all(&mut enc, &[start(1, None), beat(1)]),
+    )
+    .unwrap();
     std::os::unix::fs::symlink(segment_name(1), &current).unwrap();
     let mut src = LogSource::open_file(&current, 1 << 20).unwrap();
     assert_eq!(seqs(&drain(&mut src)), vec![0, 1]);
 
     for n in [2u64, 3] {
         let mut e = FrameEncoder::new(None);
-        std::fs::write(dir.join(segment_name(n)), encode_all(&mut e, &[start(n, None), beat(n)])).unwrap();
+        std::fs::write(
+            dir.join(segment_name(n)),
+            encode_all(&mut e, &[start(n, None), beat(n)]),
+        )
+        .unwrap();
     }
     std::fs::remove_file(&current).unwrap();
     std::os::unix::fs::symlink(segment_name(3), &current).unwrap();
@@ -270,13 +286,21 @@ fn new_run_without_segment_end_is_followed_through_the_link() {
     let dir = tmp_dir("newrun");
     let current = dir.join(CURRENT_LINK);
     let mut enc = FrameEncoder::new(None);
-    std::fs::write(dir.join(segment_name(1)), encode_all(&mut enc, &[start(1, None), beat(1)])).unwrap();
+    std::fs::write(
+        dir.join(segment_name(1)),
+        encode_all(&mut enc, &[start(1, None), beat(1)]),
+    )
+    .unwrap();
     std::os::unix::fs::symlink(segment_name(1), &current).unwrap();
     let mut src = LogSource::open_file(&current, 1 << 20).unwrap();
     assert_eq!(seqs(&drain(&mut src)), vec![0, 1]);
 
     let mut enc2 = FrameEncoder::new(None);
-    std::fs::write(dir.join(segment_name(2)), encode_all(&mut enc2, &[start(2, None), beat(1)])).unwrap();
+    std::fs::write(
+        dir.join(segment_name(2)),
+        encode_all(&mut enc2, &[start(2, None), beat(1)]),
+    )
+    .unwrap();
     std::fs::remove_file(&current).unwrap();
     std::os::unix::fs::symlink(segment_name(2), &current).unwrap();
     let items = drain(&mut src);

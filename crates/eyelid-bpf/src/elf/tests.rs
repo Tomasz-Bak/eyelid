@@ -12,7 +12,13 @@ struct Sec {
 }
 
 fn sec(name: &'static str, ty: u32, data: Vec<u8>, link: u32, info: u32) -> Sec {
-    Sec { name, ty, data, link, info }
+    Sec {
+        name,
+        ty,
+        data,
+        link,
+        info,
+    }
 }
 
 fn put_u32(b: &mut [u8], at: usize, v: u32) {
@@ -127,13 +133,23 @@ fn real_process_object_programs_license_and_relocs() {
     names.sort();
     assert_eq!(
         names,
-        ["tracepoint/sched/sched_process_exec", "tracepoint/sched/sched_process_exit"]
+        [
+            "tracepoint/sched/sched_process_exec",
+            "tracepoint/sched/sched_process_exit"
+        ]
     );
     for p in &obj.programs {
-        assert!(!p.insns.is_empty() && p.insns.len() % 8 == 0, "{}", p.section);
+        assert!(
+            !p.insns.is_empty() && p.insns.len() % 8 == 0,
+            "{}",
+            p.section
+        );
         assert!(!p.map_relocs.is_empty(), "{} has map references", p.section);
         for (off, name) in &p.map_relocs {
-            assert!(["ringbuf", "drops", "task_offsets"].contains(&name.as_str()), "{name}");
+            assert!(
+                ["ringbuf", "drops", "task_offsets"].contains(&name.as_str()),
+                "{name}"
+            );
             assert_eq!(off % 8, 0);
             assert_eq!(p.insns[*off], BPF_LD_IMM64, "reloc {name} at {off}");
         }
@@ -157,13 +173,17 @@ fn real_socket_object_has_three_tracepoints_and_known_maps() {
     for p in &obj.programs {
         for (off, name) in &p.map_relocs {
             assert!(
-                ["ringbuf", "drops", "sk_pids", "listen_pids", "seed_pids"].contains(&name.as_str()),
+                ["ringbuf", "drops", "sk_pids", "listen_pids", "seed_pids"]
+                    .contains(&name.as_str()),
                 "{name}"
             );
             assert_eq!(p.insns[*off], BPF_LD_IMM64);
         }
     }
-    assert!(obj.programs.iter().any(|p| p.map_relocs.iter().any(|(_, n)| n == "sk_pids")));
+    assert!(obj
+        .programs
+        .iter()
+        .any(|p| p.map_relocs.iter().any(|(_, n)| n == "sk_pids")));
 }
 
 #[test]
@@ -177,7 +197,10 @@ fn every_truncation_of_real_object_errors_without_panic() {
 fn rejects_short_header_and_bad_ident() {
     let img = image_with_rels(Vec::new());
     let (k, m) = err_kind(parse_object(&img[..63]));
-    assert_eq!((k, m.as_str()), (ErrorKind::InvalidData, "ELF header truncated"));
+    assert_eq!(
+        (k, m.as_str()),
+        (ErrorKind::InvalidData, "ELF header truncated")
+    );
 
     for (idx, val) in [(0usize, 0x7e), (1, b'X'), (4, 1), (5, 2)] {
         let mut bad = img.clone();
@@ -193,12 +216,16 @@ fn rejects_bad_section_header_parameters() {
     let img = image_with_rels(Vec::new());
     let mut small_ent = img.clone();
     small_ent[0x3A..0x3C].copy_from_slice(&63u16.to_le_bytes());
-    assert!(err_kind(parse_object(&small_ent)).1.contains("invalid section header parameters"));
+    assert!(err_kind(parse_object(&small_ent))
+        .1
+        .contains("invalid section header parameters"));
 
     let mut bad_idx = img.clone();
     let shnum = u16::from_le_bytes(img[0x3C..0x3E].try_into().unwrap());
     bad_idx[0x3E..0x40].copy_from_slice(&shnum.to_le_bytes());
-    assert!(err_kind(parse_object(&bad_idx)).1.contains("invalid section header parameters"));
+    assert!(err_kind(parse_object(&bad_idx))
+        .1
+        .contains("invalid section header parameters"));
 }
 
 #[test]
@@ -206,11 +233,15 @@ fn rejects_section_header_table_overflow_and_overrun() {
     let img = image_with_rels(Vec::new());
     let mut huge_off = img.clone();
     put_u64(&mut huge_off, 0x28, u64::MAX - 10);
-    assert!(err_kind(parse_object(&huge_off)).1.contains("overflow in sh_end"));
+    assert!(err_kind(parse_object(&huge_off))
+        .1
+        .contains("overflow in sh_end"));
 
     let mut past_end = img.clone();
     put_u64(&mut past_end, 0x28, img.len() as u64 - 64);
-    assert!(err_kind(parse_object(&past_end)).1.contains("section headers table truncated"));
+    assert!(err_kind(parse_object(&past_end))
+        .1
+        .contains("section headers table truncated"));
 }
 
 #[test]
@@ -220,12 +251,16 @@ fn rejects_section_data_past_end_or_overflowing() {
 
     let mut past = img.clone();
     put_u64(&mut past, base + 32, img.len() as u64);
-    assert!(err_kind(parse_object(&past)).1.contains("section data truncated"));
+    assert!(err_kind(parse_object(&past))
+        .1
+        .contains("section data truncated"));
 
     let mut wrap = img.clone();
     put_u64(&mut wrap, base + 24, 16);
     put_u64(&mut wrap, base + 32, u64::MAX);
-    assert!(err_kind(parse_object(&wrap)).1.contains("section offset overflow"));
+    assert!(err_kind(parse_object(&wrap))
+        .1
+        .contains("section offset overflow"));
 }
 
 #[test]
@@ -233,7 +268,9 @@ fn rejects_bad_section_name_offsets() {
     let img = image_with_rels(Vec::new());
     let mut bad = img.clone();
     put_u32(&mut bad, sh_base(&img, 1), 0xffff);
-    assert!(err_kind(parse_object(&bad)).1.contains("string offset out of bounds"));
+    assert!(err_kind(parse_object(&bad))
+        .1
+        .contains("string offset out of bounds"));
 }
 
 #[test]
@@ -262,7 +299,10 @@ fn only_tracepoint_sections_become_programs() {
 #[test]
 fn synthetic_relocation_resolves_symbol_name() {
     let obj = parse_object(&image_with_rels(rel(0, 1, R_BPF_64_64))).unwrap();
-    assert_eq!(obj.programs[0].map_relocs, vec![(0usize, "my_map".to_string())]);
+    assert_eq!(
+        obj.programs[0].map_relocs,
+        vec![(0usize, "my_map".to_string())]
+    );
     assert_eq!(obj.programs[0].insns.len(), 24);
 }
 
@@ -276,7 +316,9 @@ fn relocation_sections_for_non_program_sections_are_ignored() {
         // info points at the license section; link would be invalid but is not consulted.
         sec(".rellicense", SHT_REL, rel(0, 5, 99), 77, 2),
     ]);
-    assert!(parse_object(&img).unwrap().programs[0].map_relocs.is_empty());
+    assert!(parse_object(&img).unwrap().programs[0]
+        .map_relocs
+        .is_empty());
 }
 
 #[test]
@@ -286,12 +328,18 @@ fn relocation_error_paths() {
     assert!(m.contains("unsupported relocation type: 2"), "{m}");
 
     // Symbol index past the 2-entry symbol table.
-    assert!(err_kind(parse_object(&image_with_rels(rel(0, 2, R_BPF_64_64))))
-        .1
-        .contains("symbol table index out of bounds"));
-    assert!(err_kind(parse_object(&image_with_rels(rel(0, u32::MAX as u64, R_BPF_64_64))))
-        .1
-        .contains("symbol table index out of bounds"));
+    assert!(
+        err_kind(parse_object(&image_with_rels(rel(0, 2, R_BPF_64_64))))
+            .1
+            .contains("symbol table index out of bounds")
+    );
+    assert!(err_kind(parse_object(&image_with_rels(rel(
+        0,
+        u32::MAX as u64,
+        R_BPF_64_64
+    ))))
+    .1
+    .contains("symbol table index out of bounds"));
 
     // Size not a multiple of 16.
     let mut ragged = rel(0, 1, R_BPF_64_64);
@@ -307,12 +355,16 @@ fn relocation_link_fields_are_bounds_checked() {
     // REL section is index 5; its link is at header +40.
     let mut bad_link = img.clone();
     put_u32(&mut bad_link, sh_base(&img, 5) + 40, 100);
-    assert!(err_kind(parse_object(&bad_link)).1.contains("invalid symbol table link"));
+    assert!(err_kind(parse_object(&bad_link))
+        .1
+        .contains("invalid symbol table link"));
 
     // Symtab (index 3) link to a nonexistent string table.
     let mut bad_str = img.clone();
     put_u32(&mut bad_str, sh_base(&img, 3) + 40, 100);
-    assert!(err_kind(parse_object(&bad_str)).1.contains("invalid string table link"));
+    assert!(err_kind(parse_object(&bad_str))
+        .1
+        .contains("invalid string table link"));
 }
 
 #[test]
@@ -326,15 +378,23 @@ fn symbol_name_offset_out_of_strtab_is_error() {
         sec("license", 1, b"GPL\0".to_vec(), 0, 0),
         sec(".rel", SHT_REL, rel(0, 1, R_BPF_64_64), 3, 1),
     ]);
-    assert!(err_kind(parse_object(&img)).1.contains("string offset out of bounds"));
+    assert!(err_kind(parse_object(&img))
+        .1
+        .contains("string offset out of bounds"));
 }
 
 #[test]
 fn read_cstr_cases() {
     assert_eq!(read_cstr(b"\0abc\0", 1, "t").unwrap(), "abc");
     assert_eq!(read_cstr(b"abc\0", 3, "t").unwrap(), "");
-    assert_eq!(read_cstr(b"abc\0", 4, "t").unwrap_err().kind(), ErrorKind::InvalidData);
-    assert_eq!(read_cstr(b"", 0, "t").unwrap_err().kind(), ErrorKind::InvalidData);
+    assert_eq!(
+        read_cstr(b"abc\0", 4, "t").unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(
+        read_cstr(b"", 0, "t").unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
     let e = read_cstr(b"abc", 0, "mytab").unwrap_err();
     assert_eq!(e.to_string(), "non-terminated string in mytab");
     let e = read_cstr(b"\xff\xfe\0", 0, "mytab").unwrap_err();
@@ -351,7 +411,10 @@ fn patch_map_reloc_sets_pseudo_map_fd_and_preserves_other_fields() {
     insns[28..32].copy_from_slice(&[7, 7, 7, 7]); // second imm half untouched
     patch_map_reloc(&mut insns, 16, 0x0102_0304).unwrap();
     assert_eq!(insns[16], BPF_LD_IMM64);
-    assert_eq!(insns[17], 0x13, "src_reg = BPF_PSEUDO_MAP_FD (1), dst preserved");
+    assert_eq!(
+        insns[17], 0x13,
+        "src_reg = BPF_PSEUDO_MAP_FD (1), dst preserved"
+    );
     assert_eq!(insns[18], 0xaa);
     assert_eq!(&insns[20..24], &[4, 3, 2, 1]);
     assert_eq!(&insns[28..32], &[7, 7, 7, 7]);
@@ -367,7 +430,10 @@ fn patch_map_reloc_sets_pseudo_map_fd_and_preserves_other_fields() {
 #[test]
 fn patch_map_reloc_rejects_bad_offsets_and_opcodes() {
     let mut insns = ld_imm64();
-    assert!(patch_map_reloc(&mut insns, 1, 3).is_err(), "wrong opcode at offset 1");
+    assert!(
+        patch_map_reloc(&mut insns, 1, 3).is_err(),
+        "wrong opcode at offset 1"
+    );
     insns[0] = 0xb7;
     let e = patch_map_reloc(&mut insns, 0, 3).unwrap_err();
     assert!(e.to_string().contains("0xb7"), "{e}");

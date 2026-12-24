@@ -94,7 +94,10 @@ pub fn render(model: &Model, view: &View, frame: &Frame) -> Rendered {
     if cols < MIN_COLS || rows < MIN_ROWS {
         let mut lines = Vec::with_capacity(rows);
         if rows > 0 {
-            lines.push(format::fit(&format!("terminal too small (need {MIN_COLS}x{MIN_ROWS})"), cols));
+            lines.push(format::fit(
+                &format!("terminal too small (need {MIN_COLS}x{MIN_ROWS})"),
+                cols,
+            ));
             for _ in 1..rows {
                 lines.push(format::fit("", cols));
             }

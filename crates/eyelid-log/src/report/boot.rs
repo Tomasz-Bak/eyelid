@@ -1,5 +1,5 @@
 use super::builder::{Life, Session};
-use super::{BOOT_CONFIRM, BOOT_TIME_TOLERANCE_NS, DaemonGap};
+use super::{DaemonGap, BOOT_CONFIRM, BOOT_TIME_TOLERANCE_NS};
 
 /// A system boot: consecutive daemon runs with the same boot id (daemon restarts within one boot).
 #[derive(Debug)]
@@ -91,7 +91,11 @@ impl BootModel {
                     unclean: !s.clean,
                 }),
                 Some(_) => {}
-                None => gaps.push(DaemonGap { from_ns: end, to_ns: None, unclean: !s.clean }),
+                None => gaps.push(DaemonGap {
+                    from_ns: end,
+                    to_ns: None,
+                    unclean: !s.clean,
+                }),
             }
         }
 

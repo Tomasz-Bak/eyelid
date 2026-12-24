@@ -12,7 +12,7 @@ use eyelid_log::verify;
 use eyelid_logfmt::body::Body;
 use eyelid_logfmt::reader::Item;
 
-use cli::{Cli, Command, Run, USAGE, UsageError, parse_args};
+use cli::{parse_args, Cli, Command, Run, UsageError, USAGE};
 
 /// Why a run ended early.
 enum Fail {
@@ -93,7 +93,11 @@ fn run(run: Run) -> Result<i32, Fail> {
     let mut integrity = Integrity::default();
 
     match command {
-        Command::SetupKeys { path, epoch_len_s, force } => {
+        Command::SetupKeys {
+            path,
+            epoch_len_s,
+            force,
+        } => {
             keys::setup_keys(&path, epoch_len_s, force, &mut out)?;
             out.flush()?;
             return Ok(0);
@@ -165,7 +169,12 @@ fn run(run: Run) -> Result<i32, Fail> {
             out.flush()?;
             return Ok(0);
         }
-        Command::Report { pid, at_ns, window_ns, depth } => {
+        Command::Report {
+            pid,
+            at_ns,
+            window_ns,
+            depth,
+        } => {
             let mut builder = ReportBuilder::new(pid, at_ns, window_ns).with_depth(depth);
             scan(&sources, &mut integrity, |_, item, _| {
                 if let Item::Frame(f) = item {
@@ -183,7 +192,10 @@ fn run(run: Run) -> Result<i32, Fail> {
             if report.target.is_none() {
                 drop(out);
                 integrity.report();
-                return Err(Fail::Exit(1, format!("eyelid-log: no instance of pid {pid} found")));
+                return Err(Fail::Exit(
+                    1,
+                    format!("eyelid-log: no instance of pid {pid} found"),
+                ));
             }
             report.render_text(&mut out)?;
         }

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use eyelid_common::{EventType, TelemetryRecord, util};
+use eyelid_common::{util, EventType, TelemetryRecord};
 
 /// What is known about a process from its most recent exec.
 #[derive(Debug, Clone, Default)]

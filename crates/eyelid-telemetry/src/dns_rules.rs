@@ -21,7 +21,10 @@ pub struct DnsRuleChecker {
 
 impl DnsRuleChecker {
     pub fn new(rules: Arc<Rules>) -> Self {
-        Self { rules, recent: HashMap::new() }
+        Self {
+            rules,
+            recent: HashMap::new(),
+        }
     }
 
     /// Alert for a query to a blocklisted domain. Only observed queries count: malformed
@@ -37,7 +40,11 @@ impl DnsRuleChecker {
                 return None;
             }
             let listed = rule.blocklist.matches(&e.domain)?;
-            let key = (e.client_pid.map_or_else(|| "-".to_string(), |p| p.to_string()), listed.to_owned());
+            let key = (
+                e.client_pid
+                    .map_or_else(|| "-".to_string(), |p| p.to_string()),
+                listed.to_owned(),
+            );
             if let Some(&last) = self.recent.get(&key) {
                 if e.timestamp_ns.saturating_sub(last) < ALERT_DEDUP_NS {
                     return None;
@@ -105,12 +112,27 @@ mod tests {
         let a = c.check(&event("Www.Example.com.", Some(7), 5)).unwrap();
         assert_eq!(a.rule, "dns_blocklist");
         assert_eq!(a.severity, Severity::Critical);
-        assert_eq!((a.pid, a.comm.as_deref(), a.timestamp_ns), (Some(7), Some("curl"), 5));
-        assert_eq!(a.summary, "DNS query for blocklisted domain Www.Example.com.");
-        let d: Vec<(&str, &str)> = a.details.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(
+            (a.pid, a.comm.as_deref(), a.timestamp_ns),
+            (Some(7), Some("curl"), 5)
+        );
+        assert_eq!(
+            a.summary,
+            "DNS query for blocklisted domain Www.Example.com."
+        );
+        let d: Vec<(&str, &str)> = a
+            .details
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
         assert_eq!(
             d,
-            [("domain", "Www.Example.com."), ("listed", "example.com"), ("qtype", "A"), ("server", "1.1.1.1:53")]
+            [
+                ("domain", "Www.Example.com."),
+                ("listed", "example.com"),
+                ("qtype", "A"),
+                ("server", "1.1.1.1:53")
+            ]
         );
     }
 
@@ -140,8 +162,12 @@ mod tests {
         assert!(c.check(&event("a.example.com", Some(2), 2_000)).is_some());
         assert!(c.check(&event("other.net", Some(1), 2_000)).is_some());
         // Exactly at the window boundary it reports again.
-        assert!(c.check(&event("a.example.com", Some(1), 1_000 + ALERT_DEDUP_NS - 1)).is_none());
-        assert!(c.check(&event("a.example.com", Some(1), 1_000 + ALERT_DEDUP_NS)).is_some());
+        assert!(c
+            .check(&event("a.example.com", Some(1), 1_000 + ALERT_DEDUP_NS - 1))
+            .is_none());
+        assert!(c
+            .check(&event("a.example.com", Some(1), 1_000 + ALERT_DEDUP_NS))
+            .is_some());
     }
 
     #[test]

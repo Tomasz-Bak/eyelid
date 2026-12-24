@@ -43,7 +43,12 @@ fn main() {
         boot();
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let code = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+    let code = match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
         ["--load"] => match Taps::pin_detached() {
             Ok(outcome) => {
                 println!("eyelid-init: {}", describe(&outcome));
@@ -56,7 +61,10 @@ fn main() {
         },
         ["--unload"] => match Taps::unpin() {
             Ok(true) => {
-                println!("eyelid-init: removed the pinned taps from {}", eyelid_bpf::PIN_DIR);
+                println!(
+                    "eyelid-init: removed the pinned taps from {}",
+                    eyelid_bpf::PIN_DIR
+                );
                 0
             }
             Ok(false) => {
@@ -87,7 +95,11 @@ fn main() {
 fn describe(outcome: &PinOutcome) -> String {
     match outcome {
         PinOutcome::AlreadyPinned => format!("taps already pinned in {}", eyelid_bpf::PIN_DIR),
-        PinOutcome::Pinned { seed, fib_attached, discarded } => {
+        PinOutcome::Pinned {
+            seed,
+            fib_attached,
+            discarded,
+        } => {
             let mut text = format!("taps attached and pinned in {}", eyelid_bpf::PIN_DIR);
             if let Some(reason) = discarded {
                 text.push_str(&format!("; discarded the previous set ({reason})"));
@@ -129,15 +141,36 @@ fn ensure_mount(present: bool, fstype: &str, target: &str, data: Option<&str>) {
     if present {
         return;
     }
-    let (Ok(source), Ok(target_c), Ok(fstype_c)) = (CString::new(fstype), CString::new(target), CString::new(fstype)) else {
+    let (Ok(source), Ok(target_c), Ok(fstype_c)) = (
+        CString::new(fstype),
+        CString::new(target),
+        CString::new(fstype),
+    ) else {
         return;
     };
     let data_c = data.and_then(|d| CString::new(d).ok());
-    let data_ptr = data_c.as_ref().map_or(std::ptr::null(), |d| d.as_ptr().cast());
+    let data_ptr = data_c
+        .as_ref()
+        .map_or(std::ptr::null(), |d| d.as_ptr().cast());
     let flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_RELATIME;
     // SAFETY: all strings are NUL-terminated and outlive the call.
-    if unsafe { libc::mount(source.as_ptr(), target_c.as_ptr(), fstype_c.as_ptr(), flags, data_ptr) } != 0 {
-        log(true, &format!("cannot mount {fstype} on {target}: {}", std::io::Error::last_os_error()));
+    if unsafe {
+        libc::mount(
+            source.as_ptr(),
+            target_c.as_ptr(),
+            fstype_c.as_ptr(),
+            flags,
+            data_ptr,
+        )
+    } != 0
+    {
+        log(
+            true,
+            &format!(
+                "cannot mount {fstype} on {target}: {}",
+                std::io::Error::last_os_error()
+            ),
+        );
     }
 }
 
@@ -150,7 +183,12 @@ fn mount_prerequisites() {
     let tracefs_present = Path::new("/sys/kernel/tracing/events").exists()
         || Path::new("/sys/kernel/debug/tracing/events").exists();
     ensure_mount(tracefs_present, "tracefs", "/sys/kernel/tracing", None);
-    ensure_mount(eyelid_bpf::bpffs_mounted(), "bpf", eyelid_bpf::BPF_FS_DIR, Some("mode=0700"));
+    ensure_mount(
+        eyelid_bpf::bpffs_mounted(),
+        "bpf",
+        eyelid_bpf::BPF_FS_DIR,
+        Some("mode=0700"),
+    );
 }
 
 /// Loads and pins the taps in a child, so a crash or hang there cannot take PID 1 down.
@@ -158,7 +196,13 @@ fn load_in_child() {
     // SAFETY: PID 1 is single-threaded here; the child only loads and exits.
     let child = unsafe { libc::fork() };
     if child < 0 {
-        log(true, &format!("cannot fork the loader: {}", std::io::Error::last_os_error()));
+        log(
+            true,
+            &format!(
+                "cannot fork the loader: {}",
+                std::io::Error::last_os_error()
+            ),
+        );
         return;
     }
     if child == 0 {
@@ -168,7 +212,10 @@ fn load_in_child() {
                 0
             }
             Err(err) => {
-                log(true, &format!("cannot load the taps, booting without early monitoring: {err}"));
+                log(
+                    true,
+                    &format!("cannot load the taps, booting without early monitoring: {err}"),
+                );
                 1
             }
         };
@@ -183,7 +230,10 @@ fn load_in_child() {
         let ret = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
         if ret == child {
             if libc::WIFSIGNALED(status) {
-                log(true, &format!("loader killed by signal {}", libc::WTERMSIG(status)));
+                log(
+                    true,
+                    &format!("loader killed by signal {}", libc::WTERMSIG(status)),
+                );
             }
             return;
         }
@@ -210,7 +260,11 @@ fn exec_real_init() -> ! {
         .skip(1)
         .filter_map(|a| CString::new(a.into_encoded_bytes()).ok())
         .collect();
-    for init in configured.as_deref().into_iter().chain(FALLBACK_INITS.iter().copied()) {
+    for init in configured
+        .as_deref()
+        .into_iter()
+        .chain(FALLBACK_INITS.iter().copied())
+    {
         let Ok(path) = CString::new(init) else {
             continue;
         };
@@ -219,7 +273,10 @@ fn exec_real_init() -> ! {
         argv.push(std::ptr::null());
         // SAFETY: `path` and every argument are NUL-terminated and `argv` is NULL-terminated.
         unsafe { libc::execv(path.as_ptr(), argv.as_ptr()) };
-        log(true, &format!("cannot execute {init}: {}", std::io::Error::last_os_error()));
+        log(
+            true,
+            &format!("cannot execute {init}: {}", std::io::Error::last_os_error()),
+        );
     }
     log(true, "no working init found");
     exit(1)

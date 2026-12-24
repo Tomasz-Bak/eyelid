@@ -34,7 +34,11 @@ fn dfid_name(handle_bytes: u32, name: &[u8]) -> Vec<u8> {
 
 #[test]
 fn dfid_name_record_yields_the_name() {
-    let mut buf = record(libc::FAN_CREATE, 42, &dfid_name(12, b"eyelidd-0000000001.elog"));
+    let mut buf = record(
+        libc::FAN_CREATE,
+        42,
+        &dfid_name(12, b"eyelidd-0000000001.elog"),
+    );
     buf.extend(record(libc::FAN_ATTRIB, 43, &[]));
     let events = parse_events(&buf);
     assert_eq!(events.len(), 2);
@@ -63,7 +67,8 @@ fn name_is_capped_and_lossy() {
 fn malformed_info_records_lose_only_the_name() {
     // handle_bytes pointing far past the record.
     let mut bad = dfid_name(8, b"f");
-    bad[INFO_HEADER_LEN + FSID_LEN..INFO_HEADER_LEN + FSID_LEN + 4].copy_from_slice(&u32::MAX.to_ne_bytes());
+    bad[INFO_HEADER_LEN + FSID_LEN..INFO_HEADER_LEN + FSID_LEN + 4]
+        .copy_from_slice(&u32::MAX.to_ne_bytes());
     // info length larger than what is left of the event.
     let mut oversized = dfid_name(8, b"f");
     oversized[2..4].copy_from_slice(&0x4000u16.to_ne_bytes());
@@ -112,14 +117,20 @@ fn bad_metadata_stops_parsing() {
 #[test]
 fn ops_for_mask_maps_each_bit() {
     assert_eq!(ops_for_mask(libc::FAN_CLOSE_WRITE), TamperOps::CLOSE_WRITE);
-    assert_eq!(ops_for_mask(libc::FAN_MOVED_FROM | libc::FAN_ONDIR), TamperOps::MOVED_FROM);
+    assert_eq!(
+        ops_for_mask(libc::FAN_MOVED_FROM | libc::FAN_ONDIR),
+        TamperOps::MOVED_FROM
+    );
     assert_eq!(ops_for_mask(libc::FAN_DELETE_SELF), TamperOps::DIR_GONE);
     assert_eq!(ops_for_mask(libc::FAN_MOVE_SELF), TamperOps::DIR_GONE);
     assert_eq!(
         ops_for_mask(libc::FAN_CREATE | libc::FAN_DELETE | libc::FAN_MOVED_TO),
         TamperOps::CREATE | TamperOps::DELETE | TamperOps::MOVED_TO
     );
-    assert_eq!(ops_for_mask(libc::FAN_Q_OVERFLOW | libc::FAN_ATTRIB), TamperOps::OVERFLOW);
+    assert_eq!(
+        ops_for_mask(libc::FAN_Q_OVERFLOW | libc::FAN_ATTRIB),
+        TamperOps::OVERFLOW
+    );
     assert!(ops_for_mask(libc::FAN_OPEN).is_empty());
 }
 
@@ -152,21 +163,40 @@ fn coalescer_rate_limits_per_window() {
 fn pipeline_skips_pids_and_builds_paths() {
     let mut p = Pipeline::new(&[10], Path::new("/var/log/eyelid"));
     let t0 = Instant::now();
-    let ev = |pid, name: Option<&str>, mask| RawEvent { mask, fd: -1, pid, name: name.map(str::to_owned) };
+    let ev = |pid, name: Option<&str>, mask| RawEvent {
+        mask,
+        fd: -1,
+        pid,
+        name: name.map(str::to_owned),
+    };
 
-    assert!(p.admit(&ev(10, Some("a"), libc::FAN_CREATE), t0, |_| None).is_none());
-    let t = p.admit(&ev(11, Some("a.elog"), libc::FAN_DELETE), t0, |_| Some("rm".into())).unwrap();
+    assert!(p
+        .admit(&ev(10, Some("a"), libc::FAN_CREATE), t0, |_| None)
+        .is_none());
+    let t = p
+        .admit(&ev(11, Some("a.elog"), libc::FAN_DELETE), t0, |_| {
+            Some("rm".into())
+        })
+        .unwrap();
     assert_eq!(t.path, "/var/log/eyelid/a.elog");
     assert_eq!(t.comm.as_deref(), Some("rm"));
     assert_eq!(t.ops, TamperOps::DELETE);
     assert_eq!(describe(&t), "pid 11 rm: delete");
 
-    let t = p.admit(&ev(11, None, libc::FAN_DELETE_SELF), t0, |_| None).unwrap();
+    let t = p
+        .admit(&ev(11, None, libc::FAN_DELETE_SELF), t0, |_| None)
+        .unwrap();
     assert_eq!(t.path, "/var/log/eyelid");
-    assert!(p.admit(&ev(12, None, libc::FAN_OPEN), t0, |_| None).is_none());
+    assert!(p
+        .admit(&ev(12, None, libc::FAN_OPEN), t0, |_| None)
+        .is_none());
 
     // An overflow is reported even though no pid is known, and ignores the skip list.
-    let t = p.admit(&ev(0, None, libc::FAN_Q_OVERFLOW), t0, |_| panic!("no comm for overflow")).unwrap();
+    let t = p
+        .admit(&ev(0, None, libc::FAN_Q_OVERFLOW), t0, |_| {
+            panic!("no comm for overflow")
+        })
+        .unwrap();
     assert_eq!((t.pid, t.ops), (0, TamperOps::OVERFLOW));
 }
 
@@ -185,7 +215,10 @@ fn describe_joins_ops_and_sanitizes_comm() {
 fn sanitize_comm_trims_and_caps() {
     assert_eq!(sanitize_comm(b"bash\n").as_deref(), Some("bash"));
     assert_eq!(sanitize_comm(b"\n"), None);
-    assert_eq!(sanitize_comm(&vec![b'x'; 200]).map(|s| s.len()), Some(COMM_CAP));
+    assert_eq!(
+        sanitize_comm(&vec![b'x'; 200]).map(|s| s.len()),
+        Some(COMM_CAP)
+    );
 }
 
 #[test]
@@ -197,11 +230,23 @@ fn unavailable_errors_get_operator_wording() {
         assert!(r.contains("CAP_SYS_ADMIN"), "{r}");
     }
     for errno in [libc::ENOENT, libc::ENOTDIR] {
-        assert_eq!(reason(errno).unwrap(), "log directory '/var/log/eyelid' does not exist");
+        assert_eq!(
+            reason(errno).unwrap(),
+            "log directory '/var/log/eyelid' does not exist"
+        );
     }
-    for errno in [libc::ENOSYS, libc::EINVAL, libc::EOPNOTSUPP, libc::ENODEV, libc::EXDEV] {
+    for errno in [
+        libc::ENOSYS,
+        libc::EINVAL,
+        libc::EOPNOTSUPP,
+        libc::ENODEV,
+        libc::EXDEV,
+    ] {
         let r = reason(errno).unwrap();
-        assert!(r.starts_with("not supported by this kernel or filesystem: "), "{r}");
+        assert!(
+            r.starts_with("not supported by this kernel or filesystem: "),
+            "{r}"
+        );
     }
     // Anything else is a bug worth the full error, not a quiet disable; so is an error
     // that has no errno at all.
@@ -212,7 +257,12 @@ fn unavailable_errors_get_operator_wording() {
 
 #[test]
 fn describe_marks_unknown_comm_and_handles_overflow_pid() {
-    let t = Tamper { pid: 0, comm: None, ops: TamperOps::OVERFLOW, path: "/d".into() };
+    let t = Tamper {
+        pid: 0,
+        comm: None,
+        ops: TamperOps::OVERFLOW,
+        path: "/d".into(),
+    };
     assert_eq!(describe(&t), "pid 0 ?: overflow");
 }
 
@@ -222,7 +272,12 @@ fn negative_pid_is_treated_as_unknown_and_never_skipped_by_accident() {
     let t0 = Instant::now();
     // fanotify reports pid -1 for events it cannot attribute; it maps to pid 0, which a
     // skip list entry of 0 filters like any other pid, and no comm is looked up for it.
-    let ev = RawEvent { mask: libc::FAN_DELETE, fd: -1, pid: -1, name: Some("x".into()) };
+    let ev = RawEvent {
+        mask: libc::FAN_DELETE,
+        fd: -1,
+        pid: -1,
+        name: Some("x".into()),
+    };
     assert!(p.admit(&ev, t0, |_| panic!("no comm for pid 0")).is_none());
     let mut p = Pipeline::new(&[], Path::new("/d"));
     let t = p.admit(&ev, t0, |_| panic!("no comm for pid 0")).unwrap();
@@ -233,9 +288,16 @@ fn negative_pid_is_treated_as_unknown_and_never_skipped_by_accident() {
 fn coalesced_and_dropped_events_are_not_counted_as_emitted() {
     let mut p = Pipeline::new(&[], Path::new("/d"));
     let t0 = Instant::now();
-    let ev = RawEvent { mask: libc::FAN_ATTRIB, fd: -1, pid: 5, name: Some("a".into()) };
+    let ev = RawEvent {
+        mask: libc::FAN_ATTRIB,
+        fd: -1,
+        pid: 5,
+        name: Some("a".into()),
+    };
     assert!(p.admit(&ev, t0, |_| None).is_some());
-    assert!(p.admit(&ev, t0, |_| panic!("comm of a coalesced event")).is_none());
+    assert!(p
+        .admit(&ev, t0, |_| panic!("comm of a coalesced event"))
+        .is_none());
     assert_eq!((p.emitted, p.coalescer.coalesced), (1, 1));
 }
 
@@ -267,7 +329,10 @@ fn open_either_works_or_fails_as_unavailable() {
         }
         Err(err) => {
             // Unprivileged or unsupported: the failure must be one the daemon treats quietly.
-            assert!(unavailable_reason(&err, &dir).is_some(), "unexpected failure: {err}");
+            assert!(
+                unavailable_reason(&err, &dir).is_some(),
+                "unexpected failure: {err}"
+            );
         }
     }
 }

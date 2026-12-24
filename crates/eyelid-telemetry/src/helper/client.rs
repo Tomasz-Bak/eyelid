@@ -4,8 +4,8 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::Duration;
 
-use super::{recv_retry, send_retry};
 use super::wire::{Request, Response, Status, MAX_RESPONSE_LEN};
+use super::{recv_retry, send_retry};
 
 /// Longest the tap thread waits for one reply. Generous: a cold multi-hundred-MB binary can
 /// take a second or more to hash. Any timeout marks the helper disconnected, because a late
@@ -54,7 +54,10 @@ impl HelperClient {
                 return Err(io::Error::last_os_error());
             }
         }
-        Ok(Self { fd, disconnected: false })
+        Ok(Self {
+            fd,
+            disconnected: false,
+        })
     }
 
     /// Blocks (up to the reply timeout) until the helper reports it finished its setup. An
@@ -62,15 +65,22 @@ impl HelperClient {
     /// error here, so the daemon fails at startup instead of degrading on the first exec.
     pub fn wait_ready(&mut self) -> io::Result<()> {
         let mut buf = [0u8; 2];
-        let n = recv_retry(self.fd.as_raw_fd(), &mut buf).inspect_err(|_| self.disconnected = true)?;
+        let n =
+            recv_retry(self.fd.as_raw_fd(), &mut buf).inspect_err(|_| self.disconnected = true)?;
         if n == 1 && buf[0] == super::serve::READY {
             return Ok(());
         }
         self.disconnected = true;
         if n == 0 {
-            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "exe helper exited during startup"))
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "exe helper exited during startup",
+            ))
         } else {
-            Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected exe helper startup message"))
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected exe helper startup message",
+            ))
         }
     }
 
@@ -80,9 +90,10 @@ impl HelperClient {
             return Resolution::Disconnected;
         }
         match self.round_trip(&Request::new(pid, comm)) {
-            Ok(resp) if resp.status == Status::Ok => {
-                Resolution::Resolved(ResolvedExe { hash: resp.hash, path: resp.path })
-            }
+            Ok(resp) if resp.status == Status::Ok => Resolution::Resolved(ResolvedExe {
+                hash: resp.hash,
+                path: resp.path,
+            }),
             Ok(_) => Resolution::Unavailable,
             Err(_) => {
                 self.disconnected = true;
@@ -98,9 +109,13 @@ impl HelperClient {
         let mut buf = [0u8; MAX_RESPONSE_LEN + 1];
         let n = recv_retry(fd, &mut buf)?;
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "exe helper closed the socket"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "exe helper closed the socket",
+            ));
         }
-        Response::decode(&buf[..n])
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed exe helper response"))
+        Response::decode(&buf[..n]).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "malformed exe helper response")
+        })
     }
 }

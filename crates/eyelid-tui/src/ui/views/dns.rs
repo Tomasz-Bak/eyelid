@@ -54,7 +54,11 @@ pub fn render(
             })
             .unwrap_or("-");
         let type_str = d.qtype_name();
-        let lat_str = if d.rcode.is_none() || d.unsolicited { "-".to_string() } else { format!("{}us", d.latency_us) };
+        let lat_str = if d.rcode.is_none() || d.unsolicited {
+            "-".to_string()
+        } else {
+            format!("{}us", d.latency_us)
+        };
         let server_str = d.server_addr.to_string();
         // A missing response is the interesting case (dropped upstream, dead resolver): flag it.
         let rcode_text = if d.truncated {
@@ -105,7 +109,11 @@ pub fn render(
 
     // Only the recent-queries pane scrolls; the domain pane always shows its top rows.
     let (mut lines, max_scroll) = render_table(&upper_table, view, Tab::Dns, upper_h, cols);
-    lines.extend(lower_table.render(cols, lower_h.saturating_sub(1), 0, &view.filter).0);
+    lines.extend(
+        lower_table
+            .render(cols, lower_h.saturating_sub(1), 0, &view.filter)
+            .0,
+    );
 
     (lines, max_scroll)
 }

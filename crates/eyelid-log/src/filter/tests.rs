@@ -11,7 +11,13 @@ fn hash(first: u8, second: u8) -> [u8; 32] {
 /// Index with pid 10 = `curl` (hash ab cd ..) and pid 20 = `sh` (no hash).
 fn index() -> ProcIndex {
     let mut idx = ProcIndex::default();
-    idx.observe(&exec_hashed(10, "curl", "/usr/bin/curl", hash(0xab, 0xcd), SEC));
+    idx.observe(&exec_hashed(
+        10,
+        "curl",
+        "/usr/bin/curl",
+        hash(0xab, 0xcd),
+        SEC,
+    ));
     idx.observe(&exec(20, 1, "sh", "/bin/sh", SEC));
     idx
 }
@@ -34,8 +40,14 @@ fn index_tracks_only_execs_and_prefers_exe_path() {
 
     idx.observe(&exec(5, 1, "other", "./plain", 2 * SEC));
     let info = idx.get(5).unwrap();
-    assert_eq!((info.comm.as_str(), info.filename.as_str()), ("other", "./plain"));
-    assert!(info.exe_hash.is_none(), "pid reuse overwrites the whole entry");
+    assert_eq!(
+        (info.comm.as_str(), info.filename.as_str()),
+        ("other", "./plain")
+    );
+    assert!(
+        info.exe_hash.is_none(),
+        "pid reuse overwrites the whole entry"
+    );
 }
 
 #[test]
@@ -67,7 +79,10 @@ fn default_filter_matches_everything() {
 
 #[test]
 fn type_filter_selects_listed_types_only() {
-    let f = Filter { types: vec![EventType::DnsQuery, EventType::ProcessExit], ..Filter::default() };
+    let f = Filter {
+        types: vec![EventType::DnsQuery, EventType::ProcessExit],
+        ..Filter::default()
+    };
     assert!(hits(&f, &dns(None, None, "a.b", 1)));
     assert!(hits(&f, &exit(1, 0, 1)));
     assert!(!hits(&f, &exec(1, 0, "a", "/a", 1)));
@@ -77,21 +92,34 @@ fn type_filter_selects_listed_types_only() {
 
 #[test]
 fn time_bounds_are_inclusive() {
-    let f = Filter { since_ns: Some(10), until_ns: Some(20), ..Filter::default() };
+    let f = Filter {
+        since_ns: Some(10),
+        until_ns: Some(20),
+        ..Filter::default()
+    };
     assert!(!hits(&f, &exit(1, 0, 9)));
     assert!(hits(&f, &exit(1, 0, 10)));
     assert!(hits(&f, &exit(1, 0, 20)));
     assert!(!hits(&f, &exit(1, 0, 21)));
-    let since_only = Filter { since_ns: Some(10), ..Filter::default() };
+    let since_only = Filter {
+        since_ns: Some(10),
+        ..Filter::default()
+    };
     assert!(hits(&since_only, &exit(1, 0, u64::MAX)));
-    let until_only = Filter { until_ns: Some(0), ..Filter::default() };
+    let until_only = Filter {
+        until_ns: Some(0),
+        ..Filter::default()
+    };
     assert!(hits(&until_only, &exit(1, 0, 0)));
     assert!(!hits(&until_only, &exit(1, 0, 1)));
 }
 
 #[test]
 fn pid_filter_matches_own_pid_and_exec_parent() {
-    let f = Filter { pid: Some(10), ..Filter::default() };
+    let f = Filter {
+        pid: Some(10),
+        ..Filter::default()
+    };
     assert!(hits(&f, &exec(10, 1, "a", "/a", 1)));
     assert!(hits(&f, &exit(10, 0, 1)));
     assert!(hits(&f, &sock(10, 1, 2, 0, 1, 1)));
@@ -106,7 +134,10 @@ fn pid_filter_matches_own_pid_and_exec_parent() {
 
 #[test]
 fn pid_zero_filter_never_matches_unattributed_records() {
-    let f = Filter { pid: Some(0), ..Filter::default() };
+    let f = Filter {
+        pid: Some(0),
+        ..Filter::default()
+    };
     assert!(!hits(&f, &sock(0, 1, 2, 0, 1, 1)));
     assert!(!hits(&f, &dns(None, None, "a.b", 1)));
     assert!(!hits(&f, &dns(Some(0), None, "a.b", 1)));
@@ -116,9 +147,15 @@ fn pid_zero_filter_never_matches_unattributed_records() {
 
 #[test]
 fn comm_filter_uses_own_comm_then_index() {
-    let f = Filter { comm: Some("curl".into()), ..Filter::default() };
+    let f = Filter {
+        comm: Some("curl".into()),
+        ..Filter::default()
+    };
     assert!(hits(&f, &exec(99, 1, "curl", "/x", 1)));
-    assert!(!hits(&f, &exec(10, 1, "wget", "/x", 1)), "an exec carries its own comm, not the stale index entry");
+    assert!(
+        !hits(&f, &exec(10, 1, "wget", "/x", 1)),
+        "an exec carries its own comm, not the stale index entry"
+    );
     // Joined through the index by pid.
     assert!(hits(&f, &exit(10, 0, 1)));
     assert!(hits(&f, &sock(10, 1, 2, 0, 1, 1)));
@@ -134,8 +171,14 @@ fn comm_filter_uses_own_comm_then_index() {
 
 #[test]
 fn comm_filter_is_exact() {
-    let prefix = Filter { comm: Some("cur".into()), ..Filter::default() };
-    let upper = Filter { comm: Some("CURL".into()), ..Filter::default() };
+    let prefix = Filter {
+        comm: Some("cur".into()),
+        ..Filter::default()
+    };
+    let upper = Filter {
+        comm: Some("CURL".into()),
+        ..Filter::default()
+    };
     let r = exec(10, 1, "curl", "/x", 1);
     assert!(!hits(&prefix, &r));
     assert!(!hits(&upper, &r));
@@ -143,7 +186,10 @@ fn comm_filter_is_exact() {
 
 #[test]
 fn exe_hash_filter_matches_prefix_via_exec_or_index() {
-    let f = Filter { exe_hash: Some("abcd".into()), ..Filter::default() };
+    let f = Filter {
+        exe_hash: Some("abcd".into()),
+        ..Filter::default()
+    };
     assert!(hits(&f, &exec_hashed(50, "x", "/x", hash(0xab, 0xcd), 1)));
     assert!(hits(&f, &sock(10, 1, 2, 0, 1, 1)));
     assert!(hits(&f, &exit(10, 0, 1)));
@@ -152,27 +198,67 @@ fn exe_hash_filter_matches_prefix_via_exec_or_index() {
     assert!(!hits(&f, &exec_hashed(50, "x", "/x", hash(0xab, 0xce), 1)));
     // An exec's own hash is authoritative even when the index holds another one for the pid.
     assert!(!hits(&f, &exec_hashed(10, "x", "/x", hash(0x00, 0x00), 1)));
-    assert!(hits(&Filter { exe_hash: Some("ABC".into()), ..Filter::default() }, &exit(10, 0, 1)));
-    assert!(!hits(&Filter { exe_hash: Some("zz".into()), ..Filter::default() }, &exit(10, 0, 1)));
-    assert!(!hits(&Filter { exe_hash: Some("ab".repeat(33)), ..Filter::default() }, &exit(10, 0, 1)));
+    assert!(hits(
+        &Filter {
+            exe_hash: Some("ABC".into()),
+            ..Filter::default()
+        },
+        &exit(10, 0, 1)
+    ));
+    assert!(!hits(
+        &Filter {
+            exe_hash: Some("zz".into()),
+            ..Filter::default()
+        },
+        &exit(10, 0, 1)
+    ));
+    assert!(!hits(
+        &Filter {
+            exe_hash: Some("ab".repeat(33)),
+            ..Filter::default()
+        },
+        &exit(10, 0, 1)
+    ));
 }
 
 #[test]
 fn domain_filter_matches_on_label_boundary_case_insensitively() {
-    let f = Filter { domain: Some("example.com".into()), ..Filter::default() };
-    for ok in ["example.com", "www.example.com", "A.B.EXAMPLE.COM", "example.com.", "www.example.com."] {
+    let f = Filter {
+        domain: Some("example.com".into()),
+        ..Filter::default()
+    };
+    for ok in [
+        "example.com",
+        "www.example.com",
+        "A.B.EXAMPLE.COM",
+        "example.com.",
+        "www.example.com.",
+    ] {
         assert!(hits(&f, &dns(None, None, ok, 1)), "{ok}");
     }
-    for bad in ["evil-example.com", "notexample.com", "example.com.evil.org", "com", "xample.com", ""] {
+    for bad in [
+        "evil-example.com",
+        "notexample.com",
+        "example.com.evil.org",
+        "com",
+        "xample.com",
+        "",
+    ] {
         assert!(!hits(&f, &dns(None, None, bad, 1)), "{bad}");
     }
-    let dotted = Filter { domain: Some("Example.COM.".into()), ..Filter::default() };
+    let dotted = Filter {
+        domain: Some("Example.COM.".into()),
+        ..Filter::default()
+    };
     assert!(hits(&dotted, &dns(None, None, "www.example.com", 1)));
 }
 
 #[test]
 fn domain_filter_reads_socket_and_encrypted_dns_domains_only() {
-    let f = Filter { domain: Some("example.com".into()), ..Filter::default() };
+    let f = Filter {
+        domain: Some("example.com".into()),
+        ..Filter::default()
+    };
     assert!(hits(&f, &sock_domain(10, "api.example.com", 1)));
     assert!(!hits(&f, &sock_domain(10, "api.example.org", 1)));
     assert!(!hits(&f, &sock(10, 1, 2, 0, 1, 1)));
@@ -200,5 +286,9 @@ fn all_criteria_must_hold() {
     assert!(!hits(&f, &dns(Some(10), None, "x.example.org", 10)));
     assert!(!hits(&f, &dns(Some(20), None, "x.example.com", 10)));
     assert!(!hits(&f, &exit(10, 0, 10)));
-    assert!(!Filter { exe_hash: Some("ff".into()), ..f }.matches(&ok, &index()));
+    assert!(!Filter {
+        exe_hash: Some("ff".into()),
+        ..f
+    }
+    .matches(&ok, &index()));
 }

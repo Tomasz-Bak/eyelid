@@ -127,7 +127,12 @@ pub(crate) struct PerfEventAttr {
 fn bpf<T>(cmd: libc::c_long, attr: &T) -> io::Result<libc::c_long> {
     // SAFETY: `attr` is a live, fully initialised `#[repr(C)]` attribute struct of the size passed.
     let ret = unsafe {
-        libc::syscall(libc::SYS_bpf, cmd, attr as *const T as libc::c_long, std::mem::size_of::<T>() as libc::c_long)
+        libc::syscall(
+            libc::SYS_bpf,
+            cmd,
+            attr as *const T as libc::c_long,
+            std::mem::size_of::<T>() as libc::c_long,
+        )
     };
     if ret < 0 {
         return Err(io::Error::last_os_error());
@@ -156,7 +161,11 @@ pub(crate) fn bpf_map_update_elem(
 }
 
 /// Reads the element at `key` into `value`, which must be exactly the map's value size.
-pub(crate) fn bpf_map_lookup_elem(map_fd: RawFd, key: *const u8, value: &mut [u8]) -> io::Result<()> {
+pub(crate) fn bpf_map_lookup_elem(
+    map_fd: RawFd,
+    key: *const u8,
+    value: &mut [u8],
+) -> io::Result<()> {
     let attr = MapElemAttr {
         map_fd: map_fd as u32,
         _pad: 0,
@@ -169,13 +178,21 @@ pub(crate) fn bpf_map_lookup_elem(map_fd: RawFd, key: *const u8, value: &mut [u8
 
 /// Pins the BPF object behind `fd` at `path` in a BPF filesystem.
 pub(crate) fn bpf_obj_pin(fd: RawFd, path: &std::ffi::CStr) -> io::Result<()> {
-    let attr = ObjAttr { pathname: path.as_ptr() as usize as u64, bpf_fd: fd as u32, file_flags: 0 };
+    let attr = ObjAttr {
+        pathname: path.as_ptr() as usize as u64,
+        bpf_fd: fd as u32,
+        file_flags: 0,
+    };
     bpf(BPF_OBJ_PIN, &attr).map(drop)
 }
 
 /// Opens the BPF object pinned at `path`.
 pub(crate) fn bpf_obj_get(path: &std::ffi::CStr) -> io::Result<OwnedFd> {
-    let attr = ObjAttr { pathname: path.as_ptr() as usize as u64, bpf_fd: 0, file_flags: 0 };
+    let attr = ObjAttr {
+        pathname: path.as_ptr() as usize as u64,
+        bpf_fd: 0,
+        file_flags: 0,
+    };
     Ok(owned_cloexec(bpf(BPF_OBJ_GET, &attr)? as RawFd))
 }
 
@@ -192,11 +209,7 @@ pub(crate) fn bpf_link_create_perf(prog_fd: RawFd, perf_fd: RawFd) -> io::Result
     Ok(owned_cloexec(bpf(BPF_LINK_CREATE, &attr)? as RawFd))
 }
 
-pub(crate) fn bpf_prog_load(
-    prog_type: u32,
-    insns: &[u8],
-    license: &[u8],
-) -> io::Result<OwnedFd> {
+pub(crate) fn bpf_prog_load(prog_type: u32, insns: &[u8], license: &[u8]) -> io::Result<OwnedFd> {
     if !insns.len().is_multiple_of(8) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -238,7 +251,10 @@ pub(crate) fn bpf_prog_load(
         Ok(fd) => return Ok(owned_cloexec(fd as RawFd)),
         Err(err) => err,
     };
-    let nul_pos = log_buf.iter().position(|&b| b == 0).unwrap_or(log_buf.len());
+    let nul_pos = log_buf
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(log_buf.len());
     let valid_log = &log_buf[..nul_pos];
     let start = if valid_log.len() > BPF_LOG_TAIL_BYTES {
         valid_log.len() - BPF_LOG_TAIL_BYTES
@@ -282,15 +298,11 @@ pub(crate) fn perf_event_open_tracepoint(tp_id: u64) -> io::Result<OwnedFd> {
 }
 
 pub(crate) fn perf_event_attach_bpf(perf_fd: RawFd, prog_fd: RawFd) -> io::Result<()> {
-    let ret1 = unsafe {
-        libc::ioctl(perf_fd, PERF_EVENT_IOC_SET_BPF, prog_fd as libc::c_long)
-    };
+    let ret1 = unsafe { libc::ioctl(perf_fd, PERF_EVENT_IOC_SET_BPF, prog_fd as libc::c_long) };
     if ret1 < 0 {
         return Err(io::Error::last_os_error());
     }
-    let ret2 = unsafe {
-        libc::ioctl(perf_fd, PERF_EVENT_IOC_ENABLE, 0 as libc::c_long)
-    };
+    let ret2 = unsafe { libc::ioctl(perf_fd, PERF_EVENT_IOC_ENABLE, 0 as libc::c_long) };
     if ret2 < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -309,6 +321,9 @@ pub(crate) fn read_tracepoint_id(category: &str, name: &str) -> io::Result<u64> 
         }
     };
     content.trim().parse::<u64>().map_err(|e| {
-        io::Error::new(io::ErrorKind::InvalidData, format!("parse tracepoint id: {e}"))
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("parse tracepoint id: {e}"),
+        )
     })
 }

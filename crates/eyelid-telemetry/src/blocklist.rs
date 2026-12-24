@@ -72,11 +72,15 @@ impl Blocklist {
 
 /// Lowercased domain without a trailing dot, or `None` when it is not a plausible name.
 fn normalize(entry: &str) -> Option<String> {
-    let d = entry.strip_suffix('.').unwrap_or(entry).to_ascii_lowercase();
+    let d = entry
+        .strip_suffix('.')
+        .unwrap_or(entry)
+        .to_ascii_lowercase();
     let valid = !d.is_empty()
         && d.len() <= 253
         && !d.chars().any(|c| c.is_whitespace() || c.is_control())
-        && d.split('.').all(|label| !label.is_empty() && label.len() <= 63);
+        && d.split('.')
+            .all(|label| !label.is_empty() && label.len() <= 63);
     valid.then_some(d)
 }
 
@@ -139,7 +143,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("list.txt");
         std::fs::write(&path, "evil.com\n").unwrap();
-        assert_eq!(Blocklist::load_from_file(&path).unwrap().matches("a.evil.com"), Some("evil.com"));
+        assert_eq!(
+            Blocklist::load_from_file(&path)
+                .unwrap()
+                .matches("a.evil.com"),
+            Some("evil.com")
+        );
         std::fs::write(&path, "").unwrap();
         assert!(Blocklist::load_from_file(&path).unwrap().is_empty());
         assert!(Blocklist::load_from_file(&dir.join("missing.txt")).is_err());

@@ -13,8 +13,7 @@ use std::path::PathBuf;
 const SEED_HEX: &str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
 
 fn tmpdir(tag: &str) -> PathBuf {
-    let d =
-        std::env::temp_dir().join(format!("eyelid-logfmt-hist-{tag}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("eyelid-logfmt-hist-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d

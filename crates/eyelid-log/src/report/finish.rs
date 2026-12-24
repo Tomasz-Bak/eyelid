@@ -1,13 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 
-use eyelid_common::{SocketEvent, TelemetryRecord, proto};
+use eyelid_common::{proto, SocketEvent, TelemetryRecord};
 
-use super::boot::{BootModel, detect_boots};
+use super::boot::{detect_boots, BootModel};
 use super::builder::{Life, ReportBuilder};
 use super::{
-    AncestorInfo, BootInfo, DaemonGap, ExecHop, MAX_CHILDREN, MAX_GAPS, MAX_SIBLINGS, OpenSocket,
-    ProcRef, Report, TargetInfo, TargetOrigin,
+    AncestorInfo, BootInfo, DaemonGap, ExecHop, OpenSocket, ProcRef, Report, TargetInfo,
+    TargetOrigin, MAX_CHILDREN, MAX_GAPS, MAX_SIBLINGS,
 };
 use crate::coverage::CoverageGap;
 
@@ -38,8 +38,12 @@ impl ReportBuilder {
         let target = self.lives[idx].clone();
         let coverage = std::mem::take(&mut self.coverage).finish();
         let (cov_lo, cov_hi) = (target.start_ns.unwrap_or(at_ns), target.end());
-        let coverage_gaps_at_t: Vec<CoverageGap> =
-            coverage.gaps.iter().filter(|g| g.contains(at_ns)).cloned().collect();
+        let coverage_gaps_at_t: Vec<CoverageGap> = coverage
+            .gaps
+            .iter()
+            .filter(|g| g.contains(at_ns))
+            .cloned()
+            .collect();
         let coverage_hits: Vec<&CoverageGap> = coverage
             .gaps
             .iter()
@@ -189,7 +193,9 @@ impl ReportBuilder {
             let hits: Vec<&DaemonGap> = m
                 .gaps
                 .iter()
-                .filter(|g| g.contains(at_ns) || (g.from_ns < t_hi && g.to_ns.is_none_or(|to| to > t_lo)))
+                .filter(|g| {
+                    g.contains(at_ns) || (g.from_ns < t_hi && g.to_ns.is_none_or(|to| to > t_lo))
+                })
                 .collect();
             BootInfo {
                 system_boot_ns: sb.map(|b| b.start_ns),
@@ -223,9 +229,17 @@ impl ReportBuilder {
             ancestry_truncated,
             exec_chain,
             children_total: kids.len(),
-            children: kids.iter().take(MAX_CHILDREN).map(|&i| self.proc_ref(i)).collect(),
+            children: kids
+                .iter()
+                .take(MAX_CHILDREN)
+                .map(|&i| self.proc_ref(i))
+                .collect(),
             siblings_total: sibs.len(),
-            siblings: sibs.iter().take(MAX_SIBLINGS).map(|&i| self.proc_ref(i)).collect(),
+            siblings: sibs
+                .iter()
+                .take(MAX_SIBLINGS)
+                .map(|&i| self.proc_ref(i))
+                .collect(),
             boot_start_ns,
             boot_inferred,
             sockets_at_t,
@@ -336,13 +350,11 @@ impl ReportBuilder {
     }
 }
 
-
 /// One step up the ancestry: a tracked lifetime or a ppid with no record.
 enum Anc {
     Known(usize),
     Unknown(u32),
 }
-
 
 fn own_comm(rec: &TelemetryRecord) -> Option<&str> {
     match rec {

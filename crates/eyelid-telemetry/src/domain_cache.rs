@@ -24,7 +24,9 @@ impl DomainCache {
     /// Creates a new `DomainCache` with the given maximum capacity.
     pub fn new(capacity: usize) -> Self {
         Self {
-            inner: RwLock::new(HashMap::with_capacity(capacity.min(DEFAULT_DOMAIN_CACHE_CAPACITY))),
+            inner: RwLock::new(HashMap::with_capacity(
+                capacity.min(DEFAULT_DOMAIN_CACHE_CAPACITY),
+            )),
             capacity,
         }
     }
@@ -54,11 +56,21 @@ impl DomainCache {
                 continue;
             }
             if map.len() >= self.capacity {
-                if let Some(oldest_ip) = map.iter().min_by_key(|(_, entry)| entry.seen_ns).map(|(k, _)| *k) {
+                if let Some(oldest_ip) = map
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.seen_ns)
+                    .map(|(k, _)| *k)
+                {
                     map.remove(&oldest_ip);
                 }
             }
-            map.insert(ip, DomainEntry { domain: Arc::clone(&domain), seen_ns });
+            map.insert(
+                ip,
+                DomainEntry {
+                    domain: Arc::clone(&domain),
+                    seen_ns,
+                },
+            );
         }
     }
 
@@ -83,7 +95,10 @@ impl DomainCache {
 
     /// Returns `true` if the cache is empty.
     pub fn is_empty(&self) -> bool {
-        self.inner.read().unwrap_or_else(|p| p.into_inner()).is_empty()
+        self.inner
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
     }
 }
 
@@ -107,7 +122,10 @@ mod tests {
         assert!(c.is_empty());
         c.record("example.com", &[ip("93.184.216.34"), ip("2606:2800::1")], 1);
         assert_eq!(c.len(), 2);
-        assert_eq!(c.lookup(ip("93.184.216.34")).as_deref(), Some("example.com"));
+        assert_eq!(
+            c.lookup(ip("93.184.216.34")).as_deref(),
+            Some("example.com")
+        );
         assert_eq!(c.lookup(ip("2606:2800::1")).as_deref(), Some("example.com"));
         assert_eq!(c.lookup(ip("1.2.3.4")), None);
     }
@@ -162,7 +180,11 @@ mod tests {
         c.record("b", &[ip("10.0.0.2")], 5);
         c.record("c", &[ip("10.0.0.3")], 20);
         assert_eq!(c.len(), 2);
-        assert_eq!(c.lookup(ip("10.0.0.2")), None, "oldest seen_ns evicted, not oldest inserted");
+        assert_eq!(
+            c.lookup(ip("10.0.0.2")),
+            None,
+            "oldest seen_ns evicted, not oldest inserted"
+        );
         assert!(c.lookup(ip("10.0.0.1")).is_some());
         assert!(c.lookup(ip("10.0.0.3")).is_some());
     }
@@ -191,9 +213,17 @@ mod tests {
     fn default_cache_is_bounded_at_default_capacity() {
         let c = DomainCache::default();
         for i in 0..=DEFAULT_DOMAIN_CACHE_CAPACITY as u32 {
-            c.record("d.test", &[IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + 1 + i))], u64::from(i));
+            c.record(
+                "d.test",
+                &[IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + 1 + i))],
+                u64::from(i),
+            );
         }
         assert_eq!(c.len(), DEFAULT_DOMAIN_CACHE_CAPACITY);
-        assert_eq!(c.lookup(IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0001))), None, "oldest evicted");
+        assert_eq!(
+            c.lookup(IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0001))),
+            None,
+            "oldest evicted"
+        );
     }
 }

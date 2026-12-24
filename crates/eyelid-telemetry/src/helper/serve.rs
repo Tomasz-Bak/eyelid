@@ -7,8 +7,8 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 
-use super::{recv_retry, send_retry};
 use super::wire::{Request, Response, Status, COMM_LEN, REQUEST_LEN};
+use super::{recv_retry, send_retry};
 use crate::hasher::Blake3Hasher;
 
 /// Resolves requests against `/proc`, caching digests by inode.
@@ -18,7 +18,9 @@ pub struct Resolver {
 
 impl Resolver {
     pub fn new(hash_cache_capacity: usize) -> Self {
-        Self { hasher: Blake3Hasher::new(hash_cache_capacity) }
+        Self {
+            hasher: Blake3Hasher::new(hash_cache_capacity),
+        }
     }
 
     /// Opens `/proc/<pid>/exe`, then verifies the PID still runs the process that produced the
@@ -51,7 +53,11 @@ impl Resolver {
             Err(_) => return Response::failed(Status::Unreadable),
         };
         match self.hasher.hash_open_file(file) {
-            Ok(hash) => Response { status: Status::Ok, hash, path },
+            Ok(hash) => Response {
+                status: Status::Ok,
+                hash,
+                path,
+            },
             Err(_) => Response::failed(Status::Unreadable),
         }
     }

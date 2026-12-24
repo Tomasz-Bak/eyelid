@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use eyelid_common::{Alert, DnsAction, EventType, TelemetryRecord, proto};
+use eyelid_common::{proto, Alert, DnsAction, EventType, TelemetryRecord};
 use eyelid_logfmt::body::{Body, Boot, Heartbeat, LogTamper, Shutdown};
 use eyelid_logfmt::decoder::Anomaly;
 
 use crate::coverage::{CoverageGap, CoverageTracker};
-use crate::filter::{ProcIndex, record_pid};
+use crate::filter::{record_pid, ProcIndex};
 use crate::text::short_id;
 use eyelid_common::util::format_utc;
 
@@ -89,8 +89,14 @@ pub struct TamperEvent {
 
 /// Anomaly names in the fixed order the Integrity section lists them
 /// (see `eyelid_logfmt::decoder::Anomaly::name`).
-const ANOMALY_NAMES: [&str; 6] =
-    ["corrupt", "chain-break", "undecodable", "seq-gap", "bad-seq", "truncated-tail"];
+const ANOMALY_NAMES: [&str; 6] = [
+    "corrupt",
+    "chain-break",
+    "undecodable",
+    "seq-gap",
+    "bad-seq",
+    "truncated-tail",
+];
 
 /// Where a stream anomaly was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -348,7 +354,9 @@ impl SummaryBuilder {
     /// ties), so multi-file input cannot push a later event ahead of an earlier one.
     fn add_log_tamper(&mut self, t: &LogTamper) {
         self.log_tamper_total += 1;
-        let at = self.log_tamper.partition_point(|e| e.timestamp_ns <= t.timestamp_ns);
+        let at = self
+            .log_tamper
+            .partition_point(|e| e.timestamp_ns <= t.timestamp_ns);
         if at >= MAX_TAMPER_KEPT {
             return;
         }
@@ -368,7 +376,9 @@ impl SummaryBuilder {
     /// Counts an `alert` frame; the kept list is ordered like the tamper list.
     fn add_alert(&mut self, a: &Alert) {
         self.alerts_total += 1;
-        let at = self.alerts.partition_point(|e| e.timestamp_ns <= a.timestamp_ns);
+        let at = self
+            .alerts
+            .partition_point(|e| e.timestamp_ns <= a.timestamp_ns);
         if at >= MAX_ALERTS_KEPT {
             return;
         }
@@ -383,9 +393,7 @@ impl SummaryBuilder {
         self.last_ns = Some(self.last_ns.map_or(ts, |l| l.max(ts)));
         self.records += 1;
         self.by_type[type_index(rec.event_type())] += 1;
-        let comm_of = |pid: u32| -> &str {
-            procs.get(pid).map_or("?", |p| p.comm.as_str())
-        };
+        let comm_of = |pid: u32| -> &str { procs.get(pid).map_or("?", |p| p.comm.as_str()) };
 
         match rec {
             TelemetryRecord::ProcessExec(e) => {
@@ -408,7 +416,11 @@ impl SummaryBuilder {
                 let client = e
                     .client_comm
                     .as_deref()
-                    .or_else(|| record_pid(rec).and_then(|p| procs.get(p)).map(|p| p.comm.as_str()))
+                    .or_else(|| {
+                        record_pid(rec)
+                            .and_then(|p| procs.get(p))
+                            .map(|p| p.comm.as_str())
+                    })
                     .unwrap_or("?");
                 self.dns_clients.add(client);
                 self.rcodes.add(e.rcode_name());
@@ -435,7 +447,8 @@ impl SummaryBuilder {
                         None => format!("{}:{}", e.daddr, e.dport),
                     };
                     self.remote_endpoints.add(&key);
-                    self.connecting_comms.add(if e.pid == 0 { "?" } else { comm_of(e.pid) });
+                    self.connecting_comms
+                        .add(if e.pid == 0 { "?" } else { comm_of(e.pid) });
                 }
             }
             TelemetryRecord::EncryptedDns(e) => {
@@ -475,7 +488,10 @@ impl SummaryBuilder {
                 by_name: ANOMALY_NAMES
                     .iter()
                     .zip(self.anomalies)
-                    .map(|(n, count)| Count { key: (*n).to_owned(), count })
+                    .map(|(n, count)| Count {
+                        key: (*n).to_owned(),
+                        count,
+                    })
                     .collect(),
                 total: self.anomalies.iter().sum(),
                 examples: self.anomaly_examples,
@@ -667,7 +683,9 @@ impl fmt::Display for Summary {
                 }
                 writeln!(f)?;
             }
-            let more = self.log_tamper_total.saturating_sub(self.log_tamper.len() as u64);
+            let more = self
+                .log_tamper_total
+                .saturating_sub(self.log_tamper.len() as u64);
             if more > 0 {
                 writeln!(f, "  ... and {more} more")?;
             }
@@ -678,7 +696,12 @@ impl fmt::Display for Summary {
             writeln!(f, "  (none)")?;
         } else {
             for a in &self.alerts {
-                write!(f, "  {}  {}  ", format_utc(a.timestamp_ns), a.severity.as_str().to_ascii_uppercase())?;
+                write!(
+                    f,
+                    "  {}  {}  ",
+                    format_utc(a.timestamp_ns),
+                    a.severity.as_str().to_ascii_uppercase()
+                )?;
                 write_escaped(f, &a.rule)?;
                 match a.pid {
                     Some(pid) => write!(f, "  pid {pid} ")?,
@@ -726,7 +749,11 @@ impl fmt::Display for Summary {
             None => writeln!(f, "  (none)")?,
         }
 
-        section(f, "Top remote endpoints (established)", &self.top_remote_endpoints)?;
+        section(
+            f,
+            "Top remote endpoints (established)",
+            &self.top_remote_endpoints,
+        )?;
         section(f, "Top connecting comms", &self.top_connecting_comms)?;
         writeln!(f, "\nUnattributed sockets")?;
         count_row(f, self.unattributed_sockets, "pid 0")?;

@@ -44,7 +44,11 @@ impl HelperProcess {
 }
 
 /// Forks the helper. Must be called as root, before any thread is spawned.
-pub fn spawn(user: &str, group: &str, hash_cache_capacity: usize) -> io::Result<(HelperClient, HelperProcess)> {
+pub fn spawn(
+    user: &str,
+    group: &str,
+    hash_cache_capacity: usize,
+) -> io::Result<(HelperClient, HelperProcess)> {
     if !privileges::is_root() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -73,7 +77,8 @@ pub fn spawn(user: &str, group: &str, hash_cache_capacity: usize) -> io::Result<
         pid => {
             drop(helper_end);
             let process = HelperProcess { pid };
-            let started = HelperClient::new(daemon_end).and_then(|mut client| client.wait_ready().map(|()| client));
+            let started = HelperClient::new(daemon_end)
+                .and_then(|mut client| client.wait_ready().map(|()| client));
             match started {
                 Ok(client) => Ok((client, process)),
                 Err(e) => {
@@ -90,7 +95,13 @@ pub fn spawn(user: &str, group: &str, hash_cache_capacity: usize) -> io::Result<
     }
 }
 
-fn child_main(sock: OwnedFd, parent: libc::pid_t, uid: libc::uid_t, gid: libc::gid_t, cache: usize) -> io::Result<()> {
+fn child_main(
+    sock: OwnedFd,
+    parent: libc::pid_t,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    cache: usize,
+) -> io::Result<()> {
     let sock = at_least_fd3(sock)?;
     redirect_stdio_to_null()?;
     close_fds_except(sock.as_raw_fd());
@@ -149,7 +160,11 @@ pub(crate) fn redirect_stdio_to_null() -> io::Result<()> {
 pub(crate) fn close_fds_except(keep: libc::c_int) {
     let keep = keep as u32;
     unsafe {
-        let below = if keep > 3 { libc::syscall(libc::SYS_close_range, 3u32, keep - 1, 0u32) } else { 0 };
+        let below = if keep > 3 {
+            libc::syscall(libc::SYS_close_range, 3u32, keep - 1, 0u32)
+        } else {
+            0
+        };
         let above = libc::syscall(libc::SYS_close_range, keep + 1, u32::MAX, 0u32);
         if below != 0 || above != 0 {
             // Kernels before 5.9 lack close_range.
@@ -162,4 +177,3 @@ pub(crate) fn close_fds_except(keep: libc::c_int) {
         }
     }
 }
-

@@ -11,7 +11,10 @@ struct TableResolver(Mutex<Map<u16, (u32, Option<String>)>>);
 
 impl TableResolver {
     fn learn(&self, port: u16, pid: u32, comm: &str) {
-        self.0.lock().unwrap().insert(port, (pid, Some(comm.to_string())));
+        self.0
+            .lock()
+            .unwrap()
+            .insert(port, (pid, Some(comm.to_string())));
     }
 }
 
@@ -72,7 +75,14 @@ fn reply(id: u16, domain: &str, answers: &[[u8; 4]]) -> Vec<u8> {
     dns(id, 0x8180, domain, QTYPE_A, answers)
 }
 
-fn feed(o: &mut Observer<TableResolver>, src: SocketAddr, dst: SocketAddr, payload: &[u8], now: Instant, ns: u64) -> Vec<DnsEvent> {
+fn feed(
+    o: &mut Observer<TableResolver>,
+    src: SocketAddr,
+    dst: SocketAddr,
+    payload: &[u8],
+    now: Instant,
+    ns: u64,
+) -> Vec<DnsEvent> {
     o.on_datagram(&Datagram { src, dst, payload }, now, ns)
 }
 
@@ -80,7 +90,15 @@ fn feed(o: &mut Observer<TableResolver>, src: SocketAddr, dst: SocketAddr, paylo
 fn query_response_pair_yields_one_event() {
     let mut o = observer();
     let t0 = Instant::now();
-    assert!(feed(&mut o, client(), server(), &query(7, "Example.com"), t0, 1_000_000).is_empty());
+    assert!(feed(
+        &mut o,
+        client(),
+        server(),
+        &query(7, "Example.com"),
+        t0,
+        1_000_000
+    )
+    .is_empty());
     let evs = feed(
         &mut o,
         server(),
@@ -102,7 +120,14 @@ fn query_response_pair_yields_one_event() {
     assert_eq!(ev.action, DnsAction::Observed);
 
     let fresh = o.take_fresh_answers();
-    assert_eq!(fresh, vec![("example.com".to_string(), vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))], 1_000_000)]);
+    assert_eq!(
+        fresh,
+        vec![(
+            "example.com".to_string(),
+            vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))],
+            1_000_000
+        )]
+    );
     assert!(o.take_fresh_answers().is_empty(), "taken once");
     // Nothing left pending.
     assert!(o.expire(t0 + TIMEOUT * 3).is_empty());
@@ -113,7 +138,14 @@ fn response_clock_going_backwards_gives_zero_latency() {
     let mut o = observer();
     let t0 = Instant::now();
     feed(&mut o, client(), server(), &query(1, "a.test"), t0, 5_000);
-    let evs = feed(&mut o, server(), client(), &reply(1, "a.test", &[]), t0, 1_000);
+    let evs = feed(
+        &mut o,
+        server(),
+        client(),
+        &reply(1, "a.test", &[]),
+        t0,
+        1_000,
+    );
     assert_eq!(evs[0].latency_us, 0);
 }
 
@@ -122,10 +154,20 @@ fn nxdomain_and_truncated_flags_are_reported_without_cache_feed() {
     let mut o = observer();
     let t0 = Instant::now();
     feed(&mut o, client(), server(), &query(1, "gone.test"), t0, 1);
-    let evs = feed(&mut o, server(), client(), &dns(1, 0x8183 | 0x0200, "gone.test", QTYPE_A, &[[9, 9, 9, 9]]), t0, 2);
+    let evs = feed(
+        &mut o,
+        server(),
+        client(),
+        &dns(1, 0x8183 | 0x0200, "gone.test", QTYPE_A, &[[9, 9, 9, 9]]),
+        t0,
+        2,
+    );
     assert_eq!(evs[0].rcode, Some(3));
     assert!(evs[0].truncated);
-    assert!(evs[0].answers.is_empty(), "answers of a failed response are ignored");
+    assert!(
+        evs[0].answers.is_empty(),
+        "answers of a failed response are ignored"
+    );
     assert!(o.take_fresh_answers().is_empty());
 }
 
@@ -133,8 +175,22 @@ fn nxdomain_and_truncated_flags_are_reported_without_cache_feed() {
 fn aaaa_qtype_is_preserved() {
     let mut o = observer();
     let t0 = Instant::now();
-    feed(&mut o, client(), server(), &dns(1, 0x0100, "v6.test", QTYPE_AAAA, &[]), t0, 1);
-    let evs = feed(&mut o, server(), client(), &dns(1, 0x8180, "v6.test", QTYPE_AAAA, &[]), t0, 2);
+    feed(
+        &mut o,
+        client(),
+        server(),
+        &dns(1, 0x0100, "v6.test", QTYPE_AAAA, &[]),
+        t0,
+        1,
+    );
+    let evs = feed(
+        &mut o,
+        server(),
+        client(),
+        &dns(1, 0x8180, "v6.test", QTYPE_AAAA, &[]),
+        t0,
+        2,
+    );
     assert_eq!(evs[0].qtype, QTYPE_AAAA);
 }
 
@@ -158,7 +214,10 @@ fn answered_query_is_not_reported_unanswered_later() {
     let mut o = observer();
     let t0 = Instant::now();
     feed(&mut o, client(), server(), &query(9, "x.test"), t0, 1);
-    assert_eq!(feed(&mut o, server(), client(), &reply(9, "x.test", &[]), t0, 2).len(), 1);
+    assert_eq!(
+        feed(&mut o, server(), client(), &reply(9, "x.test", &[]), t0, 2).len(),
+        1
+    );
     assert!(o.expire(t0 + TIMEOUT * 2).is_empty());
     assert!(o.drain().is_empty());
 }
@@ -168,8 +227,23 @@ fn retransmission_keeps_first_sighting() {
     let mut o = observer();
     let t0 = Instant::now();
     feed(&mut o, client(), server(), &query(3, "r.test"), t0, 1_000);
-    assert!(feed(&mut o, client(), server(), &query(3, "r.test"), t0 + Duration::from_secs(1), 2_000_000_000).is_empty());
-    let evs = feed(&mut o, server(), client(), &reply(3, "r.test", &[]), t0 + Duration::from_secs(2), 3_000_000_000);
+    assert!(feed(
+        &mut o,
+        client(),
+        server(),
+        &query(3, "r.test"),
+        t0 + Duration::from_secs(1),
+        2_000_000_000
+    )
+    .is_empty());
+    let evs = feed(
+        &mut o,
+        server(),
+        client(),
+        &reply(3, "r.test", &[]),
+        t0 + Duration::from_secs(2),
+        3_000_000_000,
+    );
     assert_eq!(evs.len(), 1);
     assert_eq!(evs[0].timestamp_ns, 1_000);
     assert_eq!(evs[0].latency_us, (3_000_000_000 - 1_000) / 1000);
@@ -180,14 +254,24 @@ fn duplicate_response_and_late_duplicate_query_are_suppressed() {
     let mut o = observer();
     let t0 = Instant::now();
     feed(&mut o, client(), server(), &query(4, "d.test"), t0, 1);
-    assert_eq!(feed(&mut o, server(), client(), &reply(4, "d.test", &[]), t0, 2).len(), 1);
+    assert_eq!(
+        feed(&mut o, server(), client(), &reply(4, "d.test", &[]), t0, 2).len(),
+        1
+    );
     // Second copy of the response (e.g. seen on two interfaces).
     assert!(feed(&mut o, server(), client(), &reply(4, "d.test", &[]), t0, 3).is_empty());
     // A duplicate capture of the query after it was answered is not a new query.
     assert!(feed(&mut o, client(), server(), &query(4, "d.test"), t0, 4).is_empty());
     assert!(o.expire(t0 + TIMEOUT * 2).is_empty());
     // After the memory window the same key is a genuine new query.
-    feed(&mut o, client(), server(), &query(4, "d.test"), t0 + TIMEOUT * 2, 5);
+    feed(
+        &mut o,
+        client(),
+        server(),
+        &query(4, "d.test"),
+        t0 + TIMEOUT * 2,
+        5,
+    );
     assert_eq!(o.expire(t0 + TIMEOUT * 4).len(), 1);
 }
 
@@ -195,16 +279,41 @@ fn duplicate_response_and_late_duplicate_query_are_suppressed() {
 fn unsolicited_response_is_reported_once_with_unknown_latency() {
     let mut o = observer();
     let t0 = Instant::now();
-    let evs = feed(&mut o, server(), client(), &reply(5, "late.test", &[[7, 7, 7, 7]]), t0, 42);
+    let evs = feed(
+        &mut o,
+        server(),
+        client(),
+        &reply(5, "late.test", &[[7, 7, 7, 7]]),
+        t0,
+        42,
+    );
     assert_eq!(evs.len(), 1);
     let ev = &evs[0];
     assert!(ev.unsolicited);
     assert_eq!((ev.client_addr, ev.server_addr), (client(), server()));
-    assert_eq!((ev.domain.as_str(), ev.latency_us, ev.timestamp_ns), ("late.test", 0, 42));
-    assert_eq!(ev.answers, vec![IpAddr::V4(Ipv4Addr::new(7, 7, 7, 7))], "answers still shown");
-    assert!(o.take_fresh_answers().is_empty(), "unsolicited answers must not feed the IP-to-domain cache");
+    assert_eq!(
+        (ev.domain.as_str(), ev.latency_us, ev.timestamp_ns),
+        ("late.test", 0, 42)
+    );
+    assert_eq!(
+        ev.answers,
+        vec![IpAddr::V4(Ipv4Addr::new(7, 7, 7, 7))],
+        "answers still shown"
+    );
+    assert!(
+        o.take_fresh_answers().is_empty(),
+        "unsolicited answers must not feed the IP-to-domain cache"
+    );
     // A repeat of the same unsolicited response is a duplicate.
-    assert!(feed(&mut o, server(), client(), &reply(5, "late.test", &[[7, 7, 7, 7]]), t0, 43).is_empty());
+    assert!(feed(
+        &mut o,
+        server(),
+        client(),
+        &reply(5, "late.test", &[[7, 7, 7, 7]]),
+        t0,
+        43
+    )
+    .is_empty());
 }
 
 #[test]
@@ -225,7 +334,14 @@ fn response_with_wrong_id_or_server_does_not_pair() {
     feed(&mut o, client(), server(), &query(10, "p.test"), t0, 1);
     let wrong_id = feed(&mut o, server(), client(), &reply(11, "p.test", &[]), t0, 2);
     assert!(wrong_id[0].unsolicited);
-    let wrong_server = feed(&mut o, sock(66, 53), client(), &reply(10, "p.test", &[[6, 6, 6, 6]]), t0, 3);
+    let wrong_server = feed(
+        &mut o,
+        sock(66, 53),
+        client(),
+        &reply(10, "p.test", &[[6, 6, 6, 6]]),
+        t0,
+        3,
+    );
     assert!(wrong_server[0].unsolicited);
     assert!(o.take_fresh_answers().is_empty());
     // The genuine query is still waiting and still pairs.
@@ -244,7 +360,11 @@ fn response_without_parseable_question_is_ignored() {
     p[2] = 0x81;
     p[3] = 0x80;
     assert!(feed(&mut o, server(), client(), &p, t0, 1).is_empty());
-    assert_eq!(o.take_malformed_suppressed(), 0, "header parsed fine: not malformed");
+    assert_eq!(
+        o.take_malformed_suppressed(),
+        0,
+        "header parsed fine: not malformed"
+    );
 }
 
 #[test]
@@ -255,20 +375,61 @@ fn nat_copy_pairs_only_with_recorded_alias() {
     let outer = sock(9, 61000);
     feed(&mut o, inner, server(), &query(21, "nat.test"), t0, 100);
     // Same question from another address 10 ms later: a copy, no event, no new pending query.
-    assert!(feed(&mut o, outer, server(), &query(21, "nat.test"), t0 + Duration::from_millis(10), 200).is_empty());
+    assert!(feed(
+        &mut o,
+        outer,
+        server(),
+        &query(21, "nat.test"),
+        t0 + Duration::from_millis(10),
+        200
+    )
+    .is_empty());
     assert_eq!(o.pending.len(), 1);
     // The response to a stranger is unsolicited.
-    let stranger = feed(&mut o, server(), sock(8, 5), &reply(21, "nat.test", &[]), t0, 300);
+    let stranger = feed(
+        &mut o,
+        server(),
+        sock(8, 5),
+        &reply(21, "nat.test", &[]),
+        t0,
+        300,
+    );
     assert!(stranger[0].unsolicited);
     // The response to the NAT'd address pairs with the original query.
-    let evs = feed(&mut o, server(), outer, &reply(21, "nat.test", &[[3, 3, 3, 3]]), t0 + Duration::from_millis(20), 5_000_100);
+    let evs = feed(
+        &mut o,
+        server(),
+        outer,
+        &reply(21, "nat.test", &[[3, 3, 3, 3]]),
+        t0 + Duration::from_millis(20),
+        5_000_100,
+    );
     assert_eq!(evs.len(), 1);
     assert!(!evs[0].unsolicited);
-    assert_eq!(evs[0].client_addr, inner, "reported under the original client");
+    assert_eq!(
+        evs[0].client_addr, inner,
+        "reported under the original client"
+    );
     assert_eq!(evs[0].timestamp_ns, 100);
     // Both the original and the NAT'd response key are now remembered: copies are duplicates.
-    assert!(feed(&mut o, server(), inner, &reply(21, "nat.test", &[[3, 3, 3, 3]]), t0, 6).is_empty());
-    assert!(feed(&mut o, server(), outer, &reply(21, "nat.test", &[[3, 3, 3, 3]]), t0, 7).is_empty());
+    assert!(feed(
+        &mut o,
+        server(),
+        inner,
+        &reply(21, "nat.test", &[[3, 3, 3, 3]]),
+        t0,
+        6
+    )
+    .is_empty());
+    assert!(feed(
+        &mut o,
+        server(),
+        outer,
+        &reply(21, "nat.test", &[[3, 3, 3, 3]]),
+        t0,
+        7
+    )
+    .is_empty());
     assert!(o.pending.is_empty() && o.by_question.is_empty());
 }
 
@@ -277,7 +438,14 @@ fn nat_copy_after_window_is_a_new_query() {
     let mut o = observer();
     let t0 = Instant::now();
     feed(&mut o, sock(2, 1000), server(), &query(1, "w.test"), t0, 1);
-    feed(&mut o, sock(3, 1000), server(), &query(1, "w.test"), t0 + NAT_COPY_WINDOW, 2);
+    feed(
+        &mut o,
+        sock(3, 1000),
+        server(),
+        &query(1, "w.test"),
+        t0 + NAT_COPY_WINDOW,
+        2,
+    );
     assert_eq!(o.pending.len(), 2);
 }
 
@@ -291,14 +459,39 @@ fn nat_aliases_are_bounded_and_deduplicated() {
         feed(&mut o, sock(100, 1), server(), &query(1, "a.test"), t0, 2);
     }
     for i in 0..10u8 {
-        feed(&mut o, sock(101 + i, 1), server(), &query(1, "a.test"), t0, 2);
+        feed(
+            &mut o,
+            sock(101 + i, 1),
+            server(),
+            &query(1, "a.test"),
+            t0,
+            2,
+        );
     }
-    let key = Key { client: sock(2, 1000), server: server(), id: 1 };
+    let key = Key {
+        client: sock(2, 1000),
+        server: server(),
+        id: 1,
+    };
     assert_eq!(o.pending[&key].aliases.len(), MAX_ALIASES);
     // The fifth distinct copy (beyond the cap) cannot pair.
-    let evs = feed(&mut o, server(), sock(104, 1), &reply(1, "a.test", &[]), t0, 3);
+    let evs = feed(
+        &mut o,
+        server(),
+        sock(104, 1),
+        &reply(1, "a.test", &[]),
+        t0,
+        3,
+    );
     assert!(evs[0].unsolicited);
-    let evs = feed(&mut o, server(), sock(101, 1), &reply(1, "a.test", &[]), t0, 4);
+    let evs = feed(
+        &mut o,
+        server(),
+        sock(101, 1),
+        &reply(1, "a.test", &[]),
+        t0,
+        4,
+    );
     assert!(!evs[0].unsolicited);
 }
 
@@ -308,10 +501,25 @@ fn pending_table_is_bounded_and_evicts_oldest_first() {
     let t0 = Instant::now();
     for i in 0..MAX_PENDING {
         let dom = format!("h{i}.test");
-        assert!(feed(&mut o, sock(2, 1024 + i as u16), server(), &query(i as u16, &dom), t0 + Duration::from_micros(i as u64), i as u64).is_empty());
+        assert!(feed(
+            &mut o,
+            sock(2, 1024 + i as u16),
+            server(),
+            &query(i as u16, &dom),
+            t0 + Duration::from_micros(i as u64),
+            i as u64
+        )
+        .is_empty());
     }
     assert_eq!(o.pending.len(), MAX_PENDING);
-    let evs = feed(&mut o, sock(2, 9), server(), &query(9, "new.test"), t0 + Duration::from_millis(100), 1);
+    let evs = feed(
+        &mut o,
+        sock(2, 9),
+        server(),
+        &query(9, "new.test"),
+        t0 + Duration::from_millis(100),
+        1,
+    );
     assert_eq!(evs.len(), 1);
     assert_eq!(evs[0].domain, "h0.test");
     assert_eq!(evs[0].rcode, None);
@@ -324,10 +532,24 @@ fn drain_reports_everything_pending_in_arrival_order() {
     let mut o = observer();
     let t0 = Instant::now();
     for (i, d) in ["a.test", "b.test", "c.test"].iter().enumerate() {
-        feed(&mut o, sock(2, 2000 + i as u16), server(), &query(i as u16, d), t0 + Duration::from_millis(i as u64), 1);
+        feed(
+            &mut o,
+            sock(2, 2000 + i as u16),
+            server(),
+            &query(i as u16, d),
+            t0 + Duration::from_millis(i as u64),
+            1,
+        );
     }
     // b is answered, so it must not appear.
-    feed(&mut o, server(), sock(2, 2001), &reply(1, "b.test", &[]), t0, 2);
+    feed(
+        &mut o,
+        server(),
+        sock(2, 2001),
+        &reply(1, "b.test", &[]),
+        t0,
+        2,
+    );
     let domains: Vec<_> = o.drain().into_iter().map(|e| e.domain).collect();
     assert_eq!(domains, ["a.test", "c.test"]);
     assert!(o.drain().is_empty());
@@ -343,18 +565,51 @@ fn malformed_datagram_makes_one_event_per_flow_per_interval() {
     let ev = &evs[0];
     assert_eq!(ev.action, DnsAction::Malformed);
     assert_eq!(ev.domain, "<malformed>");
-    assert_eq!((ev.client_addr, ev.server_addr, ev.qtype, ev.timestamp_ns), (client(), server(), 0, 55));
+    assert_eq!(
+        (ev.client_addr, ev.server_addr, ev.qtype, ev.timestamp_ns),
+        (client(), server(), 0, 55)
+    );
     assert_eq!(ev.rcode, None);
 
     // Same flow within the interval: suppressed and counted.
-    assert!(feed(&mut o, client(), server(), &junk, t0 + Duration::from_secs(59), 56).is_empty());
-    assert!(feed(&mut o, client(), server(), &junk, t0 + Duration::from_secs(59), 57).is_empty());
+    assert!(feed(
+        &mut o,
+        client(),
+        server(),
+        &junk,
+        t0 + Duration::from_secs(59),
+        56
+    )
+    .is_empty());
+    assert!(feed(
+        &mut o,
+        client(),
+        server(),
+        &junk,
+        t0 + Duration::from_secs(59),
+        57
+    )
+    .is_empty());
     // A different client is a different flow.
-    assert_eq!(feed(&mut o, sock(3, 40000), server(), &junk, t0, 58).len(), 1);
+    assert_eq!(
+        feed(&mut o, sock(3, 40000), server(), &junk, t0, 58).len(),
+        1
+    );
     assert_eq!(o.take_malformed_suppressed(), 2);
     assert_eq!(o.take_malformed_suppressed(), 0);
     // Interval over: reported again.
-    assert_eq!(feed(&mut o, client(), server(), &junk, t0 + MALFORMED_INTERVAL, 59).len(), 1);
+    assert_eq!(
+        feed(
+            &mut o,
+            client(),
+            server(),
+            &junk,
+            t0 + MALFORMED_INTERVAL,
+            59
+        )
+        .len(),
+        1
+    );
 }
 
 #[test]
@@ -362,7 +617,10 @@ fn malformed_reply_from_port_53_is_attributed_to_the_receiving_client() {
     let mut o = observer();
     let t0 = Instant::now();
     let evs = feed(&mut o, server(), client(), &[0xFF; 5], t0, 1);
-    assert_eq!((evs[0].client_addr, evs[0].server_addr), (client(), server()));
+    assert_eq!(
+        (evs[0].client_addr, evs[0].server_addr),
+        (client(), server())
+    );
     // The same flow in the other direction shares the rate limit.
     assert!(feed(&mut o, client(), server(), &[0xFF; 5], t0, 2).is_empty());
     assert_eq!(o.take_malformed_suppressed(), 1);
@@ -378,17 +636,29 @@ fn unparseable_queries_are_malformed() {
     // Two questions.
     let mut two = query(1, "a.test");
     two[5] = 2;
-    assert_eq!(feed(&mut o, sock(2, 1), server(), &two, t0, 1)[0].action, DnsAction::Malformed);
+    assert_eq!(
+        feed(&mut o, sock(2, 1), server(), &two, t0, 1)[0].action,
+        DnsAction::Malformed
+    );
     // Header only, qdcount 0.
     let zero = [0u8, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    assert_eq!(feed(&mut o, sock(2, 2), server(), &zero, t0, 2)[0].action, DnsAction::Malformed);
+    assert_eq!(
+        feed(&mut o, sock(2, 2), server(), &zero, t0, 2)[0].action,
+        DnsAction::Malformed
+    );
     // Compression in the question.
     let mut ptr = query(1, "a.test");
     ptr[12] = 0xC0;
-    assert_eq!(feed(&mut o, sock(2, 3), server(), &ptr, t0, 3)[0].action, DnsAction::Malformed);
+    assert_eq!(
+        feed(&mut o, sock(2, 3), server(), &ptr, t0, 3)[0].action,
+        DnsAction::Malformed
+    );
     // Truncated name.
     let cut = query(1, "a.test");
-    assert_eq!(feed(&mut o, sock(2, 4), server(), &cut[..16], t0, 4)[0].action, DnsAction::Malformed);
+    assert_eq!(
+        feed(&mut o, sock(2, 4), server(), &cut[..16], t0, 4)[0].action,
+        DnsAction::Malformed
+    );
     assert!(o.pending.is_empty(), "malformed queries are never tracked");
 }
 
@@ -416,7 +686,10 @@ fn attribution_fills_pid_and_comm_when_known() {
     let t0 = Instant::now();
     feed(&mut o, client(), server(), &query(1, "p.test"), t0, 1);
     let ev = feed(&mut o, server(), client(), &reply(1, "p.test", &[]), t0, 2).remove(0);
-    assert_eq!((ev.client_pid, ev.client_comm.as_deref()), (Some(1234), Some("curl")));
+    assert_eq!(
+        (ev.client_pid, ev.client_comm.as_deref()),
+        (Some(1234), Some("curl"))
+    );
     // Malformed events are attributed too.
     let ev = feed(&mut o, client(), server(), &[0], t0, 3).remove(0);
     assert_eq!(ev.client_pid, Some(1234));
@@ -428,7 +701,18 @@ fn unattributed_event_is_parked_until_known_or_grace_expires() {
     let mut o = Observer::new(res.clone(), TIMEOUT, Duration::from_millis(250));
     let t0 = Instant::now();
     feed(&mut o, client(), server(), &query(1, "park.test"), t0, 1);
-    assert!(feed(&mut o, server(), client(), &reply(1, "park.test", &[]), t0, 2).is_empty(), "parked");
+    assert!(
+        feed(
+            &mut o,
+            server(),
+            client(),
+            &reply(1, "park.test", &[]),
+            t0,
+            2
+        )
+        .is_empty(),
+        "parked"
+    );
 
     // Still unknown inside the grace period: stays parked.
     assert!(o.expire(t0 + Duration::from_millis(100)).is_empty());
@@ -436,7 +720,10 @@ fn unattributed_event_is_parked_until_known_or_grace_expires() {
     res.learn(40000, 77, "dig");
     let evs = o.expire(t0 + Duration::from_millis(150));
     assert_eq!(evs.len(), 1);
-    assert_eq!((evs[0].client_pid, evs[0].client_comm.as_deref()), (Some(77), Some("dig")));
+    assert_eq!(
+        (evs[0].client_pid, evs[0].client_comm.as_deref()),
+        (Some(77), Some("dig"))
+    );
     assert!(o.expire(t0 + Duration::from_secs(1)).is_empty());
 
     // A client that never shows up is released unattributed at its deadline.
@@ -455,7 +742,14 @@ fn drain_releases_parked_events() {
     let mut o = Observer::new(res.clone(), TIMEOUT, Duration::from_secs(10));
     let t0 = Instant::now();
     feed(&mut o, client(), server(), &query(1, "park.test"), t0, 1);
-    feed(&mut o, server(), client(), &reply(1, "park.test", &[]), t0, 2);
+    feed(
+        &mut o,
+        server(),
+        client(),
+        &reply(1, "park.test", &[]),
+        t0,
+        2,
+    );
     res.learn(40000, 5, "late");
     let evs = o.drain();
     assert_eq!(evs.len(), 1);
@@ -464,7 +758,11 @@ fn drain_releases_parked_events() {
 
 #[test]
 fn unanswered_query_is_also_parked_for_attribution() {
-    let mut o = Observer::new(Arc::new(TableResolver::default()), TIMEOUT, Duration::from_millis(100));
+    let mut o = Observer::new(
+        Arc::new(TableResolver::default()),
+        TIMEOUT,
+        Duration::from_millis(100),
+    );
     let t0 = Instant::now();
     feed(&mut o, client(), server(), &query(1, "u.test"), t0, 1);
     // Expired and parked in the same pass; released once the grace elapses.

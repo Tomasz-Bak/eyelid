@@ -143,7 +143,9 @@ pub fn parse_question(packet: &[u8], offset: usize) -> Result<DnsQuestion, DnsWi
             return Err(DnsWireError::LabelTooLong);
         }
 
-        let label = packet.get(curr..curr + len).ok_or(DnsWireError::TruncatedPacket)?;
+        let label = packet
+            .get(curr..curr + len)
+            .ok_or(DnsWireError::TruncatedPacket)?;
         let label = std::str::from_utf8(label).map_err(|_| DnsWireError::InvalidLabelEncoding)?;
         if !domain.is_empty() {
             domain.push('.');
@@ -165,7 +167,10 @@ pub fn parse_question(packet: &[u8], offset: usize) -> Result<DnsQuestion, DnsWi
     if packet.len() < curr + QUESTION_TRAILER_LEN {
         return Err(DnsWireError::TruncatedPacket);
     }
-    Ok(DnsQuestion { domain, qtype: be16(packet, curr) })
+    Ok(DnsQuestion {
+        domain,
+        qtype: be16(packet, curr),
+    })
 }
 
 /// Parses a standard DNS query datagram (header + first question).
@@ -221,7 +226,9 @@ pub fn parse_answer_addrs(packet: &[u8]) -> Vec<IpAddr> {
     let mut offset = DNS_HEADER_LEN;
     for _ in 0..header.qdcount {
         match skip_name(packet, offset) {
-            Some(o) if packet.len() - o >= QUESTION_TRAILER_LEN => offset = o + QUESTION_TRAILER_LEN,
+            Some(o) if packet.len() - o >= QUESTION_TRAILER_LEN => {
+                offset = o + QUESTION_TRAILER_LEN
+            }
             _ => return addrs,
         }
     }

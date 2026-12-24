@@ -83,7 +83,11 @@ pub struct Response {
 
 impl Response {
     pub fn failed(status: Status) -> Self {
-        Self { status, hash: [0; 32], path: String::new() }
+        Self {
+            status,
+            hash: [0; 32],
+            path: String::new(),
+        }
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -117,7 +121,11 @@ mod tests {
     use super::*;
 
     fn ok_response(path: &str) -> Response {
-        Response { status: Status::Ok, hash: [0xAA; 32], path: path.to_string() }
+        Response {
+            status: Status::Ok,
+            hash: [0xAA; 32],
+            path: path.to_string(),
+        }
     }
 
     #[test]
@@ -160,8 +168,17 @@ mod tests {
 
     #[test]
     fn response_round_trip_for_every_status() {
-        for status in [Status::Ok, Status::Gone, Status::Mismatch, Status::Unreadable] {
-            let r = Response { status, hash: [7; 32], path: "/usr/bin/ls".into() };
+        for status in [
+            Status::Ok,
+            Status::Gone,
+            Status::Mismatch,
+            Status::Unreadable,
+        ] {
+            let r = Response {
+                status,
+                hash: [7; 32],
+                path: "/usr/bin/ls".into(),
+            };
             assert_eq!(Response::decode(&r.encode()), Some(r));
         }
     }

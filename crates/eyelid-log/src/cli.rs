@@ -41,12 +41,31 @@ const MAX_EPOCH_S: u64 = 86_400;
 
 #[derive(Debug)]
 pub enum Command {
-    Filter { color: bool, limit: Option<usize> },
-    Summary { top: usize },
-    Timeline { selector: Selector },
-    Report { pid: u32, at_ns: u64, window_ns: u64, depth: usize },
-    Verify { key_files: Vec<String>, strict: bool },
-    SetupKeys { path: PathBuf, epoch_len_s: u32, force: bool },
+    Filter {
+        color: bool,
+        limit: Option<usize>,
+    },
+    Summary {
+        top: usize,
+    },
+    Timeline {
+        selector: Selector,
+    },
+    Report {
+        pid: u32,
+        at_ns: u64,
+        window_ns: u64,
+        depth: usize,
+    },
+    Verify {
+        key_files: Vec<String>,
+        strict: bool,
+    },
+    SetupKeys {
+        path: PathBuf,
+        epoch_len_s: u32,
+        force: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -129,14 +148,18 @@ fn parse_duration_ns(val: &str, now_ns: u64) -> Option<u64> {
 /// `--window` takes only the relative `<n>{s,m,h,d}` form.
 fn parse_window(val: &str, now_ns: u64) -> Result<u64, UsageError> {
     parse_duration_ns(val, now_ns).ok_or_else(|| {
-        usage(format!("invalid --window '{val}' (use <n>s, <n>m, <n>h or <n>d)"))
+        usage(format!(
+            "invalid --window '{val}' (use <n>s, <n>m, <n>h or <n>d)"
+        ))
     })
 }
 
 /// `--epoch`: a relative duration of 1 minute to 1 day, in seconds.
 fn parse_epoch(val: &str, now_ns: u64) -> Result<u32, UsageError> {
     let ns = parse_duration_ns(val, now_ns).ok_or_else(|| {
-        usage(format!("invalid --epoch '{val}' (use <n>s, <n>m, <n>h or <n>d)"))
+        usage(format!(
+            "invalid --epoch '{val}' (use <n>s, <n>m, <n>h or <n>d)"
+        ))
     })?;
     let secs = ns / 1_000_000_000;
     if (MIN_EPOCH_S..=MAX_EPOCH_S).contains(&secs) {
@@ -151,14 +174,30 @@ fn parse_depth(val: &str) -> Result<usize, UsageError> {
     if (1..=MAX_DEPTH).contains(&d) {
         Ok(d)
     } else {
-        Err(usage(format!("invalid value '{val}' for --depth (1..={MAX_DEPTH})")))
+        Err(usage(format!(
+            "invalid value '{val}' for --depth (1..={MAX_DEPTH})"
+        )))
     }
 }
 
 /// Options that take a value (`--name value` or `--name=value`).
 const VALUE_OPTS: [&str; 16] = [
-    "--type", "--pid", "--comm", "--domain", "--exe-hash", "--since", "--until", "--limit",
-    "--top", "--exe", "--at", "--window", "--depth", "--key-file", "--path", "--epoch",
+    "--type",
+    "--pid",
+    "--comm",
+    "--domain",
+    "--exe-hash",
+    "--since",
+    "--until",
+    "--limit",
+    "--top",
+    "--exe",
+    "--at",
+    "--window",
+    "--depth",
+    "--key-file",
+    "--path",
+    "--epoch",
 ];
 
 /// Everything the option loop collects, before subcommand-specific validation.
@@ -286,11 +325,17 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I, now_ns: u64) -> Resul
         Err(early) => return Ok(early),
     };
     let command = build_command(sub, &mut opts)?;
-    let Opts { mut paths, filter, .. } = opts;
+    let Opts {
+        mut paths, filter, ..
+    } = opts;
     if paths.is_empty() && sub != Sub::SetupKeys {
         paths.push(DEFAULT_LOG_DIR.to_string());
     }
-    Ok(Cli::Run(Box::new(Run { command, filter, paths })))
+    Ok(Cli::Run(Box::new(Run {
+        command,
+        filter,
+        paths,
+    })))
 }
 
 /// Validates the option combination for `sub`. For a selector-based timeline the selector
@@ -335,7 +380,10 @@ fn build_command(sub: Sub, o: &mut Opts) -> Result<Command, UsageError> {
             reject_verify_opts(o)?;
             reject(o.top.is_some(), "--top")?;
             reject(o.exe.is_some(), "--exe")?;
-            Ok(Command::Filter { color: o.color, limit: o.limit })
+            Ok(Command::Filter {
+                color: o.color,
+                limit: o.limit,
+            })
         }
         Sub::Summary => {
             reject_report_opts(o)?;
@@ -343,7 +391,9 @@ fn build_command(sub: Sub, o: &mut Opts) -> Result<Command, UsageError> {
             reject(o.color, "--color")?;
             reject(o.limit.is_some(), "--limit")?;
             reject(o.exe.is_some(), "--exe")?;
-            Ok(Command::Summary { top: o.top.unwrap_or(DEFAULT_TOP) })
+            Ok(Command::Summary {
+                top: o.top.unwrap_or(DEFAULT_TOP),
+            })
         }
         Sub::Timeline => {
             reject_verify_opts(o)?;
@@ -405,17 +455,26 @@ fn build_command(sub: Sub, o: &mut Opts) -> Result<Command, UsageError> {
                     "--key-file - reads the seed from stdin; it cannot be combined with - as a log path",
                 ));
             }
-            Ok(Command::Verify { key_files: std::mem::take(&mut o.key_files), strict: o.strict })
+            Ok(Command::Verify {
+                key_files: std::mem::take(&mut o.key_files),
+                strict: o.strict,
+            })
         }
         Sub::SetupKeys => {
             reject_read_opts(o)?;
             reject(!o.key_files.is_empty(), "--key-file")?;
             reject(o.strict, "--strict")?;
             if !o.paths.is_empty() {
-                return Err(usage("setup-keys takes no PATH (use --path for the seal state file)"));
+                return Err(usage(
+                    "setup-keys takes no PATH (use --path for the seal state file)",
+                ));
             }
             Ok(Command::SetupKeys {
-                path: PathBuf::from(o.path.take().unwrap_or_else(|| DEFAULT_SEAL_KEY_PATH.to_string())),
+                path: PathBuf::from(
+                    o.path
+                        .take()
+                        .unwrap_or_else(|| DEFAULT_SEAL_KEY_PATH.to_string()),
+                ),
                 epoch_len_s: o.epoch_len_s.unwrap_or(DEFAULT_EPOCH_S),
                 force: o.force,
             })
@@ -467,10 +526,22 @@ mod tests {
     #[test]
     fn filter_options() {
         let r = run(&["filter", "--color", "--limit", "5", "--type", "dns_query"]);
-        assert!(matches!(r.command, Command::Filter { color: true, limit: Some(5) }));
+        assert!(matches!(
+            r.command,
+            Command::Filter {
+                color: true,
+                limit: Some(5)
+            }
+        ));
         assert_eq!(r.filter.types, vec![EventType::DnsQuery]);
         let r = run(&["filter"]);
-        assert!(matches!(r.command, Command::Filter { color: false, limit: None }));
+        assert!(matches!(
+            r.command,
+            Command::Filter {
+                color: false,
+                limit: None
+            }
+        ));
         assert!(err(&["filter", "--top", "3"]).contains("--top is not valid for filter"));
         assert!(err(&["filter", "--strict"]).contains("--strict is not valid for filter"));
     }
@@ -487,11 +558,18 @@ mod tests {
         }
         assert_eq!(r.paths, vec!["dir"]);
         let r = run(&["verify", "--key-file=-"]);
-        assert!(matches!(r.command, Command::Verify { ref key_files, strict: false } if key_files == &["-"]));
+        assert!(
+            matches!(r.command, Command::Verify { ref key_files, strict: false } if key_files == &["-"])
+        );
         let r = run(&["verify", "--key-file", "a", "--key-file=b", "dir"]);
-        assert!(matches!(r.command, Command::Verify { ref key_files, .. } if key_files == &["a", "b"]));
+        assert!(
+            matches!(r.command, Command::Verify { ref key_files, .. } if key_files == &["a", "b"])
+        );
         let msg = err(&["verify", "--key-file", "-", "-"]);
-        assert!(msg.contains("cannot be combined with - as a log path"), "{msg}");
+        assert!(
+            msg.contains("cannot be combined with - as a log path"),
+            "{msg}"
+        );
         assert!(err(&["verify", "--key-file", "-", "--key-file", "-"]).contains("only once"));
         // A seed on stdin with a real log path is fine.
         run(&["verify", "--key-file", "-", "log.elog"]);
@@ -504,7 +582,11 @@ mod tests {
     fn setup_keys_parsing() {
         let r = run(&["setup-keys"]);
         match r.command {
-            Command::SetupKeys { path, epoch_len_s, force } => {
+            Command::SetupKeys {
+                path,
+                epoch_len_s,
+                force,
+            } => {
                 assert_eq!(path, PathBuf::from(DEFAULT_SEAL_KEY_PATH));
                 assert_eq!(epoch_len_s, 900);
                 assert!(!force);
@@ -514,7 +596,11 @@ mod tests {
         assert!(r.paths.is_empty());
         let r = run(&["setup-keys", "--path", "/tmp/k", "--epoch", "1h", "--force"]);
         match r.command {
-            Command::SetupKeys { path, epoch_len_s, force } => {
+            Command::SetupKeys {
+                path,
+                epoch_len_s,
+                force,
+            } => {
                 assert_eq!(path, PathBuf::from("/tmp/k"));
                 assert_eq!(epoch_len_s, 3600);
                 assert!(force);

@@ -48,7 +48,11 @@ fn decode_v4(p: &[u8]) -> Option<Datagram<'_>> {
     }
     // Total length is 0 on some offloaded packets; fall back to what was captured.
     let total = be16(p, 2);
-    let end = if (ihl + UDP_HEADER..=p.len()).contains(&total) { total } else { p.len() };
+    let end = if (ihl + UDP_HEADER..=p.len()).contains(&total) {
+        total
+    } else {
+        p.len()
+    };
     let src = IpAddr::V4(Ipv4Addr::new(p[12], p[13], p[14], p[15]));
     let dst = IpAddr::V4(Ipv4Addr::new(p[16], p[17], p[18], p[19]));
     udp(&p[ihl..end], src, dst)

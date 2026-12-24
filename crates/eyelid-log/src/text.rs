@@ -46,7 +46,10 @@ mod tests {
     #[test]
     fn timestamps_render_as_utc_with_millis() {
         assert_eq!(ts_or_q(Some(0)), "1970-01-01T00:00:00.000Z");
-        assert_eq!(end_or_running(Some(1_709_164_800_123_999_999)), "2024-02-29T00:00:00.123Z");
+        assert_eq!(
+            end_or_running(Some(1_709_164_800_123_999_999)),
+            "2024-02-29T00:00:00.123Z"
+        );
     }
 
     #[test]
@@ -57,7 +60,13 @@ mod tests {
         assert_eq!(short_id(Some("12345678")), "12345678");
         assert_eq!(short_id(Some("123456789abc")), "12345678");
         // A cut inside a multi-byte character must not panic; the string is kept whole.
-        assert_eq!(short_id(Some("a\u{e9}\u{e9}\u{e9}\u{e9}")), "a\u{e9}\u{e9}\u{e9}\u{e9}");
-        assert_eq!(short_id(Some("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}")), "\u{e9}\u{e9}\u{e9}\u{e9}");
+        assert_eq!(
+            short_id(Some("a\u{e9}\u{e9}\u{e9}\u{e9}")),
+            "a\u{e9}\u{e9}\u{e9}\u{e9}"
+        );
+        assert_eq!(
+            short_id(Some("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}")),
+            "\u{e9}\u{e9}\u{e9}\u{e9}"
+        );
     }
 }

@@ -50,13 +50,20 @@ fn is_clang(path: &Path) -> bool {
 
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
+    let manifest_dir =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
     let bpf_src_dir = manifest_dir.join("src").join("bpf");
 
     println!("cargo:rerun-if-env-changed=CLANG");
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed={}", bpf_src_dir.join("vmlinux_defs.h").display());
-    println!("cargo:rerun-if-changed={}", bpf_src_dir.join("maps.bpf.h").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        bpf_src_dir.join("vmlinux_defs.h").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        bpf_src_dir.join("maps.bpf.h").display()
+    );
 
     let clang = match find_clang() {
         Some(c) => c,

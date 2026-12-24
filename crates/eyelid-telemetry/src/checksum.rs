@@ -14,10 +14,11 @@ pub(crate) fn parse_checksum_line(line: &str) -> Option<([u8; 32], &str)> {
         return None;
     }
     let bytes = line.as_bytes();
-    let effective = match (1..bytes.len()).find(|&i| bytes[i] == b'#' && bytes[i - 1].is_ascii_whitespace()) {
-        Some(i) => line[..i].trim(),
-        None => line,
-    };
+    let effective =
+        match (1..bytes.len()).find(|&i| bytes[i] == b'#' && bytes[i - 1].is_ascii_whitespace()) {
+            Some(i) => line[..i].trim(),
+            None => line,
+        };
     let hash_str = effective.split_whitespace().next()?;
     let hash = eyelid_common::util::hex_decode_32(hash_str)?;
     // The path is the remainder of the line after the hash.
@@ -27,7 +28,9 @@ pub(crate) fn parse_checksum_line(line: &str) -> Option<([u8; 32], &str)> {
 }
 
 /// Parses every valid line of `content`, yielding the digest and the path as a `PathBuf`.
-pub(crate) fn parse_checksum_lines(content: &str) -> impl Iterator<Item = ([u8; 32], PathBuf)> + '_ {
+pub(crate) fn parse_checksum_lines(
+    content: &str,
+) -> impl Iterator<Item = ([u8; 32], PathBuf)> + '_ {
     content
         .lines()
         .filter_map(parse_checksum_line)
@@ -42,7 +45,11 @@ mod tests {
 
     #[test]
     fn accepts_the_three_separator_forms_and_inline_comments() {
-        for line in [format!("{HASH}  /bin/ls"), format!("{HASH} *\t/bin/ls"), format!("{HASH} /bin/ls # note")] {
+        for line in [
+            format!("{HASH}  /bin/ls"),
+            format!("{HASH} *\t/bin/ls"),
+            format!("{HASH} /bin/ls # note"),
+        ] {
             let (hash, path) = parse_checksum_line(&line).unwrap();
             assert_eq!(hash[31], 1);
             assert_eq!(path, "/bin/ls");

@@ -72,7 +72,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             _ => (arg.clone(), None),
         };
         let value = |iter: &mut std::vec::IntoIter<String>| {
-            inline.clone().or_else(|| iter.next()).ok_or_else(|| format!("{name} needs a value"))
+            inline
+                .clone()
+                .or_else(|| iter.next())
+                .ok_or_else(|| format!("{name} needs a value"))
         };
         match name.as_str() {
             "-h" | "--help" => return Ok(Cli::Help),
@@ -85,7 +88,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
             _ => return Err(format!("unknown argument '{arg}'")),
         }
     }
-    Ok(if check { Cli::CheckConfig(cfg) } else { Cli::Run(cfg) })
+    Ok(if check {
+        Cli::CheckConfig(cfg)
+    } else {
+        Cli::Run(cfg)
+    })
 }
 
 /// Loads the adapters. A missing file at the default path means no adapters; a missing file
@@ -94,7 +101,9 @@ fn load_adapters(cfg: &Config) -> Result<Vec<Adapter>, String> {
     let path = cfg.config.as_deref().unwrap_or(DEFAULT_CONFIG_PATH);
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && cfg.config.is_none() => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && cfg.config.is_none() => {
+            return Ok(Vec::new())
+        }
         Err(e) => return Err(format!("cannot read {path}: {e}")),
     };
     adapter::parse_config(&content).map_err(|e| format!("{path}: {e}"))
@@ -113,7 +122,11 @@ fn notification_for(item: Item, source: &str, now_ns: u64, min: Severity) -> Opt
 ///
 /// Returns the number of bytes consumed; a value below [`READ_CHUNK_MAX`] means the source is
 /// drained for now.
-fn pump(src: &mut LogSource, min: Severity, out: &mut dyn FnMut(Notification)) -> io::Result<usize> {
+fn pump(
+    src: &mut LogSource,
+    min: Severity,
+    out: &mut dyn FnMut(Notification),
+) -> io::Result<usize> {
     let label = src.label().to_owned();
     src.read_items(READ_CHUNK_MAX, &mut |item| {
         if let Some(n) = notification_for(item, &label, now_epoch_ns(), min) {
@@ -205,7 +218,12 @@ fn open_log(cfg: &Config) -> Result<Option<LogSource>, String> {
                 }
                 sleep_unless_stopped(OPEN_RETRY);
             }
-            Err(e) => return Err(format!("cannot open {}: {e}", notification::sanitize(&cfg.log))),
+            Err(e) => {
+                return Err(format!(
+                    "cannot open {}: {e}",
+                    notification::sanitize(&cfg.log)
+                ))
+            }
         }
     }
     Ok(None)
@@ -215,15 +233,24 @@ fn run(cfg: Config) -> Result<(), String> {
     install_signal_handlers().map_err(|e| format!("signal handlers: {e}"))?;
     let adapters = load_adapters(&cfg)?;
     if adapters.is_empty() {
-        eyelid_common::warn!("eyelid-notify: no adapters configured; notifications go to stderr only");
+        eyelid_common::warn!(
+            "eyelid-notify: no adapters configured; notifications go to stderr only"
+        );
     }
     let host = hostname();
-    let Some(mut src) = open_log(&cfg)? else { return Ok(()) };
+    let Some(mut src) = open_log(&cfg)? else {
+        return Ok(());
+    };
     while !STOP.load(Ordering::SeqCst) {
-        match pump(&mut src, cfg.min_severity, &mut |n| deliver(&n, &host, &adapters)) {
+        match pump(&mut src, cfg.min_severity, &mut |n| {
+            deliver(&n, &host, &adapters)
+        }) {
             Ok(n) if n >= READ_CHUNK_MAX => continue,
             Ok(_) => {}
-            Err(e) => eyelid_common::error!("eyelid-notify: read {}: {e}", notification::sanitize(src.label())),
+            Err(e) => eyelid_common::error!(
+                "eyelid-notify: read {}: {e}",
+                notification::sanitize(src.label())
+            ),
         }
         if src.is_ended() {
             break;
@@ -241,14 +268,18 @@ fn main() {
             Ok(adapters) => {
                 println!("eyelid-notify: {} adapter(s)", adapters.len());
                 for a in &adapters {
-                println!(
-                    "  {}: {} (min_severity {}, timeout {}s{})",
-                    a.name,
-                    a.command.display(),
-                    a.min_severity,
-                    a.timeout.as_secs(),
-                    if a.pass_env.is_empty() { String::new() } else { format!(", pass_env {}", a.pass_env.join(" ")) }
-                );
+                    println!(
+                        "  {}: {} (min_severity {}, timeout {}s{})",
+                        a.name,
+                        a.command.display(),
+                        a.min_severity,
+                        a.timeout.as_secs(),
+                        if a.pass_env.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", pass_env {}", a.pass_env.join(" "))
+                        }
+                    );
                 }
             }
             Err(e) => {

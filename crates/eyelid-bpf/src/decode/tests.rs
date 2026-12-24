@@ -71,13 +71,17 @@ fn exec_strings_use_full_field_when_not_nul_terminated_and_cut_at_first_nul() {
     let mut s = exec_sample();
     s[32..48].copy_from_slice(b"0123456789abcdef"); // comm fills all 16 bytes
     s[48..304].fill(b'x'); // filename fills all 256 bytes
-    let TelemetryRecord::ProcessExec(e) = decode_event(&s, 0).unwrap() else { panic!() };
+    let TelemetryRecord::ProcessExec(e) = decode_event(&s, 0).unwrap() else {
+        panic!()
+    };
     assert_eq!(e.comm, "0123456789abcdef");
     assert_eq!(e.filename.len(), 256);
 
     let mut s = exec_sample();
     s[48..64].copy_from_slice(b"ab\0cd\0\0\0\0\0\0\0\0\0\0\0");
-    let TelemetryRecord::ProcessExec(e) = decode_event(&s, 0).unwrap() else { panic!() };
+    let TelemetryRecord::ProcessExec(e) = decode_event(&s, 0).unwrap() else {
+        panic!()
+    };
     assert_eq!(e.filename, "ab", "bytes after the first NUL are ignored");
 }
 
@@ -85,7 +89,9 @@ fn exec_strings_use_full_field_when_not_nul_terminated_and_cut_at_first_nul() {
 fn exec_strings_with_invalid_utf8_are_lossy() {
     let mut s = exec_sample();
     s[32..36].copy_from_slice(&[b'a', 0xff, b'b', 0]);
-    let TelemetryRecord::ProcessExec(e) = decode_event(&s, 0).unwrap() else { panic!() };
+    let TelemetryRecord::ProcessExec(e) = decode_event(&s, 0).unwrap() else {
+        panic!()
+    };
     assert_eq!(e.comm, "a\u{fffd}b");
 }
 
@@ -102,7 +108,9 @@ fn exec_ignores_trailing_bytes_but_rejects_short_buffers() {
 fn timestamp_offset_wraps_instead_of_overflowing() {
     let mut s = exec_sample();
     put_u64(&mut s, 24, u64::MAX);
-    let TelemetryRecord::ProcessExec(e) = decode_event(&s, 2).unwrap() else { panic!() };
+    let TelemetryRecord::ProcessExec(e) = decode_event(&s, 2).unwrap() else {
+        panic!()
+    };
     assert_eq!(e.timestamp_ns, 1);
 }
 
@@ -119,7 +127,9 @@ fn decodes_exit_event() {
         })
     );
     // Signal death: SIGKILL -> 128 + 9.
-    let TelemetryRecord::ProcessExit(e) = decode_event(&exit_sample(9), 0).unwrap() else { panic!() };
+    let TelemetryRecord::ProcessExit(e) = decode_event(&exit_sample(9), 0).unwrap() else {
+        panic!()
+    };
     assert_eq!(e.exit_code, 137);
     assert!(decode_event(&exit_sample(0)[..PROCESS_EXIT_EVENT_LEN - 1], 0).is_none());
 }
@@ -129,7 +139,11 @@ fn exit_status_decoding() {
     assert_eq!(decode_exit_status(0), 0);
     assert_eq!(decode_exit_status(1 << 8), 1);
     assert_eq!(decode_exit_status(255 << 8), 255);
-    assert_eq!(decode_exit_status(0x1ff << 8), 255, "only 8 exit bits are used");
+    assert_eq!(
+        decode_exit_status(0x1ff << 8),
+        255,
+        "only 8 exit bits are used"
+    );
     assert_eq!(decode_exit_status(11), 139);
     assert_eq!(decode_exit_status(0x7f), 255);
     // Core-dump flag (0x80) does not alter the signal number.
@@ -173,7 +187,9 @@ fn decodes_ipv6_socket_event() {
     let dst: Ipv6Addr = "2001:db8::ffff".parse().unwrap();
     s[16..32].copy_from_slice(&src.octets());
     s[32..48].copy_from_slice(&dst.octets());
-    let TelemetryRecord::SocketState(e) = decode_event(&s, 0).unwrap() else { panic!() };
+    let TelemetryRecord::SocketState(e) = decode_event(&s, 0).unwrap() else {
+        panic!()
+    };
     assert_eq!(e.saddr, IpAddr::V6(src));
     assert_eq!(e.daddr, IpAddr::V6(dst));
     assert_eq!((e.sport, e.dport, e.timestamp_ns), (40000, 443, 11));
@@ -197,7 +213,11 @@ fn unknown_or_tiny_samples_are_dropped() {
         assert!(decode_event(&s, 0).is_none(), "kind {kind}");
     }
     // Only the type word: every known type needs its full struct.
-    for kind in [EVENT_TYPE_PROCESS_EXEC, EVENT_TYPE_PROCESS_EXIT, EVENT_TYPE_SOCKET_STATE] {
+    for kind in [
+        EVENT_TYPE_PROCESS_EXEC,
+        EVENT_TYPE_PROCESS_EXIT,
+        EVENT_TYPE_SOCKET_STATE,
+    ] {
         assert!(decode_event(&kind.to_le_bytes(), 0).is_none());
     }
 }

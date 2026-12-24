@@ -60,7 +60,11 @@ pub enum Problem {
     /// The segment path does not exist although the open file is still written.
     PathMissing { path: PathBuf },
     /// The segment path names a different file than the open one (renamed away and replaced).
-    PathReplaced { path: PathBuf, stdout: FileId, found: FileId },
+    PathReplaced {
+        path: PathBuf,
+        stdout: FileId,
+        found: FileId,
+    },
 }
 
 impl Problem {
@@ -77,7 +81,11 @@ impl Problem {
                  still writes to an open file; {TAIL}",
                 path.display()
             ),
-            Self::PathReplaced { path, stdout, found } => format!(
+            Self::PathReplaced {
+                path,
+                stdout,
+                found,
+            } => format!(
                 "log output check failed: log segment '{}' (dev:ino {found}) is no longer \
                  the open log segment (dev:ino {stdout}); it was renamed or replaced; {TAIL}",
                 path.display()
@@ -95,7 +103,9 @@ pub fn assess(out: &StdoutState, log_path: Option<&Path>, probe: PathProbe) -> O
     }
     let path = log_path?;
     match probe {
-        PathProbe::Missing => Some(Problem::PathMissing { path: path.to_path_buf() }),
+        PathProbe::Missing => Some(Problem::PathMissing {
+            path: path.to_path_buf(),
+        }),
         PathProbe::Present(found) if found != out.id => Some(Problem::PathReplaced {
             path: path.to_path_buf(),
             stdout: out.id,
@@ -131,7 +141,9 @@ impl LogGuard {
                         "log output recovered: log segment '{}' is again the open log segment",
                         path.display()
                     ),
-                    None => "log output recovered: the open log segment is the log again".to_string(),
+                    None => {
+                        "log output recovered: the open log segment is the log again".to_string()
+                    }
                 })
             }
             _ => None,
@@ -140,7 +152,10 @@ impl LogGuard {
 }
 
 fn file_id(md: &Metadata) -> FileId {
-    FileId { dev: md.dev(), ino: md.ino() }
+    FileId {
+        dev: md.dev(),
+        ino: md.ino(),
+    }
 }
 
 /// Builds the segment state from an `fstat` result; `None` unless it is a regular file.
@@ -156,7 +171,9 @@ pub fn stdout_state(md: &Metadata, deleted_link: bool) -> Option<StdoutState> {
 pub fn probe_path(path: &Path) -> PathProbe {
     match std::fs::metadata(path) {
         Ok(md) => PathProbe::Present(file_id(&md)),
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => PathProbe::Missing,
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {
+            PathProbe::Missing
+        }
         Err(_) => PathProbe::Unknown,
     }
 }
@@ -183,24 +200,46 @@ mod tests {
     }
 
     fn state(ino: u64, nlink: u64, deleted_link: bool) -> StdoutState {
-        StdoutState { id: id(ino), nlink, deleted_link }
+        StdoutState {
+            id: id(ino),
+            nlink,
+            deleted_link,
+        }
     }
 
     #[test]
     fn assess_covers_unlinked_missing_replaced_and_healthy() {
         let p = Path::new("/log/seg");
-        assert_eq!(assess(&state(5, 0, false), Some(p), PathProbe::Present(id(5))), Some(Problem::Unlinked));
-        assert_eq!(assess(&state(5, 1, true), Some(p), PathProbe::Present(id(5))), Some(Problem::Unlinked));
+        assert_eq!(
+            assess(&state(5, 0, false), Some(p), PathProbe::Present(id(5))),
+            Some(Problem::Unlinked)
+        );
+        assert_eq!(
+            assess(&state(5, 1, true), Some(p), PathProbe::Present(id(5))),
+            Some(Problem::Unlinked)
+        );
         assert_eq!(
             assess(&state(5, 1, false), Some(p), PathProbe::Missing),
-            Some(Problem::PathMissing { path: p.to_path_buf() })
+            Some(Problem::PathMissing {
+                path: p.to_path_buf()
+            })
         );
         assert_eq!(
             assess(&state(5, 1, false), Some(p), PathProbe::Present(id(6))),
-            Some(Problem::PathReplaced { path: p.to_path_buf(), stdout: id(5), found: id(6) })
+            Some(Problem::PathReplaced {
+                path: p.to_path_buf(),
+                stdout: id(5),
+                found: id(6)
+            })
         );
-        assert_eq!(assess(&state(5, 1, false), Some(p), PathProbe::Present(id(5))), None);
-        assert_eq!(assess(&state(5, 1, false), Some(p), PathProbe::Unknown), None);
+        assert_eq!(
+            assess(&state(5, 1, false), Some(p), PathProbe::Present(id(5))),
+            None
+        );
+        assert_eq!(
+            assess(&state(5, 1, false), Some(p), PathProbe::Unknown),
+            None
+        );
     }
 
     #[test]
@@ -208,7 +247,10 @@ mod tests {
         let mut g = LogGuard::new();
         let p = Path::new("/log/seg");
         assert!(g.observe(None, Some(p)).is_none());
-        assert!(g.observe(Some(Problem::Unlinked), Some(p)).unwrap().contains("log segment"));
+        assert!(g
+            .observe(Some(Problem::Unlinked), Some(p))
+            .unwrap()
+            .contains("log segment"));
         assert!(g.observe(Some(Problem::Unlinked), Some(p)).is_none());
         assert!(g.observe(None, Some(p)).unwrap().contains("recovered"));
         assert!(g.observe(None, Some(p)).is_none());
@@ -224,10 +266,16 @@ mod tests {
 
         let moved = dir.join("seg.moved");
         std::fs::rename(&path, &moved).unwrap();
-        assert!(matches!(check(file.as_fd(), &path), Some(Some(Problem::PathMissing { .. }))));
+        assert!(matches!(
+            check(file.as_fd(), &path),
+            Some(Some(Problem::PathMissing { .. }))
+        ));
 
         File::create(&path).unwrap();
-        assert!(matches!(check(file.as_fd(), &path), Some(Some(Problem::PathReplaced { .. }))));
+        assert!(matches!(
+            check(file.as_fd(), &path),
+            Some(Some(Problem::PathReplaced { .. }))
+        ));
 
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(&moved).unwrap();

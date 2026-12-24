@@ -70,7 +70,10 @@ impl Blake3Hasher {
     pub fn hash_open_file(&mut self, mut file: File) -> io::Result<[u8; 32]> {
         let metadata = file.metadata()?;
         if !metadata.file_type().is_file() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
         }
         let key = InodeKey {
             dev: metadata.dev(),
@@ -124,7 +127,9 @@ impl Blake3Hasher {
         self.access_counter += 1;
 
         if self.cache.len() >= self.capacity && !self.cache.contains_key(&key) {
-            if let Some((&lru_key, _)) = self.cache.iter().min_by_key(|(_, entry)| entry.last_access) {
+            if let Some((&lru_key, _)) =
+                self.cache.iter().min_by_key(|(_, entry)| entry.last_access)
+            {
                 self.cache.remove(&lru_key);
             }
         }

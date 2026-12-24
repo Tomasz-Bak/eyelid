@@ -12,6 +12,6 @@ pub mod util;
 
 pub use alert::{Alert, Severity};
 pub use events::{
-    format_time, DnsAction, DnsEvent, EncryptedDnsBasis, EncryptedDnsEvent, EncryptedDnsKind, EventType, ProcessEvent, ProcessExitEvent, SocketEvent,
-    TelemetryRecord,
+    format_time, DnsAction, DnsEvent, EncryptedDnsBasis, EncryptedDnsEvent, EncryptedDnsKind,
+    EventType, ProcessEvent, ProcessExitEvent, SocketEvent, TelemetryRecord,
 };

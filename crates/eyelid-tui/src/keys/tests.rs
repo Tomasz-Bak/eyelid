@@ -6,20 +6,30 @@ fn dec(b: &[u8]) -> Vec<Key> {
 
 #[test]
 fn plain_and_control_bytes() {
-    assert_eq!(dec(b"aZ/"), vec![Key::Char('a'), Key::Char('Z'), Key::Char('/')]);
+    assert_eq!(
+        dec(b"aZ/"),
+        vec![Key::Char('a'), Key::Char('Z'), Key::Char('/')]
+    );
     assert_eq!(dec(b"\r\n"), vec![Key::Enter, Key::Enter]);
     assert_eq!(dec(&[0x7f, 0x08]), vec![Key::Backspace, Key::Backspace]);
     assert_eq!(dec(b"\t"), vec![Key::Tab]);
     assert_eq!(dec(&[0x03]), vec![Key::CtrlC]);
     // Other control bytes are dropped without disturbing neighbours.
-    assert_eq!(dec(&[b'a', 0x01, 0x00, 0x1a, b'b']), vec![Key::Char('a'), Key::Char('b')]);
+    assert_eq!(
+        dec(&[b'a', 0x01, 0x00, 0x1a, b'b']),
+        vec![Key::Char('a'), Key::Char('b')]
+    );
     assert_eq!(dec(b""), Vec::<Key>::new());
 }
 
 #[test]
 fn every_known_escape_sequence_maps() {
     for (seq, key) in SEQUENCES {
-        assert_eq!(decode_partial(seq, false), (vec![key], seq.len()), "{seq:?}");
+        assert_eq!(
+            decode_partial(seq, false),
+            (vec![key], seq.len()),
+            "{seq:?}"
+        );
     }
 }
 
@@ -58,7 +68,11 @@ fn partial_sequences_wait_unless_flushed() {
         assert!(!consumed_all, "{partial:?} must keep its tail");
         assert!(keys.len() <= 1);
         let (_, used_flush) = decode_partial(partial, true);
-        assert_eq!(used_flush, partial.len(), "flush consumes everything: {partial:?}");
+        assert_eq!(
+            used_flush,
+            partial.len(),
+            "flush consumes everything: {partial:?}"
+        );
     }
     // Flushing an incomplete CSI drops it; it is never typed as characters.
     assert_eq!(dec(b"\x1b[1;"), Vec::<Key>::new());
@@ -67,11 +81,17 @@ fn partial_sequences_wait_unless_flushed() {
 
 #[test]
 fn utf8_multibyte_characters() {
-    assert_eq!(dec("é日🙂".as_bytes()), vec![Key::Char('é'), Key::Char('日'), Key::Char('🙂')]);
+    assert_eq!(
+        dec("é日🙂".as_bytes()),
+        vec![Key::Char('é'), Key::Char('日'), Key::Char('🙂')]
+    );
     let snow = "☃".as_bytes();
     // Truncated multi-byte character waits for the rest, unless flushed.
     assert_eq!(decode_partial(&snow[..2], false), (vec![], 0));
-    assert_eq!(decode_partial(b"a\xe2\x98", false), (vec![Key::Char('a')], 1));
+    assert_eq!(
+        decode_partial(b"a\xe2\x98", false),
+        (vec![Key::Char('a')], 1)
+    );
     assert_eq!(decode_partial(&snow[..2], true), (vec![], 2));
 }
 

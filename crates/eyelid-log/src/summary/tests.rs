@@ -3,7 +3,11 @@ use eyelid_logfmt::body::{Reload, Retire, RetireReason, SegmentEnd, SegmentStart
 use eyelid_logfmt::kind::FrameKind;
 
 fn corrupt(offset: u64) -> Anomaly {
-    Anomaly::Corrupt { offset, skipped: 3, reason: "bad crc".into() }
+    Anomaly::Corrupt {
+        offset,
+        skipped: 3,
+        reason: "bad crc".into(),
+    }
 }
 
 #[test]
@@ -13,14 +17,28 @@ fn anomalies_are_counted_per_name_with_five_examples() {
         b.add_anomaly("a.log", &corrupt(i * 10));
     }
     b.add_anomaly("b.log", &Anomaly::ChainBreak { offset: 7, seq: 9 });
-    b.add_anomaly("b.log", &Anomaly::TruncatedTail { offset: 99, have: 4 });
     b.add_anomaly(
         "b.log",
-        &Anomaly::Undecodable { offset: 1, kind: FrameKind::Boot, reason: "x".into() },
+        &Anomaly::TruncatedTail {
+            offset: 99,
+            have: 4,
+        },
+    );
+    b.add_anomaly(
+        "b.log",
+        &Anomaly::Undecodable {
+            offset: 1,
+            kind: FrameKind::Boot,
+            reason: "x".into(),
+        },
     );
     let s = b.finish();
-    let counts: Vec<(&str, u64)> =
-        s.integrity.by_name.iter().map(|c| (c.key.as_str(), c.count)).collect();
+    let counts: Vec<(&str, u64)> = s
+        .integrity
+        .by_name
+        .iter()
+        .map(|c| (c.key.as_str(), c.count))
+        .collect();
     assert_eq!(
         counts,
         [
@@ -50,7 +68,10 @@ fn segment_markers_are_counted() {
         prev: None,
         prev_unreadable: false,
     }));
-    b.add_body(&Body::SegmentEnd(SegmentEnd { timestamp_ns: 2, next_segment: 2 }));
+    b.add_body(&Body::SegmentEnd(SegmentEnd {
+        timestamp_ns: 2,
+        next_segment: 2,
+    }));
     b.add_body(&Body::SegmentStart(SegmentStart {
         timestamp_ns: 3,
         segment: 2,
@@ -69,9 +90,16 @@ fn segment_markers_are_counted() {
     let s = b.finish();
     assert_eq!(
         s.segments,
-        SegmentStats { segments: 2, rotations: 1, retired: 2, retired_bytes: 150 }
+        SegmentStats {
+            segments: 2,
+            rotations: 1,
+            retired: 2,
+            retired_bytes: 150
+        }
     );
-    assert!(s.to_string().contains("2 segments, 1 rotations, 2 retired (150 bytes)"));
+    assert!(s
+        .to_string()
+        .contains("2 segments, 1 rotations, 2 retired (150 bytes)"));
 }
 
 #[test]
@@ -116,15 +144,16 @@ fn alerts_are_listed_in_time_order_and_escaped() {
     assert_eq!(s.alerts_total, 2);
     assert_eq!(s.alerts[0].timestamp_ns, 3);
     let text = s.to_string();
-    assert!(text.contains("CRITICAL  hash_mismatch  pid 7 ev\\x1bil  binary /usr/bin/ls"), "{text}");
+    assert!(
+        text.contains("CRITICAL  hash_mismatch  pid 7 ev\\x1bil  binary /usr/bin/ls"),
+        "{text}"
+    );
     assert!(!text.contains('\x1b'));
 }
 
 mod more {
     use super::*;
-    use crate::fixtures::{
-        SEC, dns, enc_dns, exec, exit, proc_event, snapshot, sock, sock_domain,
-    };
+    use crate::fixtures::{dns, enc_dns, exec, exit, proc_event, snapshot, sock, sock_domain, SEC};
     use eyelid_logfmt::body::{Boot, Heartbeat, Notice, NoticeLevel, Shutdown};
 
     fn feed(b: &mut SummaryBuilder, procs: &mut ProcIndex, rec: &TelemetryRecord) {
@@ -151,15 +180,22 @@ mod more {
     }
 
     fn shutdown(ts: u64) -> Body {
-        Body::Shutdown(Shutdown { timestamp_ns: ts, boot_id: None })
+        Body::Shutdown(Shutdown {
+            timestamp_ns: ts,
+            boot_id: None,
+        })
     }
 
     fn beat(ts: u64, n: u64) -> Body {
-        Body::Heartbeat(Heartbeat { timestamp_ns: ts, beat: n })
+        Body::Heartbeat(Heartbeat {
+            timestamp_ns: ts,
+            beat: n,
+        })
     }
 
     fn dns_with(f: impl FnOnce(&mut eyelid_common::events::DnsEvent)) -> TelemetryRecord {
-        let TelemetryRecord::DnsQuery(mut e) = dns(Some(5), Some("resolver"), "a.example", 10) else {
+        let TelemetryRecord::DnsQuery(mut e) = dns(Some(5), Some("resolver"), "a.example", 10)
+        else {
             unreachable!()
         };
         f(&mut e);
@@ -187,13 +223,53 @@ mod more {
     #[test]
     fn latency_percentiles_use_nearest_rank() {
         assert_eq!(latency(&[]), None);
-        assert_eq!(latency(&[7]), Some(Latency { p50: 7, p95: 7, max: 7, samples: 1 }));
-        assert_eq!(latency(&[10, 20]), Some(Latency { p50: 10, p95: 20, max: 20, samples: 2 }));
-        assert_eq!(latency(&[1, 2, 3]), Some(Latency { p50: 2, p95: 3, max: 3, samples: 3 }));
+        assert_eq!(
+            latency(&[7]),
+            Some(Latency {
+                p50: 7,
+                p95: 7,
+                max: 7,
+                samples: 1
+            })
+        );
+        assert_eq!(
+            latency(&[10, 20]),
+            Some(Latency {
+                p50: 10,
+                p95: 20,
+                max: 20,
+                samples: 2
+            })
+        );
+        assert_eq!(
+            latency(&[1, 2, 3]),
+            Some(Latency {
+                p50: 2,
+                p95: 3,
+                max: 3,
+                samples: 3
+            })
+        );
         let v: Vec<u64> = (1..=20).collect();
-        assert_eq!(latency(&v), Some(Latency { p50: 10, p95: 19, max: 20, samples: 20 }));
+        assert_eq!(
+            latency(&v),
+            Some(Latency {
+                p50: 10,
+                p95: 19,
+                max: 20,
+                samples: 20
+            })
+        );
         let v: Vec<u64> = (1..=100).collect();
-        assert_eq!(latency(&v), Some(Latency { p50: 50, p95: 95, max: 100, samples: 100 }));
+        assert_eq!(
+            latency(&v),
+            Some(Latency {
+                p50: 50,
+                p95: 95,
+                max: 100,
+                samples: 100
+            })
+        );
     }
 
     #[test]
@@ -203,14 +279,35 @@ mod more {
         for us in [300, 100, 200] {
             feed(&mut b, &mut procs, &dns_with(|e| e.latency_us = us));
         }
-        feed(&mut b, &mut procs, &dns_with(|e| { e.rcode = None; e.latency_us = 9_999; }));
-        feed(&mut b, &mut procs, &dns_with(|e| { e.unsolicited = true; e.latency_us = 8_888; }));
+        feed(
+            &mut b,
+            &mut procs,
+            &dns_with(|e| {
+                e.rcode = None;
+                e.latency_us = 9_999;
+            }),
+        );
+        feed(
+            &mut b,
+            &mut procs,
+            &dns_with(|e| {
+                e.unsolicited = true;
+                e.latency_us = 8_888;
+            }),
+        );
         let s = b.finish();
         assert_eq!(
             s.dns_latency_us,
-            Some(Latency { p50: 200, p95: 300, max: 300, samples: 3 })
+            Some(Latency {
+                p50: 200,
+                p95: 300,
+                max: 300,
+                samples: 3
+            })
         );
-        assert!(s.to_string().contains("\nDNS latency (us)\n  p50 200  p95 300  max 300  samples 3\n"));
+        assert!(s
+            .to_string()
+            .contains("\nDNS latency (us)\n  p50 200  p95 300  max 300  samples 3\n"));
     }
 
     #[test]
@@ -227,12 +324,20 @@ mod more {
             (7, "cat", "/bin/cat"),
             (8, "awk", "/bin/awk"),
         ] {
-            feed(&mut b, &mut procs, &exec(pid, 1, comm, path, 100 + u64::from(pid)));
+            feed(
+                &mut b,
+                &mut procs,
+                &exec(pid, 1, comm, path, 100 + u64::from(pid)),
+            );
         }
         let mut p = proc_event(9, 1, "py", "python", 200);
         p.exe_path = Some("/usr/bin/python3".into());
         feed(&mut b, &mut procs, &TelemetryRecord::ProcessExec(p));
-        feed(&mut b, &mut procs, &snapshot(10, 1, "init", "/sbin/init", 5));
+        feed(
+            &mut b,
+            &mut procs,
+            &snapshot(10, 1, "init", "/sbin/init", 5),
+        );
         let s = b.finish();
         assert_eq!(s.records, 10);
         assert_eq!(keys(&s.by_type)[0], ("process_exec", 10));
@@ -242,8 +347,13 @@ mod more {
         // The snapshot's start time (5) still widens the span.
         assert_eq!((s.first_ns, s.last_ns), (Some(5), Some(200)));
         let text = s.to_string();
-        assert!(text.contains("\nSnapshot execs\n           1  already-running"), "{text}");
-        assert!(text.contains("\nTop exec paths\n           3  /bin/sh\n           2  /bin/cat\n\n"));
+        assert!(
+            text.contains("\nSnapshot execs\n           1  already-running"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\nTop exec paths\n           3  /bin/sh\n           2  /bin/cat\n\n")
+        );
     }
 
     #[test]
@@ -266,13 +376,23 @@ mod more {
         let mut procs = ProcIndex::default();
         feed(&mut b, &mut procs, &exec(1, 0, "sh", "/bin/sh", 1));
         feed(&mut b, &mut procs, &exec(2, 0, "ls", "/bin/ls", 2));
-        for (pid, code, ts) in [(1, 0, 10), (1, 1, 11), (1, 1, 12), (2, 2, 13), (99, 139, 14), (99, -1, 15)] {
+        for (pid, code, ts) in [
+            (1, 0, 10),
+            (1, 1, 11),
+            (1, 1, 12),
+            (2, 2, 13),
+            (99, 139, 14),
+            (99, -1, 15),
+        ] {
             feed(&mut b, &mut procs, &exit(pid, code, ts));
         }
         let s = b.finish();
         assert_eq!(keys(&s.by_type)[1], ("process_exit", 6));
         // Exit codes are not subject to top-N: all four distinct codes stay, count desc then key.
-        assert_eq!(keys(&s.exit_codes), [("1", 2), ("-1", 1), ("139", 1), ("2", 1)]);
+        assert_eq!(
+            keys(&s.exit_codes),
+            [("1", 2), ("-1", 1), ("139", 1), ("2", 1)]
+        );
         // top_n = 1: "?" (pid 99, never exec'd) ties "sh" at 2; key order puts "?" first.
         assert_eq!(keys(&s.top_failing_comms), [("?", 2)]);
         let mut b = SummaryBuilder::new(5);
@@ -287,17 +407,46 @@ mod more {
     fn dns_tallies_flags_and_client_resolution() {
         let mut b = SummaryBuilder::new(10);
         let mut procs = ProcIndex::default();
-        feed(&mut b, &mut procs, &exec(5, 1, "indexed", "/bin/indexed", 1));
+        feed(
+            &mut b,
+            &mut procs,
+            &exec(5, 1, "indexed", "/bin/indexed", 1),
+        );
         // Explicit client comm wins over the process index.
-        feed(&mut b, &mut procs, &dns(Some(5), Some("explicit"), "a.example", 2));
+        feed(
+            &mut b,
+            &mut procs,
+            &dns(Some(5), Some("explicit"), "a.example", 2),
+        );
         // No comm: resolved through the pid.
         feed(&mut b, &mut procs, &dns(Some(5), None, "a.example", 3));
         // Neither comm nor known pid.
         feed(&mut b, &mut procs, &dns(Some(77), None, "b.example", 4));
         feed(&mut b, &mut procs, &dns(None, None, "b.example", 5));
-        feed(&mut b, &mut procs, &dns_with(|e| { e.rcode = Some(3); e.truncated = true; }));
-        feed(&mut b, &mut procs, &dns_with(|e| { e.rcode = Some(99); e.unsolicited = true; }));
-        feed(&mut b, &mut procs, &dns_with(|e| { e.rcode = None; e.action = DnsAction::Malformed; }));
+        feed(
+            &mut b,
+            &mut procs,
+            &dns_with(|e| {
+                e.rcode = Some(3);
+                e.truncated = true;
+            }),
+        );
+        feed(
+            &mut b,
+            &mut procs,
+            &dns_with(|e| {
+                e.rcode = Some(99);
+                e.unsolicited = true;
+            }),
+        );
+        feed(
+            &mut b,
+            &mut procs,
+            &dns_with(|e| {
+                e.rcode = None;
+                e.action = DnsAction::Malformed;
+            }),
+        );
         let s = b.finish();
         assert_eq!(keys(&s.by_type)[3], ("dns_query", 7));
         assert_eq!(keys(&s.top_domains), [("a.example", 5), ("b.example", 2)]);
@@ -307,9 +456,17 @@ mod more {
         );
         assert_eq!(
             keys(&s.rcodes),
-            [("NOERROR", 4), ("NO-RESPONSE", 1), ("NXDOMAIN", 1), ("OTHER", 1)]
+            [
+                ("NOERROR", 4),
+                ("NO-RESPONSE", 1),
+                ("NXDOMAIN", 1),
+                ("OTHER", 1)
+            ]
         );
-        assert_eq!((s.dns_malformed, s.dns_unsolicited, s.dns_truncated), (1, 1, 1));
+        assert_eq!(
+            (s.dns_malformed, s.dns_unsolicited, s.dns_truncated),
+            (1, 1, 1)
+        );
         let text = s.to_string();
         assert!(text.contains(
             "\nDNS anomalies\n           1  malformed datagrams\n           1  unsolicited responses\n           1  truncated responses\n"
@@ -341,11 +498,10 @@ mod more {
                 ("10.0.0.2:443 (example.com)", 1),
             ]
         );
-        assert_eq!(
-            keys(&s.top_connecting_comms),
-            [("curl", 3), ("?", 2)]
-        );
-        assert!(s.to_string().contains("\nUnattributed sockets\n           2  pid 0\n"));
+        assert_eq!(keys(&s.top_connecting_comms), [("curl", 3), ("?", 2)]);
+        assert!(s
+            .to_string()
+            .contains("\nUnattributed sockets\n           2  pid 0\n"));
     }
 
     #[test]
@@ -353,13 +509,20 @@ mod more {
         let mut b = SummaryBuilder::new(5);
         let mut procs = ProcIndex::default();
         feed(&mut b, &mut procs, &enc_dns(1, Some("curl"), None, 1));
-        feed(&mut b, &mut procs, &enc_dns(1, Some("curl"), Some("one.one.one.one"), 2));
+        feed(
+            &mut b,
+            &mut procs,
+            &enc_dns(1, Some("curl"), Some("one.one.one.one"), 2),
+        );
         feed(&mut b, &mut procs, &enc_dns(2, None, None, 3));
         let s = b.finish();
         assert_eq!(keys(&s.by_type)[4], ("encrypted_dns", 3));
         assert_eq!(
             keys(&s.encrypted_dns),
-            [("dot curl -> 1.1.1.1:853 [port]", 2), ("dot ? -> 1.1.1.1:853 [port]", 1)]
+            [
+                ("dot curl -> 1.1.1.1:853 [port]", 2),
+                ("dot ? -> 1.1.1.1:853 [port]", 1)
+            ]
         );
         assert!(s.to_string().ends_with(
             "\nEncrypted DNS\n           2  dot curl -> 1.1.1.1:853 [port]\n           1  dot ? -> 1.1.1.1:853 [port]\n"
@@ -375,9 +538,9 @@ mod more {
         }
         let s = b.finish();
         assert_eq!((s.first_ns, s.last_ns), (Some(10 * SEC), Some(90 * SEC)));
-        assert!(s.to_string().starts_with(
-            "Span: 1970-01-01T00:00:10.000Z .. 1970-01-01T00:01:30.000Z\n"
-        ));
+        assert!(s
+            .to_string()
+            .starts_with("Span: 1970-01-01T00:00:10.000Z .. 1970-01-01T00:01:30.000Z\n"));
     }
 
     #[test]
@@ -473,10 +636,20 @@ Encrypted DNS
         b.add_body(&boot(4 * SEC, Some("abc")));
         let s = b.finish();
         let kinds: Vec<StartKind> = s.daemon_starts.iter().map(|d| d.previous).collect();
-        assert_eq!(kinds, [StartKind::First, StartKind::AfterShutdown, StartKind::Unclean]);
+        assert_eq!(
+            kinds,
+            [
+                StartKind::First,
+                StartKind::AfterShutdown,
+                StartKind::Unclean
+            ]
+        );
         assert_eq!(s.unclean_starts, 1);
         assert_eq!(s.shutdowns, 1);
-        assert_eq!(s.daemon_starts[0].boot_id.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(
+            s.daemon_starts[0].boot_id.as_deref(),
+            Some("0123456789abcdef")
+        );
         let text = s.to_string();
         assert!(text.contains(concat!(
             "\nDaemon starts\n  3 starts, 1 unclean, 1 clean shutdowns\n",
@@ -548,7 +721,10 @@ Encrypted DNS
         let s = b.finish();
         assert_eq!(s.coverage_gaps_total, 22);
         let text = s.to_string();
-        let rows = text.lines().filter(|l| l.contains("  heartbeat_gap  ")).count();
+        let rows = text
+            .lines()
+            .filter(|l| l.contains("  heartbeat_gap  "))
+            .count();
         assert_eq!(rows, 20);
         assert!(text.contains("\n  ... and 2 more\n"), "{text}");
     }
@@ -565,7 +741,9 @@ Encrypted DNS
         }
         let s = b.finish();
         assert_eq!(s.notices, ["first", "second"]);
-        assert!(s.to_string().contains("\nNotices\n  first\n  second\n\nReloads\n           0  reload markers\n"));
+        assert!(s
+            .to_string()
+            .contains("\nNotices\n  first\n  second\n\nReloads\n           0  reload markers\n"));
     }
 
     fn tamper(ts: u64, comm: Option<&str>) -> Body {
@@ -600,7 +778,11 @@ Encrypted DNS
         b.add_body(&tamper(5, Some("first")));
         b.add_body(&tamper(5, Some("second")));
         let s = b.finish();
-        let comms: Vec<_> = s.log_tamper.iter().map(|t| t.comm.as_deref().unwrap()).collect();
+        let comms: Vec<_> = s
+            .log_tamper
+            .iter()
+            .map(|t| t.comm.as_deref().unwrap())
+            .collect();
         assert_eq!(comms, ["first", "second"]);
     }
 
@@ -609,9 +791,15 @@ Encrypted DNS
         let mut b = SummaryBuilder::new(5);
         b.add_body(&tamper(1, Some("a\nb\x1b[2J\x7f\u{85}")));
         let s = b.finish();
-        assert_eq!(s.log_tamper[0].comm.as_deref(), Some("a\nb\x1b[2J\x7f\u{85}"));
+        assert_eq!(
+            s.log_tamper[0].comm.as_deref(),
+            Some("a\nb\x1b[2J\x7f\u{85}")
+        );
         let text = s.to_string();
-        assert!(text.contains("pid 9 a\\x0ab\\x1b[2J\\x7f\\x85  delete\n"), "{text}");
+        assert!(
+            text.contains("pid 9 a\\x0ab\\x1b[2J\\x7f\\x85  delete\n"),
+            "{text}"
+        );
         assert!(!text.contains('\x1b') && !text.contains('\u{85}') && !text.contains('\x7f'));
     }
 
@@ -631,8 +819,16 @@ Encrypted DNS
         b.add_body(&Body::Alert(alert(2 * SEC, Some(3), None)));
         let s = b.finish();
         let text = s.to_string();
-        assert!(text.contains("\nAlerts\n  1970-01-01T00:00:01.000Z  LOW  r\\x09ule  sum\\x0d\\x0amary\n"), "{text}");
-        assert!(text.contains("  1970-01-01T00:00:02.000Z  LOW  r\\x09ule  pid 3 sum\\x0d\\x0amary\n"), "{text}");
+        assert!(
+            text.contains(
+                "\nAlerts\n  1970-01-01T00:00:01.000Z  LOW  r\\x09ule  sum\\x0d\\x0amary\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("  1970-01-01T00:00:02.000Z  LOW  r\\x09ule  pid 3 sum\\x0d\\x0amary\n"),
+            "{text}"
+        );
 
         let mut b = SummaryBuilder::new(5);
         for ts in (1..=53u64).rev() {
@@ -651,8 +847,16 @@ Encrypted DNS
     fn top_lists_and_notices_escape_control_characters() {
         let mut b = SummaryBuilder::new(5);
         let mut procs = ProcIndex::default();
-        feed(&mut b, &mut procs, &exec(7, 1, "ev\x1b[2Jil", "/tmp/x\ny", 1 * SEC));
-        feed(&mut b, &mut procs, &dns(Some(7), Some("c\u{9b}31m"), "a\x07.example", 2 * SEC));
+        feed(
+            &mut b,
+            &mut procs,
+            &exec(7, 1, "ev\x1b[2Jil", "/tmp/x\ny", 1 * SEC),
+        );
+        feed(
+            &mut b,
+            &mut procs,
+            &dns(Some(7), Some("c\u{9b}31m"), "a\x07.example", 2 * SEC),
+        );
         b.add_body(&Body::Notice(Notice {
             timestamp_ns: 3 * SEC,
             level: NoticeLevel::Warning,
@@ -667,11 +871,17 @@ Encrypted DNS
             ("Top DNS domains", "           1  a\\x07.example\n"),
             ("Top DNS clients", "           1  c\\x9b31m\n"),
         ] {
-            assert!(text.contains(&format!("\n{section}\n{row}")), "{section}: {text}");
+            assert!(
+                text.contains(&format!("\n{section}\n{row}")),
+                "{section}: {text}"
+            );
         }
         assert!(text.contains("\nNotices\n  "), "{text}");
         assert!(text.contains("bad path /tmp/\\x1b]0;t\\x07\n"), "{text}");
-        assert!(!text.chars().any(|c| c.is_control() && c != '\n'), "{text:?}");
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
     }
 
     #[test]
@@ -679,7 +889,10 @@ Encrypted DNS
         let mut b = SummaryBuilder::new(5);
         b.add_anomaly("x.log", &Anomaly::ChainBreak { offset: 7, seq: 9 });
         let text = b.finish().to_string();
-        assert!(text.contains("\nIntegrity\n           1  chain-break\n  x.log:7  "), "{text}");
+        assert!(
+            text.contains("\nIntegrity\n           1  chain-break\n  x.log:7  "),
+            "{text}"
+        );
         assert!(!text.contains("corrupt"));
     }
 

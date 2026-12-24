@@ -88,7 +88,10 @@ fn names_for_enums() {
     assert_eq!(DnsAction::Malformed.to_string(), "malformed");
     assert_eq!(DnsAction::Observed.to_string(), "observed");
     assert_eq!(EncryptedDnsKind::Doq.as_str(), "doq");
-    assert_eq!(EncryptedDnsBasis::KnownHostname.to_string(), "known_hostname");
+    assert_eq!(
+        EncryptedDnsBasis::KnownHostname.to_string(),
+        "known_hostname"
+    );
 }
 
 #[test]
@@ -163,7 +166,15 @@ fn qtype_and_rcode_names() {
 #[test]
 fn exit_event_new_has_no_duration() {
     let e = ProcessExitEvent::new(3, -1, 99);
-    assert_eq!(e, ProcessExitEvent { pid: 3, exit_code: -1, duration_ms: None, timestamp_ns: 99 });
+    assert_eq!(
+        e,
+        ProcessExitEvent {
+            pid: 3,
+            exit_code: -1,
+            duration_ms: None,
+            timestamp_ns: 99
+        }
+    );
 }
 
 #[test]
@@ -183,15 +194,24 @@ fn from_impls_pick_the_matching_variant_and_timestamp() {
     let mut p = exec_event();
     p.timestamp_ns = 1;
     let r: TelemetryRecord = p.into();
-    assert_eq!((r.event_type(), r.timestamp_ns()), (EventType::ProcessExec, 1));
+    assert_eq!(
+        (r.event_type(), r.timestamp_ns()),
+        (EventType::ProcessExec, 1)
+    );
 
     let r: TelemetryRecord = ProcessExitEvent::new(1, 0, 2).into();
-    assert_eq!((r.event_type(), r.timestamp_ns()), (EventType::ProcessExit, 2));
+    assert_eq!(
+        (r.event_type(), r.timestamp_ns()),
+        (EventType::ProcessExit, 2)
+    );
 
     let mut s = sock_event();
     s.timestamp_ns = 3;
     let r: TelemetryRecord = s.into();
-    assert_eq!((r.event_type(), r.timestamp_ns()), (EventType::SocketState, 3));
+    assert_eq!(
+        (r.event_type(), r.timestamp_ns()),
+        (EventType::SocketState, 3)
+    );
 
     let mut d = dns_event();
     d.timestamp_ns = 4;
@@ -201,7 +221,10 @@ fn from_impls_pick_the_matching_variant_and_timestamp() {
     let mut e = enc_event();
     e.timestamp_ns = 5;
     let r: TelemetryRecord = e.into();
-    assert_eq!((r.event_type(), r.timestamp_ns()), (EventType::EncryptedDns, 5));
+    assert_eq!(
+        (r.event_type(), r.timestamp_ns()),
+        (EventType::EncryptedDns, 5)
+    );
 }
 
 #[test]
@@ -230,7 +253,9 @@ fn exit_line_with_and_without_duration() {
         "[00:00:01.500] [EXIT]      PID: 11     EXIT_CODE: -9"
     );
     e.duration_ms = Some(250);
-    assert!(TelemetryRecord::from(e).format_plain().ends_with("EXIT_CODE: -9  DURATION: 250ms"));
+    assert!(TelemetryRecord::from(e)
+        .format_plain()
+        .ends_with("EXIT_CODE: -9  DURATION: 250ms"));
 }
 
 #[test]
@@ -246,7 +271,10 @@ fn socket_line_formats_v4_and_bracketed_v6() {
     s.protocol = proto::IPPROTO_UDP;
     s.old_state = 99;
     let line = TelemetryRecord::from(s).format_plain();
-    assert!(line.contains("UDP [::1]:40000 -> [2001:db8::1]:443 [UNKNOWN -> ESTABLISHED]"), "{line}");
+    assert!(
+        line.contains("UDP [::1]:40000 -> [2001:db8::1]:443 [UNKNOWN -> ESTABLISHED]"),
+        "{line}"
+    );
 }
 
 #[test]
@@ -265,8 +293,14 @@ fn dns_line_variants() {
     d.truncated = true;
     d.unsolicited = true;
     let line = TelemetryRecord::from(d).format_plain();
-    assert!(line.contains("[DNS-MALF]  PID: -      COMM: -     "), "{line}");
-    assert!(line.ends_with("-> NO-RESPONSE+TC (1234µs) [unsolicited]"), "{line}");
+    assert!(
+        line.contains("[DNS-MALF]  PID: -      COMM: -     "),
+        "{line}"
+    );
+    assert!(
+        line.ends_with("-> NO-RESPONSE+TC (1234µs) [unsolicited]"),
+        "{line}"
+    );
 }
 
 #[test]
@@ -285,14 +319,20 @@ fn encrypted_dns_line_variants() {
     e.dport = 853;
     e.basis = EncryptedDnsBasis::Port;
     let line = TelemetryRecord::from(e).format_plain();
-    assert!(line.contains("PID: -      COMM: -     DOQ UDP -> 1.1.1.1:853 (-) [port]"), "{line}");
+    assert!(
+        line.contains("PID: -      COMM: -     DOQ UDP -> 1.1.1.1:853 (-) [port]"),
+        "{line}"
+    );
 }
 
 #[test]
 fn ansi_wraps_only_the_tag_and_plain_strips_nothing_else() {
     let rec = TelemetryRecord::from(ProcessExitEvent::new(1, 0, 0));
     let ansi = rec.format_ansi();
-    assert!(ansi.contains("\x1b[0;90m[EXIT]\x1b[0m      PID"), "{ansi:?}");
+    assert!(
+        ansi.contains("\x1b[0;90m[EXIT]\x1b[0m      PID"),
+        "{ansi:?}"
+    );
     let stripped = ansi.replace("\x1b[0;90m", "").replace("\x1b[0m", "");
     assert_eq!(stripped, rec.format_plain());
     assert!(!rec.format_plain().contains('\x1b'));
@@ -324,7 +364,11 @@ fn record_lines_escape_host_controlled_names() {
         assert!(plain.contains(want), "{plain:?}");
         assert!(!plain.chars().any(char::is_control), "{plain:?}");
         let ansi = rec.format_ansi();
-        assert_eq!(ansi.matches('\x1b').count(), 2, "only the tag's SGR pair: {ansi:?}");
+        assert_eq!(
+            ansi.matches('\x1b').count(),
+            2,
+            "only the tag's SGR pair: {ansi:?}"
+        );
         assert!(ansi.contains(want), "{ansi:?}");
     }
 }

@@ -1,6 +1,6 @@
-use crate::model::Model;
 use super::format::{fit, fit_line, SGR_BOLD_REVERSE, SGR_RESET, SGR_REVERSE};
 use super::{Frame, Tab, View};
+use crate::model::Model;
 
 /// Bold white on red: the header while the daemon has an operator notice outstanding.
 const SGR_WARN_BAR: &str = "\x1b[1;37;41m";

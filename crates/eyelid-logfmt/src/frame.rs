@@ -232,7 +232,11 @@ mod tests {
         }
         let mut v = Vec::new();
         encode_seal_trailer(&sealed, &mut v);
-        assert_eq!(&v[..9], &[1, 7, 0, 0, 0, 0, 0, 0, 0], "flag, then epoch little-endian");
+        assert_eq!(
+            &v[..9],
+            &[1, 7, 0, 0, 0, 0, 0, 0, 0],
+            "flag, then epoch little-endian"
+        );
         assert_eq!(&v[9..], &[0xAA; 32]);
         assert_eq!(
             decode_seal_trailer(&mut Dec::new(&[2])),

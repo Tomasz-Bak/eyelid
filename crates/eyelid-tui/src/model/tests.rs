@@ -26,9 +26,15 @@ fn tamper(comm: Option<&str>) -> Item {
 fn log_tamper_sets_notice() {
     let mut m = Model::new();
     m.ingest(tamper(Some("rm")));
-    assert_eq!(m.notice.as_deref(), Some("log tamper: attrib,delete by pid 4242 (rm)"));
+    assert_eq!(
+        m.notice.as_deref(),
+        Some("log tamper: attrib,delete by pid 4242 (rm)")
+    );
     m.ingest(tamper(None));
-    assert_eq!(m.notice.as_deref(), Some("log tamper: attrib,delete by pid 4242 (?)"));
+    assert_eq!(
+        m.notice.as_deref(),
+        Some("log tamper: attrib,delete by pid 4242 (?)")
+    );
     assert_eq!(m.counters, Counters::default());
 }
 
@@ -204,7 +210,14 @@ fn re_exec_of_same_pid_replaces_entry() {
     e.comm = "new".into();
     m.apply(TelemetryRecord::ProcessExec(e));
     assert_eq!(m.procs.len(), 1);
-    assert_eq!((m.procs[&10].comm.as_str(), m.procs[&10].ppid, m.procs[&10].started_ns), ("new", 2, 200));
+    assert_eq!(
+        (
+            m.procs[&10].comm.as_str(),
+            m.procs[&10].ppid,
+            m.procs[&10].started_ns
+        ),
+        ("new", 2, 200)
+    );
     assert_eq!(m.counters.exec, 2);
 }
 
@@ -252,7 +265,11 @@ fn established_adds_connection_with_domain() {
 #[test]
 fn leaving_established_or_reaching_close_removes_connection() {
     let mut m = Model::new();
-    for (sport, old, new) in [(1u16, TCP_ESTABLISHED, 4u8), (2, 4, TCP_CLOSE), (3, 8, TCP_CLOSE)] {
+    for (sport, old, new) in [
+        (1u16, TCP_ESTABLISHED, 4u8),
+        (2, 4, TCP_CLOSE),
+        (3, 8, TCP_CLOSE),
+    ] {
         m.apply(sock(10, sport, 2, TCP_ESTABLISHED, 1));
         assert!(m.conns.contains_key(&key_of(sport)));
         m.apply(sock(10, sport, old, new, 2));
@@ -299,7 +316,13 @@ fn connection_table_evicts_oldest_at_capacity() {
     let mut m = Model::new();
     // since_ns = sport + 1000, so port 0 is the oldest; ports are distinct per conn.
     for i in 0..MAX_CONNS {
-        m.apply(sock(i as u32 % 7, i as u16, 2, TCP_ESTABLISHED, 1000 + i as u64));
+        m.apply(sock(
+            i as u32 % 7,
+            i as u16,
+            2,
+            TCP_ESTABLISHED,
+            1000 + i as u64,
+        ));
     }
     assert_eq!(m.conns.len(), MAX_CONNS);
     // Refreshing an existing key never evicts.
@@ -368,7 +391,10 @@ fn dns_recent_ring_drops_oldest() {
     }
     assert_eq!(m.dns_recent.len(), MAX_DNS_RECENT);
     assert_eq!(m.dns_recent.front().unwrap().timestamp_ns, 5);
-    assert_eq!(m.dns_recent.back().unwrap().timestamp_ns, MAX_DNS_RECENT as u64 + 4);
+    assert_eq!(
+        m.dns_recent.back().unwrap().timestamp_ns,
+        MAX_DNS_RECENT as u64 + 4
+    );
     assert_eq!(m.domains["d.test"].queries, MAX_DNS_RECENT as u64 + 5);
 }
 
@@ -396,7 +422,10 @@ fn event_feed_is_bounded_and_newest_last() {
     }
     assert_eq!(m.events.len(), MAX_EVENTS);
     assert_eq!(m.events.front().unwrap().timestamp_ns(), 3);
-    assert_eq!(m.events.back().unwrap().timestamp_ns(), MAX_EVENTS as u64 + 2);
+    assert_eq!(
+        m.events.back().unwrap().timestamp_ns(),
+        MAX_EVENTS as u64 + 2
+    );
     assert_eq!(m.counters.encrypted_dns, MAX_EVENTS as u64 + 3);
 }
 
@@ -418,7 +447,10 @@ fn ingest_routes_records_and_ignores_housekeeping_frames() {
     let mut m = Model::new();
     m.ingest(frame(Body::Record(exec(3, 1))));
     assert!(m.procs.contains_key(&3));
-    m.ingest(frame(Body::Heartbeat(eyelid_logfmt::body::Heartbeat { timestamp_ns: 1, beat: 1 })));
+    m.ingest(frame(Body::Heartbeat(eyelid_logfmt::body::Heartbeat {
+        timestamp_ns: 1,
+        beat: 1,
+    })));
     assert_eq!(m.counters.exec, 1);
     assert_eq!(m.notice, None);
     assert_eq!(m.counters.reloads, 0);
@@ -429,7 +461,11 @@ fn notice_frame_sets_and_replaces_header_notice() {
     use eyelid_logfmt::body::{Notice, NoticeLevel};
     let mut m = Model::new();
     let n = |msg: &str| {
-        frame(Body::Notice(Notice { timestamp_ns: 1, level: NoticeLevel::Warning, message: msg.into() }))
+        frame(Body::Notice(Notice {
+            timestamp_ns: 1,
+            level: NoticeLevel::Warning,
+            message: msg.into(),
+        }))
     };
     m.ingest(n("exe helper lost"));
     assert_eq!(m.notice.as_deref(), Some("exe helper lost"));

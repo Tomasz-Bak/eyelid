@@ -21,7 +21,11 @@ pub const BPF_FS_DIR: &str = "/sys/fs/bpf";
 const BPF_FS_MAGIC: i64 = 0xcafe_4a11;
 
 /// Tracepoints that must be attached for the taps to be usable.
-pub(crate) const REQUIRED_LINKS: [&str; 3] = ["sched_process_exec", "sched_process_exit", "inet_sock_set_state"];
+pub(crate) const REQUIRED_LINKS: [&str; 3] = [
+    "sched_process_exec",
+    "sched_process_exit",
+    "inet_sock_set_state",
+];
 /// Optional routing-lookup tracepoints (UDP client attribution).
 pub(crate) const FIB_LINKS: [&str; 2] = ["fib_table_lookup", "fib6_table_lookup"];
 
@@ -41,17 +45,30 @@ impl Meta {
         let mut value = [0u8; META_VALUE_SIZE as usize];
         let key = 0u32;
         sys::bpf_map_lookup_elem(meta_fd.as_raw_fd(), (&key as *const u32).cast(), &mut value)?;
-        let word = |i: usize| u64::from_ne_bytes(value[i * 8..i * 8 + 8].try_into().unwrap_or_default());
-        Ok(Meta { abi: word(0), attached_at_boot_ns: word(1), reported_drops: word(2) })
+        let word =
+            |i: usize| u64::from_ne_bytes(value[i * 8..i * 8 + 8].try_into().unwrap_or_default());
+        Ok(Meta {
+            abi: word(0),
+            attached_at_boot_ns: word(1),
+            reported_drops: word(2),
+        })
     }
 
     pub(crate) fn write(&self, meta_fd: &OwnedFd) -> io::Result<()> {
         let mut value = [0u8; META_VALUE_SIZE as usize];
-        for (i, word) in [self.abi, self.attached_at_boot_ns, self.reported_drops].into_iter().enumerate() {
+        for (i, word) in [self.abi, self.attached_at_boot_ns, self.reported_drops]
+            .into_iter()
+            .enumerate()
+        {
             value[i * 8..i * 8 + 8].copy_from_slice(&word.to_ne_bytes());
         }
         let key = 0u32;
-        sys::bpf_map_update_elem(meta_fd.as_raw_fd(), (&key as *const u32).cast(), value.as_ptr(), sys::BPF_ANY)
+        sys::bpf_map_update_elem(
+            meta_fd.as_raw_fd(),
+            (&key as *const u32).cast(),
+            value.as_ptr(),
+            sys::BPF_ANY,
+        )
     }
 }
 
@@ -88,7 +105,8 @@ fn cpath(path: &Path) -> io::Result<CString> {
 }
 
 fn get(name: &str) -> io::Result<OwnedFd> {
-    sys::bpf_obj_get(&cpath(&path_of(name))?).map_err(sys::context(format_args!("open pinned {name}")))
+    sys::bpf_obj_get(&cpath(&path_of(name))?)
+        .map_err(sys::context(format_args!("open pinned {name}")))
 }
 
 /// Whether a BPF filesystem is mounted at [`BPF_FS_DIR`].
@@ -126,21 +144,34 @@ pub(crate) fn adopt(abi: u64) -> Result<Option<Adopted>, String> {
             fib_attached = true;
         }
     }
-    Ok(Some(Adopted { ringbuf, drops, meta, links, attached_at_boot_ns: m.attached_at_boot_ns, fib_attached }))
+    Ok(Some(Adopted {
+        ringbuf,
+        drops,
+        meta,
+        links,
+        attached_at_boot_ns: m.attached_at_boot_ns,
+        fib_attached,
+    }))
 }
 
 /// Pins a freshly attached set. On failure nothing stays pinned.
 pub(crate) fn pin(set: &Pinnable<'_>) -> io::Result<()> {
     if !bpffs_mounted() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, format!("no BPF filesystem mounted at {BPF_FS_DIR}")));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no BPF filesystem mounted at {BPF_FS_DIR}"),
+        ));
     }
     let dir = cpath(Path::new(PIN_DIR))?;
     // SAFETY: `dir` is NUL-terminated.
     if unsafe { libc::mkdir(dir.as_ptr(), 0o700) } != 0 {
-        return Err(sys::context(format_args!("create {PIN_DIR}"))(io::Error::last_os_error()));
+        return Err(sys::context(format_args!("create {PIN_DIR}"))(
+            io::Error::last_os_error(),
+        ));
     }
     let result = (|| {
-        let mut objects: Vec<(String, &OwnedFd)> = vec![("ringbuf".into(), set.ringbuf), ("drops".into(), set.drops)];
+        let mut objects: Vec<(String, &OwnedFd)> =
+            vec![("ringbuf".into(), set.ringbuf), ("drops".into(), set.drops)];
         objects.extend(set.links.iter().map(|(name, fd)| (link_file(name), fd)));
         // `meta` last: its presence marks a complete set.
         objects.push(("meta".into(), set.meta));
@@ -166,7 +197,8 @@ pub fn remove() -> io::Result<bool> {
     };
     for entry in entries {
         let path = entry?.path();
-        std::fs::remove_file(&path).map_err(sys::context(format_args!("unpin {}", path.display())))?;
+        std::fs::remove_file(&path)
+            .map_err(sys::context(format_args!("unpin {}", path.display())))?;
     }
     std::fs::remove_dir(PIN_DIR).map_err(sys::context(format_args!("remove {PIN_DIR}")))?;
     Ok(true)

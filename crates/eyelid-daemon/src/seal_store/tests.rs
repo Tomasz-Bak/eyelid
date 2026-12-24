@@ -178,7 +178,10 @@ fn failed_slot_clearing_still_commits_the_new_state() {
             Err(io::Error::from_raw_os_error(libc::EIO))
         })
         .unwrap();
-    assert_eq!(err.expect("clearing error is reported").raw_os_error(), Some(libc::EIO));
+    assert_eq!(
+        err.expect("clearing error is reported").raw_os_error(),
+        Some(libc::EIO)
+    );
     assert_eq!(store.state.run, 1, "the new slot is the active state");
     assert_eq!(store.state.last_segment, 4);
     drop(store);

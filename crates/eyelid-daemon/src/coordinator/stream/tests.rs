@@ -128,7 +128,13 @@ fn rig(name: &str, plan: Vec<Plan>, max_bytes: u64) -> Rig {
         Duration::from_secs(3600),
     );
     assert!(started.seal.is_some());
-    started.stream.startup(&boot_info(), started.seal, started.retired, started.notices, Vec::new());
+    started.stream.startup(
+        &boot_info(),
+        started.seal,
+        started.retired,
+        started.notices,
+        Vec::new(),
+    );
     started.stream.without_retry_pause();
     Rig {
         stream: Arc::new(started.stream),
@@ -250,7 +256,12 @@ fn unreadable_predecessor_is_recorded_in_the_segment_start() {
 #[test]
 fn retirement_at_start_followed_by_a_startup_notice_verifies_clean() {
     let (logs, mut opened) = lone_segment("startup-order");
-    opened.prev = Some(PrevSegment { segment: 4, link: [0; 16], seq: 0, truncated: false });
+    opened.prev = Some(PrevSegment {
+        segment: 4,
+        link: [0; 16],
+        seq: 0,
+        truncated: false,
+    });
     opened.retired = vec![Retire {
         timestamp_ns: 1,
         segment: 4,
@@ -290,7 +301,10 @@ fn retirement_at_start_followed_by_a_startup_notice_verifies_clean() {
             other => panic!("unexpected {other:?}"),
         })
         .collect();
-    assert_eq!(kinds, ["start", "boot", "retire", "keeper", "startup", "shutdown"]);
+    assert_eq!(
+        kinds,
+        ["start", "boot", "retire", "keeper", "startup", "shutdown"]
+    );
 
     let mut verifier = HistoryVerifier::new(false);
     verifier.begin_file(&path, Some(5));
@@ -319,12 +333,17 @@ fn failing_begin_run_still_writes_the_start_and_continues_unsealed() {
     );
     assert!(started.seal.is_none());
     assert!(
-        started.notices.iter().any(|n| n.contains("log sealing disabled")),
+        started
+            .notices
+            .iter()
+            .any(|n| n.contains("log sealing disabled")),
         "{:?}",
         started.notices
     );
     started.stream.boot(&boot_info(), started.seal);
-    started.stream.keeper_events(started.retired, started.notices);
+    started
+        .stream
+        .keeper_events(started.retired, started.notices);
     started.stream.heartbeat(1, 5);
 
     let frames = frames_of(&logs.join(segment_name(5)));
@@ -334,7 +353,10 @@ fn failing_begin_run_still_writes_the_start_and_continues_unsealed() {
         other => panic!("second frame is {other:?}"),
     }
     assert_eq!(notices(&frames, "log sealing disabled"), 1);
-    let beat = frames.iter().find(|f| matches!(f.body, Body::Heartbeat(_))).unwrap();
+    let beat = frames
+        .iter()
+        .find(|f| matches!(f.body, Body::Heartbeat(_)))
+        .unwrap();
     assert_eq!(beat.seal, SealCheck::Unsealed);
     for (i, f) in frames.iter().enumerate() {
         assert_eq!(f.seq, i as u64);
@@ -393,7 +415,10 @@ fn alert_round_trips_as_an_alert_frame() {
         pid: Some(4242),
         comm: Some("sh".into()),
         summary: "binary /bin/sh does not match the manifest".into(),
-        details: vec![("path".into(), "/bin/sh".into()), ("uid".into(), "0".into())],
+        details: vec![
+            ("path".into(), "/bin/sh".into()),
+            ("uid".into(), "0".into()),
+        ],
     };
     rig.stream.alert(&alert);
     let (files, anomalies, report) = read_all(&rig);
@@ -460,9 +485,16 @@ fn forced_rotations_under_concurrent_writers_verify() {
     let (files, anomalies, report) = read_all(&rig);
     assert!(anomalies.is_empty(), "{anomalies:?}");
     assert!(report.anomalies.is_empty(), "{:?}", report.anomalies);
-    assert!(report.runs.iter().all(|r| r.anomalies == 0 && r.invalid_seals == 0));
+    assert!(report
+        .runs
+        .iter()
+        .all(|r| r.anomalies == 0 && r.invalid_seals == 0));
     assert_eq!(files.len(), 4);
-    let indexes: Vec<u64> = list_segments(&rig.logs).unwrap().iter().map(|(i, _)| *i).collect();
+    let indexes: Vec<u64> = list_segments(&rig.logs)
+        .unwrap()
+        .iter()
+        .map(|(i, _)| *i)
+        .collect();
     let total: usize = files
         .iter()
         .flatten()
@@ -477,7 +509,11 @@ fn forced_rotations_under_concurrent_writers_verify() {
                 Body::SegmentEnd(e) => assert_eq!(e.next_segment, indexes[n + 1]),
                 other => panic!("segment {n} ends with {other:?}"),
             }
-            assert!(matches!(last.seal, SealCheck::Valid { .. }), "{:?}", last.seal);
+            assert!(
+                matches!(last.seal, SealCheck::Valid { .. }),
+                "{:?}",
+                last.seal
+            );
             let first = &files[n + 1][0];
             assert_eq!(first.seq, 0);
             match &first.body {
@@ -505,7 +541,13 @@ fn forced_rotations_under_concurrent_writers_verify() {
 fn refused_rotation_keeps_the_file_and_notifies_once_per_streak() {
     let rig = rig(
         "refused",
-        vec![Plan::Refuse, Plan::Refuse, Plan::Refuse, Plan::Ok, Plan::Refuse],
+        vec![
+            Plan::Refuse,
+            Plan::Refuse,
+            Plan::Refuse,
+            Plan::Ok,
+            Plan::Refuse,
+        ],
         u64::MAX,
     );
     for _ in 0..3 {
@@ -522,7 +564,10 @@ fn refused_rotation_keeps_the_file_and_notifies_once_per_streak() {
     assert_eq!(notices(&files[0], "log rotation failed"), 1);
     assert_eq!(notices(&files[1], "log rotation failed"), 1);
     // The records written during the streak are all in the first file.
-    let records = files[0].iter().filter(|f| matches!(f.body, Body::Record(_))).count();
+    let records = files[0]
+        .iter()
+        .filter(|f| matches!(f.body, Body::Record(_)))
+        .count();
     assert_eq!(records, 3);
 }
 
@@ -548,11 +593,21 @@ fn size_limit_rotates_from_the_write_path() {
     let (files, anomalies, report) = read_all(&rig);
     assert!(anomalies.is_empty(), "{anomalies:?}");
     assert!(report.anomalies.is_empty(), "{:?}", report.anomalies);
-    assert!(files.len() > 2, "a 300-byte limit must split 50 records across several segments");
-    let total = files.iter().flatten().filter(|f| matches!(f.body, Body::Record(_))).count();
+    assert!(
+        files.len() > 2,
+        "a 300-byte limit must split 50 records across several segments"
+    );
+    let total = files
+        .iter()
+        .flatten()
+        .filter(|f| matches!(f.body, Body::Record(_)))
+        .count();
     assert_eq!(total, 50, "rotation must not lose records");
     for file in &files[..files.len() - 1] {
-        assert!(matches!(file.last().unwrap().body, Body::SegmentEnd(_)), "rotated segments are closed");
+        assert!(
+            matches!(file.last().unwrap().body, Body::SegmentEnd(_)),
+            "rotated segments are closed"
+        );
     }
 }
 
@@ -580,5 +635,7 @@ fn heartbeat_across_an_epoch_boundary_seals_old_then_new_epoch() {
     let (active, state) = select_active(&bytes).unwrap();
     assert_eq!(state.epoch, 1);
     let other = 1 - active;
-    assert!(bytes[other * SLOT_STRIDE..other * SLOT_STRIDE + SLOT_LEN].iter().all(|b| *b == 0));
+    assert!(bytes[other * SLOT_STRIDE..other * SLOT_STRIDE + SLOT_LEN]
+        .iter()
+        .all(|b| *b == 0));
 }

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 
-use eyelid_common::{ProcessEvent, ProcessExitEvent, TelemetryRecord, util};
+use eyelid_common::{util, ProcessEvent, ProcessExitEvent, TelemetryRecord};
 
 use crate::filter::{record_pid, Filter, ProcIndex};
 use crate::text::{end_or_running, opt, or_q, ts_or_q};
@@ -36,11 +36,18 @@ impl Selector {
         if self.comm.as_deref().is_some_and(|want| want != p.comm) {
             return false;
         }
-        if self.exe.as_deref().is_some_and(|want| !exe_of(p).contains(want)) {
+        if self
+            .exe
+            .as_deref()
+            .is_some_and(|want| !exe_of(p).contains(want))
+        {
             return false;
         }
         if let Some(want) = &self.exe_hash {
-            let hit = p.exe_hash.as_ref().is_some_and(|h| util::hex_prefix_matches(h, want));
+            let hit = p
+                .exe_hash
+                .as_ref()
+                .is_some_and(|h| util::hex_prefix_matches(h, want));
             if !hit {
                 return false;
             }
@@ -158,7 +165,10 @@ impl TimelineBuilder {
     }
 
     fn new_implicit(&mut self, pid: u32) -> usize {
-        self.new_instance(ProcessInstance { pid, ..Default::default() })
+        self.new_instance(ProcessInstance {
+            pid,
+            ..Default::default()
+        })
     }
 
     fn add_exec(&mut self, rec: &TelemetryRecord, p: &ProcessEvent) {

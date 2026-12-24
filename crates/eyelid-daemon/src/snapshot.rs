@@ -45,7 +45,13 @@ pub(crate) fn parse_stat(content: &str) -> Option<ProcStat> {
     let ppid = fields.next()?.parse().ok()?; // field 4
     let flags = fields.nth(4)?.parse().ok()?; // field 9 (skips pgrp, session, tty_nr, tpgid)
     let starttime_ticks = fields.nth(12)?.parse().ok()?; // field 22 (skips fields 10..=21)
-    Some(ProcStat { comm, state, ppid, flags, starttime_ticks })
+    Some(ProcStat {
+        comm,
+        state,
+        ppid,
+        flags,
+        starttime_ticks,
+    })
 }
 
 /// Parses the real uid and gid out of the content of `/proc/<pid>/status`.
@@ -77,7 +83,11 @@ pub struct ScanClock {
 
 impl ScanClock {
     /// Clock for the running system. `fallback_ns` is the boot line's timestamp.
-    pub fn system(boot_time_ns: Option<u64>, fallback_ns: u64, taps_attached_at_boot_ns: u64) -> Self {
+    pub fn system(
+        boot_time_ns: Option<u64>,
+        fallback_ns: u64,
+        taps_attached_at_boot_ns: u64,
+    ) -> Self {
         // SAFETY: sysconf has no preconditions.
         let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
         Self {
@@ -104,7 +114,8 @@ impl ScanClock {
     pub(crate) fn start_time_ns(&self, ticks: u64) -> u64 {
         let tck = u128::from(self.clk_tck.max(1));
         let computed = self.boot_time_ns.and_then(|boot| {
-            let since_boot = u128::from(ticks) * u128::from(eyelid_common::util::NANOS_PER_SEC) / tck;
+            let since_boot =
+                u128::from(ticks) * u128::from(eyelid_common::util::NANOS_PER_SEC) / tck;
             u64::try_from(since_boot).ok()?.checked_add(boot)
         });
         match computed {
@@ -131,16 +142,24 @@ fn unresolved_filename(comm: &str) -> String {
 /// `exe_hash`/`exe_path` while the record goes through the tap processor.
 fn read_process(proc_root: &Path, pid: u32, clock: &ScanClock) -> Option<ProcessEvent> {
     let dir = proc_root.join(pid.to_string());
-    let stat = parse_stat(&String::from_utf8_lossy(&std::fs::read(dir.join("stat")).ok()?))?;
+    let stat = parse_stat(&String::from_utf8_lossy(
+        &std::fs::read(dir.join("stat")).ok()?,
+    ))?;
     // Kernel threads are not exec'd programs. Zombies already exited; their exit event is
     // gone, so a snapshot exec would never be closed.
-    if stat.flags & PF_KTHREAD != 0 || pid == 2 || stat.ppid == 2 || matches!(stat.state, 'Z' | 'X' | 'x') {
+    if stat.flags & PF_KTHREAD != 0
+        || pid == 2
+        || stat.ppid == 2
+        || matches!(stat.state, 'Z' | 'X' | 'x')
+    {
         return None;
     }
     if !clock.predates_taps(stat.starttime_ticks) {
         return None;
     }
-    let (uid, gid) = parse_status_ids(&String::from_utf8_lossy(&std::fs::read(dir.join("status")).ok()?))?;
+    let (uid, gid) = parse_status_ids(&String::from_utf8_lossy(
+        &std::fs::read(dir.join("status")).ok()?,
+    ))?;
     let filename = match std::fs::read_link(dir.join("exe")) {
         Ok(target) => target.to_string_lossy().into_owned(),
         Err(_) => unresolved_filename(&stat.comm),

@@ -70,10 +70,11 @@ impl Whitelist {
             return false;
         }
         let p = Path::new(path);
-        let expected = inner
-            .by_path
-            .get(p)
-            .or_else(|| fs::canonicalize(p).ok().and_then(|canonical| inner.by_path.get(&canonical)));
+        let expected = inner.by_path.get(p).or_else(|| {
+            fs::canonicalize(p)
+                .ok()
+                .and_then(|canonical| inner.by_path.get(&canonical))
+        });
         expected == Some(hash)
     }
 
@@ -140,7 +141,9 @@ mod tests {
     #[test]
     fn wrong_hash_wrong_path_or_unlisted_hash_is_untrusted() {
         let wl = Whitelist::new();
-        wl.load_from_str(&(rule(h(1), "/nonexistent/eyelid-a") + &rule(h(2), "/nonexistent/eyelid-b")));
+        wl.load_from_str(
+            &(rule(h(1), "/nonexistent/eyelid-a") + &rule(h(2), "/nonexistent/eyelid-b")),
+        );
         // Listed hash on the other rule's path.
         assert!(!wl.is_trusted("/nonexistent/eyelid-a", &h(2)));
         assert!(!wl.is_trusted("/nonexistent/eyelid-b", &h(1)));

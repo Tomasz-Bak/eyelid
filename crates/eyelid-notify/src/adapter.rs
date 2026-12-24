@@ -66,10 +66,13 @@ impl Outcome {
         match self {
             Outcome::Ok => None,
             Outcome::Failed(s) => Some(format!("adapter {name} ({p}) failed: {s}")),
-            Outcome::TimedOut => {
-                Some(format!("adapter {name} ({p}) killed after {}s timeout", a.timeout.as_secs_f64()))
+            Outcome::TimedOut => Some(format!(
+                "adapter {name} ({p}) killed after {}s timeout",
+                a.timeout.as_secs_f64()
+            )),
+            Outcome::SpawnFailed(e) => {
+                Some(format!("adapter {name} ({p}) could not be started: {e}"))
             }
-            Outcome::SpawnFailed(e) => Some(format!("adapter {name} ({p}) could not be started: {e}")),
         }
     }
 }
@@ -100,8 +103,14 @@ impl Adapter {
             .env("EYELID_RULE", sanitize(&n.rule))
             .env("EYELID_SEVERITY", n.severity.as_str())
             .env("EYELID_HOST", sanitize(host))
-            .env("EYELID_PID", n.pid.map(|p| p.to_string()).unwrap_or_default())
-            .env("EYELID_COMM", n.comm.as_deref().map(sanitize).unwrap_or_default())
+            .env(
+                "EYELID_PID",
+                n.pid.map(|p| p.to_string()).unwrap_or_default(),
+            )
+            .env(
+                "EYELID_COMM",
+                n.comm.as_deref().map(sanitize).unwrap_or_default(),
+            )
             .env("EYELID_SUMMARY", sanitize(&n.summary))
             .stdin(Stdio::piped())
             .spawn()
@@ -157,7 +166,10 @@ struct Pending {
 impl Pending {
     fn finish(self) -> Result<Adapter, String> {
         let Some(command) = self.command else {
-            return Err(format!("line {}: [adapter.{}] has no command", self.line, self.name));
+            return Err(format!(
+                "line {}: [adapter.{}] has no command",
+                self.line, self.name
+            ));
         };
         Ok(Adapter {
             name: self.name,
@@ -175,14 +187,17 @@ fn passable_var(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
         && (b[0].is_ascii_uppercase() || b[0] == b'_')
-        && b.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
+        && b.iter()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
         && s != "PATH"
         && !s.starts_with("EYELID_")
 }
 
 /// True for a usable adapter name: ASCII letters, digits, `_` and `-`.
 fn valid_name(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Parses `notify.toml` in file order. Unknown sections or keys, keys outside a table,
@@ -225,22 +240,30 @@ pub fn parse_config(content: &str) -> Result<Vec<Adapter>, String> {
         };
         let (key, val) = (key.trim(), unquote(val.trim()));
         let Some(p) = cur.as_mut() else {
-            return Err(format!("line {line}: key '{key}' outside an [adapter.<name>] table"));
+            return Err(format!(
+                "line {line}: key '{key}' outside an [adapter.<name>] table"
+            ));
         };
         match key {
             "command" => {
                 if !val.starts_with('/') {
-                    return Err(format!("line {line}: command must be an absolute path, got '{val}'"));
+                    return Err(format!(
+                        "line {line}: command must be an absolute path, got '{val}'"
+                    ));
                 }
                 p.command = Some(val.to_owned());
             }
-            "min_severity" => p.min_severity = val.parse().map_err(|e| format!("line {line}: {e}"))?,
+            "min_severity" => {
+                p.min_severity = val.parse().map_err(|e| format!("line {line}: {e}"))?
+            }
             "timeout_secs" => {
                 p.timeout_secs = val
                     .parse::<u64>()
                     .ok()
                     .filter(|s| (1..=3600).contains(s))
-                    .ok_or_else(|| format!("line {line}: timeout_secs must be 1..3600, got '{val}'"))?;
+                    .ok_or_else(|| {
+                        format!("line {line}: timeout_secs must be 1..3600, got '{val}'")
+                    })?;
             }
             "pass_env" => {
                 p.pass_env = val.split_whitespace().map(str::to_owned).collect();
@@ -250,7 +273,12 @@ pub fn parse_config(content: &str) -> Result<Vec<Adapter>, String> {
                     ));
                 }
             }
-            other => return Err(format!("line {line}: unknown key '{other}' in [adapter.{}]", p.name)),
+            other => {
+                return Err(format!(
+                    "line {line}: unknown key '{other}' in [adapter.{}]",
+                    p.name
+                ))
+            }
         }
     }
     if let Some(p) = cur.take() {

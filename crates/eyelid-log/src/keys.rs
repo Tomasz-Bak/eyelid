@@ -144,8 +144,11 @@ fn setup(
         "Then restart the daemon so it seals with the new state:"
     )?;
     // Same detection as install.sh: systemd when it is the running init, else OpenRC.
-    let restart =
-        if Path::new("/run/systemd/system").is_dir() { "systemctl restart eyelidd" } else { "rc-service eyelidd restart" };
+    let restart = if Path::new("/run/systemd/system").is_dir() {
+        "systemctl restart eyelidd"
+    } else {
+        "rc-service eyelidd restart"
+    };
     writeln!(out, "  {restart}")?;
     writeln!(
         out,
@@ -255,7 +258,10 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("symbolic link"), "{err}");
         assert_eq!(std::fs::read(&target).unwrap(), b"keep");
-        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

@@ -1,7 +1,9 @@
 use std::net::IpAddr;
 
 use eyelid_common::proto::TCP_ESTABLISHED;
-use eyelid_common::{DnsAction, DnsEvent, ProcessEvent, ProcessExitEvent, SocketEvent, TelemetryRecord};
+use eyelid_common::{
+    DnsAction, DnsEvent, ProcessEvent, ProcessExitEvent, SocketEvent, TelemetryRecord,
+};
 
 use super::format::{FG_CYAN, FG_YELLOW, SGR_BOLD_REVERSE, SGR_RESET, SGR_REVERSE};
 use super::*;
@@ -32,7 +34,14 @@ fn plain(lines: &[String]) -> Vec<String> {
 }
 
 fn frame(cols: u16, rows: u16) -> Frame<'static> {
-    Frame { label: "host", status: "following", rate: 12.34, now_ns: 1000 * SEC, cols, rows }
+    Frame {
+        label: "host",
+        status: "following",
+        rate: 12.34,
+        now_ns: 1000 * SEC,
+        cols,
+        rows,
+    }
 }
 
 fn exec(pid: u32, ppid: u32, comm: &str, started_s: u64) -> TelemetryRecord {
@@ -50,7 +59,13 @@ fn exec(pid: u32, ppid: u32, comm: &str, started_s: u64) -> TelemetryRecord {
     })
 }
 
-fn established(pid: u32, sport: u16, daddr: &str, domain: Option<&str>, since_s: u64) -> TelemetryRecord {
+fn established(
+    pid: u32,
+    sport: u16,
+    daddr: &str,
+    domain: Option<&str>,
+    since_s: u64,
+) -> TelemetryRecord {
     TelemetryRecord::SocketState(SocketEvent {
         pid,
         protocol: 6,
@@ -66,7 +81,13 @@ fn established(pid: u32, sport: u16, daddr: &str, domain: Option<&str>, since_s:
     })
 }
 
-fn dns(domain: &str, pid: Option<u32>, comm: Option<&str>, rcode: Option<u8>, ts_s: u64) -> DnsEvent {
+fn dns(
+    domain: &str,
+    pid: Option<u32>,
+    comm: Option<&str>,
+    rcode: Option<u8>,
+    ts_s: u64,
+) -> DnsEvent {
     DnsEvent {
         client_addr: "10.0.0.1:5353".parse().unwrap(),
         server_addr: "10.0.0.53:53".parse().unwrap(),
@@ -113,7 +134,9 @@ fn too_small_terminal_shows_message_and_blank_rows() {
     assert_eq!(r.lines.len(), 20);
     assert_eq!(r.lines[0].chars().count(), 39);
     assert!(r.lines[0].starts_with("terminal too small (need 40x8)"));
-    assert!(r.lines[1..].iter().all(|l| l.trim().is_empty() && l.chars().count() == 39));
+    assert!(r.lines[1..]
+        .iter()
+        .all(|l| l.trim().is_empty() && l.chars().count() == 39));
 
     let r = render(&m, &View::default(), &frame(80, MIN_ROWS as u16 - 1));
     assert_eq!(r.lines.len(), MIN_ROWS - 1);
@@ -134,7 +157,11 @@ fn extremely_narrow_or_empty_terminal_does_not_misrender() {
 #[test]
 fn minimum_size_renders_full_chrome() {
     let m = Model::new();
-    let r = render(&m, &View::default(), &frame(MIN_COLS as u16, MIN_ROWS as u16));
+    let r = render(
+        &m,
+        &View::default(),
+        &frame(MIN_COLS as u16, MIN_ROWS as u16),
+    );
     assert_eq!(r.lines.len(), MIN_ROWS);
     let p = plain(&r.lines);
     assert!(p[0].starts_with(" eyelid-top │ host │ following │") && p[0].ends_with('…'));
@@ -174,7 +201,10 @@ fn scroll_beyond_max_is_clamped_in_render() {
     for i in 0..30 {
         m.apply(exec(100 + i, 1, "w", 10 + u64::from(i)));
     }
-    let v = View { scroll: [usize::MAX, 0, 0, 0], ..View::default() };
+    let v = View {
+        scroll: [usize::MAX, 0, 0, 0],
+        ..View::default()
+    };
     let r = render(&m, &v, &frame(100, 14));
     // Newest-first sorting: the oldest process (pid 100) is the last row shown.
     assert!(body(&r)[9].trim_start().starts_with("100"));
@@ -183,7 +213,10 @@ fn scroll_beyond_max_is_clamped_in_render() {
 #[test]
 fn compose_positions_every_line() {
     let out = compose(&["ab".to_string(), "cd".to_string()]);
-    assert_eq!(out, "\x1b[H\x1b[1;1Hab\x1b[0m\x1b[K\x1b[2;1Hcd\x1b[0m\x1b[K");
+    assert_eq!(
+        out,
+        "\x1b[H\x1b[1;1Hab\x1b[0m\x1b[K\x1b[2;1Hcd\x1b[0m\x1b[K"
+    );
     assert_eq!(compose(&[]), "\x1b[H");
 }
 
@@ -191,7 +224,9 @@ fn compose_positions_every_line() {
 fn render_table_uses_the_tabs_own_scroll_and_reserves_header_row() {
     let mut t = Table::new(vec![table::Column::flex("X", table::Align::Left)]);
     for i in 0..10 {
-        t.add_row(table::TableRow::new(vec![table::TableCell::plain(format!("r{i}"))]));
+        t.add_row(table::TableRow::new(vec![table::TableCell::plain(
+            format!("r{i}"),
+        )]));
     }
     let mut v = View::default();
     v.scroll[Tab::Dns.index()] = 2;
@@ -211,7 +246,10 @@ fn header_with_and_without_notice() {
     let f = frame(60, 20);
     let h = chrome::render_header(&f, None);
     assert!(h.starts_with(SGR_REVERSE) && h.ends_with(SGR_RESET));
-    assert_eq!(strip(&h), format!("{:<60}", " eyelid-top │ host │ following │ 12.3 ev/s"));
+    assert_eq!(
+        strip(&h),
+        format!("{:<60}", " eyelid-top │ host │ following │ 12.3 ev/s")
+    );
     let h = chrome::render_header(&f, Some("exe helper lost"));
     assert!(h.starts_with("\x1b[1;37;41m"));
     assert!(strip(&h).starts_with(" eyelid-top │ WARN: exe helper lost │ host"));
@@ -220,7 +258,10 @@ fn header_with_and_without_notice() {
 #[test]
 fn header_truncates_tail_first_and_sanitizes_notice() {
     let f = frame(30, 20);
-    let h = strip(&chrome::render_header(&f, Some("bad\x1b[2J\u{202e}notice that is long")));
+    let h = strip(&chrome::render_header(
+        &f,
+        Some("bad\x1b[2J\u{202e}notice that is long"),
+    ));
     assert_eq!(h.chars().count(), 30);
     assert!(h.ends_with('…'));
     assert!(h.starts_with(" eyelid-top │ WARN: bad?[2J?"));
@@ -235,7 +276,8 @@ fn counters_line_reflects_model_and_truncates() {
     m.apply(established(2, 1, "1.1.1.1", None, 3));
     m.counters.anomalies = 4;
     let line = chrome::render_counters(&m, 120);
-    assert!(line.starts_with("exec 2 exit 0 sock 1 dns 0 enc-dns 0 procs 2 conns 1 reloads 0 anomalies 4"));
+    assert!(line
+        .starts_with("exec 2 exit 0 sock 1 dns 0 enc-dns 0 procs 2 conns 1 reloads 0 anomalies 4"));
     assert_eq!(line.chars().count(), 120);
     let short = chrome::render_counters(&m, 12);
     assert_eq!(short, "exec 2 exit…");
@@ -291,10 +333,19 @@ fn processes_sorted_newest_first_with_fallbacks() {
     let r = render(&m, &View::default(), &frame(100, 12));
     let b = body(&r);
     assert!(b[0].starts_with("    PID    PPID"));
-    let cols: Vec<Vec<&str>> = b[1..5].iter().map(|l| l.split_whitespace().collect()).collect();
+    let cols: Vec<Vec<&str>> = b[1..5]
+        .iter()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
     // pid, ppid, uid, age, comm, hash, path
-    assert_eq!(cols[0], ["40", "1", "1000", "1m", "hashed", "abababab", "/real/path"]);
-    assert_eq!(cols[1], ["5", "1", "1000", "8m", "tie_a", "-", "/bin/tie_a"]);
+    assert_eq!(
+        cols[0],
+        ["40", "1", "1000", "1m", "hashed", "abababab", "/real/path"]
+    );
+    assert_eq!(
+        cols[1],
+        ["5", "1", "1000", "8m", "tie_a", "-", "/bin/tie_a"]
+    );
     assert_eq!(cols[2][0], "10");
     assert_eq!(cols[3][0], "30");
     assert_eq!(cols[3][3], "15m");
@@ -304,9 +355,18 @@ fn processes_sorted_newest_first_with_fallbacks() {
 fn processes_filter_matches_path_and_scroll_is_per_tab() {
     let mut m = Model::new();
     for i in 0..5 {
-        m.apply(exec(100 + i, 1, if i == 3 { "needle" } else { "hay" }, 10 + u64::from(i)));
+        m.apply(exec(
+            100 + i,
+            1,
+            if i == 3 { "needle" } else { "hay" },
+            10 + u64::from(i),
+        ));
     }
-    let v = View { filter: "NEEDLE".into(), scroll: [3, 0, 0, 0], ..View::default() };
+    let v = View {
+        filter: "NEEDLE".into(),
+        scroll: [3, 0, 0, 0],
+        ..View::default()
+    };
     let r = render(&m, &v, &frame(100, 12));
     let b = body(&r);
     assert_eq!(r.max_scroll, 0);
@@ -320,19 +380,39 @@ fn connections_view_resolves_names_and_remote_domain() {
     m.apply(exec(1, 0, "init", 1));
     m.apply(exec(20, 1, "curl", 2));
     m.apply(exec(30, 77, "orphan", 3));
-    m.apply(established(20, 40000, "93.184.216.34", Some("example.com"), 900));
+    m.apply(established(
+        20,
+        40000,
+        "93.184.216.34",
+        Some("example.com"),
+        900,
+    ));
     m.apply(established(30, 40001, "2001:db8::1", None, 990));
     m.apply(established(99, 40002, "8.8.8.8", None, 100));
     let r = render(
         &m,
-        &View { tab: Tab::Connections, ..View::default() },
+        &View {
+            tab: Tab::Connections,
+            ..View::default()
+        },
         &frame(200, 12),
     );
     let b = body(&r);
     assert!(b[0].starts_with("    PID COMM"));
     // Newest connection first.
     let c1: Vec<&str> = b[1].split_whitespace().collect();
-    assert_eq!(&c1[..7], ["30", "orphan", "[77]", "TCP", "10s", "10.0.0.1:40001", "[2001:db8::1]:443"]);
+    assert_eq!(
+        &c1[..7],
+        [
+            "30",
+            "orphan",
+            "[77]",
+            "TCP",
+            "10s",
+            "10.0.0.1:40001",
+            "[2001:db8::1]:443"
+        ]
+    );
     let c2: Vec<&str> = b[2].split_whitespace().collect();
     assert_eq!(c2[..5], ["20", "curl", "init", "TCP", "1m"]);
     assert_eq!(&c2[6..], ["example.com:443", "(93.184.216.34)"]);
@@ -345,7 +425,14 @@ fn connections_view_resolves_names_and_remote_domain() {
 fn connection_age_never_underflows_when_clock_is_behind() {
     let mut m = Model::new();
     m.apply(established(0, 1, "1.1.1.1", None, 5000));
-    let r = render(&m, &View { tab: Tab::Connections, ..View::default() }, &frame(120, 12));
+    let r = render(
+        &m,
+        &View {
+            tab: Tab::Connections,
+            ..View::default()
+        },
+        &frame(120, 12),
+    );
     let row: Vec<String> = body(&r)[1].split_whitespace().map(str::to_string).collect();
     assert_eq!(&row[..4], ["-", "-", "-", "TCP"]);
     assert_eq!(row[4], "0s");
@@ -355,14 +442,29 @@ fn connection_age_never_underflows_when_clock_is_behind() {
 fn events_view_is_newest_first_and_filterable() {
     let mut m = Model::new();
     m.apply(exec(1, 0, "first", 1));
-    m.apply(TelemetryRecord::ProcessExit(ProcessExitEvent::new(1, 3, 2 * SEC)));
-    let r = render(&m, &View { tab: Tab::Events, ..View::default() }, &frame(120, 12));
+    m.apply(TelemetryRecord::ProcessExit(ProcessExitEvent::new(
+        1,
+        3,
+        2 * SEC,
+    )));
+    let r = render(
+        &m,
+        &View {
+            tab: Tab::Events,
+            ..View::default()
+        },
+        &frame(120, 12),
+    );
     let b = body(&r);
     assert!(b[1].contains("[EXIT]") && b[1].contains("EXIT_CODE: 3"));
     assert!(b[2].contains("[EXEC]") && b[2].contains("first"));
     let r = render(
         &m,
-        &View { tab: Tab::Events, filter: "exec".into(), ..View::default() },
+        &View {
+            tab: Tab::Events,
+            filter: "exec".into(),
+            ..View::default()
+        },
         &frame(120, 12),
     );
     let b = body(&r);
@@ -374,12 +476,26 @@ fn events_view_is_newest_first_and_filterable() {
 fn events_colour_by_record_kind() {
     let mut m = Model::new();
     m.apply(exec(1, 0, "p", 1));
-    let r = render(&m, &View { tab: Tab::Events, ..View::default() }, &frame(120, 12));
+    let r = render(
+        &m,
+        &View {
+            tab: Tab::Events,
+            ..View::default()
+        },
+        &frame(120, 12),
+    );
     assert!(r.lines[4].starts_with(FG_CYAN));
 }
 
 fn dns_view_lines(m: &Model, rows: u16) -> (Rendered, Vec<String>) {
-    let r = render(m, &View { tab: Tab::Dns, ..View::default() }, &frame(160, rows));
+    let r = render(
+        m,
+        &View {
+            tab: Tab::Dns,
+            ..View::default()
+        },
+        &frame(160, rows),
+    );
     let b = body(&r);
     (r, b)
 }
@@ -389,9 +505,21 @@ fn dns_view_splits_into_recent_and_top_domains() {
     let mut m = Model::new();
     m.apply(exec(7, 1, "resolver_client", 1));
     for _ in 0..3 {
-        m.apply(TelemetryRecord::DnsQuery(dns("busy.test", Some(7), None, Some(0), 100)));
+        m.apply(TelemetryRecord::DnsQuery(dns(
+            "busy.test",
+            Some(7),
+            None,
+            Some(0),
+            100,
+        )));
     }
-    m.apply(TelemetryRecord::DnsQuery(dns("rare.test", Some(7), Some("explicit"), Some(3), 200)));
+    m.apply(TelemetryRecord::DnsQuery(dns(
+        "rare.test",
+        Some(7),
+        Some("explicit"),
+        Some(3),
+        200,
+    )));
     let (r, b) = dns_view_lines(&m, 14);
     // body_h = 10: lower pane 4 rows, upper pane 6 rows.
     assert_eq!(b.len(), 10);
@@ -399,7 +527,19 @@ fn dns_view_splits_into_recent_and_top_domains() {
     assert!(b[0].starts_with("TIME UTC"));
     // Newest query first; explicit comm wins, NXDOMAIN shown, AAAA type, latency.
     let first: Vec<&str> = b[1].split_whitespace().collect();
-    assert_eq!(&first[1..], ["SEEN", "NXDOMAIN", "7", "explicit", "10.0.0.53:53", "AAAA", "250us", "rare.test"]);
+    assert_eq!(
+        &first[1..],
+        [
+            "SEEN",
+            "NXDOMAIN",
+            "7",
+            "explicit",
+            "10.0.0.53:53",
+            "AAAA",
+            "250us",
+            "rare.test"
+        ]
+    );
     // Missing comm falls back to the process table.
     assert!(b[2].contains("resolver_client"));
     assert!(b[6].trim_start().starts_with("QUERIES"));
@@ -411,7 +551,13 @@ fn dns_view_splits_into_recent_and_top_domains() {
 #[test]
 fn dns_view_flags_missing_response_truncation_and_malformed() {
     let mut m = Model::new();
-    m.apply(TelemetryRecord::DnsQuery(dns("noresp.test", None, None, None, 10)));
+    m.apply(TelemetryRecord::DnsQuery(dns(
+        "noresp.test",
+        None,
+        None,
+        None,
+        10,
+    )));
     let mut tc = dns("tc.test", Some(0), None, Some(0), 20);
     tc.truncated = true;
     m.apply(TelemetryRecord::DnsQuery(tc));
@@ -421,7 +567,14 @@ fn dns_view_flags_missing_response_truncation_and_malformed() {
     let mut unsol = dns("unsol.test", None, None, Some(0), 40);
     unsol.unsolicited = true;
     m.apply(TelemetryRecord::DnsQuery(unsol));
-    let r = render(&m, &View { tab: Tab::Dns, ..View::default() }, &frame(160, 20));
+    let r = render(
+        &m,
+        &View {
+            tab: Tab::Dns,
+            ..View::default()
+        },
+        &frame(160, 20),
+    );
     let raw: Vec<String> = r.lines[3..].to_vec();
     let b = plain(&raw);
     // newest first: unsol, bad, tc, noresp
@@ -441,9 +594,19 @@ fn dns_view_flags_missing_response_truncation_and_malformed() {
 fn dns_filter_applies_to_both_panes_but_only_upper_scrolls() {
     let mut m = Model::new();
     for i in 0..30 {
-        m.apply(TelemetryRecord::DnsQuery(dns(&format!("host{i}.test"), None, None, Some(0), 10 + i)));
+        m.apply(TelemetryRecord::DnsQuery(dns(
+            &format!("host{i}.test"),
+            None,
+            None,
+            Some(0),
+            10 + i,
+        )));
     }
-    let v = View { tab: Tab::Dns, scroll: [0, 0, 100, 0], ..View::default() };
+    let v = View {
+        tab: Tab::Dns,
+        scroll: [0, 0, 100, 0],
+        ..View::default()
+    };
     let r = render(&m, &v, &frame(160, 14));
     // 5 data rows in the upper pane of 30 queries.
     assert_eq!(r.max_scroll, 25);
@@ -451,7 +614,11 @@ fn dns_filter_applies_to_both_panes_but_only_upper_scrolls() {
     assert!(b[5].contains("host0.test"));
     // Lower pane ignores scroll and starts at the top of the (alphabetical) tie order.
     assert!(b[7].contains("host0.test"));
-    let v = View { tab: Tab::Dns, filter: "host29".into(), ..View::default() };
+    let v = View {
+        tab: Tab::Dns,
+        filter: "host29".into(),
+        ..View::default()
+    };
     let b = body(&render(&m, &v, &frame(160, 14)));
     assert!(b[1].contains("host29.test"));
     assert!(b[2].trim().is_empty());

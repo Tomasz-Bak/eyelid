@@ -50,7 +50,10 @@ fn write_all_fd(fd: RawFd, bytes: &[u8]) -> io::Result<()> {
         if rc > 0 {
             written += rc as usize;
         } else if rc == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "zero bytes written to fd"));
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "zero bytes written to fd",
+            ));
         } else {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
@@ -133,7 +136,13 @@ impl Terminal {
             sa.sa_flags = 0;
             libc::sigemptyset(&mut sa.sa_mask);
 
-            for &sig in &[libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT, libc::SIGWINCH] {
+            for &sig in &[
+                libc::SIGINT,
+                libc::SIGTERM,
+                libc::SIGHUP,
+                libc::SIGQUIT,
+                libc::SIGWINCH,
+            ] {
                 if libc::sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
                     let err = io::Error::last_os_error();
                     libc::tcsetattr(fd, libc::TCSAFLUSH, &orig);

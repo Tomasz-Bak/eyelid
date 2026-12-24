@@ -10,8 +10,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use eyelid_common::events::TelemetryRecord;
-use eyelid_common::Alert;
 use eyelid_common::util::now_epoch_ns;
+use eyelid_common::Alert;
 use eyelid_logfmt::body::{
     Body, Boot, Heartbeat as HeartbeatBody, LogTamper, Notice, NoticeLevel, PrevSegment, Reload,
     Retire, SealInfo, SegmentEnd, SegmentStart, Shutdown,
@@ -82,7 +82,11 @@ impl Heartbeat {
             return None;
         }
         let next = start.checked_add(interval)?;
-        Some(Self { interval, next, seq: 0 })
+        Some(Self {
+            interval,
+            next,
+            seq: 0,
+        })
     }
 
     /// Returns the `beat` of the heartbeat due at `now`, if any. After a stall longer than one
@@ -120,7 +124,10 @@ fn ansi_boot(boot: &BootInfo) -> String {
 }
 
 fn ansi_shutdown(boot_id: Option<&str>) -> String {
-    format!("\x1b[1;34m[SHUTDOWN]\x1b[0m eyelidd stopped, boot_id {}", boot_id.unwrap_or("-"))
+    format!(
+        "\x1b[1;34m[SHUTDOWN]\x1b[0m eyelidd stopped, boot_id {}",
+        boot_id.unwrap_or("-")
+    )
 }
 
 fn ansi_notice(message: &str) -> String {
@@ -285,7 +292,9 @@ impl BinarySink {
     }
 
     fn rotate(&mut self, reason: OpenReason) {
-        let Output::Segments(w) = &mut self.out else { return };
+        let Output::Segments(w) = &mut self.out else {
+            return;
+        };
         if w.lost || w.retry_at.is_some_and(|t| Instant::now() < t) {
             return;
         }
@@ -305,7 +314,9 @@ impl BinarySink {
                         KeeperError::Timeout => "log keeper timed out".to_owned(),
                         KeeperError::Lost => unreachable!("handled above"),
                     };
-                    self.notice_inner(&format!("log rotation failed: {why}; keeping the current segment"));
+                    self.notice_inner(&format!(
+                        "log rotation failed: {why}; keeping the current segment"
+                    ));
                 }
             }
         }
@@ -315,7 +326,9 @@ impl BinarySink {
     /// keeper has already created that segment and retired old ones, so the log continues in
     /// it and the retirements are recorded rather than lost with the process.
     fn settle_outstanding(&mut self) {
-        let Output::Segments(w) = &mut self.out else { return };
+        let Output::Segments(w) = &mut self.out else {
+            return;
+        };
         if let Some(Ok(opened)) = w.source.take_outstanding() {
             self.switch(opened);
         }
@@ -323,10 +336,21 @@ impl BinarySink {
 
     /// Ends the current segment and continues the chain in `opened`.
     fn switch(&mut self, opened: Opened) {
-        let Opened { file, segment, retired, notices, .. } = opened;
-        self.emit(&Body::SegmentEnd(SegmentEnd { timestamp_ns: now_epoch_ns(), next_segment: segment }));
+        let Opened {
+            file,
+            segment,
+            retired,
+            notices,
+            ..
+        } = opened;
+        self.emit(&Body::SegmentEnd(SegmentEnd {
+            timestamp_ns: now_epoch_ns(),
+            next_segment: segment,
+        }));
         let (link, seq) = self.enc.state();
-        let Output::Segments(w) = &mut self.out else { return };
+        let Output::Segments(w) = &mut self.out else {
+            return;
+        };
         let old = w.segment;
         w.file = file;
         w.segment = segment;
@@ -337,7 +361,12 @@ impl BinarySink {
         self.emit(&Body::SegmentStart(SegmentStart {
             timestamp_ns: now_epoch_ns(),
             segment,
-            prev: Some(PrevSegment { segment: old, link, seq, truncated: false }),
+            prev: Some(PrevSegment {
+                segment: old,
+                link,
+                seq,
+                truncated: false,
+            }),
             prev_unreadable: false,
         }));
         self.keeper_events(retired, notices);
@@ -358,13 +387,19 @@ impl BinarySink {
     /// reach the disk first, so the saved state never runs ahead of the data it covers.
     fn persist_seal(&mut self) {
         let segment = self.out.segment();
-        let Some(epoch) = self.enc.key_epoch() else { return };
+        let Some(epoch) = self.enc.key_epoch() else {
+            return;
+        };
         if self.store.is_none() {
             return;
         }
         let synced = self.out.sync_data();
-        let Some(store) = self.store.as_mut() else { return };
-        let Some(key) = self.enc.ratchet_to(epoch) else { return };
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        let Some(key) = self.enc.ratchet_to(epoch) else {
+            return;
+        };
         let saved = synced.and_then(|()| store.persist(key, segment));
         match saved {
             Ok(()) => self.persist_warned = false,
@@ -379,7 +414,10 @@ impl BinarySink {
     }
 
     fn heartbeat(&mut self, beat: u64, now_ns: u64) {
-        self.emit(&Body::Heartbeat(HeartbeatBody { timestamp_ns: now_ns, beat }));
+        self.emit(&Body::Heartbeat(HeartbeatBody {
+            timestamp_ns: now_ns,
+            beat,
+        }));
         if let (Some(store), Some(cur)) = (&self.store, self.enc.key_epoch()) {
             let e_now = store.epoch_at(now_ns);
             if e_now > cur {
@@ -479,7 +517,10 @@ impl Stream {
         let mut seal = None;
         if let Some(mut store) = store {
             // The start frame is on disk before the run is recorded.
-            let begun = sink.out.sync_data().and_then(|()| store.begin_run(now_ns, segment));
+            let begun = sink
+                .out
+                .sync_data()
+                .and_then(|()| store.begin_run(now_ns, segment));
             match begun {
                 Ok(run) => {
                     key = Some(run.key);
@@ -502,7 +543,12 @@ impl Stream {
         // keyless one is: seq 0 with the start frame's link.
         sink.enc = FrameEncoder::new(key);
         let _ = sink.enc.encode(&start);
-        Started { stream: Stream::Binary(Mutex::new(sink)), seal, retired, notices }
+        Started {
+            stream: Stream::Binary(Mutex::new(sink)),
+            seal,
+            retired,
+            notices,
+        }
     }
 
     pub(crate) fn record(&self, rec: &TelemetryRecord) {
@@ -574,7 +620,9 @@ impl Stream {
         if let Stream::Binary(sink) = self {
             let mut sink = Self::sink(sink);
             if let Err(err) = sink.out.sync_data() {
-                sink.notice_inner(&format!("startup frames could not be synced to disk: {err}"));
+                sink.notice_inner(&format!(
+                    "startup frames could not be synced to disk: {err}"
+                ));
             }
         }
     }
@@ -586,7 +634,14 @@ impl Stream {
         }
     }
 
-    pub(super) fn reload(&self, target: &str, label: &str, rules: usize, path: &Path, elapsed_ms: u128) {
+    pub(super) fn reload(
+        &self,
+        target: &str,
+        label: &str,
+        rules: usize,
+        path: &Path,
+        elapsed_ms: u128,
+    ) {
         match self {
             Stream::Ansi => print_line(&ansi_reload(label, rules, path, elapsed_ms)),
             Stream::Binary(sink) => Self::sink(sink).write(&Body::Reload(Reload {
@@ -647,9 +702,13 @@ impl Stream {
     pub(super) fn check_log_output(&self, guard: &mut log_guard::LogGuard) {
         let Stream::Binary(sink) = self else { return };
         let mut sink = Self::sink(sink);
-        let Output::Segments(w) = &sink.out else { return };
+        let Output::Segments(w) = &sink.out else {
+            return;
+        };
         let path = w.dir.join(segment_name(w.segment));
-        let Some(verdict) = log_guard::check(w.file.as_fd(), &path) else { return };
+        let Some(verdict) = log_guard::check(w.file.as_fd(), &path) else {
+            return;
+        };
         if let Some(message) = guard.observe(verdict, Some(&path)) {
             sink.notice_inner(&message);
         }

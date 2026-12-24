@@ -532,16 +532,23 @@ fn alert_fields_are_bounded_and_worst_case_fits() {
         pid: Some(1),
         comm: Some(long.clone()),
         summary: long.clone(),
-        details: (0..ALERT_MAX_DETAILS + 3).map(|_| (long.clone(), long.clone())).collect(),
+        details: (0..ALERT_MAX_DETAILS + 3)
+            .map(|_| (long.clone(), long.clone()))
+            .collect(),
     });
     let p = wire(&body, SealTrailer::Unsealed);
     assert!(p.len() <= MAX_PAYLOAD, "{} bytes", p.len());
     let (got, _) = decode_payload(FrameKind::Alert, TS, &p).unwrap();
-    let Body::Alert(a) = got else { panic!("not an alert") };
+    let Body::Alert(a) = got else {
+        panic!("not an alert")
+    };
     assert_eq!(a.rule.len(), ALERT_MAX_RULE);
     assert_eq!(a.summary.len(), ALERT_MAX_TEXT);
     assert_eq!(a.details.len(), ALERT_MAX_DETAILS);
-    assert!(a.details.iter().all(|(k, v)| k.len() == ALERT_MAX_KEY && v.len() == ALERT_MAX_TEXT));
+    assert!(a
+        .details
+        .iter()
+        .all(|(k, v)| k.len() == ALERT_MAX_KEY && v.len() == ALERT_MAX_TEXT));
 
     // Hand-built payloads the encoder never writes are rejected.
     let mut p = Vec::new();
@@ -550,7 +557,9 @@ fn alert_fields_are_bounded_and_worst_case_fits() {
     e.put_u8(5);
     assert_eq!(
         decode_payload(FrameKind::Alert, TS, &p),
-        Err(DecodeError::BadEnum { field: "alert severity" })
+        Err(DecodeError::BadEnum {
+            field: "alert severity"
+        })
     );
     let mut p = Vec::new();
     let mut e = Enc::new(&mut p);
@@ -559,7 +568,10 @@ fn alert_fields_are_bounded_and_worst_case_fits() {
     e.put_u8(0);
     e.put_str("s");
     e.put_u8(0);
-    assert_eq!(decode_payload(FrameKind::Alert, TS, &p), Err(DecodeError::Invalid("alert rule")));
+    assert_eq!(
+        decode_payload(FrameKind::Alert, TS, &p),
+        Err(DecodeError::Invalid("alert rule"))
+    );
     let mut p = Vec::new();
     let mut e = Enc::new(&mut p);
     e.put_str("r");
@@ -658,4 +670,3 @@ fn decoding_garbage_as_every_kind_never_panics() {
         Err(DecodeError::Short)
     );
 }
-

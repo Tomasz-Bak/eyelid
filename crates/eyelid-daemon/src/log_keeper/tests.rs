@@ -310,8 +310,7 @@ fn encoder_bounds_what_it_sends() {
     let mut w = sample_opened();
     w.notices = (0..40).map(|i| format!("n{i}")).collect();
     w.notices.push("é".repeat(600));
-    let Response::Opened(back) =
-        decode_response(&encode_response(&Response::Opened(w))).unwrap()
+    let Response::Opened(back) = decode_response(&encode_response(&Response::Opened(w))).unwrap()
     else {
         panic!("not opened");
     };
@@ -602,7 +601,10 @@ fn start_in_an_empty_directory_creates_segment_one_and_the_link() {
         .unwrap();
     (&second).write_all(b"ab").unwrap();
     grow_current(&k, 1);
-    assert_eq!(std::fs::metadata(dir.join(segment_name(1))).unwrap().len(), 6);
+    assert_eq!(
+        std::fs::metadata(dir.join(segment_name(1))).unwrap().len(),
+        6
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -715,7 +717,10 @@ fn size_and_age_rotation_follow_the_policy() {
     // Before Start nothing else is allowed.
     assert!(refusal(k.open(OpenReason::Size)).contains("start first"));
     assert!(refusal(k.open(OpenReason::Age)).contains("start first"));
-    assert!(segment_indices(&dir).is_empty(), "a refusal creates nothing");
+    assert!(
+        segment_indices(&dir).is_empty(),
+        "a refusal creates nothing"
+    );
 
     k.open(OpenReason::Start).ok().unwrap();
     assert!(refusal(k.open(OpenReason::Start)).contains("already"));
@@ -794,10 +799,16 @@ fn retention_by_age_uses_the_last_frame_time_not_the_mtime() {
     let w = k.open(OpenReason::Start).ok().unwrap();
     // Frames are stamped near the epoch although the files were just written.
     assert_eq!(
-        w.retired.iter().map(|r| (r.segment, r.reason)).collect::<Vec<_>>(),
+        w.retired
+            .iter()
+            .map(|r| (r.segment, r.reason))
+            .collect::<Vec<_>>(),
         vec![(1, RetireReason::RetainAge), (2, RetireReason::RetainAge)]
     );
-    assert!(w.retired.iter().all(|r| r.last_ts == 1002 && r.bytes == len));
+    assert!(w
+        .retired
+        .iter()
+        .all(|r| r.last_ts == 1002 && r.bytes == len));
     assert_eq!(segment_indices(&dir), vec![3, 4]);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -834,7 +845,11 @@ fn minimum_retention_blocks_deletion_and_says_so() {
     assert!(w.retired.is_empty());
     assert_eq!(segment_indices(&dir), vec![1, 2, 3]);
     assert_eq!(w.notices.len(), 1, "{:?}", w.notices);
-    assert!(w.notices[0].contains("over its 0 byte budget"), "{:?}", w.notices);
+    assert!(
+        w.notices[0].contains("over its 0 byte budget"),
+        "{:?}",
+        w.notices
+    );
     assert!(w.notices[0].contains("minimum retention"));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -859,7 +874,10 @@ fn append_only_policy_degrades_to_a_notice_without_the_capability() {
     );
     // The segment is usable regardless.
     grow_current(&k, 4);
-    assert_eq!(std::fs::metadata(dir.join(segment_name(1))).unwrap().len(), 4);
+    assert_eq!(
+        std::fs::metadata(dir.join(segment_name(1))).unwrap().len(),
+        4
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -872,7 +890,10 @@ fn a_failed_link_swap_leaves_no_new_segment_and_the_keeper_unstarted() {
     let e = failure(k.open(OpenReason::Start));
     assert_eq!(e.raw_os_error(), Some(libc::EISDIR));
     assert!(!k.started && k.current.is_none());
-    assert!(segment_indices(&dir).is_empty(), "half-created segment left behind");
+    assert!(
+        segment_indices(&dir).is_empty(),
+        "half-created segment left behind"
+    );
     assert!(!dir.join(TMP_LINK).exists(), "temporary link left behind");
 
     std::fs::remove_dir(dir.join(CURRENT_LINK)).unwrap();
@@ -916,7 +937,10 @@ fn dir_entries_lists_names_without_dot_entries() {
     // Listing twice sees the same thing: the duplicated descriptor is rewound.
     assert_eq!(dir_entries(fd.as_raw_fd()).unwrap().len(), 3);
 
-    assert_eq!(dir_entries(-1).unwrap_err().raw_os_error(), Some(libc::EBADF));
+    assert_eq!(
+        dir_entries(-1).unwrap_err().raw_os_error(),
+        Some(libc::EBADF)
+    );
     let file = File::open(dir.join("a")).unwrap();
     assert_eq!(
         dir_entries(file.as_raw_fd()).unwrap_err().raw_os_error(),
@@ -939,7 +963,10 @@ fn scan_dir_separates_segments_from_strays() {
     let fd = open_dir(&dir);
     let scan = scan_dir(fd.as_raw_fd()).unwrap();
     assert_eq!(
-        scan.segments.iter().map(|s| (s.index, s.bytes)).collect::<Vec<_>>(),
+        scan.segments
+            .iter()
+            .map(|s| (s.index, s.bytes))
+            .collect::<Vec<_>>(),
         vec![(2, 3), (5, 7)]
     );
     assert!(scan.segments.iter().all(|s| s.mtime_ns > 0));
@@ -965,7 +992,10 @@ fn read_tail_reads_one_segment_on_demand() {
     write_segment(&dir, 2, b"");
     let fd = open_dir(&dir);
     let t = read_tail(fd.as_raw_fd(), 1).unwrap().unwrap();
-    assert_eq!((t.link, t.seq, t.last_ts, t.truncated), (link, seq, 1003, false));
+    assert_eq!(
+        (t.link, t.seq, t.last_ts, t.truncated),
+        (link, seq, 1003, false)
+    );
     assert!(read_tail(fd.as_raw_fd(), 2).unwrap().is_none());
     assert_eq!(
         read_tail(fd.as_raw_fd(), 3).unwrap_err().kind(),
@@ -1006,8 +1036,14 @@ fn raw_helpers_report_errno_and_reject_nul() {
         openat(raw, "a\0b", libc::O_RDONLY, 0).unwrap_err().kind(),
         io::ErrorKind::InvalidData
     );
-    assert_eq!(unlinkat(raw, "nope").unwrap_err().kind(), io::ErrorKind::NotFound);
-    assert_eq!(unlinkat(raw, "a\0b").unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        unlinkat(raw, "nope").unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        unlinkat(raw, "a\0b").unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
     let f = openat(
         raw,
         "new",
@@ -1017,9 +1053,14 @@ fn raw_helpers_report_errno_and_reject_nul() {
     .unwrap();
     // Exclusive creation refuses an existing name.
     assert_eq!(
-        openat(raw, "new", libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)
-            .unwrap_err()
-            .kind(),
+        openat(
+            raw,
+            "new",
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o600
+        )
+        .unwrap_err()
+        .kind(),
         io::ErrorKind::AlreadyExists
     );
     drop(f);
@@ -1028,8 +1069,14 @@ fn raw_helpers_report_errno_and_reject_nul() {
 
     // Inode flags are not a thing on a character device.
     let null = File::open("/dev/null").unwrap();
-    assert_eq!(get_flags(&null).unwrap_err().raw_os_error(), Some(libc::ENOTTY));
-    assert_eq!(set_flags(&null, 0).unwrap_err().raw_os_error(), Some(libc::ENOTTY));
+    assert_eq!(
+        get_flags(&null).unwrap_err().raw_os_error(),
+        Some(libc::ENOTTY)
+    );
+    assert_eq!(
+        set_flags(&null, 0).unwrap_err().raw_os_error(),
+        Some(libc::ENOTTY)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1048,9 +1095,7 @@ fn sanitize_hides_control_bytes_and_bounds_length() {
 
 // ---- serve over a socketpair ----
 
-fn serve_in_thread(
-    keeper: Keeper,
-) -> (KeeperClient, std::thread::JoinHandle<io::Result<()>>) {
+fn serve_in_thread(keeper: Keeper) -> (KeeperClient, std::thread::JoinHandle<io::Result<()>>) {
     let (client_end, keeper_end) = eyelid_telemetry::helper::socketpair().unwrap();
     let handle = std::thread::spawn(move || serve(keeper_end, keeper));
     (
@@ -1087,7 +1132,10 @@ fn serve_answers_requests_and_exits_when_the_client_leaves() {
     // The descriptor that came over the socket writes into the segment on disk.
     let mut file = opened.file;
     file.write_all(&[7u8; 10]).unwrap();
-    assert_eq!(std::fs::read(dir.join(segment_name(1))).unwrap(), vec![7u8; 10]);
+    assert_eq!(
+        std::fs::read(dir.join(segment_name(1))).unwrap(),
+        vec![7u8; 10]
+    );
 
     match client.open(OpenReason::Age) {
         Err(KeeperError::Refused(m)) => assert!(m.contains("below the"), "{m}"),
@@ -1110,7 +1158,12 @@ fn serve_answers_requests_and_exits_when_the_client_leaves() {
     );
     // A descriptor attached to a request is discarded, not acted upon.
     let null = File::open("/dev/null").unwrap();
-    send_datagram(client.sock.as_raw_fd(), &[VERSION, 2], Some(null.as_raw_fd())).unwrap();
+    send_datagram(
+        client.sock.as_raw_fd(),
+        &[VERSION, 2],
+        Some(null.as_raw_fd()),
+    )
+    .unwrap();
     assert!(matches!(
         client.receive(Duration::from_secs(5)),
         Err(KeeperError::Refused(_))
@@ -1212,8 +1265,7 @@ fn client_turns_an_opened_reply_into_a_usable_segment() {
     assert_eq!(std::fs::read(tmp.join("seg")).unwrap(), b"via fd");
     assert!(!client.outstanding);
     // The request the client sent is what the keeper would have read.
-    let Ok((req, _)) = recv_datagram(keeper_end.as_raw_fd(), Some(Duration::from_secs(1)))
-    else {
+    let Ok((req, _)) = recv_datagram(keeper_end.as_raw_fd(), Some(Duration::from_secs(1))) else {
         panic!("request not sent");
     };
     assert_eq!(req, vec![VERSION, 0]);
@@ -1325,7 +1377,10 @@ fn keeper_errors_render_for_the_daemon_log() {
     );
     assert_eq!(
         KeeperError::Failed(io::Error::from_raw_os_error(libc::ENOSPC)).to_string(),
-        format!("log keeper failed: {}", io::Error::from_raw_os_error(libc::ENOSPC))
+        format!(
+            "log keeper failed: {}",
+            io::Error::from_raw_os_error(libc::ENOSPC)
+        )
     );
     assert_eq!(KeeperError::Timeout.to_string(), "log keeper timed out");
     assert_eq!(KeeperError::Lost.to_string(), "log keeper lost");
@@ -1430,19 +1485,28 @@ fn request_decoding_messages() {
     assert_eq!(decode_request(&[VERSION, 0]), Ok(OpenReason::Start));
     assert_eq!(decode_request(&[VERSION, 1]), Ok(OpenReason::Size));
     assert_eq!(decode_request(&[VERSION, 2]), Ok(OpenReason::Age));
-    assert_eq!(decode_request(&[VERSION, 3]).unwrap_err(), "unknown open reason");
+    assert_eq!(
+        decode_request(&[VERSION, 3]).unwrap_err(),
+        "unknown open reason"
+    );
     assert_eq!(decode_request(&[VERSION]).unwrap_err(), "malformed request");
     assert_eq!(
         decode_request(&[VERSION + 1, 0]).unwrap_err(),
         "unsupported keeper protocol version"
     );
-    assert_eq!(decode_request(&[VERSION, 9]).unwrap_err(), "unknown open reason");
+    assert_eq!(
+        decode_request(&[VERSION, 9]).unwrap_err(),
+        "unknown open reason"
+    );
     assert_eq!(
         decode_request(&[0, 0]).unwrap_err(),
         "unsupported keeper protocol version"
     );
     assert_eq!(decode_request(&[]).unwrap_err(), "malformed request");
-    assert_eq!(decode_request(&[VERSION, 0, 0]).unwrap_err(), "malformed request");
+    assert_eq!(
+        decode_request(&[VERSION, 0, 0]).unwrap_err(),
+        "malformed request"
+    );
 }
 
 #[test]
@@ -1463,7 +1527,10 @@ fn encoder_truncates_on_character_boundaries_and_caps_retired() {
         panic!("not opened");
     };
     assert_eq!(back.retired.len(), MAX_RETIRED);
-    assert_eq!(back.retired[63].segment, 63, "the oldest are kept, in order");
+    assert_eq!(
+        back.retired[63].segment, 63,
+        "the oldest are kept, in order"
+    );
     assert_eq!(back.notices[0], "é".repeat(MAX_NOTICE_LEN / 2));
     let long = encode_response(&Response::Refused("x".repeat(5000)));
     let Response::Refused(r) = decode_response(&long).unwrap() else {

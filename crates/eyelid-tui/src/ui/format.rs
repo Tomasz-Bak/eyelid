@@ -1,7 +1,7 @@
 //! String formatting helpers and ANSI stripping for eyelid-tui.
 
-use eyelid_common::DnsAction;
 use eyelid_common::util::NANOS_PER_SEC;
+use eyelid_common::DnsAction;
 
 /// ANSI Select Graphic Rendition (SGR) reset sequence.
 pub const SGR_RESET: &str = "\x1b[0m";
@@ -50,7 +50,13 @@ const UI_GLYPHS: [char; 6] = ['│', '█', '↑', '↓', '…', 'µ'];
 /// right-to-left spoofing through process names, paths and filters.
 pub fn sanitize(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_graphic() || c == ' ' || UI_GLYPHS.contains(&c) { c } else { '?' })
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' || UI_GLYPHS.contains(&c) {
+                c
+            } else {
+                '?'
+            }
+        })
         .collect()
 }
 

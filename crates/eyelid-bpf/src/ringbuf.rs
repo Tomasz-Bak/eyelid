@@ -145,7 +145,9 @@ mod tests {
 
     impl Ring {
         fn new() -> Self {
-            Ring { words: vec![0; SIZE * 2 / 8] }
+            Ring {
+                words: vec![0; SIZE * 2 / 8],
+            }
         }
 
         fn bytes(&self) -> &[u8] {
@@ -171,7 +173,9 @@ mod tests {
         let c = AtomicU64::new(cons);
         let p = AtomicU64::new(prod);
         let mut got = Vec::new();
-        let n = drain_records(&c, &p, ring.bytes(), (SIZE - 1) as u64, &mut |r| got.push(r.to_vec()));
+        let n = drain_records(&c, &p, ring.bytes(), (SIZE - 1) as u64, &mut |r| {
+            got.push(r.to_vec())
+        });
         (got, n, c.load(Ordering::Relaxed))
     }
 
@@ -248,6 +252,9 @@ mod tests {
         let (got, n, cons) = drain(&ring, off as u64, off as u64 + 8);
         assert!(got.is_empty());
         assert_eq!(n, 0);
-        assert!(cons > off as u64 + 8, "consumer must still advance past the bad record");
+        assert!(
+            cons > off as u64 + 8,
+            "consumer must still advance past the bad record"
+        );
     }
 }

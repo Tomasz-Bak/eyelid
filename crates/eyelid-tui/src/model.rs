@@ -1,9 +1,9 @@
-use std::collections::{HashMap, VecDeque};
-use std::net::IpAddr;
 use eyelid_common::proto::{TCP_CLOSE, TCP_ESTABLISHED};
 use eyelid_common::{DnsEvent, TelemetryRecord};
 use eyelid_logfmt::body::Body;
 use eyelid_logfmt::reader::Item;
+use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 
 pub const MAX_PROCS: usize = 32_768;
 pub const MAX_CONNS: usize = 16_384;
@@ -84,7 +84,10 @@ fn evict_oldest<K: Clone + Eq + std::hash::Hash, V>(
     if map.contains_key(incoming) || map.len() < cap {
         return None;
     }
-    let oldest_key = map.iter().min_by_key(|(_, v)| age(v)).map(|(k, _)| k.clone())?;
+    let oldest_key = map
+        .iter()
+        .min_by_key(|(_, v)| age(v))
+        .map(|(k, _)| k.clone())?;
     map.remove(&oldest_key)
 }
 

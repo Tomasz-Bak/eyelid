@@ -50,7 +50,9 @@ static STDERR_IS_JOURNAL: LazyLock<bool> = LazyLock::new(|| {
     let Ok(fd) = io::stderr().as_fd().try_clone_to_owned() else {
         return false;
     };
-    std::fs::File::from(fd).metadata().is_ok_and(|m| m.dev() == dev && m.ino() == ino)
+    std::fs::File::from(fd)
+        .metadata()
+        .is_ok_and(|m| m.dev() == dev && m.ino() == ino)
 });
 
 /// Parses `JOURNAL_STREAM` (`<device>:<inode>`, both decimal).
@@ -79,7 +81,9 @@ pub fn render(level: Level, journal: bool, msg: &str) -> String {
 /// ignored, as with `eprintln!` failing being of no use to report.
 pub fn emit(level: Level, args: fmt::Arguments<'_>) {
     let msg = fmt::format(args);
-    let _ = io::stderr().lock().write_all(render(level, *STDERR_IS_JOURNAL, &msg).as_bytes());
+    let _ = io::stderr()
+        .lock()
+        .write_all(render(level, *STDERR_IS_JOURNAL, &msg).as_bytes());
 }
 
 /// Writes an error line to stderr (`<3>` under journald).
@@ -114,7 +118,10 @@ mod tests {
 
     #[test]
     fn non_journal_lines_are_unchanged() {
-        assert_eq!(render(Level::Error, false, "Error: x\n  detail"), "Error: x\n  detail\n");
+        assert_eq!(
+            render(Level::Error, false, "Error: x\n  detail"),
+            "Error: x\n  detail\n"
+        );
     }
 
     #[test]

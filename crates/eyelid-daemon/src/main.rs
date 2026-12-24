@@ -36,7 +36,11 @@ fn main() {
         let mut failed = false;
         for path in &config.hash_paths {
             match hasher.hash_file(path) {
-                Ok(h) => println!("{}  {}", eyelid_common::util::hex_encode_32(&h), path.display()),
+                Ok(h) => println!(
+                    "{}  {}",
+                    eyelid_common::util::hex_encode_32(&h),
+                    path.display()
+                ),
                 Err(err) => {
                     eyelid_common::error!("Error: cannot hash '{}': {}", path.display(), err);
                     failed = true;

@@ -14,7 +14,10 @@ fn u32s(vals: &[u32]) -> Vec<u8> {
 
 impl Builder {
     fn new() -> Self {
-        Builder { types: Vec::new(), strings: vec![0] }
+        Builder {
+            types: Vec::new(),
+            strings: vec![0],
+        }
     }
 
     fn s(&mut self, text: &str) -> u32 {
@@ -35,13 +38,14 @@ impl Builder {
             let info = u32::from_le_bytes(self.types[cur + 4..cur + 8].try_into().unwrap());
             let kind = (info >> 24) & 0x1f;
             let vlen = (info & 0xffff) as usize;
-            cur += 12 + match kind {
-                1 | 14 | 17 => 4,
-                3 => 12,
-                4 | 5 | 15 | 19 => 12 * vlen,
-                6 | 13 => 8 * vlen,
-                _ => 0,
-            };
+            cur += 12
+                + match kind {
+                    1 | 14 | 17 => 4,
+                    3 => 12,
+                    4 | 5 | 15 | 19 => 12 * vlen,
+                    6 | 13 => 8 * vlen,
+                    _ => 0,
+                };
         }
         id
     }
@@ -64,7 +68,14 @@ impl Builder {
     }
 
     fn build(&self) -> Vec<u8> {
-        let mut b = u32s(&[0, 24, 0, self.types.len() as u32, self.types.len() as u32, self.strings.len() as u32]);
+        let mut b = u32s(&[
+            0,
+            24,
+            0,
+            self.types.len() as u32,
+            self.types.len() as u32,
+            self.strings.len() as u32,
+        ]);
         b[0..2].copy_from_slice(&BTF_MAGIC.to_le_bytes());
         b[2] = 1; // version
         b.extend_from_slice(&self.types);
@@ -116,16 +127,25 @@ fn real_object_btf_resolves_kernel_struct_offsets() {
 #[test]
 fn real_object_btf_missing_names_are_not_found() {
     let btf = elf_section(PROCESS_BPF_ELF, ".BTF");
-    assert_eq!(err(member_byte_offset(btf, "task_offsets_t", "nope")).0, ErrorKind::NotFound);
+    assert_eq!(
+        err(member_byte_offset(btf, "task_offsets_t", "nope")).0,
+        ErrorKind::NotFound
+    );
     let (k, m) = err(member_byte_offset(btf, "no_such_struct", "pid"));
-    assert_eq!((k, m.as_str()), (ErrorKind::NotFound, "BTF: no_such_struct.pid not found"));
+    assert_eq!(
+        (k, m.as_str()),
+        (ErrorKind::NotFound, "BTF: no_such_struct.pid not found")
+    );
 }
 
 #[test]
 fn every_truncation_of_real_btf_errors_or_misses() {
     let btf = elf_section(PROCESS_BPF_ELF, ".BTF");
     for len in (0..btf.len()).step_by(37) {
-        assert!(member_byte_offset(&btf[..len], "task_offsets_t", "tgid").is_err(), "len {len}");
+        assert!(
+            member_byte_offset(&btf[..len], "task_offsets_t", "tgid").is_err(),
+            "len {len}"
+        );
     }
 }
 
@@ -133,12 +153,20 @@ fn every_truncation_of_real_btf_errors_or_misses() {
 fn finds_plain_member_byte_offsets() {
     let mut b = Builder::new();
     let int = b.int("int");
-    b.agg(BTF_KIND_STRUCT, "task", false, &[("a", int, 0), ("b", int, 64), ("c", int, 160)]);
+    b.agg(
+        BTF_KIND_STRUCT,
+        "task",
+        false,
+        &[("a", int, 0), ("b", int, 64), ("c", int, 160)],
+    );
     let btf = b.build();
     assert_eq!(member_byte_offset(&btf, "task", "a").unwrap(), 0);
     assert_eq!(member_byte_offset(&btf, "task", "b").unwrap(), 8);
     assert_eq!(member_byte_offset(&btf, "task", "c").unwrap(), 20);
-    assert_eq!(err(member_byte_offset(&btf, "task", "d")).0, ErrorKind::NotFound);
+    assert_eq!(
+        err(member_byte_offset(&btf, "task", "d")).0,
+        ErrorKind::NotFound
+    );
 }
 
 #[test]
@@ -148,7 +176,10 @@ fn skips_non_struct_types_and_unions_as_roots() {
     b.agg(BTF_KIND_UNION, "task", false, &[("x", int, 0)]);
     let btf = b.build();
     // Root lookup only accepts STRUCT kinds.
-    assert_eq!(err(member_byte_offset(&btf, "task", "x")).0, ErrorKind::NotFound);
+    assert_eq!(
+        err(member_byte_offset(&btf, "task", "x")).0,
+        ErrorKind::NotFound
+    );
 }
 
 #[test]
@@ -156,10 +187,18 @@ fn first_struct_with_name_wins() {
     let mut b = Builder::new();
     let int = b.int("int");
     b.agg(BTF_KIND_STRUCT, "dup", false, &[("a", int, 8)]);
-    b.agg(BTF_KIND_STRUCT, "dup", false, &[("a", int, 16), ("z", int, 24)]);
+    b.agg(
+        BTF_KIND_STRUCT,
+        "dup",
+        false,
+        &[("a", int, 16), ("z", int, 24)],
+    );
     let btf = b.build();
     assert_eq!(member_byte_offset(&btf, "dup", "a").unwrap(), 1);
-    assert_eq!(err(member_byte_offset(&btf, "dup", "z")).0, ErrorKind::NotFound);
+    assert_eq!(
+        err(member_byte_offset(&btf, "dup", "z")).0,
+        ErrorKind::NotFound
+    );
 }
 
 #[test]
@@ -188,33 +227,65 @@ fn anonymous_members_are_searched_recursively_with_offsets_added() {
     let mut b = Builder::new();
     let int = b.int("int");
     let inner = b.agg(BTF_KIND_STRUCT, "", false, &[("deep", int, 32)]);
-    let outer = b.agg(BTF_KIND_UNION, "", false, &[("", inner, 64), ("other", int, 0)]);
-    b.agg(BTF_KIND_STRUCT, "root", false, &[("first", int, 0), ("", outer, 128)]);
+    let outer = b.agg(
+        BTF_KIND_UNION,
+        "",
+        false,
+        &[("", inner, 64), ("other", int, 0)],
+    );
+    b.agg(
+        BTF_KIND_STRUCT,
+        "root",
+        false,
+        &[("first", int, 0), ("", outer, 128)],
+    );
     let btf = b.build();
     // 128/8 + 64/8 + 32/8
-    assert_eq!(member_byte_offset(&btf, "root", "deep").unwrap(), 16 + 8 + 4);
+    assert_eq!(
+        member_byte_offset(&btf, "root", "deep").unwrap(),
+        16 + 8 + 4
+    );
     assert_eq!(member_byte_offset(&btf, "root", "other").unwrap(), 16);
-    assert_eq!(err(member_byte_offset(&btf, "root", "absent")).0, ErrorKind::NotFound);
+    assert_eq!(
+        err(member_byte_offset(&btf, "root", "absent")).0,
+        ErrorKind::NotFound
+    );
 }
 
 #[test]
 fn anonymous_non_aggregate_member_is_ignored() {
     let mut b = Builder::new();
     let int = b.int("int");
-    b.agg(BTF_KIND_STRUCT, "root", false, &[("", int, 0), ("x", int, 32)]);
+    b.agg(
+        BTF_KIND_STRUCT,
+        "root",
+        false,
+        &[("", int, 0), ("x", int, 32)],
+    );
     let btf = b.build();
     assert_eq!(member_byte_offset(&btf, "root", "x").unwrap(), 4);
-    assert_eq!(err(member_byte_offset(&btf, "root", "y")).0, ErrorKind::NotFound);
+    assert_eq!(
+        err(member_byte_offset(&btf, "root", "y")).0,
+        ErrorKind::NotFound
+    );
 }
 
 #[test]
 fn anonymous_member_with_out_of_range_type_is_ignored() {
     let mut b = Builder::new();
     let int = b.int("int");
-    b.agg(BTF_KIND_STRUCT, "root", false, &[("", 99, 0), ("", 0, 0), ("x", int, 32)]);
+    b.agg(
+        BTF_KIND_STRUCT,
+        "root",
+        false,
+        &[("", 99, 0), ("", 0, 0), ("x", int, 32)],
+    );
     let btf = b.build();
     assert_eq!(member_byte_offset(&btf, "root", "x").unwrap(), 4);
-    assert_eq!(err(member_byte_offset(&btf, "root", "y")).0, ErrorKind::NotFound);
+    assert_eq!(
+        err(member_byte_offset(&btf, "root", "y")).0,
+        ErrorKind::NotFound
+    );
 }
 
 #[test]
@@ -226,7 +297,10 @@ fn anonymous_container_with_unaligned_offset_is_rejected() {
     let btf = b.build();
     let (k, m) = err(member_byte_offset(&btf, "root", "deep"));
     assert_eq!(k, ErrorKind::InvalidData);
-    assert!(m.contains("anonymous container bit offset not byte-aligned"), "{m}");
+    assert!(
+        m.contains("anonymous container bit offset not byte-aligned"),
+        "{m}"
+    );
 }
 
 #[test]
@@ -289,7 +363,10 @@ fn unsupported_type_kind_is_rejected() {
         let btf = b.build();
         let (k, m) = err(member_byte_offset(&btf, "x", "y"));
         assert_eq!(k, ErrorKind::InvalidData, "kind {kind}");
-        assert!(m.contains(&format!("unsupported BTF type kind: {kind}")), "{m}");
+        assert!(
+            m.contains(&format!("unsupported BTF type kind: {kind}")),
+            "{m}"
+        );
     }
 }
 
@@ -302,27 +379,46 @@ fn rejects_malformed_headers() {
     assert!(member_byte_offset(&good, "s", "m").is_ok());
 
     // Shorter than the header.
-    assert!(err(member_byte_offset(&good[..23], "s", "m")).1.contains("shorter than header"));
-    assert!(err(member_byte_offset(&[], "s", "m")).1.contains("shorter than header"));
+    assert!(err(member_byte_offset(&good[..23], "s", "m"))
+        .1
+        .contains("shorter than header"));
+    assert!(err(member_byte_offset(&[], "s", "m"))
+        .1
+        .contains("shorter than header"));
 
     let mut bad = good.clone();
     bad[0] = 0;
-    assert!(err(member_byte_offset(&bad, "s", "m")).1.contains("invalid BTF magic: 0xeb00"));
+    assert!(err(member_byte_offset(&bad, "s", "m"))
+        .1
+        .contains("invalid BTF magic: 0xeb00"));
 
     for hdr_len in [0u32, 23, good.len() as u32 + 1] {
         let mut bad = good.clone();
         bad[4..8].copy_from_slice(&hdr_len.to_le_bytes());
-        assert!(err(member_byte_offset(&bad, "s", "m")).1.contains("invalid BTF hdr_len"), "{hdr_len}");
+        assert!(
+            err(member_byte_offset(&bad, "s", "m"))
+                .1
+                .contains("invalid BTF hdr_len"),
+            "{hdr_len}"
+        );
     }
 
     // Overflowing section offsets/lengths.
-    for (field, name) in [(8usize, "type_start"), (12, "type_end"), (16, "str_start"), (20, "str_end")] {
+    for (field, name) in [
+        (8usize, "type_start"),
+        (12, "type_end"),
+        (16, "str_start"),
+        (20, "str_end"),
+    ] {
         let mut bad = good.clone();
         bad[field..field + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         let (k, m) = err(member_byte_offset(&bad, "s", "m"));
         assert_eq!(k, ErrorKind::InvalidData);
         // On 64-bit these cannot wrap `usize`; they must land in the bounds check instead.
-        assert!(m.contains("out of bounds") || m.contains(name), "{field}: {m}");
+        assert!(
+            m.contains("out of bounds") || m.contains(name),
+            "{field}: {m}"
+        );
     }
 }
 
@@ -357,7 +453,9 @@ fn type_section_must_be_whole_records() {
         bad
     };
     // 4 bytes short: struct record claims one member but only 8 member bytes remain.
-    assert!(err(member_byte_offset(&cut(4), "s", "m")).1.contains("not aligned with type sizes"));
+    assert!(err(member_byte_offset(&cut(4), "s", "m"))
+        .1
+        .contains("not aligned with type sizes"));
     // Leaves a partial 12-byte type header.
     let hdr_only = {
         let mut bad = good.clone();
@@ -368,7 +466,9 @@ fn type_section_must_be_whole_records() {
         bad[16..20].copy_from_slice(&(keep as u32).to_le_bytes());
         bad
     };
-    assert!(err(member_byte_offset(&hdr_only, "s", "m")).1.contains("truncated BTF type header"));
+    assert!(err(member_byte_offset(&hdr_only, "s", "m"))
+        .1
+        .contains("truncated BTF type header"));
 }
 
 #[test]
@@ -380,8 +480,12 @@ fn sections_extending_past_buffer_are_rejected() {
     let mut bad = good.clone();
     let str_len = u32::from_le_bytes(good[20..24].try_into().unwrap());
     bad[20..24].copy_from_slice(&(str_len + 1).to_le_bytes());
-    assert!(err(member_byte_offset(&bad, "s", "m")).1.contains("sections out of bounds"));
-    assert!(err(member_byte_offset(&good[..good.len() - 1], "s", "m")).1.contains("sections out of bounds"));
+    assert!(err(member_byte_offset(&bad, "s", "m"))
+        .1
+        .contains("sections out of bounds"));
+    assert!(err(member_byte_offset(&good[..good.len() - 1], "s", "m"))
+        .1
+        .contains("sections out of bounds"));
 }
 
 #[test]
@@ -390,5 +494,7 @@ fn struct_name_offset_outside_strings_is_error() {
     b.int("int");
     b.raw(7777, BTF_KIND_STRUCT << 24, 0, &[]);
     let btf = b.build();
-    assert!(err(member_byte_offset(&btf, "s", "m")).1.contains("string offset out of bounds"));
+    assert!(err(member_byte_offset(&btf, "s", "m"))
+        .1
+        .contains("string offset out of bounds"));
 }

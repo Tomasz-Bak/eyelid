@@ -20,7 +20,10 @@ fn invalid_key(result: Result<DaemonConfig, ConfigError>) -> String {
 #[test]
 fn format_parses_ansi_and_binary_only() {
     assert_eq!("ansi".parse::<OutputFormat>().unwrap(), OutputFormat::Ansi);
-    assert_eq!("Binary".parse::<OutputFormat>().unwrap(), OutputFormat::Binary);
+    assert_eq!(
+        "Binary".parse::<OutputFormat>().unwrap(),
+        OutputFormat::Binary
+    );
     let err = "ndjson".parse::<OutputFormat>().unwrap_err().to_string();
     assert!(err.contains("'ansi' or 'binary'"), "{err}");
     assert!(DaemonConfig::help_text().contains("--format <ansi|binary>"));
@@ -70,15 +73,25 @@ fn size_and_duration_units() {
     assert_eq!(parse_duration("k", "90").unwrap(), Duration::from_secs(90));
     assert_eq!(parse_duration("k", "90s").unwrap(), Duration::from_secs(90));
     assert_eq!(parse_duration("k", "2m").unwrap(), Duration::from_secs(120));
-    assert_eq!(parse_duration("k", "1h").unwrap(), Duration::from_secs(3600));
-    assert_eq!(parse_duration("k", "1d").unwrap(), Duration::from_secs(86_400));
+    assert_eq!(
+        parse_duration("k", "1h").unwrap(),
+        Duration::from_secs(3600)
+    );
+    assert_eq!(
+        parse_duration("k", "1d").unwrap(),
+        Duration::from_secs(86_400)
+    );
     assert!(parse_duration("k", "1w").is_err());
     assert!(parse_duration("k", "d").is_err());
 }
 
 #[test]
 fn retain_age_zero_means_off() {
-    for zero in ["retain_age = 0", "retain_age = \"0\"", "retain_age = \"0d\""] {
+    for zero in [
+        "retain_age = 0",
+        "retain_age = \"0\"",
+        "retain_age = \"0d\"",
+    ] {
         let config = toml(&format!("[log]\n{zero}\n")).unwrap();
         assert_eq!(config.log.retain_age, None, "{zero}");
     }
@@ -92,7 +105,12 @@ fn empty_log_dir_selects_stdout_mode() {
     raw.apply_to(&mut config);
     assert_eq!(config.log.dir, None);
 
-    let raw = RawCli::parse(args(&["--log-dir=/tmp/x", "--seal-key", "/tmp/k"]).into_iter().peekable()).unwrap();
+    let raw = RawCli::parse(
+        args(&["--log-dir=/tmp/x", "--seal-key", "/tmp/k"])
+            .into_iter()
+            .peekable(),
+    )
+    .unwrap();
     let mut config = DaemonConfig::default();
     raw.apply_to(&mut config);
     assert_eq!(config.log.dir, Some(PathBuf::from("/tmp/x")));
@@ -108,7 +126,9 @@ fn segment_max_bytes_bounds() {
         "log.segment_max_bytes"
     );
     assert_eq!(
-        invalid_key(toml("[log]\nsegment_max_bytes = \"1025MiB\"\nretain_bytes = \"4GiB\"\n")),
+        invalid_key(toml(
+            "[log]\nsegment_max_bytes = \"1025MiB\"\nretain_bytes = \"4GiB\"\n"
+        )),
         "log.segment_max_bytes"
     );
 }
@@ -117,7 +137,9 @@ fn segment_max_bytes_bounds() {
 fn retain_bytes_must_cover_two_segments() {
     assert!(toml("[log]\nsegment_max_bytes = \"64MiB\"\nretain_bytes = \"128MiB\"\n").is_ok());
     assert_eq!(
-        invalid_key(toml("[log]\nsegment_max_bytes = \"64MiB\"\nretain_bytes = \"127MiB\"\n")),
+        invalid_key(toml(
+            "[log]\nsegment_max_bytes = \"64MiB\"\nretain_bytes = \"127MiB\"\n"
+        )),
         "log.retain_bytes"
     );
     // Key order in the file does not matter.
@@ -127,11 +149,16 @@ fn retain_bytes_must_cover_two_segments() {
 #[test]
 fn retain_age_must_cover_the_minimum_age() {
     // The default minimum age is 7d.
-    assert_eq!(invalid_key(toml("[log]\nretain_age = \"1d\"\n")), "log.retain_age");
+    assert_eq!(
+        invalid_key(toml("[log]\nretain_age = \"1d\"\n")),
+        "log.retain_age"
+    );
     assert!(toml("[log]\nretain_age = \"7d\"\n").is_ok());
     assert!(toml("[log]\nretain_age = \"1d\"\nretain_min_age = \"1d\"\n").is_ok());
     assert_eq!(
-        invalid_key(toml("[log]\nretain_age = \"1h\"\nretain_min_age = \"2h\"\n")),
+        invalid_key(toml(
+            "[log]\nretain_age = \"1h\"\nretain_min_age = \"2h\"\n"
+        )),
         "log.retain_age"
     );
 }
@@ -139,14 +166,20 @@ fn retain_age_must_cover_the_minimum_age() {
 #[test]
 fn retain_min_age_bound() {
     assert!(toml("[log]\nretain_min_age = \"365d\"\n").is_ok());
-    assert_eq!(invalid_key(toml("[log]\nretain_min_age = \"366d\"\n")), "log.retain_min_age");
+    assert_eq!(
+        invalid_key(toml("[log]\nretain_min_age = \"366d\"\n")),
+        "log.retain_min_age"
+    );
 }
 
 #[test]
 fn rules_key_and_flag() {
     assert_eq!(DaemonConfig::default().rules_path, None);
     let mut config = toml("[telemetry]\nrules = \"/etc/eyelid/rules.toml\"\n").unwrap();
-    assert_eq!(config.rules_path, Some(PathBuf::from("/etc/eyelid/rules.toml")));
+    assert_eq!(
+        config.rules_path,
+        Some(PathBuf::from("/etc/eyelid/rules.toml"))
+    );
     let raw = RawCli::parse(args(&["--rules=/tmp/r.toml"]).into_iter().peekable()).unwrap();
     raw.apply_to(&mut config);
     assert_eq!(config.rules_path, Some(PathBuf::from("/tmp/r.toml")));
@@ -168,7 +201,10 @@ fn rules_file_parses_the_contract() {
         })
     );
     assert_eq!(RulesConfig::parse("").unwrap(), RulesConfig::default());
-    let bare = RulesConfig::parse("[hash_mismatch]\n").unwrap().hash_mismatch.unwrap();
+    let bare = RulesConfig::parse("[hash_mismatch]\n")
+        .unwrap()
+        .hash_mismatch
+        .unwrap();
     assert_eq!(bare, HashMismatchConfig::default());
     assert!(bare.enabled);
     assert_eq!(bare.severity, Severity::Critical);
@@ -189,7 +225,13 @@ fn rules_file_rejects_typos_and_bad_values() {
         "[hash_mismatch]\nenabled = maybe\n",
         "[hash_mismatch]\nmanifest = \"\"\n",
     ] {
-        assert!(matches!(RulesConfig::parse(body), Err(ConfigError::InvalidValue { .. })), "{body}");
+        assert!(
+            matches!(
+                RulesConfig::parse(body),
+                Err(ConfigError::InvalidValue { .. })
+            ),
+            "{body}"
+        );
     }
 }
 
@@ -211,7 +253,8 @@ fn cli(list: &[&str]) -> Result<RawCli, ConfigError> {
 }
 
 fn temp_config(name: &str, body: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("eyelid-config-{name}-{}.toml", std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("eyelid-config-{name}-{}.toml", std::process::id()));
     std::fs::write(&path, body).unwrap();
     path
 }
@@ -219,12 +262,25 @@ fn temp_config(name: &str, body: &str) -> PathBuf {
 #[test]
 fn error_messages_name_the_offender() {
     assert_eq!(
-        ConfigError::InvalidValue { key: "k".into(), message: "m".into() }.to_string(),
+        ConfigError::InvalidValue {
+            key: "k".into(),
+            message: "m".into()
+        }
+        .to_string(),
         "Invalid value for 'k': m"
     );
-    assert_eq!(ConfigError::MissingValue("--rules".into()).to_string(), "Missing value for argument '--rules'");
-    assert_eq!(ConfigError::UnknownArgument("--x".into()).to_string(), "Unknown argument '--x'");
-    assert_eq!(ConfigError::Parse("bad".into()).to_string(), "Parse error: bad");
+    assert_eq!(
+        ConfigError::MissingValue("--rules".into()).to_string(),
+        "Missing value for argument '--rules'"
+    );
+    assert_eq!(
+        ConfigError::UnknownArgument("--x".into()).to_string(),
+        "Unknown argument '--x'"
+    );
+    assert_eq!(
+        ConfigError::Parse("bad".into()).to_string(),
+        "Parse error: bad"
+    );
     let io = ConfigError::from(std::io::Error::from_raw_os_error(libc::ENOENT));
     assert!(io.to_string().starts_with("I/O error: "));
     assert!(std::error::Error::source(&io).is_some());
@@ -234,8 +290,24 @@ fn error_messages_name_the_offender() {
 #[test]
 fn cli_values_by_space_and_by_equals() {
     let raw = cli(&[
-        "eyelidd", "-c", "/c.toml", "--format=ansi", "-w", "/w", "--rules=/r", "--user", "alice", "--group=staff",
-        "-p", "/p.pid", "--seal-key", "/k", "--log-dir=/logs", "--hash", "/a", "--hash=/b",
+        "eyelidd",
+        "-c",
+        "/c.toml",
+        "--format=ansi",
+        "-w",
+        "/w",
+        "--rules=/r",
+        "--user",
+        "alice",
+        "--group=staff",
+        "-p",
+        "/p.pid",
+        "--seal-key",
+        "/k",
+        "--log-dir=/logs",
+        "--hash",
+        "/a",
+        "--hash=/b",
     ])
     .unwrap();
     let mut config = DaemonConfig::default();
@@ -243,11 +315,17 @@ fn cli_values_by_space_and_by_equals() {
     assert_eq!(config.format, OutputFormat::Ansi);
     assert_eq!(config.whitelist_path, Some(PathBuf::from("/w")));
     assert_eq!(config.rules_path, Some(PathBuf::from("/r")));
-    assert_eq!((config.user.as_deref(), config.group.as_deref()), (Some("alice"), Some("staff")));
+    assert_eq!(
+        (config.user.as_deref(), config.group.as_deref()),
+        (Some("alice"), Some("staff"))
+    );
     assert_eq!(config.pidfile, Some(PathBuf::from("/p.pid")));
     assert_eq!(config.seal_key, PathBuf::from("/k"));
     assert_eq!(config.log.dir, Some(PathBuf::from("/logs")));
-    assert_eq!(config.hash_paths, [PathBuf::from("/a"), PathBuf::from("/b")]);
+    assert_eq!(
+        config.hash_paths,
+        [PathBuf::from("/a"), PathBuf::from("/b")]
+    );
 }
 
 #[test]
@@ -258,7 +336,10 @@ fn cli_switches_apply_and_reject_values() {
     assert!(!config.bpf && !config.observe);
     assert!(config.check_caps && config.foreground && config.show_help && config.show_version);
     for bad in ["--no-bpf=1", "--help=yes", "-f=no", "--check-caps=true"] {
-        assert!(matches!(cli(&[bad]), Err(ConfigError::UnknownArgument(a)) if a == bad), "{bad}");
+        assert!(
+            matches!(cli(&[bad]), Err(ConfigError::UnknownArgument(a)) if a == bad),
+            "{bad}"
+        );
     }
     // A value given with a switch's value-taking sibling still counts as a value.
     assert_eq!(cli(&["--user="]).unwrap().user.as_deref(), Some(""));
@@ -269,14 +350,36 @@ fn cli_rejects_unknown_and_incomplete_arguments() {
     assert!(matches!(cli(&["--bogus"]), Err(ConfigError::UnknownArgument(a)) if a == "--bogus"));
     // The first non-option argument is the program name; a second positional is an error.
     assert!(cli(&["eyelidd"]).is_ok());
-    assert!(matches!(cli(&["eyelidd", "stray"]), Err(ConfigError::UnknownArgument(a)) if a == "stray"));
-    for flag in ["--rules", "-c", "--user", "--log-dir", "--hash", "--format", "-p"] {
-        assert!(matches!(cli(&[flag]), Err(ConfigError::MissingValue(f)) if f == flag), "{flag}");
+    assert!(
+        matches!(cli(&["eyelidd", "stray"]), Err(ConfigError::UnknownArgument(a)) if a == "stray")
+    );
+    for flag in [
+        "--rules",
+        "-c",
+        "--user",
+        "--log-dir",
+        "--hash",
+        "--format",
+        "-p",
+    ] {
+        assert!(
+            matches!(cli(&[flag]), Err(ConfigError::MissingValue(f)) if f == flag),
+            "{flag}"
+        );
     }
-    assert!(matches!(cli(&["--format", "xml"]), Err(ConfigError::InvalidValue { .. })));
+    assert!(matches!(
+        cli(&["--format", "xml"]),
+        Err(ConfigError::InvalidValue { .. })
+    ));
     // A value that itself starts with '=' keeps it; only the first '=' splits.
-    assert_eq!(cli(&["--rules==x"]).unwrap().rules_path, Some(PathBuf::from("=x")));
-    assert_eq!(cli(&["-w=a=b"]).unwrap().whitelist_path, Some(PathBuf::from("a=b")));
+    assert_eq!(
+        cli(&["--rules==x"]).unwrap().rules_path,
+        Some(PathBuf::from("=x"))
+    );
+    assert_eq!(
+        cli(&["-w=a=b"]).unwrap().whitelist_path,
+        Some(PathBuf::from("a=b"))
+    );
 }
 
 #[test]
@@ -299,25 +402,40 @@ fn from_args_and_file_layers_cli_over_the_config_file() {
         "layers",
         "[daemon]\nformat = \"binary\"\nforeground = false\n[telemetry]\nrules = \"/from/file\"\nbpf = false\n[dns]\nobserve = false\n",
     );
-    let config = DaemonConfig::from_args_and_file(args(&["eyelidd", "-c", path.to_str().unwrap(), "--format", "ansi"])).unwrap();
+    let config = DaemonConfig::from_args_and_file(args(&[
+        "eyelidd",
+        "-c",
+        path.to_str().unwrap(),
+        "--format",
+        "ansi",
+    ]))
+    .unwrap();
     assert_eq!(config.format, OutputFormat::Ansi, "the command line wins");
-    assert!(!config.foreground && !config.bpf && !config.observe, "the file applies where the CLI is silent");
+    assert!(
+        !config.foreground && !config.bpf && !config.observe,
+        "the file applies where the CLI is silent"
+    );
     assert_eq!(config.rules_path, Some(PathBuf::from("/from/file")));
     let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn from_args_and_file_reports_unreadable_and_invalid_config_files() {
-    let missing = std::env::temp_dir().join(format!("eyelid-config-missing-{}.toml", std::process::id()));
-    let err = DaemonConfig::from_args_and_file(args(&["-c", missing.to_str().unwrap()])).unwrap_err();
+    let missing =
+        std::env::temp_dir().join(format!("eyelid-config-missing-{}.toml", std::process::id()));
+    let err =
+        DaemonConfig::from_args_and_file(args(&["-c", missing.to_str().unwrap()])).unwrap_err();
     assert!(matches!(err, ConfigError::Io(_)), "{err}");
     let bad = temp_config("invalid", "[log]\nsegment_max_bytes = 1\n");
     let err = DaemonConfig::from_args_and_file(args(&["-c", bad.to_str().unwrap()])).unwrap_err();
     assert!(matches!(err, ConfigError::InvalidValue { key, .. } if key == "log.segment_max_bytes"));
     // --help and --version never touch the file, so a broken one cannot hide them.
-    let config = DaemonConfig::from_args_and_file(args(&["-c", missing.to_str().unwrap(), "--help"])).unwrap();
+    let config =
+        DaemonConfig::from_args_and_file(args(&["-c", missing.to_str().unwrap(), "--help"]))
+            .unwrap();
     assert!(config.show_help);
-    let config = DaemonConfig::from_args_and_file(args(&["-c", bad.to_str().unwrap(), "-V"])).unwrap();
+    let config =
+        DaemonConfig::from_args_and_file(args(&["-c", bad.to_str().unwrap(), "-V"])).unwrap();
     assert!(config.show_version);
     let _ = std::fs::remove_file(&bad);
 }
@@ -332,28 +450,66 @@ fn daemon_and_dns_keys_are_applied() {
     .unwrap();
     assert_eq!(config.format, OutputFormat::Ansi);
     assert_eq!(config.pidfile, Some(PathBuf::from("/run/e.pid")));
-    assert_eq!((config.user.as_deref(), config.group.as_deref()), (Some("u"), Some("g")));
+    assert_eq!(
+        (config.user.as_deref(), config.group.as_deref()),
+        (Some("u"), Some("g"))
+    );
     assert!(!config.foreground && !config.observe && !config.bpf);
     assert_eq!(config.heartbeat_secs, MAX_HEARTBEAT_SECS);
     assert_eq!(config.seal_key, PathBuf::from("/k"));
     assert_eq!(config.response_timeout_ms, 250);
-    assert_eq!((config.hash_cache_capacity, config.stale_socket_timeout_secs), (8, 30));
+    assert_eq!(
+        (config.hash_cache_capacity, config.stale_socket_timeout_secs),
+        (8, 30)
+    );
     assert_eq!(config.whitelist_path, Some(PathBuf::from("/w")));
 }
 
 #[test]
 fn daemon_and_dns_values_are_validated() {
-    assert_eq!(invalid_key(toml("[daemon]\nheartbeat_secs = 86401\n")), "daemon.heartbeat_secs");
-    assert_eq!(invalid_key(toml("[daemon]\nheartbeat_secs = -1\n")), "daemon.heartbeat_secs");
-    assert_eq!(toml("[daemon]\nheartbeat_secs = 0\n").unwrap().heartbeat_secs, 0);
-    assert_eq!(invalid_key(toml("[daemon]\nseal_key = \"\"\n")), "daemon.seal_key");
-    assert_eq!(invalid_key(toml("[dns]\nresponse_timeout_ms = 0\n")), "dns.response_timeout_ms");
-    assert_eq!(invalid_key(toml("[dns]\nresponse_timeout_ms = fast\n")), "dns.response_timeout_ms");
-    assert_eq!(invalid_key(toml("[daemon]\nforeground = yes\n")), "daemon.foreground");
+    assert_eq!(
+        invalid_key(toml("[daemon]\nheartbeat_secs = 86401\n")),
+        "daemon.heartbeat_secs"
+    );
+    assert_eq!(
+        invalid_key(toml("[daemon]\nheartbeat_secs = -1\n")),
+        "daemon.heartbeat_secs"
+    );
+    assert_eq!(
+        toml("[daemon]\nheartbeat_secs = 0\n")
+            .unwrap()
+            .heartbeat_secs,
+        0
+    );
+    assert_eq!(
+        invalid_key(toml("[daemon]\nseal_key = \"\"\n")),
+        "daemon.seal_key"
+    );
+    assert_eq!(
+        invalid_key(toml("[dns]\nresponse_timeout_ms = 0\n")),
+        "dns.response_timeout_ms"
+    );
+    assert_eq!(
+        invalid_key(toml("[dns]\nresponse_timeout_ms = fast\n")),
+        "dns.response_timeout_ms"
+    );
+    assert_eq!(
+        invalid_key(toml("[daemon]\nforeground = yes\n")),
+        "daemon.foreground"
+    );
     assert_eq!(invalid_key(toml("[dns]\nobserve = 1\n")), "dns.observe");
-    assert_eq!(invalid_key(toml("[telemetry]\nbpf = on\n")), "telemetry.bpf");
-    assert_eq!(invalid_key(toml("[log]\nappend_only = nope\n")), "log.append_only");
-    assert_eq!(invalid_key(toml("[telemetry]\nhash_cache_capacity = -4\n")), "telemetry.hash_cache_capacity");
+    assert_eq!(
+        invalid_key(toml("[telemetry]\nbpf = on\n")),
+        "telemetry.bpf"
+    );
+    assert_eq!(
+        invalid_key(toml("[log]\nappend_only = nope\n")),
+        "log.append_only"
+    );
+    assert_eq!(
+        invalid_key(toml("[telemetry]\nhash_cache_capacity = -4\n")),
+        "telemetry.hash_cache_capacity"
+    );
     assert_eq!(
         invalid_key(toml("[telemetry]\nstale_socket_timeout_secs = 1.5\n")),
         "telemetry.stale_socket_timeout_secs"
@@ -382,13 +538,16 @@ fn toml_syntax_errors_name_the_line_and_unknown_keys_are_ignored() {
 
 #[test]
 fn size_and_duration_parsing_rejects_malformed_values() {
-    let invalid = |key: &str, val: &str, parse: fn(&str, &str) -> Result<u64, ConfigError>| match parse(key, val) {
-        Err(ConfigError::InvalidValue { key: k, message }) => {
-            assert_eq!(k, key);
-            message
-        }
-        other => panic!("{val:?} parsed as {other:?}"),
-    };
+    let invalid =
+        |key: &str, val: &str, parse: fn(&str, &str) -> Result<u64, ConfigError>| match parse(
+            key, val,
+        ) {
+            Err(ConfigError::InvalidValue { key: k, message }) => {
+                assert_eq!(k, key);
+                message
+            }
+            other => panic!("{val:?} parsed as {other:?}"),
+        };
     let size = |k: &str, v: &str| parse_size(k, v);
     let dur = |k: &str, v: &str| parse_duration(k, v).map(|d| d.as_secs());
     assert!(invalid("k", "10MB", size).contains("expected bytes or"));
@@ -404,7 +563,10 @@ fn size_and_duration_parsing_rejects_malformed_values() {
     // Case matters for units, and surrounding whitespace does not.
     assert!(invalid("k", "1mib", size).contains("expected bytes or"));
     assert_eq!(parse_size("k", " 2KiB ").unwrap(), 2048);
-    assert_eq!(parse_duration("k", "2h").unwrap(), Duration::from_secs(7200));
+    assert_eq!(
+        parse_duration("k", "2h").unwrap(),
+        Duration::from_secs(7200)
+    );
     assert_eq!(parse_duration("k", "0").unwrap(), Duration::ZERO);
     assert_eq!(parse_size("k", "18446744073709551615").unwrap(), u64::MAX);
 }
@@ -413,19 +575,37 @@ fn size_and_duration_parsing_rejects_malformed_values() {
 fn log_bounds_are_inclusive_at_both_ends() {
     assert!(toml("[log]\nsegment_max_bytes = \"1MiB\"\nretain_bytes = \"2MiB\"\n").is_ok());
     assert_eq!(
-        invalid_key(toml("[log]\nsegment_max_bytes = \"1MiB\"\nretain_bytes = \"2097151\"\n")),
+        invalid_key(toml(
+            "[log]\nsegment_max_bytes = \"1MiB\"\nretain_bytes = \"2097151\"\n"
+        )),
         "log.retain_bytes"
     );
     assert!(toml("[log]\nsegment_max_bytes = \"1GiB\"\nretain_bytes = \"2GiB\"\n").is_ok());
     assert!(toml("[log]\nsegment_max_age = \"1m\"\n").is_ok());
-    assert_eq!(invalid_key(toml("[log]\nsegment_max_age = \"59\"\n")), "log.segment_max_age");
+    assert_eq!(
+        invalid_key(toml("[log]\nsegment_max_age = \"59\"\n")),
+        "log.segment_max_age"
+    );
     assert!(toml("[log]\nsegment_max_age = \"30d\"\n").is_ok());
-    assert_eq!(invalid_key(toml("[log]\nsegment_max_age = \"31d\"\n")), "log.segment_max_age");
+    assert_eq!(
+        invalid_key(toml("[log]\nsegment_max_age = \"31d\"\n")),
+        "log.segment_max_age"
+    );
     // retain_age equal to retain_min_age is the smallest allowed.
     assert!(toml("[log]\nretain_min_age = \"1d\"\nretain_age = \"1d\"\n").is_ok());
-    assert_eq!(invalid_key(toml("[log]\nretain_min_age = \"1d\"\nretain_age = \"86399\"\n")), "log.retain_age");
+    assert_eq!(
+        invalid_key(toml(
+            "[log]\nretain_min_age = \"1d\"\nretain_age = \"86399\"\n"
+        )),
+        "log.retain_age"
+    );
     // A huge segment size must not overflow the 2x check into a pass.
-    assert_eq!(invalid_key(toml("[log]\nsegment_max_bytes = \"18446744073709551615\"\n")), "log.segment_max_bytes");
+    assert_eq!(
+        invalid_key(toml(
+            "[log]\nsegment_max_bytes = \"18446744073709551615\"\n"
+        )),
+        "log.segment_max_bytes"
+    );
 }
 
 #[test]
@@ -447,10 +627,16 @@ fn validate_sealing_messages_name_the_heartbeat_key() {
     let mut config = DaemonConfig::default();
     config.heartbeat_secs = 0;
     let err = config.validate_sealing(900).unwrap_err();
-    assert!(matches!(&err, ConfigError::InvalidValue { key, .. } if key == "daemon.heartbeat_secs"));
+    assert!(
+        matches!(&err, ConfigError::InvalidValue { key, .. } if key == "daemon.heartbeat_secs")
+    );
     assert!(err.to_string().contains("non-zero"), "{err}");
     config.heartbeat_secs = 1000;
-    assert!(config.validate_sealing(900).unwrap_err().to_string().contains("(900 s)"));
+    assert!(config
+        .validate_sealing(900)
+        .unwrap_err()
+        .to_string()
+        .contains("(900 s)"));
 }
 
 #[test]
@@ -463,9 +649,15 @@ fn rules_file_edge_cases() {
     assert_eq!(rules.severity, Severity::Medium);
     assert!(!rules.enabled);
     // Whitespace around the section name is tolerated; inline comments are stripped.
-    assert!(RulesConfig::parse("[ hash_mismatch ] # x\n").unwrap().hash_mismatch.is_some());
+    assert!(RulesConfig::parse("[ hash_mismatch ] # x\n")
+        .unwrap()
+        .hash_mismatch
+        .is_some());
     // Quoted and bare values are equivalent.
-    let bare = RulesConfig::parse("[hash_mismatch]\nmanifest = /m.b3\n").unwrap().hash_mismatch.unwrap();
+    let bare = RulesConfig::parse("[hash_mismatch]\nmanifest = /m.b3\n")
+        .unwrap()
+        .hash_mismatch
+        .unwrap();
     assert_eq!(bare.manifest, PathBuf::from("/m.b3"));
     // An unknown section is rejected even if keys follow it.
     assert!(RulesConfig::parse("[other]\nenabled = true\n").is_err());
@@ -493,8 +685,14 @@ fn new_rule_sections_default_to_enabled_with_contract_defaults() {
 
     let shell = all.service_shell.unwrap();
     assert_eq!(shell.severity, Severity::High);
-    assert!(shell.shells.contains("bash") && shell.shells.contains("socat") && shell.shells.len() == 20);
-    assert!(shell.services.contains("nginx") && shell.services.contains("dovecot") && shell.services.len() == 24);
+    assert!(
+        shell.shells.contains("bash") && shell.shells.contains("socat") && shell.shells.len() == 20
+    );
+    assert!(
+        shell.services.contains("nginx")
+            && shell.services.contains("dovecot")
+            && shell.services.len() == 24
+    );
 
     let privilege = all.privilege_change.unwrap();
     assert!(privilege.enabled);
@@ -503,7 +701,12 @@ fn new_rule_sections_default_to_enabled_with_contract_defaults() {
 
     let connect = all.shell_connect.unwrap();
     assert_eq!(connect.severity, Severity::High);
-    assert_eq!(connect.comms, set(&["sh", "bash", "dash", "zsh", "ksh", "mksh", "nc", "ncat", "netcat", "socat", "telnet"]));
+    assert_eq!(
+        connect.comms,
+        set(&[
+            "sh", "bash", "dash", "zsh", "ksh", "mksh", "nc", "ncat", "netcat", "socat", "telnet"
+        ])
+    );
     assert!(connect.ports.is_empty());
     assert!(connect.ignore_loopback);
 
@@ -552,14 +755,27 @@ severity = "critical"
 "#,
     )
     .unwrap();
-    assert_eq!(rules.fileless_exec, Some(FilelessExecConfig { enabled: false, severity: Severity::High }));
+    assert_eq!(
+        rules.fileless_exec,
+        Some(FilelessExecConfig {
+            enabled: false,
+            severity: Severity::High
+        })
+    );
     let writable = rules.writable_dir_exec.unwrap();
     assert_eq!(writable.severity, Severity::Medium);
-    assert_eq!(writable.dirs, ["/srv/upload", "/mnt"], "trailing slash dropped");
+    assert_eq!(
+        writable.dirs,
+        ["/srv/upload", "/mnt"],
+        "trailing slash dropped"
+    );
     assert_eq!(writable.allow_paths, ["/tmp/ok"]);
     assert_eq!(writable.allow_parents, set(&["make", "cargo"]));
     let shell = rules.service_shell.unwrap();
-    assert_eq!((shell.shells, shell.services), (set(&["sh"]), set(&["nginx", "redis-server"])));
+    assert_eq!(
+        (shell.shells, shell.services),
+        (set(&["sh"]), set(&["nginx", "redis-server"]))
+    );
     let privilege = rules.privilege_change.unwrap();
     assert!(!privilege.enabled && privilege.allow_parents.is_empty());
     let connect = rules.shell_connect.unwrap();
@@ -572,25 +788,61 @@ severity = "critical"
     assert_eq!(listener.allow_ports, HashSet::from([22, 8080]));
     assert!(listener.allow_comms.is_empty());
     let dns = rules.dns_blocklist.unwrap();
-    assert_eq!((dns.blocklist, dns.severity), (PathBuf::from("/srv/bl.txt"), Severity::Critical));
+    assert_eq!(
+        (dns.blocklist, dns.severity),
+        (PathBuf::from("/srv/bl.txt"), Severity::Critical)
+    );
 }
 
 #[test]
 fn new_rule_bad_values_name_their_key() {
     for (body, key) in [
-        ("[fileless_exec]\nseverity = \"urgent\"\n", "fileless_exec.severity"),
-        ("[fileless_exec]\nenabled = maybe\n", "fileless_exec.enabled"),
-        ("[writable_dir_exec]\ndirs = \"/tmp relative\"\n", "writable_dir_exec.dirs"),
-        ("[writable_dir_exec]\ndirs = \"/\"\n", "writable_dir_exec.dirs"),
-        ("[writable_dir_exec]\nallow_paths = \"bin/x\"\n", "writable_dir_exec.allow_paths"),
+        (
+            "[fileless_exec]\nseverity = \"urgent\"\n",
+            "fileless_exec.severity",
+        ),
+        (
+            "[fileless_exec]\nenabled = maybe\n",
+            "fileless_exec.enabled",
+        ),
+        (
+            "[writable_dir_exec]\ndirs = \"/tmp relative\"\n",
+            "writable_dir_exec.dirs",
+        ),
+        (
+            "[writable_dir_exec]\ndirs = \"/\"\n",
+            "writable_dir_exec.dirs",
+        ),
+        (
+            "[writable_dir_exec]\nallow_paths = \"bin/x\"\n",
+            "writable_dir_exec.allow_paths",
+        ),
         ("[service_shell]\nenabled = 2\n", "service_shell.enabled"),
-        ("[privilege_change]\nseverity = \"\"\n", "privilege_change.severity"),
-        ("[shell_connect]\nports = \"80 65536\"\n", "shell_connect.ports"),
+        (
+            "[privilege_change]\nseverity = \"\"\n",
+            "privilege_change.severity",
+        ),
+        (
+            "[shell_connect]\nports = \"80 65536\"\n",
+            "shell_connect.ports",
+        ),
         ("[shell_connect]\nports = \"http\"\n", "shell_connect.ports"),
-        ("[shell_connect]\nignore_loopback = \"yes\"\n", "shell_connect.ignore_loopback"),
-        ("[new_listener]\nallow_ports = \"-1\"\n", "new_listener.allow_ports"),
-        ("[new_listener]\nignore_loopback = 1\n", "new_listener.ignore_loopback"),
-        ("[dns_blocklist]\nblocklist = \"\"\n", "dns_blocklist.blocklist"),
+        (
+            "[shell_connect]\nignore_loopback = \"yes\"\n",
+            "shell_connect.ignore_loopback",
+        ),
+        (
+            "[new_listener]\nallow_ports = \"-1\"\n",
+            "new_listener.allow_ports",
+        ),
+        (
+            "[new_listener]\nignore_loopback = 1\n",
+            "new_listener.ignore_loopback",
+        ),
+        (
+            "[dns_blocklist]\nblocklist = \"\"\n",
+            "dns_blocklist.blocklist",
+        ),
     ] {
         match RulesConfig::parse(body) {
             Err(ConfigError::InvalidValue { key: got, .. }) => assert_eq!(got, key, "{body}"),
@@ -602,14 +854,38 @@ fn new_rule_bad_values_name_their_key() {
 #[test]
 fn new_rule_unknown_keys_are_rejected_per_section() {
     for (body, want) in [
-        ("[fileless_exec]\ndirs = \"/tmp\"\n", "unknown key 'dirs' in [fileless_exec]"),
-        ("[writable_dir_exec]\nshells = \"sh\"\n", "unknown key 'shells' in [writable_dir_exec]"),
-        ("[service_shell]\nports = \"1\"\n", "unknown key 'ports' in [service_shell]"),
-        ("[privilege_change]\nallow_ports = \"1\"\n", "unknown key 'allow_ports' in [privilege_change]"),
-        ("[shell_connect]\nallow_ports = \"1\"\n", "unknown key 'allow_ports' in [shell_connect]"),
-        ("[new_listener]\nports = \"1\"\n", "unknown key 'ports' in [new_listener]"),
-        ("[dns_blocklist]\nmanifest = \"/m\"\n", "unknown key 'manifest' in [dns_blocklist]"),
-        ("[hash_mismatch]\nblocklist = \"/b\"\n", "unknown key 'blocklist' in [hash_mismatch]"),
+        (
+            "[fileless_exec]\ndirs = \"/tmp\"\n",
+            "unknown key 'dirs' in [fileless_exec]",
+        ),
+        (
+            "[writable_dir_exec]\nshells = \"sh\"\n",
+            "unknown key 'shells' in [writable_dir_exec]",
+        ),
+        (
+            "[service_shell]\nports = \"1\"\n",
+            "unknown key 'ports' in [service_shell]",
+        ),
+        (
+            "[privilege_change]\nallow_ports = \"1\"\n",
+            "unknown key 'allow_ports' in [privilege_change]",
+        ),
+        (
+            "[shell_connect]\nallow_ports = \"1\"\n",
+            "unknown key 'allow_ports' in [shell_connect]",
+        ),
+        (
+            "[new_listener]\nports = \"1\"\n",
+            "unknown key 'ports' in [new_listener]",
+        ),
+        (
+            "[dns_blocklist]\nmanifest = \"/m\"\n",
+            "unknown key 'manifest' in [dns_blocklist]",
+        ),
+        (
+            "[hash_mismatch]\nblocklist = \"/b\"\n",
+            "unknown key 'blocklist' in [hash_mismatch]",
+        ),
     ] {
         match RulesConfig::parse(body) {
             Err(ConfigError::Parse(msg)) => assert!(msg.contains(want), "{msg}"),

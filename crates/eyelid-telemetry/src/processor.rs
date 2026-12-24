@@ -1,17 +1,20 @@
-use std::collections::HashMap;
-use std::sync::Arc;
 use crate::domain_cache::DomainCache;
-use crate::hasher::Blake3Hasher;
-use crate::socket_table::SocketTable;
-use crate::rules::{
-    Rules, RULE_FILELESS_EXEC, RULE_HASH_MISMATCH, RULE_NEW_LISTENER, RULE_PRIVILEGE_CHANGE, RULE_SERVICE_SHELL,
-    RULE_SHELL_CONNECT, RULE_WRITABLE_DIR_EXEC,
-};
-use crate::whitelist::Whitelist;
-use eyelid_common::{proto, util, Alert, EncryptedDnsEvent, ProcessEvent, ProcessExitEvent, SocketEvent, TelemetryRecord};
 use crate::encrypted_dns::{classify, ENCRYPTED_DNS_PORT};
+use crate::hasher::Blake3Hasher;
 use crate::helper::{HelperClient, Resolution};
+use crate::rules::{
+    Rules, RULE_FILELESS_EXEC, RULE_HASH_MISMATCH, RULE_NEW_LISTENER, RULE_PRIVILEGE_CHANGE,
+    RULE_SERVICE_SHELL, RULE_SHELL_CONNECT, RULE_WRITABLE_DIR_EXEC,
+};
+use crate::socket_table::SocketTable;
+use crate::whitelist::Whitelist;
+use eyelid_common::{
+    proto, util, Alert, EncryptedDnsEvent, ProcessEvent, ProcessExitEvent, SocketEvent,
+    TelemetryRecord,
+};
+use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 /// Operator notice emitted once when the exe helper connection is lost.
 const HELPER_LOST_NOTICE: &str =
@@ -52,7 +55,12 @@ struct LiveProc {
 }
 
 /// Returns true (and records `now`) unless `(rule, key)` was already reported within the window.
-fn dedup_allows(table: &mut HashMap<(&'static str, String), u64>, rule: &'static str, key: String, now: u64) -> bool {
+fn dedup_allows(
+    table: &mut HashMap<(&'static str, String), u64>,
+    rule: &'static str,
+    key: String,
+    now: u64,
+) -> bool {
     if let Some(&last) = table.get(&(rule, key.clone())) {
         if now.saturating_sub(last) < ALERT_DEDUP_NS {
             return false;
@@ -67,7 +75,8 @@ fn dedup_allows(table: &mut HashMap<(&'static str, String), u64>, rule: &'static
 
 /// `p == dir || p` is below `dir`.
 fn path_under(p: &str, dir: &str) -> bool {
-    p.strip_prefix(dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    p.strip_prefix(dir)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 pub struct TapProcessor {
@@ -148,7 +157,13 @@ impl TapProcessor {
     /// `hash_mismatch`: the manifest lists the exec'd binary but its digest differs. Looks up
     /// the helper-resolved path, then the literal `execve` path; only when neither exists as a
     /// resolved path and the literal one missed is the path canonicalized (a syscall).
-    fn check_hash_mismatch(&mut self, e: &ProcessEvent, actual: &[u8; 32], resolved: Option<&str>, hashable: bool) {
+    fn check_hash_mismatch(
+        &mut self,
+        e: &ProcessEvent,
+        actual: &[u8; 32],
+        resolved: Option<&str>,
+        hashable: bool,
+    ) {
         let (severity, path, expected) = {
             let rules = self.rules.read();
             let rule = &rules.hash_mismatch;
@@ -158,14 +173,28 @@ impl TapProcessor {
             let found = resolved
                 .and_then(|p| rule.manifest.get(p))
                 .or_else(|| hashable.then(|| rule.manifest.get(&e.filename)).flatten())
-                .or_else(|| (resolved.is_none() && hashable).then(|| rule.manifest.get_canonical(&e.filename)).flatten());
-            let Some((path, expected)) = found else { return };
+                .or_else(|| {
+                    (resolved.is_none() && hashable)
+                        .then(|| rule.manifest.get_canonical(&e.filename))
+                        .flatten()
+                });
+            let Some((path, expected)) = found else {
+                return;
+            };
             if expected == actual {
                 return;
             }
-            (rule.severity, path.to_string_lossy().into_owned(), *expected)
+            (
+                rule.severity,
+                path.to_string_lossy().into_owned(),
+                *expected,
+            )
         };
-        let timestamp_ns = if e.snapshot { util::now_epoch_ns() } else { e.timestamp_ns };
+        let timestamp_ns = if e.snapshot {
+            util::now_epoch_ns()
+        } else {
+            e.timestamp_ns
+        };
         let key = (path, *actual);
         if let Some(&last) = self.recent_mismatches.get(&key) {
             if timestamp_ns.saturating_sub(last) < HASH_MISMATCH_DEDUP_NS {
@@ -206,30 +235,42 @@ impl TapProcessor {
     fn check_exec_rules(&mut self, e: &ProcessEvent) {
         let rules = self.rules.read();
         let path = e.exe_path.as_deref().unwrap_or(&e.filename);
-        let timestamp_ns = if e.snapshot { util::now_epoch_ns() } else { e.timestamp_ns };
+        let timestamp_ns = if e.snapshot {
+            util::now_epoch_ns()
+        } else {
+            e.timestamp_ns
+        };
         let comm = e.comm.as_str();
         let parent = self.live.get(&e.ppid);
         let alerts = &mut self.alerts;
         let recent = &mut self.recent_alerts;
-        let mut raise = |rule: &'static str, severity, summary: String, mut details: Vec<(String, String)>| {
-            if e.snapshot {
-                details.push(("snapshot".to_string(), "true".to_string()));
-            }
-            alerts.push(Alert {
-                timestamp_ns,
-                rule: rule.to_string(),
-                severity,
-                pid: Some(e.pid),
-                comm: Some(e.comm.clone()),
-                summary,
-                details,
-            });
-        };
+        let mut raise =
+            |rule: &'static str, severity, summary: String, mut details: Vec<(String, String)>| {
+                if e.snapshot {
+                    details.push(("snapshot".to_string(), "true".to_string()));
+                }
+                alerts.push(Alert {
+                    timestamp_ns,
+                    rule: rule.to_string(),
+                    severity,
+                    pid: Some(e.pid),
+                    comm: Some(e.comm.clone()),
+                    summary,
+                    details,
+                });
+            };
 
         let r = &rules.fileless_exec;
         if r.enabled
-            && (path.starts_with("/memfd:") || path.starts_with("memfd:") || path.ends_with(" (deleted)"))
-            && dedup_allows(recent, RULE_FILELESS_EXEC, format!("{path}\0{comm}"), timestamp_ns)
+            && (path.starts_with("/memfd:")
+                || path.starts_with("memfd:")
+                || path.ends_with(" (deleted)"))
+            && dedup_allows(
+                recent,
+                RULE_FILELESS_EXEC,
+                format!("{path}\0{comm}"),
+                timestamp_ns,
+            )
         {
             raise(
                 RULE_FILELESS_EXEC,
@@ -248,7 +289,12 @@ impl TapProcessor {
             && r.dirs.iter().any(|d| path_under(path, d))
             && !r.allow_paths.iter().any(|d| path_under(path, d))
             && !parent.is_some_and(|p| r.allow_parents.contains(p.comm.as_str()))
-            && dedup_allows(recent, RULE_WRITABLE_DIR_EXEC, path.to_string(), timestamp_ns)
+            && dedup_allows(
+                recent,
+                RULE_WRITABLE_DIR_EXEC,
+                path.to_string(),
+                timestamp_ns,
+            )
         {
             raise(
                 RULE_WRITABLE_DIR_EXEC,
@@ -258,7 +304,10 @@ impl TapProcessor {
                     ("path".to_string(), path.to_string()),
                     ("uid".to_string(), e.uid.to_string()),
                     ("ppid".to_string(), e.ppid.to_string()),
-                    ("parent_comm".to_string(), parent.map_or("?", |p| p.comm.as_str()).to_string()),
+                    (
+                        "parent_comm".to_string(),
+                        parent.map_or("?", |p| p.comm.as_str()).to_string(),
+                    ),
                 ],
             );
         }
@@ -266,7 +315,12 @@ impl TapProcessor {
         let r = &rules.service_shell;
         if r.enabled && r.shells.contains(comm) {
             if let Some(p) = parent.filter(|p| r.services.contains(p.comm.as_str())) {
-                if dedup_allows(recent, RULE_SERVICE_SHELL, format!("{}\0{comm}", p.comm), timestamp_ns) {
+                if dedup_allows(
+                    recent,
+                    RULE_SERVICE_SHELL,
+                    format!("{}\0{comm}", p.comm),
+                    timestamp_ns,
+                ) {
                     raise(
                         RULE_SERVICE_SHELL,
                         r.severity,
@@ -284,14 +338,24 @@ impl TapProcessor {
 
         let r = &rules.privilege_change;
         if r.enabled && e.uid == 0 {
-            if let Some((p, parent_uid)) = parent.and_then(|p| p.uid.filter(|&u| u != 0).map(|u| (p, u))) {
+            if let Some((p, parent_uid)) =
+                parent.and_then(|p| p.uid.filter(|&u| u != 0).map(|u| (p, u)))
+            {
                 if !r.allow_parents.contains(p.comm.as_str())
-                    && dedup_allows(recent, RULE_PRIVILEGE_CHANGE, format!("{}\0{comm}", p.comm), timestamp_ns)
+                    && dedup_allows(
+                        recent,
+                        RULE_PRIVILEGE_CHANGE,
+                        format!("{}\0{comm}", p.comm),
+                        timestamp_ns,
+                    )
                 {
                     raise(
                         RULE_PRIVILEGE_CHANGE,
                         r.severity,
-                        format!("{comm} runs as root, started by {} running as uid {parent_uid}", p.comm),
+                        format!(
+                            "{comm} runs as root, started by {} running as uid {parent_uid}",
+                            p.comm
+                        ),
                         vec![
                             ("parent_comm".to_string(), p.comm.clone()),
                             ("parent_uid".to_string(), parent_uid.to_string()),
@@ -309,18 +373,25 @@ impl TapProcessor {
         if s.protocol != proto::IPPROTO_TCP {
             return;
         }
-        let connect = s.old_state == proto::TCP_SYN_SENT && s.new_state == proto::TCP_ESTABLISHED && s.pid != 0;
+        let connect = s.old_state == proto::TCP_SYN_SENT
+            && s.new_state == proto::TCP_ESTABLISHED
+            && s.pid != 0;
         let listen = s.new_state == proto::TCP_LISTEN;
         if !connect && !listen {
             return;
         }
         {
             let rules = self.rules.read();
-            if !((connect && rules.shell_connect.enabled) || (listen && rules.new_listener.enabled)) {
+            if !((connect && rules.shell_connect.enabled) || (listen && rules.new_listener.enabled))
+            {
                 return;
             }
         }
-        let comm = if s.pid != 0 { self.comm_for(s.pid) } else { None };
+        let comm = if s.pid != 0 {
+            self.comm_for(s.pid)
+        } else {
+            None
+        };
         let rules = self.rules.read();
         let ts = s.timestamp_ns;
         if connect {
@@ -332,7 +403,12 @@ impl TapProcessor {
                 && !(r.ignore_loopback && s.daddr.is_loopback())
             {
                 let remote = std::net::SocketAddr::new(s.daddr, s.dport).to_string();
-                if dedup_allows(&mut self.recent_alerts, RULE_SHELL_CONNECT, format!("{} {remote}", s.pid), ts) {
+                if dedup_allows(
+                    &mut self.recent_alerts,
+                    RULE_SHELL_CONNECT,
+                    format!("{} {remote}", s.pid),
+                    ts,
+                ) {
                     let summary = match &s.remote_domain {
                         Some(d) => format!("{comm} connected to {remote} ({d})"),
                         None => format!("{comm} connected to {remote}"),
@@ -360,7 +436,12 @@ impl TapProcessor {
                 && !r.allow_ports.contains(&s.sport)
                 && !r.allow_comms.contains(name)
                 && !(r.ignore_loopback && s.saddr.is_loopback())
-                && dedup_allows(&mut self.recent_alerts, RULE_NEW_LISTENER, format!("{name}\0{}", s.sport), ts)
+                && dedup_allows(
+                    &mut self.recent_alerts,
+                    RULE_NEW_LISTENER,
+                    format!("{name}\0{}", s.sport),
+                    ts,
+                )
             {
                 self.alerts.push(Alert {
                     timestamp_ns: ts,
@@ -386,7 +467,15 @@ impl TapProcessor {
         let resolved = crate::read_proc_comm(pid);
         if let Some(c) = &resolved {
             if self.live.len() < MAX_LIVE_PROCESSES {
-                self.live.insert(pid, LiveProc { start_ns: None, comm: c.clone(), uid: None, trusted: false });
+                self.live.insert(
+                    pid,
+                    LiveProc {
+                        start_ns: None,
+                        comm: c.clone(),
+                        uid: None,
+                        trusted: false,
+                    },
+                );
             }
         }
         resolved
@@ -398,8 +487,12 @@ impl TapProcessor {
         if s.protocol == proto::IPPROTO_TCP && s.new_state != proto::TCP_ESTABLISHED {
             return;
         }
-        let remote_domain = s.remote_domain.clone().or_else(|| self.domain_cache.lookup(s.daddr));
-        let Some((kind, basis)) = classify(s.protocol, s.daddr, s.dport, remote_domain.as_deref()) else {
+        let remote_domain = s
+            .remote_domain
+            .clone()
+            .or_else(|| self.domain_cache.lookup(s.daddr));
+        let Some((kind, basis)) = classify(s.protocol, s.daddr, s.dport, remote_domain.as_deref())
+        else {
             return;
         };
         let key = (s.pid, s.protocol, s.daddr, s.dport);
@@ -412,18 +505,23 @@ impl TapProcessor {
             self.recent_encrypted.clear();
         }
         self.recent_encrypted.insert(key, s.timestamp_ns);
-        let comm = if s.pid != 0 { self.comm_for(s.pid) } else { None };
-        self.derived.push(TelemetryRecord::EncryptedDns(EncryptedDnsEvent {
-            pid: s.pid,
-            comm,
-            kind,
-            protocol: s.protocol,
-            daddr: s.daddr,
-            dport: s.dport,
-            basis,
-            remote_domain,
-            timestamp_ns: s.timestamp_ns,
-        }));
+        let comm = if s.pid != 0 {
+            self.comm_for(s.pid)
+        } else {
+            None
+        };
+        self.derived
+            .push(TelemetryRecord::EncryptedDns(EncryptedDnsEvent {
+                pid: s.pid,
+                comm,
+                kind,
+                protocol: s.protocol,
+                daddr: s.daddr,
+                dport: s.dport,
+                basis,
+                remote_domain,
+                timestamp_ns: s.timestamp_ns,
+            }));
     }
 
     /// Processes a telemetry record, updating internal state (inode hash cache, PID table,
@@ -476,7 +574,9 @@ impl TapProcessor {
             // Try the literal execve path (absolute only: a relative one would be
             // canonicalized against the daemon's cwd) and the helper's resolved path.
             (hashable && self.whitelist.is_trusted(&e.filename, h))
-                || resolved_path.as_deref().is_some_and(|p| self.whitelist.is_trusted(p, h))
+                || resolved_path
+                    .as_deref()
+                    .is_some_and(|p| self.whitelist.is_trusted(p, h))
         } else {
             false
         };
@@ -492,7 +592,12 @@ impl TapProcessor {
         }
         self.live.insert(
             e.pid,
-            LiveProc { start_ns: Some(e.timestamp_ns), comm: e.comm.clone(), uid: Some(e.uid), trusted: is_trusted },
+            LiveProc {
+                start_ns: Some(e.timestamp_ns),
+                comm: e.comm.clone(),
+                uid: Some(e.uid),
+                trusted: is_trusted,
+            },
         );
         !is_trusted
     }
@@ -525,7 +630,8 @@ impl TapProcessor {
         self.check_socket_rules(s);
         // UDP routing records exist only to attribute DNS queries (and spot DoQ); they
         // are not connections worth showing.
-        !(s.protocol == proto::IPPROTO_UDP && (s.dport == proto::DNS_PORT || s.dport == ENCRYPTED_DNS_PORT))
+        !(s.protocol == proto::IPPROTO_UDP
+            && (s.dport == proto::DNS_PORT || s.dport == ENCRYPTED_DNS_PORT))
     }
 }
 

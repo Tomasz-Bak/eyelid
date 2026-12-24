@@ -14,13 +14,13 @@ pub const PROCESS_BPF_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pro
 /// Pre-compiled eBPF ELF bytecode for network socket state transition tracing.
 pub const SOCKET_BPF_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/socket.bpf.o"));
 
-pub(crate) mod sys;
-pub(crate) mod elf;
 pub(crate) mod btf;
-pub(crate) mod ringbuf;
 pub(crate) mod decode;
-pub(crate) mod seed;
+pub(crate) mod elf;
 pub(crate) mod pin;
+pub(crate) mod ringbuf;
+pub(crate) mod seed;
+pub(crate) mod sys;
 
 pub use decode::{decode_event, decode_exit_status};
 pub use pin::{bpffs_mounted, BPF_FS_DIR, PIN_DIR};
@@ -52,12 +52,17 @@ fn create_map(
 }
 
 fn clock_ns(clock: libc::clockid_t) -> io::Result<u64> {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: `ts` is a valid out-pointer.
     if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok((ts.tv_sec as u64).wrapping_mul(1_000_000_000).wrapping_add(ts.tv_nsec as u64))
+    Ok((ts.tv_sec as u64)
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(ts.tv_nsec as u64))
 }
 
 /// `CLOCK_REALTIME - CLOCK_BOOTTIME` in nanoseconds: added to a probe timestamp
@@ -72,7 +77,11 @@ pub fn realtime_boot_offset_ns() -> io::Result<u64> {
 /// ring buffer size). Pinned taps are adopted only when it matches.
 fn abi_hash() -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in PROCESS_BPF_ELF.iter().chain(SOCKET_BPF_ELF).chain(&RINGBUF_BYTES.to_le_bytes()) {
+    for byte in PROCESS_BPF_ELF
+        .iter()
+        .chain(SOCKET_BPF_ELF)
+        .chain(&RINGBUF_BYTES.to_le_bytes())
+    {
         h ^= u64::from(*byte);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
@@ -133,7 +142,12 @@ impl Loaded {
                 "the kernel cannot attach tracepoint programs through BPF links (needs Linux 5.15+)",
             ));
         }
-        pin::pin(&pin::Pinnable { ringbuf: &self.ringbuf, drops: &self.drops, meta: &self.meta, links: &self.links })
+        pin::pin(&pin::Pinnable {
+            ringbuf: &self.ringbuf,
+            drops: &self.drops,
+            meta: &self.meta,
+            links: &self.links,
+        })
     }
 }
 
@@ -151,9 +165,13 @@ fn load(abi: u64) -> io::Result<Loaded> {
     let listen_pids_fd = create_map("listen_pids", sys::BPF_MAP_TYPE_HASH, 4, 4, 4096)?;
     let seed_pids_fd = create_map("seed_pids", sys::BPF_MAP_TYPE_HASH, 40, 4, 65536)?;
 
-    Meta { abi, attached_at_boot_ns, reported_drops: 0 }
-        .write(&meta_fd)
-        .map_err(sys::context("init meta map"))?;
+    Meta {
+        abi,
+        attached_at_boot_ns,
+        reported_drops: 0,
+    }
+    .write(&meta_fd)
+    .map_err(sys::context("init meta map"))?;
 
     let vmlinux_btf = std::fs::read("/sys/kernel/btf/vmlinux")
         .map_err(sys::context("read /sys/kernel/btf/vmlinux"))?;
@@ -176,12 +194,13 @@ fn load(abi: u64) -> io::Result<Loaded> {
         &key as *const u32 as *const u8,
         offsets_val.as_ptr(),
         sys::BPF_ANY,
-    ).map_err(sys::context("init task_offsets map"))?;
+    )
+    .map_err(sys::context("init task_offsets map"))?;
 
-    let mut proc_obj = elf::parse_object(PROCESS_BPF_ELF)
-        .map_err(sys::context("parse process BPF ELF"))?;
-    let mut sock_obj = elf::parse_object(SOCKET_BPF_ELF)
-        .map_err(sys::context("parse socket BPF ELF"))?;
+    let mut proc_obj =
+        elf::parse_object(PROCESS_BPF_ELF).map_err(sys::context("parse process BPF ELF"))?;
+    let mut sock_obj =
+        elf::parse_object(SOCKET_BPF_ELF).map_err(sys::context("parse socket BPF ELF"))?;
 
     let mut links = Vec::new();
     let mut held = Vec::new();
@@ -224,18 +243,27 @@ fn load(abi: u64) -> io::Result<Loaded> {
                 if is_optional {
                     Ok(())
                 } else {
-                    Err(io::Error::new(e.kind(), format!("{what} {}: {e}", prog.section)))
+                    Err(io::Error::new(
+                        e.kind(),
+                        format!("{what} {}: {e}", prog.section),
+                    ))
                 }
             };
 
-            let prog_fd = match sys::bpf_prog_load(sys::BPF_PROG_TYPE_TRACEPOINT, &prog.insns, &obj.license) {
+            let prog_fd = match sys::bpf_prog_load(
+                sys::BPF_PROG_TYPE_TRACEPOINT,
+                &prog.insns,
+                &obj.license,
+            ) {
                 Ok(fd) => fd,
                 Err(e) => {
                     fail("load program", e)?;
                     continue;
                 }
             };
-            let perf_fd = match sys::read_tracepoint_id(category, name).and_then(sys::perf_event_open_tracepoint) {
+            let perf_fd = match sys::read_tracepoint_id(category, name)
+                .and_then(sys::perf_event_open_tracepoint)
+            {
                 Ok(fd) => fd,
                 Err(e) => {
                     fail("open perf event for", e)?;
@@ -246,7 +274,9 @@ fn load(abi: u64) -> io::Result<Loaded> {
                 // The link holds the program and the perf event.
                 Ok(link) => links.push((name.to_string(), link)),
                 Err(_) => {
-                    if let Err(e) = sys::perf_event_attach_bpf(perf_fd.as_raw_fd(), prog_fd.as_raw_fd()) {
+                    if let Err(e) =
+                        sys::perf_event_attach_bpf(perf_fd.as_raw_fd(), prog_fd.as_raw_fd())
+                    {
                         fail("attach", e)?;
                         continue;
                     }
@@ -302,7 +332,15 @@ impl Taps {
         let discarded = match pin::adopt(abi) {
             Ok(Some(a)) => {
                 let held = a.links.into_iter().map(|(_, fd)| fd).collect();
-                return Taps::new(a.ringbuf, a.drops, a.meta, held, a.attached_at_boot_ns, a.fib_attached, Origin::Adopted);
+                return Taps::new(
+                    a.ringbuf,
+                    a.drops,
+                    a.meta,
+                    held,
+                    a.attached_at_boot_ns,
+                    a.fib_attached,
+                    Origin::Adopted,
+                );
             }
             Ok(None) => None,
             Err(reason) => {
@@ -321,7 +359,11 @@ impl Taps {
             held,
             loaded.attached_at_boot_ns,
             loaded.fib_attached,
-            Origin::Loaded { seed: loaded.seed, pinned, discarded },
+            Origin::Loaded {
+                seed: loaded.seed,
+                pinned,
+                discarded,
+            },
         )
     }
 
@@ -339,7 +381,11 @@ impl Taps {
         };
         let loaded = load(abi)?;
         loaded.pin()?;
-        Ok(PinOutcome::Pinned { seed: loaded.seed, fib_attached: loaded.fib_attached, discarded })
+        Ok(PinOutcome::Pinned {
+            seed: loaded.seed,
+            fib_attached: loaded.fib_attached,
+            discarded,
+        })
     }
 
     /// Removes the pinned taps. Programs stay attached only as long as some process still holds
@@ -367,9 +413,20 @@ impl Taps {
         }
         // SAFETY: `epoll_raw` is a fresh descriptor owned by nothing else.
         let epoll_fd = unsafe { OwnedFd::from_raw_fd(epoll_raw) };
-        let mut event = libc::epoll_event { events: libc::EPOLLIN as u32, u64: ringbuf_fd.as_raw_fd() as u64 };
+        let mut event = libc::epoll_event {
+            events: libc::EPOLLIN as u32,
+            u64: ringbuf_fd.as_raw_fd() as u64,
+        };
         // SAFETY: both descriptors are open and `event` is valid.
-        if unsafe { libc::epoll_ctl(epoll_fd.as_raw_fd(), libc::EPOLL_CTL_ADD, ringbuf_fd.as_raw_fd(), &mut event) } < 0 {
+        if unsafe {
+            libc::epoll_ctl(
+                epoll_fd.as_raw_fd(),
+                libc::EPOLL_CTL_ADD,
+                ringbuf_fd.as_raw_fd(),
+                &mut event,
+            )
+        } < 0
+        {
             return Err(io::Error::last_os_error());
         }
         held.push(ringbuf_fd);
@@ -409,7 +466,11 @@ impl Taps {
     pub fn take_dropped(&mut self) -> io::Result<u64> {
         let key = 0u32;
         let mut value = [0u8; 8];
-        sys::bpf_map_lookup_elem(self.drops_fd.as_raw_fd(), (&key as *const u32).cast(), &mut value)?;
+        sys::bpf_map_lookup_elem(
+            self.drops_fd.as_raw_fd(),
+            (&key as *const u32).cast(),
+            &mut value,
+        )?;
         let total = u64::from_ne_bytes(value);
         let mut meta = Meta::read(&self.meta_fd)?;
         let new = total.saturating_sub(meta.reported_drops);
@@ -422,7 +483,11 @@ impl Taps {
 
     /// epoll_wait up to `timeout_ms`, then ALWAYS drain the ring buffer, whether epoll returned 0, >0 or EINTR.
     /// Calls `on_event` once per decoded record and returns the number delivered. EINTR is not an error.
-    pub fn poll<F: FnMut(eyelid_common::TelemetryRecord)>(&mut self, timeout_ms: i32, mut on_event: F) -> io::Result<usize> {
+    pub fn poll<F: FnMut(eyelid_common::TelemetryRecord)>(
+        &mut self,
+        timeout_ms: i32,
+        mut on_event: F,
+    ) -> io::Result<usize> {
         let mut event = libc::epoll_event { events: 0, u64: 0 };
         // SAFETY: `epoll_fd` is open and `event` is a valid buffer of one entry.
         let ret = unsafe { libc::epoll_wait(self.epoll_fd.as_raw_fd(), &mut event, 1, timeout_ms) };

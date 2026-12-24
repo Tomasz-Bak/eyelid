@@ -50,7 +50,11 @@ impl PidFile {
             unsafe { libc::close(fd) };
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
-                format!("PID file '{}' is already locked: {}", path_buf.display(), err),
+                format!(
+                    "PID file '{}' is already locked: {}",
+                    path_buf.display(),
+                    err
+                ),
             ));
         }
 
@@ -72,10 +76,7 @@ impl PidFile {
             return Err(unlock_and_close(fd));
         }
 
-        Ok(Self {
-            path: path_buf,
-            fd,
-        })
+        Ok(Self { path: path_buf, fd })
     }
 
     /// Returns the filesystem path to this PID file.
@@ -151,7 +152,10 @@ mod tests {
         let path = s.0.join("run/nested/eyelidd.pid");
         let pidfile = PidFile::create(&path).unwrap();
         assert_eq!(pidfile.path(), path);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{}\n", std::process::id()));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{}\n", std::process::id())
+        );
     }
 
     #[test]
@@ -161,10 +165,16 @@ mod tests {
         let first = PidFile::create(&path).unwrap();
         let err = PidFile::create(&path).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-        assert!(err.to_string().contains(&path.display().to_string()), "{err}");
+        assert!(
+            err.to_string().contains(&path.display().to_string()),
+            "{err}"
+        );
         assert!(err.to_string().contains("already locked"), "{err}");
         // The refused attempt neither truncated the file nor released the first lock.
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{}\n", std::process::id()));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{}\n", std::process::id())
+        );
         assert!(PidFile::create(&path).is_err());
         drop(first);
     }
@@ -177,7 +187,10 @@ mod tests {
         // Kept, so the lock keeps living on one inode; but it no longer advertises a pid.
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
         let again = PidFile::create(&path).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{}\n", std::process::id()));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{}\n", std::process::id())
+        );
         drop(again);
     }
 
@@ -188,7 +201,10 @@ mod tests {
         // Left behind by a crashed daemon: no lock, a long dead pid and trailing garbage.
         std::fs::write(&path, "4194999\nstale stale stale stale stale\n").unwrap();
         let _pidfile = PidFile::create(&path).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{}\n", std::process::id()));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{}\n", std::process::id())
+        );
     }
 
     #[test]

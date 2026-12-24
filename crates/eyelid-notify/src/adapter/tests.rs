@@ -15,7 +15,13 @@ fn note(severity: Severity) -> Notification {
 }
 
 fn adapter(command: PathBuf, timeout: Duration) -> Adapter {
-    Adapter { name: "t".into(), command, min_severity: Severity::Low, timeout, pass_env: Vec::new() }
+    Adapter {
+        name: "t".into(),
+        command,
+        min_severity: Severity::Low,
+        timeout,
+        pass_env: Vec::new(),
+    }
 }
 
 /// Creates an executable `/bin/sh` script at `dir/name`.
@@ -31,8 +37,17 @@ pub(crate) fn script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(format!("#!/bin/sh\n{body}\n").as_bytes()).unwrap();
-    assert!(child.wait().unwrap().success(), "could not create {}", p.display());
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+        .unwrap();
+    assert!(
+        child.wait().unwrap().success(),
+        "could not create {}",
+        p.display()
+    );
     p
 }
 
@@ -76,16 +91,40 @@ fn config_errors_name_the_line() {
         ("[adapter.]\n", "line 1: unknown section"),
         ("[adapter.a b]\n", "line 1: unknown section"),
         ("command = \"/x\"\n", "line 1: key 'command' outside"),
-        ("[adapter.a]\ncommand = \"x\"\n", "line 2: command must be an absolute path"),
-        ("[adapter.a]\ncommand = \"/x\"\nto = \"me\"\n", "line 3: unknown key 'to'"),
-        ("[adapter.a]\nmin_severity = \"urgent\"\n", "line 2: unknown severity"),
+        (
+            "[adapter.a]\ncommand = \"x\"\n",
+            "line 2: command must be an absolute path",
+        ),
+        (
+            "[adapter.a]\ncommand = \"/x\"\nto = \"me\"\n",
+            "line 3: unknown key 'to'",
+        ),
+        (
+            "[adapter.a]\nmin_severity = \"urgent\"\n",
+            "line 2: unknown severity",
+        ),
         ("[adapter.a]\ntimeout_secs = 0\n", "line 2: timeout_secs"),
-        ("[adapter.a]\ncommand = \"/x\"\n[adapter.a]\n", "line 3: adapter 'a' defined twice"),
-        ("[adapter.a]\nmin_severity = \"high\"\n", "line 1: [adapter.a] has no command"),
+        (
+            "[adapter.a]\ncommand = \"/x\"\n[adapter.a]\n",
+            "line 3: adapter 'a' defined twice",
+        ),
+        (
+            "[adapter.a]\nmin_severity = \"high\"\n",
+            "line 1: [adapter.a] has no command",
+        ),
         ("[adapter.a]\ngarbage\n", "line 2: syntax error"),
-        ("[adapter.a]\npass_env = \"PATH\"\n", "line 2: pass_env cannot copy 'PATH'"),
-        ("[adapter.a]\npass_env = \"EYELID_RULE\"\n", "line 2: pass_env cannot copy 'EYELID_RULE'"),
-        ("[adapter.a]\npass_env = \"dbus\"\n", "line 2: pass_env cannot copy 'dbus'"),
+        (
+            "[adapter.a]\npass_env = \"PATH\"\n",
+            "line 2: pass_env cannot copy 'PATH'",
+        ),
+        (
+            "[adapter.a]\npass_env = \"EYELID_RULE\"\n",
+            "line 2: pass_env cannot copy 'EYELID_RULE'",
+        ),
+        (
+            "[adapter.a]\npass_env = \"dbus\"\n",
+            "line 2: pass_env cannot copy 'dbus'",
+        ),
     ];
     for (cfg, want) in cases {
         let err = parse_config(cfg).unwrap_err();
@@ -130,7 +169,10 @@ fn receives_json_line_and_minimal_env() {
         a.pass_env = vec!["HOME".into()];
         assert!(matches!(a.send(&n, "{}", "web1"), Outcome::Ok));
         let got = std::fs::read_to_string(&out).unwrap();
-        assert!(got.ends_with(&format!("home={}\n", home.to_string_lossy())), "{got}");
+        assert!(
+            got.ends_with(&format!("home={}\n", home.to_string_lossy())),
+            "{got}"
+        );
     }
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -140,8 +182,18 @@ fn receives_json_line_and_minimal_env() {
 fn mako_adapter_builds_the_notify_send_call() {
     let d = tmp("mako");
     let args = d.join("args");
-    let fake = script(&d, "fake-notify-send", &format!("for a in \"$@\"; do printf '%s|\\n' \"$a\"; done > {}", args.display()));
-    let mako = concat!(env!("CARGO_MANIFEST_DIR"), "/../../init/adapters/notify-mako");
+    let fake = script(
+        &d,
+        "fake-notify-send",
+        &format!(
+            "for a in \"$@\"; do printf '%s|\\n' \"$a\"; done > {}",
+            args.display()
+        ),
+    );
+    let mako = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../init/adapters/notify-mako"
+    );
     let run = |severity: &str, pid: &str| {
         let status = Command::new(mako)
             .env_clear()
@@ -182,7 +234,10 @@ fn mako_adapter_builds_the_notify_send_call() {
 #[test]
 fn past_timeout_is_killed() {
     let d = tmp("timeout");
-    let a = adapter(script(&d, "h.sh", "exec sleep 30"), Duration::from_millis(200));
+    let a = adapter(
+        script(&d, "h.sh", "exec sleep 30"),
+        Duration::from_millis(200),
+    );
     let t = Instant::now();
     let r = a.send(&note(Severity::Low), "{}", "h");
     assert!(matches!(r, Outcome::TimedOut), "{r:?}");
@@ -195,9 +250,14 @@ fn past_timeout_is_killed() {
 fn failure_and_spawn_error_are_reported() {
     let d = tmp("fail");
     let a = adapter(script(&d, "h.sh", "exit 3"), Duration::from_secs(10));
-    assert!(matches!(a.send(&note(Severity::Low), "{}", "h"), Outcome::Failed(s) if s.code() == Some(3)));
+    assert!(
+        matches!(a.send(&note(Severity::Low), "{}", "h"), Outcome::Failed(s) if s.code() == Some(3))
+    );
     let missing = adapter(d.join("nope"), Duration::from_secs(1));
-    assert!(matches!(missing.send(&note(Severity::Low), "{}", "h"), Outcome::SpawnFailed(_)));
+    assert!(matches!(
+        missing.send(&note(Severity::Low), "{}", "h"),
+        Outcome::SpawnFailed(_)
+    ));
     let _ = std::fs::remove_dir_all(&d);
 }
 

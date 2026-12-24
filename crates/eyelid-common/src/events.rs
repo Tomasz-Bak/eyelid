@@ -341,7 +341,9 @@ impl TelemetryRecord {
             }
             Self::ProcessExit(e) => {
                 let badge = badge(ansi, "0;90", "[EXIT]", "     ");
-                let duration_str = e.duration_ms.map_or_else(String::new, |d| format!("  DURATION: {d}ms"));
+                let duration_str = e
+                    .duration_ms
+                    .map_or_else(String::new, |d| format!("  DURATION: {d}ms"));
                 format!(
                     "[{}] {} PID: {:<6} EXIT_CODE: {}{}",
                     ts, badge, e.pid, e.exit_code, duration_str
@@ -370,7 +372,9 @@ impl TelemetryRecord {
                     DnsAction::Observed => badge(ansi, "1;32", "[DNS-SEEN]", ""),
                     DnsAction::Malformed => badge(ansi, "1;35", "[DNS-MALF]", ""),
                 };
-                let pid_str = d.client_pid.map_or_else(|| "-".to_string(), |pid| pid.to_string());
+                let pid_str = d
+                    .client_pid
+                    .map_or_else(|| "-".to_string(), |pid| pid.to_string());
                 let comm_str = escape_control(d.client_comm.as_deref().unwrap_or("-"));
                 let server_str = d.server_addr;
                 let outcome = if d.truncated {
@@ -395,7 +399,11 @@ impl TelemetryRecord {
             }
             Self::EncryptedDns(e) => {
                 let badge = badge(ansi, "1;33", "[DNS-ENC]", "");
-                let pid_str = if e.pid == 0 { "-".to_string() } else { e.pid.to_string() };
+                let pid_str = if e.pid == 0 {
+                    "-".to_string()
+                } else {
+                    e.pid.to_string()
+                };
                 let comm_str = escape_control(e.comm.as_deref().unwrap_or("-"));
                 let domain_str = escape_control(e.remote_domain.as_deref().unwrap_or("-"));
                 format!(

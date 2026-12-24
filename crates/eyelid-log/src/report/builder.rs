@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
-use eyelid_common::{ProcessEvent, ProcessExitEvent, TelemetryRecord};
 use super::boot::same_boot;
-use super::{DEFAULT_DEPTH, ExecStep, MAX_DEPTH, MAX_EXEC_STEPS};
+use super::{ExecStep, DEFAULT_DEPTH, MAX_DEPTH, MAX_EXEC_STEPS};
 use crate::coverage::CoverageTracker;
 use crate::filter::record_pid;
+use eyelid_common::{ProcessEvent, ProcessExitEvent, TelemetryRecord};
 use eyelid_logfmt::body::{Boot, Heartbeat, Shutdown};
 
 /// One process lifetime: an exec chain ending at an exit, or implicitly at the next exec of
@@ -35,7 +35,10 @@ pub(super) struct Life {
 impl Life {
     /// A lifetime with nothing known but the pid.
     pub(super) fn unseen(pid: u32) -> Self {
-        Self { pid, ..Self::default() }
+        Self {
+            pid,
+            ..Self::default()
+        }
     }
 
     pub(super) fn start(&self) -> u64 {
@@ -183,7 +186,10 @@ impl ReportBuilder {
     fn add_exec(&mut self, p: &ProcessEvent) {
         if p.snapshot {
             if let Some(s) = self.sessions.last_mut() {
-                s.snapshot_min_ns = Some(s.snapshot_min_ns.map_or(p.timestamp_ns, |m| m.min(p.timestamp_ns)));
+                s.snapshot_min_ns = Some(
+                    s.snapshot_min_ns
+                        .map_or(p.timestamp_ns, |m| m.min(p.timestamp_ns)),
+                );
             }
         }
         if let Some(&idx) = self.open.get(&p.pid) {
@@ -213,7 +219,9 @@ impl ReportBuilder {
             if !p.snapshot && life.ppid == Some(p.ppid) {
                 // Exec chain inside one process: same lifetime, newer image.
                 let exe = exe_of(p);
-                if life.comm.as_deref() != Some(p.comm.as_str()) || life.exe.as_deref() != Some(exe.as_str()) {
+                if life.comm.as_deref() != Some(p.comm.as_str())
+                    || life.exe.as_deref() != Some(exe.as_str())
+                {
                     let trail = self.trails.entry(idx).or_insert_with(|| ExecTrail {
                         steps: vec![ExecStep {
                             timestamp_ns: life.start(),

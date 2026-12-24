@@ -7,7 +7,8 @@ use std::sync::Arc;
 pub trait PidResolver: Send + Sync {
     /// PID and command name of the local UDP socket bound to `client_port` whose last routed
     /// datagram went to `server`, if known.
-    fn resolve_udp_client(&self, client_port: u16, server: IpAddr) -> Option<(u32, Option<String>)>;
+    fn resolve_udp_client(&self, client_port: u16, server: IpAddr)
+        -> Option<(u32, Option<String>)>;
 }
 
 /// No-op PID resolver returning `None` for all lookups (default/fallback).
@@ -15,13 +16,21 @@ pub trait PidResolver: Send + Sync {
 pub struct NoopPidResolver;
 
 impl PidResolver for NoopPidResolver {
-    fn resolve_udp_client(&self, _client_port: u16, _server: IpAddr) -> Option<(u32, Option<String>)> {
+    fn resolve_udp_client(
+        &self,
+        _client_port: u16,
+        _server: IpAddr,
+    ) -> Option<(u32, Option<String>)> {
         None
     }
 }
 
 impl<T: PidResolver + ?Sized> PidResolver for Arc<T> {
-    fn resolve_udp_client(&self, client_port: u16, server: IpAddr) -> Option<(u32, Option<String>)> {
+    fn resolve_udp_client(
+        &self,
+        client_port: u16,
+        server: IpAddr,
+    ) -> Option<(u32, Option<String>)> {
         (**self).resolve_udp_client(client_port, server)
     }
 }

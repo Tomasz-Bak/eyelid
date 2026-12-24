@@ -6,12 +6,10 @@
 
 use std::net::IpAddr;
 
-use eyelid_common::alert::{
-    ALERT_MAX_DETAILS, ALERT_MAX_KEY, ALERT_MAX_RULE, ALERT_MAX_TEXT,
-};
+use eyelid_common::alert::{ALERT_MAX_DETAILS, ALERT_MAX_KEY, ALERT_MAX_RULE, ALERT_MAX_TEXT};
 use eyelid_common::{
-    Alert, DnsAction, DnsEvent, EncryptedDnsBasis, EncryptedDnsEvent, EncryptedDnsKind, ProcessEvent,
-    ProcessExitEvent, Severity, SocketEvent, TelemetryRecord,
+    Alert, DnsAction, DnsEvent, EncryptedDnsBasis, EncryptedDnsEvent, EncryptedDnsKind,
+    ProcessEvent, ProcessExitEvent, Severity, SocketEvent, TelemetryRecord,
 };
 
 use crate::codec::{Dec, DecodeError, Enc};

@@ -24,7 +24,11 @@ pub(crate) const ELF64_SYM_SIZE: usize = 24;
 /// Size of an ELF64 Rel relocation entry in bytes.
 pub(crate) const ELF64_REL_SIZE: usize = 16;
 
-pub(crate) fn read_cstr<'a>(table: &'a [u8], offset: usize, what: &str) -> std::io::Result<&'a str> {
+pub(crate) fn read_cstr<'a>(
+    table: &'a [u8],
+    offset: usize,
+    what: &str,
+) -> std::io::Result<&'a str> {
     if offset >= table.len() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -82,7 +86,10 @@ pub(crate) fn parse_object(bytes: &[u8]) -> std::io::Result<Object> {
     }
 
     let total_sh_size = e_shnum.checked_mul(e_shentsize).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "overflow in section headers")
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "overflow in section headers",
+        )
     })?;
     let sh_end = e_shoff.checked_add(total_sh_size).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, "overflow in sh_end")
@@ -173,7 +180,8 @@ pub(crate) fn parse_object(bytes: &[u8]) -> std::io::Result<Object> {
                     ));
                 }
                 let symstrtab_sec = &sections[symtab_sec.link];
-                let symstrtab_data = &bytes[symstrtab_sec.offset..symstrtab_sec.offset + symstrtab_sec.size];
+                let symstrtab_data =
+                    &bytes[symstrtab_sec.offset..symstrtab_sec.offset + symstrtab_sec.size];
                 let symtab_data = &bytes[symtab_sec.offset..symtab_sec.offset + symtab_sec.size];
 
                 if sec.size % ELF64_REL_SIZE != 0 {
@@ -186,8 +194,10 @@ pub(crate) fn parse_object(bytes: &[u8]) -> std::io::Result<Object> {
                 let rel_count = sec.size / ELF64_REL_SIZE;
                 for r in 0..rel_count {
                     let r_base = sec.offset + r * ELF64_REL_SIZE;
-                    let r_offset = u64::from_le_bytes(bytes[r_base..r_base + 8].try_into().unwrap()) as usize;
-                    let r_info = u64::from_le_bytes(bytes[r_base + 8..r_base + 16].try_into().unwrap());
+                    let r_offset =
+                        u64::from_le_bytes(bytes[r_base..r_base + 8].try_into().unwrap()) as usize;
+                    let r_info =
+                        u64::from_le_bytes(bytes[r_base + 8..r_base + 16].try_into().unwrap());
                     let sym_idx = (r_info >> 32) as usize;
                     let rel_type = (r_info & 0xffffffff) as u32;
 
@@ -205,10 +215,14 @@ pub(crate) fn parse_object(bytes: &[u8]) -> std::io::Result<Object> {
                             "symbol table index out of bounds",
                         ));
                     }
-                    let st_name = u32::from_le_bytes(symtab_data[sym_base..sym_base + 4].try_into().unwrap()) as usize;
+                    let st_name =
+                        u32::from_le_bytes(symtab_data[sym_base..sym_base + 4].try_into().unwrap())
+                            as usize;
                     let sym_name = read_cstr(symstrtab_data, st_name, "strtab")?;
 
-                    programs[prog_pos].map_relocs.push((r_offset, sym_name.to_string()));
+                    programs[prog_pos]
+                        .map_relocs
+                        .push((r_offset, sym_name.to_string()));
                 }
             }
         }
@@ -217,7 +231,11 @@ pub(crate) fn parse_object(bytes: &[u8]) -> std::io::Result<Object> {
     Ok(Object { programs, license })
 }
 
-pub(crate) fn patch_map_reloc(insns: &mut [u8], byte_off: usize, map_fd: i32) -> std::io::Result<()> {
+pub(crate) fn patch_map_reloc(
+    insns: &mut [u8],
+    byte_off: usize,
+    map_fd: i32,
+) -> std::io::Result<()> {
     if byte_off.checked_add(16).is_none_or(|end| end > insns.len()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -227,7 +245,10 @@ pub(crate) fn patch_map_reloc(insns: &mut [u8], byte_off: usize, map_fd: i32) ->
     if insns[byte_off] != BPF_LD_IMM64 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!("expected BPF_LD_IMM64 opcode 0x18, got {:#04x}", insns[byte_off]),
+            format!(
+                "expected BPF_LD_IMM64 opcode 0x18, got {:#04x}",
+                insns[byte_off]
+            ),
         ));
     }
     insns[byte_off + 1] = (insns[byte_off + 1] & 0x0f) | (1 << 4); // BPF_PSEUDO_MAP_FD
