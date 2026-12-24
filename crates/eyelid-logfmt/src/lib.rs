@@ -1,5 +1,5 @@
 //! Framed, hash-chained and forward-secure sealed log format for eyelidd
-//! (see EYELID_BINLOG_PLAN.md sections 3-5).
+//! (see ARCHITECTURE.md sections 6 and 10).
 
 pub mod body;
 pub mod chain;
