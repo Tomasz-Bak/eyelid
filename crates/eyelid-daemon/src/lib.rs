@@ -11,6 +11,7 @@ pub mod log_keeper;
 pub mod log_tap;
 pub mod pidfile;
 pub mod privileges;
+pub mod sd_notify;
 pub mod seal_store;
 pub mod signals;
 pub mod snapshot;

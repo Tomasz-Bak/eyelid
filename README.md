@@ -31,13 +31,19 @@ init/
 ├── adapters/
 │   └── notify-mako   # Desktop notification adapter (notify-send to mako)
 ├── whitelist.txt     # Trusted executable hash whitelist template
-└── openrc/
-    ├── eyelidd.initd        # OpenRC supervise-daemon service runscript
-    ├── eyelidd.confd        # OpenRC environment configuration
-    ├── eyelid-notify.initd  # Notifier service runscript
-    └── eyelid-notify.confd  # Notifier options (config path, minimum severity)
+├── openrc/
+│   ├── eyelidd.initd        # OpenRC supervise-daemon service runscript
+│   ├── eyelidd.confd        # OpenRC environment configuration
+│   ├── eyelid-notify.initd  # Notifier service runscript
+│   └── eyelid-notify.confd  # Notifier options (config path, minimum severity)
+└── systemd/
+    ├── eyelidd.service                # Daemon unit (Type=notify, watchdog, sandbox)
+    ├── eyelid-notify.service          # Notifier unit
+    ├── eyelid-notify-desktop.service  # Per-user desktop notifier (systemd --user)
+    └── eyelid.tmpfiles                # Log and seal state directories
 docker/
-├── Dockerfile        # Test image (toolchain, dnsmasq, dig, e2fsprogs)
+├── Dockerfile        # Test image (toolchain, dnsmasq, dig, e2fsprogs, OpenRC)
+├── Dockerfile.systemd # Test image booting systemd as PID 1 for the systemd stage
 └── stages.sh         # Test stages run inside the container
 scripts/
 ├── docker-test.sh    # Runs the test stages in containers (no root needed on the host)
@@ -222,16 +228,16 @@ Encrypted DNS cannot be read, but connections that look like it are logged as `e
 <details>
 <summary><h2>OpenRC Service Integration</h2></summary>
 
-For Gentoo, Alpine, and other OpenRC-based distributions, Eyelid provides first-class `supervise-daemon` service scripts.
+For Gentoo, Alpine, and other OpenRC-based distributions, Eyelid provides first-class `supervise-daemon` service scripts. For systemd hosts see the next section; the same scripts handle both.
 
-Run the automated installation script as root after building:
+Run the automated installation script as root after building. It detects the init system (systemd when `/run/systemd/system` exists, else OpenRC); `--init` overrides the detection:
 
 ```bash
 # Install binaries, init scripts, default configs, and create system user/group
-sudo ./scripts/install.sh [--viewer USER] [--purge-legacy]
+sudo ./scripts/install.sh [--init openrc|systemd] [--viewer USER] [--purge-legacy]
 
 # Complete uninstallation and cleanup
-sudo ./scripts/uninstall.sh [--purge]
+sudo ./scripts/uninstall.sh [--init openrc|systemd] [--purge]
 ```
 
 ### Service Management
@@ -258,7 +264,7 @@ rc-update add eyelidd default
 
 ### Log Format and Layout
 
-With `--format binary` (the service default) `eyelidd` writes the log itself; the supervisor's stdout goes to `/dev/null` and stderr to syslog (`logger -t eyelidd`). The log is a directory of segments:
+With `--format binary` (the service default) `eyelidd` writes the log itself; the supervisor's stdout goes to `/dev/null` and stderr to syslog (`logger -t eyelidd`; under systemd, the journal). The log is a directory of segments:
 
 ```
 /var/log/eyelid/
@@ -309,6 +315,43 @@ eyelid-log verify --strict /var/log/eyelid   # also fails on unclean stops, a to
 ```
 
 `verify` exits 0 when clean, 1 on any anomaly, invalid or late seal, or run-counter gap, and 2 on a usage error. A long unsealed tail is an error in an older run and only a warning in the newest run, even with `--strict`. `--key-file` is repeatable; a seed that does not match a run's key fingerprint is an error. Verifying a single segment file instead of the directory reports its predecessor as unaccounted for (the earlier segments are not part of the input), so verify the directory for a clean result. `Retire` frames only explain segments older than the oldest segment present. If the seed is kept on the host, an attacker with root gets it too; keep it off-host. The seal state file `/var/lib/eyelid/seal.key` is 8192 bytes: two 128-byte slots at offsets 0 and 4096. See ARCHITECTURE.md section 10.
+
+</details>
+
+<details>
+<summary><h2>systemd Service Integration</h2></summary>
+
+On systemd hosts `install.sh` installs code-owned units under `/usr/local/lib/systemd/` and a tmpfiles entry for the log and seal state directories, then enables and starts both services. No `/etc/conf.d` files are used: the daemon's settings live in `/etc/eyelid/eyelid.toml`, and anything else is changed with a drop-in, which survives reinstalls.
+
+```bash
+sudo ./scripts/install.sh --init systemd     # --init is optional when systemd is running
+
+systemctl status eyelidd eyelid-notify
+systemctl reload eyelidd                      # whitelist, rules and manifest (SIGHUP)
+journalctl -u eyelidd -u eyelid-notify       # diagnostics and notifications
+journalctl -u eyelidd -p warning             # warnings and errors only
+systemctl edit eyelidd                        # drop-in in /etc/systemd/system/eyelidd.service.d/
+```
+
+### Readiness, reload and watchdog
+
+`eyelidd.service` is `Type=notify`: `systemctl start` returns only once the daemon has written its boot frames and its taps and DNS observer are running, and fails if start-up fails. `systemctl reload` sends `SIGHUP`; the daemon reports `RELOADING` and then `READY`, so the reload shows in `systemctl status`. `WatchdogSec=30s`: the daemon pings systemd from its main loop, and only while the BPF tap and DNS observer threads are making progress. If the main loop, the log writer or one of those threads hangs, systemd kills the service and `Restart=on-failure` starts it again (at most 5 times in 60 s). `KillMode=mixed` sends `SIGTERM` to the daemon alone, so it can write and seal its `Shutdown` frame before its helper processes are stopped.
+
+### Journal priorities
+
+Under systemd, stderr of both services is the journal. Their diagnostic lines carry a priority (`<2>` critical to `<6>` info), so `journalctl -p` filters them: daemon errors and warnings, and notifier lines by notification severity (`critical` → crit, `high` → err, `medium` → warning, `low` → info). Under OpenRC the same lines go to `logger` unchanged.
+
+### Sandbox
+
+The daemon must start as root (eBPF, `AF_PACKET`, `fanotify`) and must see the whole host, so its sandbox restricts what it can change rather than what it can observe:
+
+- `CapabilityBoundingSet` is limited to the capabilities the root phase, the privilege drop and the two helper processes use; the unit file names the reason for each.
+- `ProtectSystem=strict` with write access only to `/var/log/eyelid`, `/var/lib/eyelid` and `/sys/fs/bpf`; `ProtectHome=read-only`; `NoNewPrivileges`, `PrivateTmp`, restricted address families and namespaces, `MemoryDenyWriteExecute`, `LockPersonality`.
+- Deliberately not used, because each would blind the monitor: `ProtectProc` and `PrivatePIDs` (every process must be visible), `PrivateNetwork` (DNS capture), `ProtectKernelTunables`/`Modules`/`Logs` and `ProtectControlGroups` (bpffs and tracefs), and `SystemCallFilter` (`bpf`, `perf_event_open`, `fanotify_*`).
+
+`eyelid-notify.service` runs as `eyelid-notify:eyelid` with no capabilities and a read-only system. Adapters run inside the same sandbox; one that must write somewhere needs a drop-in, for example `ReadWritePaths=/var/spool/my-adapter`.
+
+The desktop notifier for mako is a user unit, `eyelid-notify-desktop.service` (see "Desktop notifications (mako)").
 
 </details>
 
@@ -416,6 +459,16 @@ min_severity = "medium"
 ```bash
 # ~/.config/sway/config
 exec eyelid-notify --config ~/.config/eyelid/notify.toml
+```
+
+On systemd hosts, use the shipped user unit instead of the `exec` line. The session must hand the bus address to the user manager first:
+
+```bash
+# ~/.config/sway/config
+exec dbus-update-activation-environment --systemd DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY
+
+# once, as the desktop user
+systemctl --user enable --now eyelid-notify-desktop
 ```
 
 `pass_env` hands the session bus address to the adapter. It is required where the bus is not at `$XDG_RUNTIME_DIR/bus`, for example a `dbus-launch` session. Notifications use app name `eyelid`, category `eyelid.<type>` and an urgency set by the severity: `low` → low, `medium` → normal, `high` and `critical` → critical. The text is escaped for Pango markup. Mako criteria can style or pin them:

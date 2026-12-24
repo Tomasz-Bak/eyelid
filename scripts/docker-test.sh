@@ -6,22 +6,23 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="eyelid-test:latest"
-USAGE="Usage: docker-test.sh [unit|e2e|daemon|install]...   (default: all)
+USAGE="Usage: docker-test.sh [unit|e2e|daemon|install|systemd]...   (default: all)
   unit     non-root: warning-free build and the whole unit test suite
-  e2e      both privileged stages below
+  e2e      the three privileged stages below
   daemon   root: eyelidd with eBPF taps, log keeper, sealing, rotation, retention, verify
-  install  root under OpenRC: install.sh (fresh, re-install, refusals, NDJSON upgrade) and uninstall.sh"
+  install  root under OpenRC: install.sh (fresh, re-install, refusals, NDJSON upgrade) and uninstall.sh
+  systemd  root under systemd (booted container): install.sh --init systemd, units, readiness, watchdog, journal priorities, sandbox"
 
 stages=()
 for arg in "$@"; do
     case "$arg" in
         -h|--help) echo "$USAGE"; exit 0 ;;
-        unit|daemon|install) stages+=("$arg") ;;
-        e2e) stages+=(daemon install) ;;
+        unit|daemon|install|systemd) stages+=("$arg") ;;
+        e2e) stages+=(daemon install systemd) ;;
         *) echo "$USAGE" >&2; exit 2 ;;
     esac
 done
-[ "${#stages[@]}" -gt 0 ] || stages=(unit daemon install)
+[ "${#stages[@]}" -gt 0 ] || stages=(unit daemon install systemd)
 
 command -v docker >/dev/null || { echo "docker-test.sh: docker not installed" >&2; exit 1; }
 docker info >/dev/null 2>&1 || {
@@ -40,6 +41,35 @@ common+=(-e CARGO_NET_OFFLINE=true)
 # --pid=host: the taps report init-namespace pids, which the e2e assertions compare with $$.
 priv=(--privileged --pid=host --user root)
 
+# systemd stage: boots the systemd image as PID 1 in a detached container, runs the stage with
+# `docker exec` and always removes the container. Returns the stage's exit code.
+run_systemd_stage() {
+    local name="eyelid-test-systemd-$$" rc=0
+    mkdir -p "${EYELID_E2E_OUT:=/tmp/eyelid-e2e}"
+    docker build -q --network host -t eyelid-test-systemd:latest -f "$REPO/docker/Dockerfile.systemd" "$REPO/docker" >/dev/null
+    docker run -d --name "$name" "${common[@]}" --privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock \
+        -v "$EYELID_E2E_OUT:/out" eyelid-test-systemd:latest >/dev/null
+    trap 'docker rm -f '"$name"' >/dev/null 2>&1 || true' EXIT
+    trap 'exit 130' INT TERM
+    local up=0
+    for _ in $(seq 1 300); do
+        if docker exec "$name" test -S /run/systemd/private 2>/dev/null; then up=1; break; fi
+        sleep 0.2
+    done
+    [ "$up" -eq 1 ] || { docker logs "$name" >&2 || true; echo "docker-test.sh: systemd did not come up in the container" >&2; return 1; }
+    local state
+    state="$(docker exec "$name" timeout 120 systemctl is-system-running --wait 2>&1 || true)"
+    if [ "$state" != running ]; then
+        echo "docker-test.sh: container boot ended in state '$state'" >&2
+        docker exec "$name" systemctl --failed --no-pager >&2 || true
+        return 1
+    fi
+    docker exec "$name" bash /src/docker/stages.sh systemd || rc=$?
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    trap - EXIT INT TERM
+    return "$rc"
+}
+
 for stage in "${stages[@]}"; do
     case "$stage" in
         unit) docker run "${common[@]}" --user tester "$IMAGE" bash /src/docker/stages.sh unit ;;
@@ -50,6 +80,7 @@ for stage in "${stages[@]}"; do
             # Own pid namespace: OpenRC and supervise-daemon manage the service inside the container.
             mkdir -p "${EYELID_E2E_OUT:=/tmp/eyelid-e2e}"
             docker run "${common[@]}" --privileged --user root -v "$EYELID_E2E_OUT:/out" "$IMAGE" bash /src/docker/stages.sh install ;;
+        systemd) run_systemd_stage || exit $? ;;
     esac
 done
 echo "docker-test.sh: PASSED: ${stages[*]}"

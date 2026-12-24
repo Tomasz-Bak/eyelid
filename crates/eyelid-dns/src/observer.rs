@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -464,11 +464,13 @@ fn wait_readable(fd: RawFd, timeout_ms: i32) {
 /// Capture loop: reads packets until `shutdown` is set, emitting finished events through `emit`,
 /// the domain and answers of every paired exchange through `on_answers`, and operational
 /// notices (kernel packet drops, suppressed malformed datagrams) through `on_notice`.
+/// `liveness` is incremented on every pass (at least every 50 ms) for watchdog supervision.
 /// Returns on a fatal socket error.
 pub fn run<R: PidResolver>(
     socket: &PacketSocket,
     observer: &mut Observer<R>,
     shutdown: &AtomicBool,
+    liveness: &AtomicU64,
     mut emit: impl FnMut(DnsEvent),
     mut on_answers: impl FnMut(&str, &[IpAddr], u64),
     mut on_notice: impl FnMut(String),
@@ -476,6 +478,8 @@ pub fn run<R: PidResolver>(
     let mut buf = [0u8; 4096];
     let mut last_stats = Instant::now();
     while !shutdown.load(Ordering::Relaxed) {
+        // One tick per pass: the wait below is bounded, so a stalled counter means a stuck loop.
+        liveness.fetch_add(1, Ordering::Relaxed);
         // Short enough that parked events are released close to their deadline.
         wait_readable(socket.as_raw_fd(), 50);
         while let Some(c) = socket.recv(&mut buf)? {

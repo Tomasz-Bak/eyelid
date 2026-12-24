@@ -1,0 +1,22 @@
+# Test image for the systemd stage of scripts/docker-test.sh: the same toolchain and tools as
+# docker/Dockerfile, with systemd as the init system (Debian cannot install it next to openrc).
+# The container boots /sbin/init as PID 1; the stage runs through `docker exec`.
+FROM rust:1-trixie
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      clang bind9-dnsutils dnsmasq-base e2fsprogs iproute2 netcat-openbsd procps util-linux \
+      systemd systemd-sysv dbus \
+ && rm -rf /var/lib/apt/lists/*
+RUN useradd --create-home --uid 1000 --user-group tester \
+ && install -d -o tester -g tester /target /usr/local/cargo/registry \
+ && chown -R tester:tester /usr/local/cargo
+ENV CARGO_TARGET_DIR=/target
+# Units a container has no use for (consoles, hardware, network setup done by docker); masking
+# them keeps the boot quick and `systemctl is-system-running` meaningful.
+RUN systemctl mask getty.target console-getty.service systemd-udevd.service systemd-udev-trigger.service \
+      systemd-networkd.service systemd-resolved.service systemd-timesyncd.service \
+      systemd-logind.service systemd-firstboot.service systemd-modules-load.service \
+      apt-daily.timer apt-daily-upgrade.timer \
+ && systemctl set-default multi-user.target
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]

@@ -1,0 +1,47 @@
+# Eyelid notifier. Code-owned: install.sh overwrites this file; customize with
+# `systemctl edit eyelid-notify`. It follows the daemon's log and runs adapter programs.
+[Unit]
+Description=Eyelid alert notifier
+After=eyelidd.service
+Wants=eyelidd.service
+
+[Service]
+Type=exec
+User=eyelid-notify
+Group=eyelid
+# Refuse to start on a broken /etc/eyelid/notify.toml
+ExecStartPre=/usr/local/bin/eyelid-notify --check-config
+ExecStart=/usr/local/bin/eyelid-notify
+Restart=on-failure
+RestartSec=3
+SyslogIdentifier=eyelid-notify
+
+# Sandbox. Adapters are child processes and inherit all of it: read-only filesystem, private /tmp,
+# no home directories, no capabilities. An adapter that must write elsewhere needs a drop-in
+# (`systemctl edit eyelid-notify`):
+#   [Service]
+#   ReadWritePaths=/var/spool/my-adapter
+#   # network adapters already work; for a local mail socket nothing else is needed
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use eyelid_common::journal::{self, Level};
 use eyelid_common::util::now_epoch_ns;
 use eyelid_common::Severity;
 use eyelid_logfmt::follow::{self, LogSource, READ_CHUNK_MAX};
@@ -121,15 +122,25 @@ fn pump(src: &mut LogSource, min: Severity, out: &mut dyn FnMut(Notification)) -
     })
 }
 
+/// Journal priority of a notification's stderr line.
+fn level_for(s: Severity) -> Level {
+    match s {
+        Severity::Critical => Level::Critical,
+        Severity::High => Level::Error,
+        Severity::Medium => Level::Warning,
+        Severity::Low => Level::Info,
+    }
+}
+
 /// Prints the notification to stderr and sends it, serialized once, to every adapter whose
 /// severity floor it meets, one after another. A failing adapter does not stop the others.
 fn deliver(n: &Notification, host: &str, adapters: &[Adapter]) {
-    eprintln!("{}", n.to_line());
+    journal::emit(level_for(n.severity), format_args!("{}", n.to_line()));
     let mut json = None;
     for a in adapters.iter().filter(|a| a.accepts(n)) {
         let json = json.get_or_insert_with(|| n.to_json(host));
         if let Some(msg) = a.send(n, json, host).describe(a) {
-            eprintln!("eyelid-notify: {}", notification::sanitize(&msg));
+            eyelid_common::warn!("eyelid-notify: {}", notification::sanitize(&msg));
         }
     }
 }
@@ -185,7 +196,7 @@ fn open_log(cfg: &Config) -> Result<Option<LogSource>, String> {
             Ok(s) => return Ok(Some(s)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if !warned {
-                    eprintln!(
+                    eyelid_common::warn!(
                         "eyelid-notify: {} does not exist yet; retrying every {}s",
                         notification::sanitize(&cfg.log),
                         OPEN_RETRY.as_secs()
@@ -204,7 +215,7 @@ fn run(cfg: Config) -> Result<(), String> {
     install_signal_handlers().map_err(|e| format!("signal handlers: {e}"))?;
     let adapters = load_adapters(&cfg)?;
     if adapters.is_empty() {
-        eprintln!("eyelid-notify: no adapters configured; notifications go to stderr only");
+        eyelid_common::warn!("eyelid-notify: no adapters configured; notifications go to stderr only");
     }
     let host = hostname();
     let Some(mut src) = open_log(&cfg)? else { return Ok(()) };
@@ -212,7 +223,7 @@ fn run(cfg: Config) -> Result<(), String> {
         match pump(&mut src, cfg.min_severity, &mut |n| deliver(&n, &host, &adapters)) {
             Ok(n) if n >= READ_CHUNK_MAX => continue,
             Ok(_) => {}
-            Err(e) => eprintln!("eyelid-notify: read {}: {e}", notification::sanitize(src.label())),
+            Err(e) => eyelid_common::error!("eyelid-notify: read {}: {e}", notification::sanitize(src.label())),
         }
         if src.is_ended() {
             break;
@@ -247,7 +258,7 @@ fn main() {
         },
         Ok(Cli::Run(cfg)) => {
             if let Err(e) = run(cfg) {
-                eprintln!("eyelid-notify: {e}");
+                eyelid_common::error!("eyelid-notify: {e}");
                 std::process::exit(1);
             }
         }

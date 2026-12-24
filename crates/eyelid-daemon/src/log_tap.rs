@@ -424,7 +424,7 @@ impl LogTap {
         let mut handle = |events: Vec<RawEvent>, pipeline: &mut Pipeline| {
             for ev in &events {
                 if let Some(t) = pipeline.admit(ev, Instant::now(), read_comm) {
-                    eprintln!(
+                    eyelid_common::warn!(
                         "Warning: log tamper: {} (path '{}')",
                         describe(&t),
                         printable(&t.path)
@@ -437,7 +437,7 @@ impl LogTap {
             match self.poll(POLL_TIMEOUT_MS) {
                 Ok(events) => handle(events, &mut pipeline),
                 Err(err) => {
-                    eprintln!("Error: log tap stopped: {err}");
+                    eyelid_common::error!("Error: log tap stopped: {err}");
                     break;
                 }
             }
@@ -450,7 +450,7 @@ impl LogTap {
             coalesced: pipeline.coalescer.coalesced,
             dropped: pipeline.coalescer.dropped,
         };
-        eprintln!(
+        eyelid_common::info!(
             "eyelidd: log tap stopped: {} tamper reports emitted, {} coalesced, {} dropped by the rate limit",
             stats.emitted, stats.coalesced, stats.dropped
         );

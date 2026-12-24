@@ -7,7 +7,7 @@ use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -27,6 +27,7 @@ use crate::log_guard;
 use crate::log_keeper::{self, KeeperClient, KeeperError, KeeperProcess, OpenReason};
 use crate::log_tap::{self, LogTap};
 use crate::privileges;
+use crate::sd_notify::{self, Notifier, Watchdog};
 use crate::seal_store::SealStore;
 use crate::signals;
 use crate::snapshot;
@@ -40,6 +41,8 @@ const MAIN_TICK: Duration = Duration::from_millis(100);
 const SOCKET_CLEANUP_INTERVAL: Duration = Duration::from_secs(5);
 /// Timeout in milliseconds for eBPF tap ringbuf polling.
 const TAP_POLL_TIMEOUT_MS: i32 = 100;
+/// The same timeout as a `Duration`, for the observer's wait on the snapshot gate.
+const TAP_POLL_TIMEOUT: Duration = Duration::from_millis(TAP_POLL_TIMEOUT_MS as u64);
 /// Interval between checks of the kernel's lost-event counter.
 const DROP_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -75,6 +78,8 @@ pub struct Coordinator {
     keeper_events: Option<(Vec<Retire>, Vec<String>)>,
     /// Interval between periodic stale socket cleanups (default `SOCKET_CLEANUP_INTERVAL`).
     pub cleanup_interval: Duration,
+    /// Service-manager notifications, connected while still root (inert outside systemd).
+    notifier: Notifier,
 }
 
 impl Coordinator {
@@ -83,6 +88,7 @@ impl Coordinator {
     /// Opens the DNS capture socket before privilege dropping (it needs `CAP_NET_RAW`); if that
     /// is denied, a diagnostic remediation hint is printed.
     pub fn new(config: DaemonConfig) -> io::Result<Self> {
+        let notifier = Notifier::from_env();
         let capture = if config.observe { Some(open_capture()?) } else { None };
         let socket_table = Arc::new(SocketTable::new());
         let domain_cache = Arc::new(DomainCache::new(DEFAULT_DOMAIN_CACHE_CAPACITY));
@@ -113,6 +119,7 @@ impl Coordinator {
             seal_info: None,
             keeper_events: None,
             cleanup_interval: SOCKET_CLEANUP_INTERVAL,
+            notifier,
         })
     }
 
@@ -155,27 +162,47 @@ impl Coordinator {
         let (snapshot_done_tx, snapshot_done_rx) = mpsc::channel::<()>();
         let snapshot_gate = self.taps.is_some().then_some(snapshot_done_rx);
 
+        let observer_live = Arc::new(AtomicU64::new(0));
+        let tap_live = Arc::new(AtomicU64::new(0));
         let observer_handle = self
             .capture
             .take()
-            .map(|socket| self.spawn_observer(socket, snapshot_gate, &shutdown, &stream));
+            .map(|socket| self.spawn_observer(socket, snapshot_gate, &shutdown, &stream, &observer_live));
         let (tap_handle, mut helper_proc) = self.spawn_tap_thread(
             snapshot_done_tx,
             (boot.boot_time_ns, boot.timestamp_ns),
             &shutdown,
             &stream,
+            &tap_live,
         );
         let skip_pids: Vec<u32> = std::iter::once(std::process::id())
             .chain(keeper_proc.as_ref().map(KeeperProcess::pid))
             .collect();
         let log_tap_handle = self.spawn_log_tap(&shutdown, &stream, skip_pids);
 
+        // Workers that actually run must keep advancing their counters for the watchdog.
+        let live: Vec<Arc<AtomicU64>> = [
+            observer_handle.is_some().then_some(observer_live),
+            tap_handle.is_some().then_some(tap_live),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut watchdog = Watchdog::from_env(Instant::now(), live.len());
+        let status = sd_notify::status_line(self.config.bpf, self.config.observe, self.seal_info.is_some());
+        self.notifier.ready(&status);
+
         let mut last_cleanup = Instant::now();
         while !signals::is_shutdown_requested() {
             thread::sleep(MAIN_TICK);
 
             if signals::check_and_clear_reload_requested() {
+                self.notifier.reloading();
                 self.reload(&stream);
+                self.notifier.ready(&status);
+            }
+            if let Some(wd) = watchdog.as_mut() {
+                wd.poll(Instant::now(), &live, &self.notifier);
             }
 
             stream.check_rotation_age();
@@ -198,6 +225,7 @@ impl Coordinator {
         }
 
         // Graceful shutdown requested
+        self.notifier.stopping();
         shutdown.store(true, Ordering::Relaxed);
         if let Some(handle) = observer_handle {
             let _ = handle.join();
@@ -292,6 +320,7 @@ impl Coordinator {
         snapshot_gate: Option<mpsc::Receiver<()>>,
         shutdown: &Arc<AtomicBool>,
         stream: &Arc<Stream>,
+        liveness: &Arc<AtomicU64>,
     ) -> JoinHandle<()> {
         let stream = Arc::clone(stream);
         let record_domains = self.taps.is_some();
@@ -309,15 +338,20 @@ impl Coordinator {
         );
         let domain_cache = Arc::clone(&self.domain_cache);
         let shutdown = Arc::clone(shutdown);
+        let liveness = Arc::clone(liveness);
         thread::spawn(move || {
             if let Some(gate) = snapshot_gate {
-                // Returns on the tap thread's drop of the sender (also if it died early).
-                let _ = gate.recv();
+                // Returns on the tap thread's drop of the sender (also if it died early); the
+                // wait is sliced so the watchdog counter keeps advancing during a long scan.
+                while let Err(mpsc::RecvTimeoutError::Timeout) = gate.recv_timeout(TAP_POLL_TIMEOUT) {
+                    liveness.fetch_add(1, Ordering::Relaxed);
+                }
             }
             let result = eyelid_dns::observer::run(
                 &socket,
                 &mut observer,
                 &shutdown,
+                &liveness,
                 |event: DnsEvent| stream.record(&TelemetryRecord::DnsQuery(event)),
                 // Only answers of exchanges whose query was seen reach the cache.
                 |domain, answers, timestamp_ns| {
@@ -328,7 +362,7 @@ impl Coordinator {
                 |message| stream.notice(&message),
             );
             if let Err(e) = result {
-                eprintln!("Error: DNS capture failed: {e}");
+                eyelid_common::error!("Error: DNS capture failed: {e}");
                 signals::set_shutdown_requested(true);
             }
         })
@@ -342,6 +376,7 @@ impl Coordinator {
         snapshot_clock: (Option<u64>, u64),
         shutdown: &Arc<AtomicBool>,
         stream: &Arc<Stream>,
+        liveness: &Arc<AtomicU64>,
     ) -> (Option<JoinHandle<io::Result<()>>>, Option<HelperProcess>) {
         let (helper_client, helper_proc) = match self.exe_helper.take() {
             Some((client, proc)) => (Some(client), Some(proc)),
@@ -362,21 +397,25 @@ impl Coordinator {
         }
         let stream = Arc::clone(stream);
         let shutdown = Arc::clone(shutdown);
+        let liveness = Arc::clone(liveness);
         let handle = thread::spawn(move || {
             // Processes that predate the taps (their exec is not in the ring buffer): same path
             // as live execs. With adopted taps the backlog that follows covers the rest.
             let clock = snapshot::ScanClock::system(snapshot_clock.0, snapshot_clock.1, taps.attached_at_boot_ns());
             for rec in snapshot::scan(Path::new("/proc"), &clock) {
+                liveness.fetch_add(1, Ordering::Relaxed);
                 handle_tap_record(&mut processor, &stream, rec);
             }
             drop(snapshot_done);
             let mut last_drop_check: Option<Instant> = None;
             let mut drops_readable = true;
             while !shutdown.load(Ordering::Relaxed) {
+                // Polling wakes at least every TAP_POLL_TIMEOUT_MS, so this proves the loop runs.
+                liveness.fetch_add(1, Ordering::Relaxed);
                 if let Err(e) = taps.poll(TAP_POLL_TIMEOUT_MS, |rec| {
                     handle_tap_record(&mut processor, &stream, rec)
                 }) {
-                    eprintln!("Error: eBPF tap poller failed: {e}");
+                    eyelid_common::error!("Error: eBPF tap poller failed: {e}");
                     signals::set_shutdown_requested(true);
                     return Err(e);
                 }
@@ -411,7 +450,7 @@ impl Coordinator {
             .spawn(move || {
                 tap.run(&shutdown, &skip_pids, |ts, t| stream.tamper(ts, t));
             })
-            .map_err(|err| eprintln!("eyelidd: log tap disabled: cannot start thread: {err}"))
+            .map_err(|err| eyelid_common::warn!("eyelidd: log tap disabled: cannot start thread: {err}"))
             .ok()
     }
 
@@ -420,7 +459,7 @@ impl Coordinator {
     fn reload(&self, stream: &Stream) {
         let start = Instant::now();
         if self.config.whitelist_path.is_none() {
-            eprintln!("Warning: Reload requested via SIGHUP, but no whitelist path configured.");
+            eyelid_common::warn!("Warning: Reload requested via SIGHUP, but no whitelist path configured.");
         }
         if let Some(path) = &self.config.whitelist_path {
             match self.whitelist.load_from_file(path) {
@@ -428,7 +467,7 @@ impl Coordinator {
                     let elapsed_ms = start.elapsed().as_millis();
                     stream.reload("whitelist", "Whitelist", count, path, elapsed_ms);
                 }
-                Err(err) => eprintln!(
+                Err(err) => eyelid_common::warn!(
                     "Warning: Reload failed: unable to read whitelist file '{}': {}. Previous rules retained.",
                     path.display(),
                     err
@@ -524,8 +563,8 @@ fn open_log_services(
         Ok(tap) => Some(tap),
         Err(err) => {
             match log_tap::unavailable_reason(&err, dir) {
-                Some(reason) => eprintln!("eyelidd: log tap disabled: {reason}"),
-                None => eprintln!("eyelidd: log tap disabled: {err}"),
+                Some(reason) => eyelid_common::warn!("eyelidd: log tap disabled: {reason}"),
+                None => eyelid_common::warn!("eyelidd: log tap disabled: {err}"),
             }
             None
         }
@@ -582,7 +621,7 @@ fn seal_open_notice(path: &Path, err: &io::Error, root: bool) -> String {
 fn open_capture() -> io::Result<PacketSocket> {
     PacketSocket::open().map_err(|err| {
         if err.kind() == io::ErrorKind::PermissionDenied {
-            eprintln!("{}", privileges::check_capabilities().format_remediation());
+            eyelid_common::error!("{}", privileges::check_capabilities().format_remediation());
         }
         io::Error::new(err.kind(), format!("cannot open the DNS capture socket: {err}"))
     })
@@ -594,17 +633,17 @@ fn load_whitelist(config: &DaemonConfig) -> Arc<Whitelist> {
     if let Some(path) = &config.whitelist_path {
         match whitelist.load_from_file(path) {
             Ok(count) if count > 0 => {
-                eprintln!("eyelidd: loaded {} trusted binary rules from '{}'", count, path.display());
+                eyelid_common::info!("eyelidd: loaded {} trusted binary rules from '{}'", count, path.display());
             }
             Ok(_) => {
-                eprintln!("Warning: whitelist '{}' contains no valid '<blake3-hash>  <path>' lines; nothing will be suppressed", path.display());
+                eyelid_common::warn!("Warning: whitelist '{}' contains no valid '<blake3-hash>  <path>' lines; nothing will be suppressed", path.display());
             }
             Err(err) => {
-                eprintln!("Warning: Failed to load whitelist from '{}': {}", path.display(), err);
+                eyelid_common::warn!("Warning: Failed to load whitelist from '{}': {}", path.display(), err);
             }
         }
     } else {
-        eprintln!("eyelidd: no [telemetry] whitelist configured; process events are not filtered");
+        eyelid_common::info!("eyelidd: no [telemetry] whitelist configured; process events are not filtered");
     }
     whitelist
 }
@@ -651,7 +690,7 @@ fn build_ruleset(cfg: &RulesConfig) -> Result<BuiltRules, String> {
 /// the rule that needs it, with a notice in the log.
 fn load_rules(config: &DaemonConfig, notices: &mut Vec<String>) -> io::Result<Arc<Rules>> {
     let Some(path) = &config.rules_path else {
-        eprintln!("eyelidd: no [telemetry] rules configured; detection rules are disabled");
+        eyelid_common::info!("eyelidd: no [telemetry] rules configured; detection rules are disabled");
         return Ok(Arc::new(Rules::default()));
     };
     let cfg = read_rules_config(path).map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
@@ -666,7 +705,7 @@ fn load_rules(config: &DaemonConfig, notices: &mut Vec<String>) -> io::Result<Ar
             built
         }
     };
-    eprintln!(
+    eyelid_common::info!(
         "eyelidd: loaded {} detection rule(s) from '{}'",
         built.ruleset.enabled_count(),
         path.display()
@@ -682,7 +721,7 @@ fn report_drops(taps: &mut eyelid_bpf::Taps, stream: &Stream) -> bool {
         Ok(0) => {}
         Ok(n) => stream.notice(&format!("eBPF ring buffer was full: {n} events lost")),
         Err(err) => {
-            eprintln!("Warning: cannot read the eBPF lost-event counter, lost events go unreported: {err}");
+            eyelid_common::warn!("Warning: cannot read the eBPF lost-event counter, lost events go unreported: {err}");
             return false;
         }
     }
@@ -713,7 +752,7 @@ fn load_taps(
     let helper = exe_helper::spawn(user, group, config.hash_cache_capacity)?;
     let taps = eyelid_bpf::Taps::open()?;
     match taps.origin() {
-        eyelid_bpf::Origin::Adopted => eprintln!(
+        eyelid_bpf::Origin::Adopted => eyelid_common::info!(
             "eyelidd: adopted the eBPF taps pinned in {} (attached {:.1}s after boot)",
             eyelid_bpf::PIN_DIR,
             taps.attached_at_boot_ns() as f64 / 1e9
@@ -723,12 +762,12 @@ fn load_taps(
                 notices.push(format!("discarded the pinned eBPF taps ({reason}) and loaded new ones"));
             }
             match seed {
-                Ok(s) => eprintln!("eyelidd: attributed {} pre-existing sockets ({} listening) to their owning processes", s.sockets, s.listeners),
-                Err(err) => eprintln!("Warning: could not attribute pre-existing sockets: {err}"),
+                Ok(s) => eyelid_common::info!("eyelidd: attributed {} pre-existing sockets ({} listening) to their owning processes", s.sockets, s.listeners),
+                Err(err) => eyelid_common::warn!("Warning: could not attribute pre-existing sockets: {err}"),
             }
             match pinned {
-                Ok(()) => eprintln!("eyelidd: pinned the eBPF taps in {}; they keep recording while eyelidd is stopped", eyelid_bpf::PIN_DIR),
-                Err(err) => eprintln!("Warning: eBPF taps not pinned ({err}); events are lost while eyelidd is not running"),
+                Ok(()) => eyelid_common::info!("eyelidd: pinned the eBPF taps in {}; they keep recording while eyelidd is stopped", eyelid_bpf::PIN_DIR),
+                Err(err) => eyelid_common::warn!("Warning: eBPF taps not pinned ({err}); events are lost while eyelidd is not running"),
             }
         }
     }

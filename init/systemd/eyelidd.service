@@ -1,0 +1,73 @@
+# Eyelid daemon. Code-owned: install.sh overwrites this file; customize with `systemctl edit eyelidd`
+# (a drop-in must reset ExecStart= before redefining it).
+[Unit]
+Description=Eyelid eBPF process and network monitor
+Documentation=https://github.com/Tomasz-Bak/eyelid
+After=network.target
+# Restart=on-failure gives up after 5 failures in 60 s
+StartLimitBurst=5
+StartLimitIntervalSec=60
+
+[Service]
+# eyelidd sends READY=1 once the boot frames are written and its threads run, RELOADING=1/READY=1
+# around a SIGHUP reload and STOPPING=1 on shutdown. Only the main process talks to systemd.
+Type=notify
+NotifyAccess=main
+# The main loop pings WATCHDOG=1 only while the BPF tap and DNS observer threads are alive.
+WatchdogSec=30s
+# Starts as root (BPF, AF_PACKET, fanotify), then drops to eyelid and forks the log keeper
+# (CAP_LINUX_IMMUTABLE) and the exe-hash helper (CAP_SYS_PTRACE, CAP_DAC_READ_SEARCH).
+ExecStart=/usr/local/bin/eyelidd --config /etc/eyelid/eyelid.toml --format binary --user eyelid --group eyelid
+# SIGHUP reloads whitelist, rules and manifest
+ExecReload=/bin/kill -HUP $MAINPID
+# Signal the main process on stop; the daemon stops its helpers, systemd reaps leftovers
+KillMode=mixed
+Restart=on-failure
+RestartSec=3
+SyslogIdentifier=eyelidd
+# BPF maps and ring buffers are locked memory
+LimitMEMLOCK=infinity
+
+# Hardening. Trimmed empirically with the docker systemd stage: it passes without CAP_DAC_OVERRIDE,
+# CAP_FOWNER, AF_NETLINK, AF_INET and AF_INET6, and fails without CAP_SETPCAP and CAP_KILL.
+#   CAP_SYS_ADMIN          fanotify (log tamper tap) and, on kernels before CAP_BPF, the eBPF taps
+#   CAP_NET_RAW            AF_PACKET socket of the DNS observer
+#   CAP_LINUX_IMMUTABLE    log keeper: append-only flag on segments
+#   CAP_SYS_PTRACE,
+#   CAP_DAC_READ_SEARCH    exe helper: open /proc/<pid>/exe of other users' processes
+#   CAP_SETUID, CAP_SETGID the privilege drop to --user/--group
+#   CAP_SETPCAP            keeping the helpers' capabilities across the drop and trimming their sets
+#   CAP_KILL               ExecReload (/bin/kill -HUP) runs as root in this set and signals the
+#                          daemon, which runs as eyelid
+# Not needed and therefore absent: CAP_DAC_OVERRIDE and CAP_FOWNER (the state directories are owned
+# by root or eyelid and created by tmpfiles).
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_RAW CAP_LINUX_IMMUTABLE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_KILL
+ProtectSystem=strict
+# bpffs is where pinned objects live; the log and the seal state are the only data written
+ReadWritePaths=/var/log/eyelid /var/lib/eyelid /sys/fs/bpf
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# AF_UNIX: journal and sd_notify sockets, helper socketpairs; AF_PACKET: DNS capture. The daemon
+# opens no AF_INET, AF_INET6 or AF_NETLINK sockets.
+RestrictAddressFamilies=AF_UNIX AF_PACKET
+
+# Deliberately NOT set (each would break monitoring):
+#   ProtectProc= / PrivatePIDs=       the daemon must see every process on the host
+#   PrivateNetwork=                   DNS capture needs the host's interfaces
+#   PrivateDevices=                   no benefit worth losing /dev access for perf and tracing
+#   ProtectKernelTunables= / ProtectKernelModules= / ProtectKernelLogs= / ProtectControlGroups=
+#                                     /sys and bpffs must stay writable; tracefs is used by the taps
+#   SystemCallFilter=                 bpf, perf_event_open and fanotify_* are needed and the
+#                                     list would have to track the kernel
+
+[Install]
+WantedBy=multi-user.target

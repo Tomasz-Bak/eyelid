@@ -1,0 +1,4 @@
+# Installed as /usr/local/lib/tmpfiles.d/eyelid.conf
+# Type Path            Mode User   Group  Age
+d /var/log/eyelid 0750 eyelid eyelid -
+d /var/lib/eyelid 0700 root   root   -

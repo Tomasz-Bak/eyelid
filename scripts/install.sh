@@ -7,14 +7,27 @@ RELEASE="${CARGO_TARGET_DIR:-$REPO/target}/release"
 
 VIEWER=""
 PURGE_LEGACY=0
+INIT=""
+USAGE="Usage: install.sh [--init openrc|systemd] [--viewer USER] [--purge-legacy]"
 
 # 1. Arguments
 while [ $# -gt 0 ]; do
     case "$1" in
+        --init)
+            INIT="${2:-}"
+            case "$INIT" in
+                openrc|systemd) ;;
+                *)
+                    echo "$USAGE" >&2
+                    exit 2
+                    ;;
+            esac
+            shift 2
+            ;;
         --viewer)
             VIEWER="${2:-}"
             if [ -z "$VIEWER" ]; then
-                echo "Usage: install.sh [--viewer USER] [--purge-legacy]" >&2
+                echo "$USAGE" >&2
                 exit 2
             fi
             shift 2
@@ -24,15 +37,24 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         -h|--help)
-            echo "Usage: install.sh [--viewer USER] [--purge-legacy]"
+            echo "$USAGE"
+            echo "  --init: service manager (default: systemd when /run/systemd/system is a directory, else openrc)"
             exit 0
             ;;
         *)
-            echo "Usage: install.sh [--viewer USER] [--purge-legacy]" >&2
+            echo "$USAGE" >&2
             exit 2
             ;;
     esac
 done
+
+if [ -z "$INIT" ]; then
+    if [ -d /run/systemd/system ]; then
+        INIT=systemd
+    else
+        INIT=openrc
+    fi
+fi
 
 # 2. Root check
 if [ "$EUID" -ne 0 ]; then
@@ -61,7 +83,12 @@ if [ ! -f "$RELEASE/eyelid-notify" ]; then
     exit 1
 fi
 
-REQUIRED_CMDS="rc-service rc-update useradd groupadd getent install awk sed grep cp mktemp find mv readlink sort"
+if [ "$INIT" = systemd ]; then
+    INIT_CMDS="systemctl systemd-tmpfiles"
+else
+    INIT_CMDS="rc-service rc-update"
+fi
+REQUIRED_CMDS="$INIT_CMDS useradd groupadd getent install awk sed grep cp mktemp find mv readlink sort"
 if [ "$PURGE_LEGACY" -eq 1 ]; then
     REQUIRED_CMDS="$REQUIRED_CMDS chattr"
 fi
@@ -83,6 +110,66 @@ if [ -n "$VIEWER" ]; then
         echo "install.sh: user not found: $VIEWER" >&2
         exit 1
     fi
+fi
+
+echo "install.sh: init system: $INIT"
+
+# Service actions; everything below is init-agnostic
+svc_enable() {
+    if [ "$INIT" = systemd ]; then
+        systemctl enable "$1.service"
+    elif ! rc-update show default 2>/dev/null | grep -qw "$1"; then
+        rc-update add "$1" default
+    fi
+}
+
+svc_is_running() {
+    if [ "$INIT" = systemd ]; then
+        systemctl is-active --quiet "$1.service"
+    else
+        rc-service "$1" status >/dev/null 2>&1
+    fi
+}
+
+svc_stop() {
+    if [ "$INIT" = systemd ]; then
+        systemctl stop "$1.service"
+    else
+        rc-service "$1" stop
+    fi
+}
+
+# A failed start is reported by the caller's svc_is_running check
+svc_start_or_restart() {
+    if [ "$INIT" = systemd ]; then
+        systemctl restart "$1.service" || true
+    elif svc_is_running "$1"; then
+        rc-service "$1" restart
+    else
+        rc-service "$1" start
+    fi
+}
+
+svc_status() {
+    if [ "$INIT" = systemd ]; then
+        systemctl status --no-pager "$1.service"
+    else
+        rc-service "$1" status
+    fi
+}
+
+if [ "$INIT" = systemd ]; then
+    CONFIG_FILES="/etc/eyelid/eyelid.toml"
+    RELOAD_CMD="systemctl reload eyelidd"
+    RESTART_DAEMON_CMD="systemctl restart eyelidd"
+    RESTART_NOTIFY_CMD="systemctl restart eyelid-notify"
+    ALERT_LOG="the journal"
+else
+    CONFIG_FILES="/etc/conf.d/eyelidd /etc/conf.d/eyelid-notify /etc/eyelid/eyelid.toml"
+    RELOAD_CMD="rc-service eyelidd reload"
+    RESTART_DAEMON_CMD="rc-service eyelidd restart"
+    RESTART_NOTIFY_CMD="rc-service eyelid-notify restart"
+    ALERT_LOG="syslog"
 fi
 
 # 4. Account setup (idempotent)
@@ -111,14 +198,14 @@ install -d -m 0755 /etc/eyelid
 
 BACKUP="$(mktemp -d)"
 trap 'rm -rf "$BACKUP"' EXIT
-for f in /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify /etc/eyelid/eyelid.toml; do
+for f in $CONFIG_FILES; do
     if [ -e "$f" ]; then
         cp -p "$f" "$BACKUP/$(basename "$f")"
     fi
 done
 
 restore_configs() {
-    for f in /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify /etc/eyelid/eyelid.toml; do
+    for f in $CONFIG_FILES; do
         if [ -e "$BACKUP/$(basename "$f")" ]; then
             cp -p "$BACKUP/$(basename "$f")" "$f"
         fi
@@ -127,16 +214,18 @@ restore_configs() {
 # Any failure before the configuration validated (step 7) puts the old configs back
 trap 'restore_configs; rm -rf "$BACKUP"' ERR
 
-if [ ! -e /etc/conf.d/eyelidd ]; then
-    install -D -m 0644 "$REPO/init/openrc/eyelidd.confd" /etc/conf.d/eyelidd
-else
-    echo "install.sh: keeping existing /etc/conf.d/eyelidd"
-fi
+if [ "$INIT" = openrc ]; then
+    if [ ! -e /etc/conf.d/eyelidd ]; then
+        install -D -m 0644 "$REPO/init/openrc/eyelidd.confd" /etc/conf.d/eyelidd
+    else
+        echo "install.sh: keeping existing /etc/conf.d/eyelidd"
+    fi
 
-if [ ! -e /etc/conf.d/eyelid-notify ]; then
-    install -D -m 0644 "$REPO/init/openrc/eyelid-notify.confd" /etc/conf.d/eyelid-notify
-else
-    echo "install.sh: keeping existing /etc/conf.d/eyelid-notify"
+    if [ ! -e /etc/conf.d/eyelid-notify ]; then
+        install -D -m 0644 "$REPO/init/openrc/eyelid-notify.confd" /etc/conf.d/eyelid-notify
+    else
+        echo "install.sh: keeping existing /etc/conf.d/eyelid-notify"
+    fi
 fi
 
 # Adapter list: readable by the notifier (group eyelid), writable by root only
@@ -168,18 +257,20 @@ fi
 CONFD=/etc/conf.d/eyelidd
 TOML=/etc/eyelid/eyelid.toml
 
-if grep -qiE '^[[:space:]]*EYELID_FORMAT=.?ndjson' "$CONFD" \
-    || grep -qiE '^[[:space:]]*EYELID_OPTS=.*--format[ =]ndjson' "$CONFD" \
-    || grep -qE '^[[:space:]]*EYELID_APPEND_ONLY=' "$CONFD"; then
-    sed -i -E \
-        -e 's/^([[:space:]]*EYELID_FORMAT=)["'"'"']?ndjson["'"'"']?/\1"binary"/I' \
-        -e '/^[[:space:]]*EYELID_OPTS=/s/--format[ =]ndjson/--format binary/g' \
-        -e 's/^# Telemetry streaming output format: "ndjson".*/# Telemetry streaming output format: "binary" (the service default; sealed binary log) or "ansi" (interactive or piped runs only)/' \
-        -e '/^# Make the NDJSON log append-only/d' \
-        -e '/^# "no" also clears the flag at the next start/d' \
-        -e '/^[[:space:]]*EYELID_APPEND_ONLY=/d' \
-        "$CONFD"
-    echo "install.sh: migrated $CONFD to the binary log format"
+if [ "$INIT" = openrc ]; then
+    if grep -qiE '^[[:space:]]*EYELID_FORMAT=.?ndjson' "$CONFD" \
+        || grep -qiE '^[[:space:]]*EYELID_OPTS=.*--format[ =]ndjson' "$CONFD" \
+        || grep -qE '^[[:space:]]*EYELID_APPEND_ONLY=' "$CONFD"; then
+        sed -i -E \
+            -e 's/^([[:space:]]*EYELID_FORMAT=)["'"'"']?ndjson["'"'"']?/\1"binary"/I' \
+            -e '/^[[:space:]]*EYELID_OPTS=/s/--format[ =]ndjson/--format binary/g' \
+            -e 's/^# Telemetry streaming output format: "ndjson".*/# Telemetry streaming output format: "binary" (the service default; sealed binary log) or "ansi" (interactive or piped runs only)/' \
+            -e '/^# Make the NDJSON log append-only/d' \
+            -e '/^# "no" also clears the flag at the next start/d' \
+            -e '/^[[:space:]]*EYELID_APPEND_ONLY=/d' \
+            "$CONFD"
+        echo "install.sh: migrated $CONFD to the binary log format"
+    fi
 fi
 
 if grep -qiE '^[[:space:]]*format[[:space:]]*=[[:space:]]*"ndjson"' "$TOML" \
@@ -220,37 +311,46 @@ fi
 
 # 7. Config validation with the new binary and the same options the service will use (conf.d + user/group)
 # The service sends stdout to /dev/null, so an effective ansi format would record nothing: refuse it.
-EFFECTIVE_FORMAT="$(
-    set +u
-    EYELID_OPTS=""
-    # shellcheck disable=SC1091
-    . /etc/conf.d/eyelidd
-    opts="${EYELID_OPTS:---config /etc/eyelid/eyelid.toml --format binary}"
-    fmt="$(printf '%s\n' "$opts" | sed -nE 's/.*--format[ =]+([A-Za-z]+).*/\1/p')"
-    if [ -z "$fmt" ]; then
-        fmt="$(sed -nE 's/^[[:space:]]*format[[:space:]]*=[[:space:]]*"([A-Za-z]+)".*/\1/p' /etc/eyelid/eyelid.toml | head -n 1)"
+if [ "$INIT" = systemd ]; then
+    # The unit fixes --format binary, so there is no ansi case to refuse
+    if ! "$RELEASE/eyelidd" --config /etc/eyelid/eyelid.toml --format binary --user eyelid --group eyelid --check-caps >/dev/null; then
+        restore_configs
+        echo "install.sh: configuration failed validation (/etc/eyelid/eyelid.toml); previous configuration restored, nothing else was changed" >&2
+        exit 1
     fi
-    printf '%s' "$fmt"
-)"
-if [ "${EFFECTIVE_FORMAT,,}" = ansi ]; then
-    restore_configs
-    echo "install.sh: the service's effective --format is ansi (/etc/conf.d/eyelidd or /etc/eyelid/eyelid.toml), but under OpenRC stdout is /dev/null, so nothing would be recorded; previous configuration restored, nothing else was changed. Set the format to \"binary\" and run install.sh again" >&2
-    exit 1
-fi
-if ! (
-    set +u
-    EYELID_OPTS=""
-    EYELID_USER=""
-    EYELID_GROUP=""
-    # shellcheck disable=SC1091
-    . /etc/conf.d/eyelidd
-    # shellcheck disable=SC2086
-    "$RELEASE/eyelidd" ${EYELID_OPTS:---config /etc/eyelid/eyelid.toml --format binary} \
-        --user "${EYELID_USER:-eyelid}" --group "${EYELID_GROUP:-eyelid}" --check-caps >/dev/null
-); then
-    restore_configs
-    echo "install.sh: configuration failed validation (/etc/conf.d/eyelidd, /etc/eyelid/eyelid.toml); previous configuration restored, nothing else was changed" >&2
-    exit 1
+else
+    EFFECTIVE_FORMAT="$(
+        set +u
+        EYELID_OPTS=""
+        # shellcheck disable=SC1091
+        . /etc/conf.d/eyelidd
+        opts="${EYELID_OPTS:---config /etc/eyelid/eyelid.toml --format binary}"
+        fmt="$(printf '%s\n' "$opts" | sed -nE 's/.*--format[ =]+([A-Za-z]+).*/\1/p')"
+        if [ -z "$fmt" ]; then
+            fmt="$(sed -nE 's/^[[:space:]]*format[[:space:]]*=[[:space:]]*"([A-Za-z]+)".*/\1/p' /etc/eyelid/eyelid.toml | head -n 1)"
+        fi
+        printf '%s' "$fmt"
+    )"
+    if [ "${EFFECTIVE_FORMAT,,}" = ansi ]; then
+        restore_configs
+        echo "install.sh: the service's effective --format is ansi (/etc/conf.d/eyelidd or /etc/eyelid/eyelid.toml), but under OpenRC stdout is /dev/null, so nothing would be recorded; previous configuration restored, nothing else was changed. Set the format to \"binary\" and run install.sh again" >&2
+        exit 1
+    fi
+    if ! (
+        set +u
+        EYELID_OPTS=""
+        EYELID_USER=""
+        EYELID_GROUP=""
+        # shellcheck disable=SC1091
+        . /etc/conf.d/eyelidd
+        # shellcheck disable=SC2086
+        "$RELEASE/eyelidd" ${EYELID_OPTS:---config /etc/eyelid/eyelid.toml --format binary} \
+            --user "${EYELID_USER:-eyelid}" --group "${EYELID_GROUP:-eyelid}" --check-caps >/dev/null
+    ); then
+        restore_configs
+        echo "install.sh: configuration failed validation (/etc/conf.d/eyelidd, /etc/eyelid/eyelid.toml); previous configuration restored, nothing else was changed" >&2
+        exit 1
+    fi
 fi
 trap - ERR
 
@@ -261,8 +361,17 @@ install -D -m 0755 -o root -g root "$RELEASE/eyelid-log" /usr/local/bin/eyelid-l
 install -D -m 0755 -o root -g root "$RELEASE/eyelid-notify" /usr/local/bin/eyelid-notify
 # Shipped notification adapters (code-owned; operators add their own next to them)
 install -D -m 0755 -o root -g root "$REPO/init/adapters/notify-mako" /usr/local/libexec/eyelid/notify-mako
-install -D -m 0755 "$REPO/init/openrc/eyelidd.initd" /etc/init.d/eyelidd
-install -D -m 0755 "$REPO/init/openrc/eyelid-notify.initd" /etc/init.d/eyelid-notify
+if [ "$INIT" = systemd ]; then
+    install -D -m 0644 -o root -g root "$REPO/init/systemd/eyelidd.service" /usr/local/lib/systemd/system/eyelidd.service
+    install -D -m 0644 -o root -g root "$REPO/init/systemd/eyelid-notify.service" /usr/local/lib/systemd/system/eyelid-notify.service
+    install -D -m 0644 -o root -g root "$REPO/init/systemd/eyelid-notify-desktop.service" /usr/local/lib/systemd/user/eyelid-notify-desktop.service
+    install -D -m 0644 -o root -g root "$REPO/init/systemd/eyelid.tmpfiles" /usr/local/lib/tmpfiles.d/eyelid.conf
+    systemctl daemon-reload
+    systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/eyelid.conf
+else
+    install -D -m 0755 "$REPO/init/openrc/eyelidd.initd" /etc/init.d/eyelidd
+    install -D -m 0755 "$REPO/init/openrc/eyelid-notify.initd" /etc/init.d/eyelid-notify
+fi
 
 # The daemon rotates its own log; drop the logrotate policy of older installs
 rm -f /etc/logrotate.d/eyelidd
@@ -307,8 +416,8 @@ fi
 # the old daemon no longer holds them; it is started again below.
 PURGE_FAILED=0
 if [ "$PURGE_LEGACY" -eq 1 ]; then
-    if rc-service eyelidd status >/dev/null 2>&1; then
-        rc-service eyelidd stop
+    if svc_is_running eyelidd; then
+        svc_stop eyelidd
     fi
     for f in /var/log/eyelid/eyelidd.ndjson* /var/log/eyelid/eyelidd.err*; do
         if [ -e "$f" ]; then
@@ -326,49 +435,43 @@ if [ "$PURGE_LEGACY" -eq 1 ]; then
 fi
 
 # 10. Service start
-if ! rc-update show default 2>/dev/null | grep -qw eyelidd; then
-    rc-update add eyelidd default
-fi
-
-if rc-service eyelidd status >/dev/null 2>&1; then
-    rc-service eyelidd restart
-else
-    rc-service eyelidd start
-fi
+svc_enable eyelidd
+svc_start_or_restart eyelidd
 
 sleep 1
 
-if ! rc-service eyelidd status >/dev/null 2>&1; then
+if ! svc_is_running eyelidd; then
     echo "install.sh: eyelidd failed to start; service status:" >&2
-    rc-service eyelidd status >&2 || true
-    echo "install.sh: the daemon's errors go to syslog (tag eyelidd, daemon.err)" >&2
+    svc_status eyelidd >&2 || true
+    if [ "$INIT" = systemd ]; then
+        echo "install.sh: the daemon's errors go to the journal: journalctl -u eyelidd" >&2
+    else
+        echo "install.sh: the daemon's errors go to syslog (tag eyelidd, daemon.err)" >&2
+    fi
     exit 1
 fi
 
 # 10b. Notifier (runs after the daemon so its log exists; it waits for the log anyway)
-if ! rc-update show default 2>/dev/null | grep -qw eyelid-notify; then
-    rc-update add eyelid-notify default
-fi
-
-if rc-service eyelid-notify status >/dev/null 2>&1; then
-    rc-service eyelid-notify restart
-else
-    rc-service eyelid-notify start
-fi
+svc_enable eyelid-notify
+svc_start_or_restart eyelid-notify
 
 sleep 1
 
-if ! rc-service eyelid-notify status >/dev/null 2>&1; then
+if ! svc_is_running eyelid-notify; then
     echo "install.sh: eyelid-notify failed to start; service status:" >&2
-    rc-service eyelid-notify status >&2 || true
-    echo "install.sh: its errors go to syslog (tag eyelid-notify, daemon.warning)" >&2
+    svc_status eyelid-notify >&2 || true
+    if [ "$INIT" = systemd ]; then
+        echo "install.sh: its errors go to the journal: journalctl -u eyelid-notify" >&2
+    else
+        echo "install.sh: its errors go to syslog (tag eyelid-notify, daemon.warning)" >&2
+    fi
     exit 1
 fi
 
 # 11. Summary
 echo "install.sh: service status:"
-rc-service eyelidd status
-rc-service eyelid-notify status
+svc_status eyelidd
+svc_status eyelid-notify
 
 # Seal state path: [daemon] seal_key of the installed config, else the default
 SEAL_KEY="$(awk '
@@ -401,9 +504,9 @@ if [ ! -e "$SEAL_KEY" ]; then
             ;;
     esac
     if [ "$SEAL_KEY" = /var/lib/eyelid/seal.key ]; then
-        echo "install.sh: no seal key: logs are chained but unsealed. Run as root: eyelid-log setup-keys (store the printed seed off-host), then: rc-service eyelidd restart"
+        echo "install.sh: no seal key: logs are chained but unsealed. Run as root: eyelid-log setup-keys (store the printed seed off-host), then: $RESTART_DAEMON_CMD"
     else
-        echo "install.sh: no seal key at $SEAL_KEY: logs are chained but unsealed. Run as root: eyelid-log setup-keys --path $SEAL_KEY (store the printed seed off-host), then: rc-service eyelidd restart"
+        echo "install.sh: no seal key at $SEAL_KEY: logs are chained but unsealed. Run as root: eyelid-log setup-keys --path $SEAL_KEY (store the printed seed off-host), then: $RESTART_DAEMON_CMD"
     fi
 fi
 if [ "$PURGE_FAILED" -ne 0 ]; then
@@ -412,8 +515,12 @@ if [ "$PURGE_FAILED" -ne 0 ]; then
 fi
 echo "install.sh: log directory: /var/log/eyelid (segments eyelidd-*.elog, current.elog)"
 echo "install.sh: dashboard: eyelid-top (requires membership in group eyelid)"
-echo "install.sh: reload whitelist without restart: rc-service eyelidd reload"
-echo "install.sh: detection rules: /etc/eyelid/rules.toml (reload: rc-service eyelidd reload)"
-echo "install.sh: integrity manifest: /etc/eyelid/manifest.b3; after package upgrades regenerate it with eyelidd --hash <paths> and run: rc-service eyelidd reload"
-echo "install.sh: alerts are logged to syslog by eyelid-notify; add adapter programs (email, chat, ...) in /etc/eyelid/notify.toml, then: rc-service eyelid-notify restart"
+echo "install.sh: reload whitelist without restart: $RELOAD_CMD"
+echo "install.sh: detection rules: /etc/eyelid/rules.toml (reload: $RELOAD_CMD)"
+echo "install.sh: integrity manifest: /etc/eyelid/manifest.b3; after package upgrades regenerate it with eyelidd --hash <paths> and run: $RELOAD_CMD"
+echo "install.sh: alerts are logged to $ALERT_LOG by eyelid-notify; add adapter programs (email, chat, ...) in /etc/eyelid/notify.toml, then: $RESTART_NOTIFY_CMD"
+if [ "$INIT" = systemd ]; then
+    echo "install.sh: logs: journalctl -u eyelidd -u eyelid-notify"
+    echo "install.sh: desktop notifications (per user, inside the graphical session): systemctl --user enable --now eyelid-notify-desktop"
+fi
 echo "install.sh: uninstall: $REPO/scripts/uninstall.sh"

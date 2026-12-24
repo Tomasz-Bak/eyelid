@@ -48,7 +48,7 @@ Across the entire workspace, external dependencies are strictly confined to two 
 
 ## 3. Runtime Process Model
 
-The `eyelidd` daemon is managed under OpenRC using `supervise-daemon`. Its execution lifecycle transitions through distinct privilege phases:
+The `eyelidd` daemon is managed under OpenRC using `supervise-daemon`, or under systemd as a `Type=notify` service (section 3.2). Its execution lifecycle transitions through distinct privilege phases:
 
 1. **Root Initialization Phase (EUID 0):**
    - The daemon starts with root privileges to acquire privileged resources.
@@ -101,6 +101,15 @@ The taps are kept in the BPF filesystem under `/sys/fs/bpf/eyelid` (`eyelid_bpf:
 - **`eyelid-init`** (`init=/usr/local/sbin/eyelid-init`) runs as PID 1 right after the root filesystem is mounted. It mounts `proc`, `sysfs`, `tracefs` and the BPF filesystem (mode 0700) when absent (OpenRC's `sysfs` service later finds them mounted and skips them), forks a child that calls `Taps::pin_detached` and exits, waits for it for at most 10 s (killing it after that), and execs the real init (`eyelid_real_init` from the kernel command line, else `/sbin/init`, `/etc/init`, `/bin/init`, `/bin/sh`) with PID 1's arguments. Every failure is written to `/dev/kmsg` and the boot continues; the loader never runs in PID 1 itself, so a crash cannot take init down.
 - **Adoption**: `eyelidd` drains the backlog the kernel buffered since the taps attached (records keep their `CLOCK_BOOTTIME` timestamps, converted with the current `REALTIME - BOOTTIME` offset, so the wall clock set later by `hwclock`/NTP applies to them too). The boot snapshot is limited to processes that started before the attach time, with one clock tick of slack (section 3, phase 4); later ones are in the backlog.
 - **Losses**: every program counts a failed `bpf_ringbuf_reserve` in `drops`. The tap thread reads it right after the first drain and then every 5 s, and emits `eBPF ring buffer was full: N events lost` for the part not yet reported, which it records in `meta`. On kernels before 6.5 the lookup is refused after the privilege drop; the daemon then warns once and stops checking.
+
+### 3.2 Service Manager Integration
+
+The daemon runs in the foreground under both init systems. Under systemd it also talks to the service manager (`sd_notify.rs`, no libsystemd):
+
+- **Notifications:** `$NOTIFY_SOCKET` (a path or an `@` abstract name) is connected in `Coordinator::new`, while still root. `READY=1` with a `STATUS=` line (active taps, sealing) is sent from `Coordinator::run` after the boot frames are written and the worker threads are spawned, just before the main loop; `RELOADING=1` with `MONOTONIC_USEC` before a `SIGHUP` reload and `READY=1` after it; `STOPPING=1` when the loop exits. Without the variable every call is a no-op; send errors are ignored. Only the main process sends (`NotifyAccess=main`); the forked helpers never do.
+- **Watchdog:** with `WATCHDOG_USEC` set (and `WATCHDOG_PID`, when set, equal to the daemon's pid) the main loop sends `WATCHDOG=1` about every half interval, but only when every started worker thread advanced its liveness counter since the previous ping. The tap thread bumps its counter on every poll (100 ms timeout) and for each boot snapshot record; the DNS observer on every pass (50 ms wait) and while it waits for the snapshot. A hung main loop, a blocked log writer (the heartbeat runs on the main loop) or a stuck worker therefore stops the pings. The log tamper tap thread is not part of the check.
+- **Journal priorities:** `eyelid_common::journal` prefixes each stderr line with its syslog level (`<2>`..`<6>`) when stderr is the stream named by `JOURNAL_STREAM`, and writes it unchanged otherwise (OpenRC's `logger`, a terminal). `eyelid-notify` uses the notification severity as the level.
+- **Units:** `init/systemd/eyelidd.service` (`KillMode=mixed` so only the main process gets `SIGTERM` and can write its sealed `Shutdown` frame; restart limits matching the OpenRC respawn settings; a sandbox that limits what the daemon can change but not what it can observe, with the options it deliberately omits listed in the file) and `eyelid-notify.service` (`User=eyelid-notify`, `Group=eyelid`, no capabilities). The user unit `eyelid-notify-desktop.service` runs a per-user notifier in a graphical session.
 
 ## 4. Data Flow
 
@@ -397,22 +406,26 @@ The system installer (`scripts/install.sh`) installs and configures the followin
 | `/usr/local/bin/eyelid-top` | `0755` | `root:root` | Terminal dashboard binary |
 | `/usr/local/bin/eyelid-log` | `0755` | `root:root` | Log parser CLI |
 | `/usr/local/bin/eyelid-notify` | `0755` | `root:root` | Notifier binary |
-| `/etc/init.d/eyelid-notify` | `0755` | `root:root` | Notifier OpenRC runscript (runs as `eyelid-notify:eyelid`) |
-| `/etc/conf.d/eyelid-notify` | `0644` | `root:root` | Notifier options (`EYELID_NOTIFY_USER`, `EYELID_NOTIFY_OPTS`); kept on reinstall |
+| `/etc/init.d/eyelid-notify` | `0755` | `root:root` | OpenRC only: notifier runscript (runs as `eyelid-notify:eyelid`) |
+| `/etc/conf.d/eyelid-notify` | `0644` | `root:root` | OpenRC only: notifier options (`EYELID_NOTIFY_USER`, `EYELID_NOTIFY_OPTS`); kept on reinstall |
+| `/usr/local/lib/systemd/system/eyelidd.service` | `0644` | `root:root` | systemd only: daemon unit; overwritten on reinstall, customized with drop-ins |
+| `/usr/local/lib/systemd/system/eyelid-notify.service` | `0644` | `root:root` | systemd only: notifier unit (runs as `eyelid-notify:eyelid`) |
+| `/usr/local/lib/systemd/user/eyelid-notify-desktop.service` | `0644` | `root:root` | systemd only: per-user desktop notifier unit; installed, never enabled by the installer; removed by `uninstall.sh --purge` |
+| `/usr/local/lib/tmpfiles.d/eyelid.conf` | `0644` | `root:root` | systemd only: creates `/var/log/eyelid` and `/var/lib/eyelid` with the modes below; removed by `uninstall.sh --purge` |
 | `/etc/eyelid/rules.toml` | `0644` | `root:root` | Detection ruleset; installed when absent |
 | `/etc/eyelid/notify.toml` | `0640` | `root:eyelid` | Notification adapters for `eyelid-notify`; installed when absent (template lists none) |
 | `/usr/local/libexec/eyelid/notify-mako` | `0755` | `root:root` | Shipped desktop notification adapter (`notify-send` to mako); for a per-user `eyelid-notify` in the desktop session. The directory is kept on uninstall when it holds other adapters |
 | `/etc/eyelid/manifest.b3` | `0644` | `root:root` | Integrity manifest for `hash_mismatch`; generated by the installer from `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin`, `/usr/local/bin` when absent, never regenerated |
-| `/etc/init.d/eyelidd` | `0755` | `root:root` | OpenRC service runscript (`supervise-daemon`) |
-| `/etc/conf.d/eyelidd` | `0644` | `root:root` | OpenRC daemon environment configuration |
+| `/etc/init.d/eyelidd` | `0755` | `root:root` | OpenRC only: service runscript (`supervise-daemon`) |
+| `/etc/conf.d/eyelidd` | `0644` | `root:root` | OpenRC only: daemon environment configuration |
 | `/etc/eyelid/eyelid.toml` | `0644` | `root:root` | Production daemon configuration file |
 | `/etc/eyelid/whitelist.txt` | `0644` | `root:root` | Initial trusted binary checksum whitelist |
-| `/var/lib/eyelid/` | `0700` | `root:root` | Seal state directory (created by the installer and `start_pre`) |
+| `/var/lib/eyelid/` | `0700` | `root:root` | Seal state directory (created by the installer and `start_pre`, or by tmpfiles under systemd) |
 | `/var/lib/eyelid/seal.key` | `0600` | `root:root` | Forward-secure seal state, created by `eyelid-log setup-keys`; never created by the installer |
 | `/var/log/eyelid/` | `0750` | `eyelid:eyelid` | Telemetry log directory |
 | `/var/log/eyelid/eyelidd-<index>.elog` | `0640` | `eyelid:eyelid` | Binary log segments, created by the log keeper; append-only (`chattr +a`) unless `[log] append_only = false` |
 | `/var/log/eyelid/current.elog` | symlink | `eyelid:eyelid` | Points to the newest segment |
-| `/run/eyelidd/` | `0755` | `eyelid:eyelid` | Runtime PID file directory |
+| `/run/eyelidd/` | `0755` | `eyelid:eyelid` | OpenRC only: runtime PID file directory (systemd tracks the main pid itself) |
 
 System user and group:
 - Group: `eyelid` (system group).
@@ -420,7 +433,7 @@ System user and group:
 - User: `eyelid-notify` (system account, primary group `eyelid` to read the log, shell `/sbin/nologin`, home `/var/empty`). It runs the notifier and its adapters; it cannot write the log or read the seal key.
 - Viewers: Users granted access to read the log in `/var/log/eyelid` via `eyelid-top` are added to the `eyelid` group.
 
-The daemon's stderr goes to syslog (`logger -t eyelidd -p daemon.err`); no error file is kept. The notifier's stderr (one line per notification) goes to syslog as `logger -t eyelid-notify -p daemon.warning`. `eyelid-log setup-keys` is run by an operator and is not part of the installer, because the seed must be shown to a human. `scripts/install.sh` removes an `/etc/logrotate.d/eyelidd` left by an older install and, with `--purge-legacy`, the old `eyelidd.ndjson*` and `eyelidd.err*` files.
+Under OpenRC the daemon's stderr goes to syslog (`logger -t eyelidd -p daemon.err`); no error file is kept. The notifier's stderr (one line per notification) goes to syslog as `logger -t eyelid-notify -p daemon.warning`. Under systemd both go to the journal (`SyslogIdentifier=eyelidd`, `eyelid-notify`) with per-line priorities (section 3.2). `eyelid-log setup-keys` is run by an operator and is not part of the installer, because the seed must be shown to a human. `scripts/install.sh` removes an `/etc/logrotate.d/eyelidd` left by an older install and, with `--purge-legacy`, the old `eyelidd.ndjson*` and `eyelidd.err*` files.
 ## 9. Design Constraints
 
 1. **Custom Hand-Rolled ELF64/BTF Loader:**
@@ -507,6 +520,8 @@ Out of scope: an attacker who controls root and wants to hide completely. They c
 - **Seal key copies on the stack.** `SealKey` is moved by value (`begin_run` result, `FrameEncoder::new`), leaving unwiped copies in the daemon's stack; buffers holding slot bytes are wiped.
 - **Unprivileged tamper tap.** In an unprivileged dev run the kernel reports pid 0 for fanotify events, so the keeper's own creates and renames are not filtered and show up as `log_tamper` frames from `pid 0 ?`. Root runs report real pids and skip the daemon and keeper.
 - **Tamper actor name is best-effort.** The tap reads `/proc/<pid>/comm` when the event arrives; an actor that has already exited (`touch`, `rm`) is logged as `pid N ?`. Fix: resolve the comm through the exe helper or a BPF hook on the event, or keep a short pid-to-comm history from exec records.
+- **Daemon in its own PID namespace.** The BPF taps report init-namespace pids, but the exe helper resolves `/proc/<pid>/exe` in the daemon's own namespace. A daemon run inside a container with a private PID namespace (for example under a containerized systemd) therefore cannot hash executables, and `hash_mismatch` never fires there. On a host, where the service runs in the init namespace, this does not apply.
+- **Watchdog scope.** The systemd watchdog proves that the main loop, the BPF tap thread and the DNS observer are making progress, not that events still arrive: a ring buffer the kernel stopped filling while `poll` keeps returning, or a quiet network, looks the same as a healthy idle host. The log tamper tap thread is not covered.
 - **A run killed before its first heartbeat** has no sealed trailer and is reported `sealed no` (a warning) although its `Boot` carried seal info; it is distinguishable from a stripped run only by the unclean stop that follows.
 - **`eyelid-top --replay-mb 0`** can count one spurious anomaly when it opens while a frame spanning a page boundary is half written (display only).
 - **Short-lived DNS clients.** A client such as `dig` can exit, and its `ProcessExit` remove the `SocketTable` entry, before a parked DNS event's attribution retry runs, so the exchange is logged without a PID. The 250 ms grace covers a socket learned late, not one removed early; a fix would keep removed UDP entries for a short tombstone period.

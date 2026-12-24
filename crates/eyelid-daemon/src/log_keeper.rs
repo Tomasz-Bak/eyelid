@@ -303,7 +303,7 @@ pub fn spawn(
             let code = match child_main(keeper_end, dir, parent, confine, policy) {
                 Ok(()) => 0,
                 Err(e) => {
-                    eprintln!("eyelidd: log keeper failed: {e}");
+                    eyelid_common::error!("eyelidd: log keeper failed: {e}");
                     1
                 }
             };

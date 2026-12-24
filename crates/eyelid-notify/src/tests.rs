@@ -205,3 +205,11 @@ fn corrupt_data_raises_anomaly_notification() {
     assert!(got.iter().any(|n| n.rule == "log_integrity" && n.severity == Severity::High), "{got:?}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn severity_maps_to_journal_level() {
+    assert_eq!(level_for(Severity::Critical), Level::Critical);
+    assert_eq!(level_for(Severity::High), Level::Error);
+    assert_eq!(level_for(Severity::Medium), Level::Warning);
+    assert_eq!(level_for(Severity::Low), Level::Info);
+}

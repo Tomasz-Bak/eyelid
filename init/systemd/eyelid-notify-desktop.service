@@ -1,0 +1,18 @@
+# Desktop notifications for one graphical session (systemd user unit). Code-owned: install.sh
+# overwrites it. Enable per user: systemctl --user enable --now eyelid-notify-desktop
+# Reads the user's own adapter list, e.g. one running init/adapters/notify-mako.
+#
+# The session must export DBUS_SESSION_BUS_ADDRESS to the user manager, for example in sway:
+#   exec dbus-update-activation-environment --systemd DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY
+# and notify.toml must list those variables in pass_env so adapters receive them.
+[Unit]
+Description=Eyelid desktop notifier
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/local/bin/eyelid-notify --config %h/.config/eyelid/notify.toml
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

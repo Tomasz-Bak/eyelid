@@ -2,6 +2,8 @@
 # Test stages run inside the eyelid-test image (see scripts/docker-test.sh).
 #   unit  non-root: warning-free build of every target and the whole test suite.
 #   e2e   root in a privileged container: the checks that need real root on a host.
+#   install  root under OpenRC: install.sh / uninstall.sh.
+#   systemd  root in a container booted by systemd: install.sh --init systemd, units, sandbox.
 set -euo pipefail
 
 STAGE="${1:-}"
@@ -16,13 +18,17 @@ fail() {
 # After a failed e2e check, copies the log segments and daemon output to /out (host:
 # $EYELID_E2E_OUT, default /tmp/eyelid-e2e).
 keep_artifacts() {
-    case "$STAGE" in e2e|install) ;; *) return 0 ;; esac
+    case "$STAGE" in e2e|install|systemd) ;; *) return 0 ;; esac
     [ -d /out ] && [ -n "${work:-}" ] || return 0
     rm -rf /out/e2e
     mkdir -p /out/e2e
     cp -r "$LOG" /out/e2e/log 2>/dev/null || true
     cp "$work"/*.err "$work"/*.out "$work"/*.txt "$work"/*.log /out/e2e/ 2>/dev/null || true
     cp -r /etc/eyelid /etc/conf.d /out/e2e/ 2>/dev/null || true
+    if [ "$STAGE" = systemd ]; then
+        journalctl --no-pager -o short-precise -u eyelidd -u eyelid-notify >/out/e2e/journal.txt 2>&1 || true
+        systemctl status --no-pager eyelidd eyelid-notify >/out/e2e/status.txt 2>&1 || true
+    fi
     chown -R 1000:1000 /out/e2e
     echo "stages.sh: artifacts kept in \$EYELID_E2E_OUT/e2e" >&2
 }
@@ -369,7 +375,14 @@ run_script() {
     [ "$rc" -eq "$want" ] || { cat "$work/$label.log" >&2; fail "$label: exited $rc (want $want)"; }
 }
 
-svc_up() { rc-service eyelidd status >/dev/null 2>&1; }
+# Service actions of both init systems (the stage is `systemd` or `install`).
+svc_is_up() {
+    if [ "$STAGE" = systemd ]; then systemctl is-active --quiet "$1"; else rc-service "$1" status >/dev/null 2>&1; fi
+}
+svc_do() { # ACTION NAME
+    if [ "$STAGE" = systemd ]; then systemctl "$1" "$2"; else rc-service "$2" "$1"; fi
+}
+svc_up() { svc_is_up eyelidd; }
 svc_down() { ! svc_up && ! pgrep -x eyelidd >/dev/null; }
 md5() { md5sum <"$1"; }
 assert_file() { [ "$(stat -c '%U:%G %a' "$1" 2>/dev/null)" = "$2" ] || fail "$1 is '$(stat -c '%U:%G %a' "$1" 2>&1)', want '$2'"; }
@@ -385,12 +398,12 @@ wait_service() {
         fi
         sleep 0.1
     done
-    rc-service eyelidd status >&2 || true
+    if [ "$STAGE" = systemd ]; then systemctl status --no-pager eyelidd >&2 || true; else rc-service eyelidd status >&2 || true; fi
     ls -la "$LOG" >&2 || true
     fail "$label: service did not come up as user eyelid with a log segment"
 }
 
-notify_up() { rc-service eyelid-notify status >/dev/null 2>&1; }
+notify_up() { svc_is_up eyelid-notify; }
 notify_down() { ! notify_up && ! pgrep -x eyelid-notify >/dev/null; }
 
 # Waits until eyelid-notify runs as its own unprivileged user.
@@ -403,14 +416,15 @@ wait_notify() {
         fi
         sleep 0.1
     done
-    rc-service eyelid-notify status >&2 || true
+    if [ "$STAGE" = systemd ]; then systemctl status --no-pager eyelid-notify >&2 || true; else rc-service eyelid-notify status >&2 || true; fi
     fail "$label: eyelid-notify did not come up as user eyelid-notify"
 }
 
-# End to end: an exec of a binary whose digest differs from its manifest line reaches every
-# adapter of notify.toml whose severity floor it meets.
+# End to end: an alert reaches every adapter of notify.toml whose severity floor it meets. Under
+# OpenRC it is hash_mismatch (exec of a binary whose digest differs from its manifest line); under
+# systemd a log_tamper alert (see below).
 check_hash_mismatch_hook() {
-    local probe hookdir=/run/eyelid-hook-test hook=/usr/local/libexec/eyelid-test-hook found=0
+    local probe hookdir=/run/eyelid-hook-test hook=/usr/local/libexec/eyelid-test-hook found=0 adapters
     probe="$(mktemp /tmp/eyelid-probe.XXXXXX)"
     cp /usr/bin/true "$probe"
     chmod 0755 "$probe"
@@ -418,50 +432,96 @@ check_hash_mismatch_hook() {
     cp -p /etc/eyelid/notify.toml "$work/notify.toml.good"
 
     install -d -o eyelid-notify -g eyelid -m 0755 "$hookdir"
+    if [ "$STAGE" = systemd ]; then
+        # The notifier's sandbox is read-only (ProtectSystem=strict); adapters that write need a drop-in.
+        install -d /etc/systemd/system/eyelid-notify.service.d
+        printf '[Service]\nReadWritePaths=%s\n' "$hookdir" >/etc/systemd/system/eyelid-notify.service.d/test-hook.conf
+        systemctl daemon-reload
+    fi
     install -d -m 0755 "$(dirname "$hook")"
     printf '#!/bin/sh\ncat >> %s/out\n' "$hookdir" >"$hook"
     printf '#!/bin/sh\ncat >> %s/pager\n' "$hookdir" >"$hook-pager"
     chmod 0755 "$hook" "$hook-pager"
+    adapters=2
+    if [ "$STAGE" = systemd ]; then
+        # The tap pids are host pids and the exe helper resolves them in /proc of its own pid
+        # namespace, so no exec can be hashed in the booted container (systemd must be PID 1, which
+        # rules out --pid=host): the alert comes from the log tamper tap, severity high.
+        printf '#!/bin/sh\ncat >> %s/high\n' "$hookdir" >"$hook-high"
+        chmod 0755 "$hook-high"
+        printf '\n[adapter.high]\ncommand = "%s"\nmin_severity = "high"\n' "$hook-high" >>/etc/eyelid/notify.toml
+        adapters=3
+    fi
     printf '\n[adapter.test]\ncommand = "%s"\n\n[adapter.pager]\ncommand = "%s"\nmin_severity = "critical"\ntimeout_secs = 5\n' \
         "$hook" "$hook-pager" >>/etc/eyelid/notify.toml
-    rc-service eyelid-notify checkconfig >"$work/notify-check.log" 2>&1 || { cat "$work/notify-check.log" >&2; fail "notify.toml with two adapters did not validate"; }
-    grep -q "2 adapter" "$work/notify-check.log" || { cat "$work/notify-check.log" >&2; fail "checkconfig did not list both adapters"; }
-    rc-service eyelid-notify restart >/dev/null
+    if [ "$STAGE" = systemd ]; then
+        /usr/local/bin/eyelid-notify --check-config >"$work/notify-check.log" 2>&1 || { cat "$work/notify-check.log" >&2; fail "notify.toml with two adapters did not validate"; }
+    else
+        rc-service eyelid-notify checkconfig >"$work/notify-check.log" 2>&1 || { cat "$work/notify-check.log" >&2; fail "notify.toml with two adapters did not validate"; }
+    fi
+    grep -q "$adapters adapter" "$work/notify-check.log" || { cat "$work/notify-check.log" >&2; fail "checkconfig did not list all adapters"; }
+    svc_do restart eyelid-notify >/dev/null
     wait_notify adapters-configured
 
-    printf '%s  %s\n' "$(printf 'aa%.0s' $(seq 1 32))" "$probe" >>/etc/eyelid/manifest.b3
-    rc-service eyelidd reload >/dev/null || fail "rc-service eyelidd reload failed"
-    sleep 2
-    # Re-exec until the alert shows up (a reported path+digest is not reported again for a while).
-    for _ in $(seq 1 20); do
-        "$probe" || true
-        if grep -qF '"rule":"hash_mismatch"' "$hookdir/out" 2>/dev/null; then found=1; break; fi
-        sleep 1
-    done
-    if [ "$found" -ne 1 ]; then
-        cat "$hookdir/out" >&2 2>/dev/null || true
-        logread 2>/dev/null | tail -n 20 >&2 || true
-        fail "no hash_mismatch notification reached the hook"
-    fi
-    grep -F '"rule":"hash_mismatch"' "$hookdir/out" | head -n 1 >"$work/alert.json"
-    grep -qF '"type":"alert"' "$work/alert.json" && grep -qF '"severity":"critical"' "$work/alert.json" \
-        && grep -qF "\"path\":\"$probe\"" "$work/alert.json" || { cat "$work/alert.json" >&2; fail "hash_mismatch notification has the wrong shape"; }
-    grep -qF '"rule":"hash_mismatch"' "$hookdir/pager" 2>/dev/null || fail "the critical alert did not reach the second adapter"
-    if grep -qvF '"severity":"critical"' "$hookdir/pager"; then
-        cat "$hookdir/pager" >&2
-        fail "the critical-only adapter received a lower-severity notification"
+    if [ "$STAGE" = systemd ]; then
+        # Re-trigger until the tamper alert shows up (reports are coalesced and rate limited).
+        for _ in $(seq 1 20); do
+            perl -e 'open(my $f, ">", $ARGV[0]) or die; close($f); unlink($ARGV[0]) or die; sleep 1' "$LOG/intruder-hook"
+            if grep -qF "$LOG/intruder-hook" "$hookdir/out" 2>/dev/null && grep -qF "$LOG/intruder-hook" "$hookdir/high" 2>/dev/null; then found=1; break; fi
+            sleep 1
+        done
+        if [ "$found" -ne 1 ]; then
+            cat "$hookdir/out" >&2 2>/dev/null || true
+            journalctl --no-pager -n 30 -u eyelid-notify >&2 || true
+            fail "no log_tamper notification reached the hooks"
+        fi
+        grep -F '"rule":"log_tamper"' "$hookdir/out" | grep -F "$LOG/intruder-hook" | head -n 1 >"$work/alert.json"
+        grep -qF '"type":"log_tamper"' "$work/alert.json" && grep -qF '"severity":"high"' "$work/alert.json" \
+            && grep -qF '"path":"'"$LOG"'/intruder-hook"' "$work/alert.json" || { cat "$work/alert.json" >&2; fail "log_tamper notification has the wrong shape"; }
+        if [ -s "$hookdir/pager" ]; then
+            cat "$hookdir/pager" >&2
+            fail "the critical-only adapter received a high-severity notification"
+        fi
+    else
+        printf '%s  %s\n' "$(printf 'aa%.0s' $(seq 1 32))" "$probe" >>/etc/eyelid/manifest.b3
+        svc_do reload eyelidd >/dev/null || fail "reloading eyelidd failed"
+        sleep 2
+        # Re-exec until the alert shows up (a reported path+digest is not reported again for a while).
+        for _ in $(seq 1 20); do
+            "$probe" || true
+            if grep -qF '"rule":"hash_mismatch"' "$hookdir/out" 2>/dev/null; then found=1; break; fi
+            sleep 1
+        done
+        if [ "$found" -ne 1 ]; then
+            cat "$hookdir/out" >&2 2>/dev/null || true
+            if [ "$STAGE" = systemd ]; then journalctl --no-pager -n 30 -u eyelid-notify >&2 || true; else logread 2>/dev/null | tail -n 20 >&2 || true; fi
+            fail "no hash_mismatch notification reached the hook"
+        fi
+        grep -F '"rule":"hash_mismatch"' "$hookdir/out" | head -n 1 >"$work/alert.json"
+        grep -qF '"type":"alert"' "$work/alert.json" && grep -qF '"severity":"critical"' "$work/alert.json" \
+            && grep -qF "\"path\":\"$probe\"" "$work/alert.json" || { cat "$work/alert.json" >&2; fail "hash_mismatch notification has the wrong shape"; }
+        grep -qF '"rule":"hash_mismatch"' "$hookdir/pager" 2>/dev/null || fail "the critical alert did not reach the second adapter"
+        if grep -qvF '"severity":"critical"' "$hookdir/pager"; then
+            cat "$hookdir/pager" >&2
+            fail "the critical-only adapter received a lower-severity notification"
+        fi
     fi
 
     # A broken adapter list stops the service from starting instead of silently dropping alerts.
     printf '[adapter.bad]\ncommand = "relative"\n' >/etc/eyelid/notify.toml
-    if rc-service eyelid-notify restart >/dev/null 2>&1; then fail "eyelid-notify started with an invalid notify.toml"; fi
+    if svc_do restart eyelid-notify >/dev/null 2>&1; then fail "eyelid-notify started with an invalid notify.toml"; fi
 
     cp -p "$work/manifest.good" /etc/eyelid/manifest.b3
     cp -p "$work/notify.toml.good" /etc/eyelid/notify.toml
-    rc-service eyelidd reload >/dev/null
-    rc-service eyelid-notify restart >/dev/null
+    svc_do reload eyelidd >/dev/null
+    if [ "$STAGE" = systemd ]; then
+        rm -rf /etc/systemd/system/eyelid-notify.service.d
+        systemctl daemon-reload
+        systemctl reset-failed eyelid-notify 2>/dev/null || true
+    fi
+    svc_do restart eyelid-notify >/dev/null
     wait_notify adapters-removed
-    rm -rf "$hookdir" "$hook" "$hook-pager" "$probe"
+    rm -rf "$hookdir" "$hook" "$hook-pager" "$hook-high" "$probe"
 }
 
 # A legacy (NDJSON + logrotate) install: account, configs, logrotate policy and append-only logs.
@@ -655,9 +715,314 @@ stage_install() {
     echo "PASS: install"
 }
 
+# --- systemd: scripts/install.sh --init systemd, the units and their sandbox ---------------
+
+# Capabilities of the unit's CapabilityBoundingSet (see init/systemd/eyelidd.service).
+UNIT_BOUND_CAPS="cap_sys_admin cap_net_raw cap_linux_immutable cap_sys_ptrace cap_dac_read_search cap_setuid cap_setgid cap_setpcap cap_kill"
+SD_SYSTEM=/usr/local/lib/systemd/system
+SD_USER=/usr/local/lib/systemd/user
+SD_TMPFILES=/usr/local/lib/tmpfiles.d/eyelid.conf
+
+main_pid() { systemctl show -p MainPID --value "${1:-eyelidd}"; }
+nrestarts() { systemctl show -p NRestarts --value eyelidd; }
+reload_markers() { "$BIN/eyelid-log" summary "$LOG" | awk '/reload markers/{n=$1} END{print n+0}'; }
+# journal_of ARGS...: the daemon's journal lines (message only) since this boot.
+journal_of() { journalctl --no-pager -o cat -b "$@"; }
+
+cleanup_systemd() {
+    rm -rf /etc/systemd/system/eyelidd.service.d /etc/systemd/system/eyelid-notify.service.d
+    systemctl stop eyelid-notify eyelidd >/dev/null 2>&1 || true
+    pkill -9 -x eyelid-notify 2>/dev/null || true
+    pkill -9 -x eyelidd 2>/dev/null || true
+    pkill -x dnsmasq 2>/dev/null || true
+    sleep 0.2
+    chattr -R -a /var/log 2>/dev/null || true
+    umount /var/log 2>/dev/null || true
+    rm -rf "$work"
+}
+
+# Child of PID $1 whose CapEff is $2 (the helper processes), or empty.
+child_with_caps() {
+    local c
+    for c in $(pgrep -P "$1" || true); do
+        [ "$(proc_field "$c" CapEff)" = "$2" ] && { echo "$c"; return 0; }
+    done
+    return 0
+}
+
+stage_systemd() {
+    echo "==> stage: systemd"
+    need_root
+    [ "$(cat /proc/1/comm)" = systemd ] || fail "PID 1 is not systemd (run through docker-test.sh)"
+    [ "$(systemctl is-system-running)" = running ] || fail "systemd is not in state running: $(systemctl is-system-running)"
+    [ -r /sys/kernel/btf/vmlinux ] || fail "/sys/kernel/btf/vmlinux not readable"
+    [ -e /sys/kernel/tracing/events ] || mount -t tracefs tracefs /sys/kernel/tracing || fail "cannot mount tracefs (run with --privileged)"
+    runuser -u tester -- env CARGO_TARGET_DIR=/target RUSTFLAGS="-D warnings" \
+        cargo build --release --locked -q -p eyelid-daemon -p eyelid-tui -p eyelid-log -p eyelid-notify
+    BIN=/target/release
+    local L="$BIN/eyelid-log"
+
+    work="$(mktemp -d)"
+    chmod 0755 "$work"
+    trap cleanup_systemd EXIT
+    # /var/log itself, so uninstall --purge can remove /var/log/eyelid (a mount point could not be).
+    # journald keeps its journal in /run, so the mount hides nothing it needs.
+    mount_appendable /var/log
+    install -d /etc/systemd/journald.conf.d
+    printf '[Journal]\nStorage=volatile\n' >/etc/systemd/journald.conf.d/volatile.conf
+    systemctl restart systemd-journald
+    dnsmasq -C /dev/null --keep-in-foreground --port=53 --listen-address=127.0.0.1 --bind-interfaces \
+        --no-resolv --no-hosts --no-poll --address=/ok.example/10.9.8.7 >"$work/dnsmasq.log" 2>&1 &
+    for _ in $(seq 1 50); do
+        [ "$(dig @127.0.0.1 ok.example +short +tries=1 +time=1 2>/dev/null)" = "10.9.8.7" ] && break
+        sleep 0.1
+    done
+
+    # --- Fresh install -----------------------------------------------------------------------
+    run_script install-fresh 0 "$INSTALL" --init systemd --viewer tester
+    grep -q "init system: systemd" "$work/install-fresh.log" || fail "install.sh did not report the systemd init system"
+    grep -q "setup-keys" "$work/install-fresh.log" || { cat "$work/install-fresh.log" >&2; fail "no setup-keys hint without a seal key"; }
+    grep -q "systemctl restart eyelidd" "$work/install-fresh.log" || fail "setup-keys hint does not name systemctl restart"
+    getent passwd eyelid | grep -q ':/sbin/nologin$' || fail "user eyelid missing or has a login shell"
+    id -nG tester | tr ' ' '\n' | grep -qx eyelid || fail "--viewer did not add tester to group eyelid"
+    for b in eyelidd eyelid-top eyelid-log eyelid-notify; do assert_file "/usr/local/bin/$b" "root:root 755"; done
+    assert_file /usr/local/libexec/eyelid/notify-mako "root:root 755"
+    cmp -s /usr/local/libexec/eyelid/notify-mako /src/init/adapters/notify-mako || fail "notify-mako differs from the shipped adapter"
+    for u in eyelidd eyelid-notify; do
+        assert_file "$SD_SYSTEM/$u.service" "root:root 644"
+        cmp -s "$SD_SYSTEM/$u.service" "/src/init/systemd/$u.service" || fail "$u.service differs from init/systemd"
+    done
+    assert_file "$SD_USER/eyelid-notify-desktop.service" "root:root 644"
+    cmp -s "$SD_USER/eyelid-notify-desktop.service" /src/init/systemd/eyelid-notify-desktop.service || fail "desktop user unit differs from init/systemd"
+    assert_file "$SD_TMPFILES" "root:root 644"
+    cmp -s "$SD_TMPFILES" /src/init/systemd/eyelid.tmpfiles || fail "tmpfiles.d entry differs from init/systemd"
+    assert_gone /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify /etc/init.d/eyelidd /etc/init.d/eyelid-notify /etc/logrotate.d/eyelidd
+    getent passwd eyelid-notify | grep -q ':/sbin/nologin$' || fail "user eyelid-notify missing or has a login shell"
+    [ "$(id -gn eyelid-notify)" = eyelid ] || fail "eyelid-notify's group is not eyelid"
+    cmp -s /etc/eyelid/rules.toml /src/init/rules.toml || fail "fresh rules.toml differs from the template"
+    cmp -s /etc/eyelid/notify.toml /src/init/notify.toml || fail "fresh notify.toml differs from the template"
+    cmp -s /etc/eyelid/eyelid.toml /src/init/eyelid.toml || fail "fresh eyelid.toml differs from the template"
+    assert_file /etc/eyelid/notify.toml "root:eyelid 640"
+    assert_file /etc/eyelid/rules.toml "root:root 644"
+    assert_file /etc/eyelid/manifest.b3 "root:root 644"
+    grep -qE '^[0-9a-f]{64}  /usr/(local/)?bin/' /etc/eyelid/manifest.b3 || fail "manifest has no binary lines"
+    grep -qE "^[0-9a-f]{64}  /usr/bin/true\$" /etc/eyelid/manifest.b3 || fail "manifest lacks /usr/bin/true"
+    [ "$(grep -cvE '^[0-9a-f]{64}  /' /etc/eyelid/manifest.b3)" -eq 0 ] || fail "manifest has malformed lines"
+    grep -qE '^[[:space:]]*rules[[:space:]]*=' /etc/eyelid/eyelid.toml || fail "eyelid.toml does not reference rules.toml"
+    assert_file /var/lib/eyelid "root:root 700"
+    [ "$(systemctl is-enabled eyelidd)" = enabled ] || fail "eyelidd is not enabled"
+    [ "$(systemctl is-enabled eyelid-notify)" = enabled ] || fail "eyelid-notify is not enabled"
+    wait_notify fresh
+    wait_service fresh
+    assert_file "$LOG" "eyelid:eyelid 750"
+    seg="$LOG/$(readlink "$LOG/current.elog")"
+    assert_file "$seg" "eyelid:eyelid 640"
+    lsattr "$seg" | awk '{print $1}' | grep -q a || fail "service segment is not append-only"
+    [ -z "$(pgrep -u root -x eyelidd || true)" ] || fail "an eyelidd process still runs as root"
+    [ "$(stat -c %U "/proc/$(main_pid)")" = eyelid ] || fail "the main process is not owned by eyelid"
+    runuser -u tester -- "$L" summary "$LOG" >"$work/viewer.txt" 2>&1 || { cat "$work/viewer.txt" >&2; fail "viewer cannot read the log"; }
+    grep -q "log sealing disabled: no seal key" "$work/viewer.txt" || fail "unsealed start not announced in the log"
+    ok "fresh install: account, viewer group, files, units, tmpfiles, enabled, service as eyelid, append-only segment"
+
+    # --- Journal priorities (daemon stderr prefixes <N>) -------------------------------------
+    journal_of -u eyelidd -p warning >"$work/j-warning.txt"
+    journal_of -u eyelidd -p info >"$work/j-info.txt"
+    grep -q '^Warning: ' "$work/j-warning.txt" || { cat "$work/j-info.txt" >&2; fail "no warning-level daemon line in 'journalctl -p warning'"; }
+    if grep -qE '^eyelidd: |^<[0-9]>' "$work/j-warning.txt"; then cat "$work/j-warning.txt" >&2; fail "an info line or a raw priority prefix reached 'journalctl -p warning'"; fi
+    grep -q '^eyelidd: ' "$work/j-info.txt" || { cat "$work/j-info.txt" >&2; fail "no info-level daemon line in 'journalctl -p info'"; }
+    if journal_of -u eyelidd -p err | grep -q '^Warning: '; then fail "a warning is stored with error priority"; fi
+    ok "journal priorities: warnings under -p warning, info lines only under -p info"
+
+    # --- Unit verification and sandbox exposure ----------------------------------------------
+    systemd-analyze verify "$SD_SYSTEM/eyelidd.service" "$SD_SYSTEM/eyelid-notify.service" >"$work/analyze-verify.log" 2>&1 \
+        || { cat "$work/analyze-verify.log" >&2; fail "systemd-analyze verify rejected a system unit"; }
+    if grep -q . "$work/analyze-verify.log"; then cat "$work/analyze-verify.log" >&2; fail "systemd-analyze verify has findings for the system units"; fi
+    XDG_RUNTIME_DIR="$work" systemd-analyze --user verify "$SD_USER/eyelid-notify-desktop.service" >"$work/analyze-user.log" 2>&1 \
+        || { cat "$work/analyze-user.log" >&2; fail "systemd-analyze verify rejected the desktop user unit"; }
+    ok "systemd-analyze verify: eyelidd, eyelid-notify and the desktop user unit are clean"
+    systemd-analyze security --no-pager eyelidd.service eyelid-notify.service >"$work/analyze-security.log" 2>&1 || true
+    grep -E '^(→|NAME|\S+\.service)|Overall exposure' "$work/analyze-security.log" | sed 's/^/systemd-analyze security: /' || true
+    ok "systemd-analyze security printed (informational)"
+
+    # --- Sandbox: capabilities of the daemon and both helpers --------------------------------
+    daemon="$(main_pid)"
+    [ "$(proc_field "$daemon" CapEff)" = "$DAEMON_CAPS_NONE" ] && [ "$(proc_field "$daemon" CapPrm)" = "$DAEMON_CAPS_NONE" ] && \
+        [ "$(proc_field "$daemon" NoNewPrivs)" = "1" ] || { cat "/proc/$daemon/status" >&2; fail "daemon kept capabilities"; }
+    keeper="$(child_with_caps "$daemon" "$KEEPER_CAPS")"
+    helper="$(child_with_caps "$daemon" "$HELPER_CAPS")"
+    [ -n "$keeper" ] && [ -n "$helper" ] || { for c in $(pgrep -P "$daemon"); do grep Cap "/proc/$c/status" >&2; done; fail "daemon lacks its keeper or exe helper"; }
+    [ "$(proc_field "$keeper" CapPrm)" = "$KEEPER_CAPS" ] && [ "$(proc_field "$keeper" CapBnd)" = "$KEEPER_CAPS" ] && \
+        [ "$(proc_field "$keeper" CapAmb)" = "$DAEMON_CAPS_NONE" ] && [ "$(proc_field "$keeper" NoNewPrivs)" = "1" ] \
+        || { cat "/proc/$keeper/status" >&2; fail "log keeper not confined to CAP_LINUX_IMMUTABLE"; }
+    [ "$(proc_field "$helper" CapPrm)" = "$HELPER_CAPS" ] && [ "$(proc_field "$helper" CapBnd)" = "$HELPER_CAPS" ] && \
+        [ "$(proc_field "$helper" NoNewPrivs)" = "1" ] || { cat "/proc/$helper/status" >&2; fail "exe helper not confined to CAP_SYS_PTRACE + CAP_DAC_READ_SEARCH"; }
+    [ "$(proc_field "$keeper" Uid)" = "$(proc_field "$daemon" Uid)" ] || fail "keeper runs under another uid than the daemon"
+    unit_caps="$(systemctl show -p CapabilityBoundingSet --value eyelidd | tr ' ' '\n' | sort | tr '\n' ' ')"
+    [ "$unit_caps" = "$(printf '%s\n' $UNIT_BOUND_CAPS | sort | tr '\n' ' ')" ] \
+        || fail "unit CapabilityBoundingSet is '$unit_caps', want '$UNIT_BOUND_CAPS'"
+    [ -z "$(systemctl show -p CapabilityBoundingSet --value eyelid-notify)" ] || fail "the notifier's bounding set is not empty"
+    notifier="$(main_pid eyelid-notify)"
+    [ "$(proc_field "$notifier" CapEff)" = "$DAEMON_CAPS_NONE" ] && [ "$(proc_field "$notifier" CapBnd)" = "$DAEMON_CAPS_NONE" ] \
+        || fail "notifier has capabilities"
+    [ "$(stat -c %U "/proc/$notifier")" = eyelid-notify ] || fail "notifier does not run as eyelid-notify"
+    ok "capabilities: daemon none after the drop; keeper CAP_LINUX_IMMUTABLE only; exe helper CAP_SYS_PTRACE + CAP_DAC_READ_SEARCH only; notifier none"
+
+    # --- Sealing, restart and reload under the service ---------------------------------------
+    "$L" setup-keys >"$work/seed.out"
+    seed_of "$work/seed.out" >"$work/seed.hex"
+    sed -i -E 's/^heartbeat_secs[[:space:]]*=.*/heartbeat_secs = 5/' /etc/eyelid/eyelid.toml
+    grep -qx 'heartbeat_secs = 5' /etc/eyelid/eyelid.toml || fail "test could not set heartbeat_secs"
+    restart_mark="$(date '+%Y-%m-%d %H:%M:%S')"
+    systemctl restart eyelidd || { systemctl status --no-pager eyelidd >&2; fail "systemctl restart eyelidd failed"; }
+    wait_service restart
+    sleep 7
+    markers_before="$(reload_markers)"
+    systemctl reload eyelidd || fail "systemctl reload eyelidd failed"
+    sleep 1
+    [ "$(systemctl is-active eyelidd)" = active ] || fail "eyelidd is not active after a reload"
+    [ "$(reload_markers)" -gt "$markers_before" ] || fail "reload not recorded as a Reload frame"
+    verify_expect "service log verifies with the seed" 0 "sealed yes" --key-file "$work/seed.hex" "$LOG"
+    ok "setup-keys, restart, reload: the service seals, systemctl reload records a Reload frame and the log verifies"
+
+    # --- Records, DNS, sockets and tamper events reach the log under the sandbox -------------
+    # No --pid=host here (systemd must be PID 1 of the container), so the tap's pids are not ours:
+    # the exec is recognised by the comm of a private copy of true.
+    cp /usr/bin/true "$work/eyelidprobe"
+    "$work/eyelidprobe"
+    nc -l 127.0.0.1 18080 >/dev/null &
+    nc_pid=$!
+    for _ in $(seq 1 100); do grep -qi ':46a0 .* 0a' /proc/net/tcp 2>/dev/null && break; sleep 0.02; done
+    nc -z -w 2 127.0.0.1 18080 || fail "nc probe failed"
+    dig @127.0.0.1 ok.example +tries=1 +time=2 >/dev/null || fail "mock resolver did not answer"
+    perl -e 'open(my $f, ">", $ARGV[0]) or die; close($f); unlink($ARGV[0]) or die; sleep 2' "$LOG/intruder"
+    kill "$nc_pid" 2>/dev/null || true
+    sleep 3
+    [ -n "$("$L" filter --type process_exec --comm eyelidprobe "$LOG")" ] || fail "exec of a probe binary not logged under the sandbox"
+    [ -n "$("$L" filter --type dns_query --domain ok.example "$LOG")" ] || fail "DNS exchange not logged under the sandbox"
+    "$L" filter --type socket_state "$LOG" | grep -q ':18080' || fail "TCP connection not logged under the sandbox"
+    "$L" summary "$LOG" >"$work/summary.txt"
+    grep -E 'pid [0-9]+ perl +[a-z_,]*create' "$work/summary.txt" >/dev/null || { sed -n '/Log tamper/,/^$/p' "$work/summary.txt" >&2; fail "tamper tap did not name the creating process under the sandbox"; }
+    grep -E 'pid [0-9]+ perl +[a-z_,]*delete' "$work/summary.txt" >/dev/null || { sed -n '/Log tamper/,/^$/p' "$work/summary.txt" >&2; fail "tamper tap did not name the deleting process under the sandbox"; }
+    if grep -E 'pid [0-9]+ eyelid' "$work/summary.txt" | grep -q .; then fail "daemon or keeper reported as tamperer"; fi
+    if journal_of -u eyelidd --since "$restart_mark" | grep -E '^(Error|Daemon runtime error)|without the append-only flag|log sealing disabled|log tap disabled'; then
+        fail "unexpected error or degraded mode in the daemon's journal"
+    fi
+    ok "records, DNS, sockets and named tamper events in the log; no errors or degraded mode in the journal"
+
+    # --- Detection: hash_mismatch alert reaches the notifier hook ----------------------------
+    check_hash_mismatch_hook
+    verify_expect "log with alert frames still verifies" 0 "sealed yes" --key-file "$work/seed.hex" "$LOG"
+    ok "alert delivered as JSON to the notify.toml adapters by severity; an invalid notify.toml blocks start"
+
+    # --- Readiness: a broken config must fail the start --------------------------------------
+    cp -p /etc/eyelid/eyelid.toml "$work/eyelid.toml.good"
+    sed -i 's/^heartbeat_secs = 5$/heartbeat_secs = "abc"/' /etc/eyelid/eyelid.toml
+    if timeout 60 systemctl restart eyelidd >"$work/restart-broken.log" 2>&1; then fail "systemctl restart eyelidd succeeded with a broken eyelid.toml"; fi
+    cp -p "$work/eyelid.toml.good" /etc/eyelid/eyelid.toml
+    systemctl reset-failed eyelidd
+    systemctl restart eyelidd || fail "systemctl restart eyelidd failed after restoring the config"
+    wait_service readiness-restored
+    ok "readiness: a broken eyelid.toml makes systemctl restart fail; the restored config starts"
+
+    # --- Watchdog: a stuck daemon is killed and restarted ------------------------------------
+    install -d /etc/systemd/system/eyelidd.service.d
+    printf '[Service]\nWatchdogSec=3s\nTimeoutStopSec=10s\n' >/etc/systemd/system/eyelidd.service.d/watchdog-test.conf
+    systemctl daemon-reload
+    systemctl restart eyelidd || fail "restart with WatchdogSec=3s failed"
+    wait_service watchdog-armed
+    [ "$(systemctl show -p WatchdogUSec --value eyelidd)" = 3s ] || fail "drop-in did not set WatchdogSec=3s"
+    sleep 8
+    daemon="$(main_pid)"
+    restarts_before="$(nrestarts)"
+    sleep 1
+    [ "$(main_pid)" = "$daemon" ] && [ "$(nrestarts)" = "$restarts_before" ] || fail "a healthy daemon was killed by a 3s watchdog"
+    old_kids="$(pgrep -P "$daemon" | tr '\n' ' ')"
+    kill -STOP "$daemon"
+    for _ in $(seq 1 300); do
+        [ "$(nrestarts)" -gt "$restarts_before" ] && break
+        sleep 0.1
+    done
+    [ "$(nrestarts)" -gt "$restarts_before" ] || { kill -CONT "$daemon" 2>/dev/null || true; systemctl status --no-pager eyelidd >&2 || true; fail "systemd did not restart the stopped daemon"; }
+    wait_service watchdog-restarted
+    [ "$(main_pid)" != "$daemon" ] || fail "MainPID unchanged after the watchdog restart"
+    kill -0 "$daemon" 2>/dev/null && fail "the stopped daemon is still alive"
+    # shellcheck disable=SC2086
+    wait_gone "helpers of the watchdog-killed daemon" $old_kids
+    journal_of -u eyelidd | grep -qi 'watchdog timeout' || { journal_of -u eyelidd | tail -n 20 >&2; fail "journal does not show the watchdog timeout"; }
+    rm -rf /etc/systemd/system/eyelidd.service.d
+    systemctl daemon-reload
+    systemctl reset-failed eyelidd
+    systemctl restart eyelidd || fail "restart after removing the watchdog drop-in failed"
+    wait_service watchdog-restored
+    [ "$(systemctl show -p WatchdogUSec --value eyelidd)" = 30s ] || fail "WatchdogSec not back to 30s"
+    ok "watchdog: a SIGSTOPped daemon is killed and restarted by systemd (3s drop-in, removed again)"
+
+    # --- Re-install over a running service ---------------------------------------------------
+    pid_before="$(main_pid)"
+    run_script install-again 0 "$INSTALL" --init systemd
+    grep -q "keeping existing /etc/eyelid/eyelid.toml" "$work/install-again.log" || fail "re-install did not keep the config"
+    grep -qx 'heartbeat_secs = 5' /etc/eyelid/eyelid.toml || fail "re-install changed the kept config"
+    if grep -q "setup-keys" "$work/install-again.log"; then fail "setup-keys hint shown although a seal key exists"; fi
+    wait_service reinstall
+    wait_notify reinstall
+    [ "$(main_pid)" != "$pid_before" ] || fail "re-install did not restart the service"
+    ok "re-install keeps configs and restarts the service"
+
+    # --- Refused install leaves the running install untouched --------------------------------
+    bin_before="$(stat -c %Y /usr/local/bin/eyelidd)"
+    unit_before="$(md5 "$SD_SYSTEM/eyelidd.service")"
+    cp /etc/eyelid/eyelid.toml "$work/toml.good"
+    sed -i 's/^heartbeat_secs = 5$/heartbeat_secs = "abc"/' /etc/eyelid/eyelid.toml
+    toml_bad="$(md5 /etc/eyelid/eyelid.toml)"
+    pid_before="$(main_pid)"
+    run_script install-invalid 1 "$INSTALL" --init systemd
+    grep -q "failed validation" "$work/install-invalid.log" || fail "validation failure not explained"
+    [ "$(md5 /etc/eyelid/eyelid.toml)" = "$toml_bad" ] || fail "failed install changed the config"
+    cp "$work/toml.good" /etc/eyelid/eyelid.toml
+    [ "$(stat -c %Y /usr/local/bin/eyelidd)" = "$bin_before" ] || fail "a refused install replaced the binary"
+    [ "$(md5 "$SD_SYSTEM/eyelidd.service")" = "$unit_before" ] || fail "a refused install replaced the unit"
+    svc_up && [ "$(main_pid)" = "$pid_before" ] || fail "a refused install restarted or stopped the service"
+    ok "a refused install (invalid config) changes nothing"
+
+    # --- Uninstall keeping state, then install again -----------------------------------------
+    run_script uninstall-keep 0 "$UNINSTALL" --init systemd
+    for _ in $(seq 1 50); do svc_down && break; sleep 0.1; done
+    svc_down || fail "uninstall left eyelidd running"
+    [ "$(systemctl is-enabled eyelidd 2>&1 || true)" != enabled ] || fail "uninstall left eyelidd enabled"
+    for _ in $(seq 1 50); do notify_down && break; sleep 0.1; done
+    notify_down || fail "uninstall left eyelid-notify running"
+    [ "$(systemctl is-enabled eyelid-notify 2>&1 || true)" != enabled ] || fail "uninstall left eyelid-notify enabled"
+    assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-top /usr/local/bin/eyelid-log /usr/local/bin/eyelid-notify /usr/local/libexec/eyelid/notify-mako
+    assert_gone "$SD_SYSTEM/eyelidd.service" "$SD_SYSTEM/eyelid-notify.service" /etc/systemd/system/multi-user.target.wants/eyelidd.service /etc/systemd/system/multi-user.target.wants/eyelid-notify.service
+    systemctl cat eyelidd >/dev/null 2>&1 && fail "systemd still knows eyelidd.service after uninstall"
+    for p in /etc/eyelid/eyelid.toml /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml /var/lib/eyelid/seal.key "$LOG/current.elog" "$SD_TMPFILES" "$SD_USER/eyelid-notify-desktop.service"; do
+        [ -e "$p" ] || fail "uninstall without --purge removed $p"
+    done
+    getent passwd eyelid >/dev/null || fail "uninstall without --purge removed user eyelid"
+    getent passwd eyelid-notify >/dev/null || fail "uninstall without --purge removed user eyelid-notify"
+    verify_expect "kept log verifies after uninstall" 0 "result ok" --key-file "$work/seed.hex" "$LOG"
+    run_script install-after-uninstall 0 "$INSTALL" --init systemd
+    wait_service reinstall-after-uninstall
+    wait_notify reinstall-after-uninstall
+    ok "uninstall keeps configs, key, log, account, tmpfiles and user unit; a later install picks them up"
+
+    # --- Uninstall --purge -------------------------------------------------------------------
+    run_script uninstall-purge 0 "$UNINSTALL" --init systemd --purge
+    svc_down || fail "purge left eyelidd running"
+    notify_down || fail "purge left eyelid-notify running"
+    assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-notify "$SD_SYSTEM/eyelidd.service" "$SD_SYSTEM/eyelid-notify.service" \
+        "$SD_USER/eyelid-notify-desktop.service" "$SD_TMPFILES" /etc/eyelid "$LOG" /var/lib/eyelid /run/eyelidd
+    if systemctl list-unit-files --no-legend 'eyelid*' | grep -q .; then fail "purge left unit files known to systemd"; fi
+    if getent passwd eyelid >/dev/null || getent group eyelid >/dev/null; then fail "purge left user or group eyelid"; fi
+    if getent passwd eyelid-notify >/dev/null; then fail "purge left user eyelid-notify"; fi
+    ok "uninstall --purge removes everything, append-only segments, tmpfiles entry and user unit included"
+    echo "PASS: systemd"
+}
+
 case "$STAGE" in
     unit) stage_unit ;;
     e2e)  stage_e2e ;;
     install) stage_install ;;
-    *)    echo "Usage: stages.sh <unit|e2e|install>" >&2; exit 2 ;;
+    systemd) stage_systemd ;;
+    *)    echo "Usage: stages.sh <unit|e2e|install|systemd>" >&2; exit 2 ;;
 esac

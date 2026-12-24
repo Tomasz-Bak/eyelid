@@ -63,7 +63,7 @@ pub fn spawn(user: &str, group: &str, hash_cache_capacity: usize) -> io::Result<
             let code = match child_main(helper_end, parent, uid, gid, hash_cache_capacity) {
                 Ok(()) => 0,
                 Err(e) => {
-                    eprintln!("eyelidd: exe helper failed: {e}");
+                    eyelid_common::error!("eyelidd: exe helper failed: {e}");
                     1
                 }
             };

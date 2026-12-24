@@ -16,7 +16,7 @@ fn main() {
     let config = match DaemonConfig::from_args_and_file(std::env::args()) {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!("Error: {}", err);
+            eyelid_common::error!("Error: {}", err);
             process::exit(1);
         }
     };
@@ -38,7 +38,7 @@ fn main() {
             match hasher.hash_file(path) {
                 Ok(h) => println!("{}  {}", eyelid_common::util::hex_encode_32(&h), path.display()),
                 Err(err) => {
-                    eprintln!("Error: cannot hash '{}': {}", path.display(), err);
+                    eyelid_common::error!("Error: cannot hash '{}': {}", path.display(), err);
                     failed = true;
                 }
             }
@@ -59,7 +59,7 @@ fn main() {
 
     // Install POSIX signal handlers for SIGINT, SIGTERM, and SIGHUP
     if let Err(err) = signals::install_handlers() {
-        eprintln!("Error installing signal handlers: {}", err);
+        eyelid_common::error!("Error installing signal handlers: {}", err);
         process::exit(1);
     }
 
@@ -68,7 +68,7 @@ fn main() {
         Some(path) => match PidFile::create(path) {
             Ok(pf) => Some(pf),
             Err(err) => {
-                eprintln!("Error creating PID file '{}': {}", path.display(), err);
+                eyelid_common::error!("Error creating PID file '{}': {}", path.display(), err);
                 process::exit(1);
             }
         },
@@ -79,13 +79,13 @@ fn main() {
     let coordinator = match Coordinator::new(config) {
         Ok(coord) => coord,
         Err(err) => {
-            eprintln!("Error initializing coordinator: {}", err);
+            eyelid_common::error!("Error initializing coordinator: {}", err);
             process::exit(1);
         }
     };
 
     if let Err(err) = coordinator.run() {
-        eprintln!("Daemon runtime error: {}", err);
+        eyelid_common::error!("Daemon runtime error: {}", err);
         process::exit(1);
     }
 }

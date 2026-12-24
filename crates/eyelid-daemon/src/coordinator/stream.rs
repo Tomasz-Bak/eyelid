@@ -169,7 +169,7 @@ fn write_frame(fd: RawFd, mut bytes: &[u8]) {
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            eprintln!("eyelidd: error: log write failed: {err}");
+            eyelid_common::error!("eyelidd: error: log write failed: {err}");
             std::process::exit(1);
         }
         bytes = &bytes[n as usize..];
@@ -272,7 +272,7 @@ impl BinarySink {
 
     /// stderr plus a notice frame, without a rotation check.
     fn notice_inner(&mut self, message: &str) {
-        eprintln!("Warning: {message}");
+        eyelid_common::warn!("Warning: {message}");
         self.notice_frame(message);
     }
 
@@ -541,7 +541,7 @@ impl Stream {
     pub(crate) fn notice(&self, message: &str) {
         match self {
             Stream::Ansi => {
-                eprintln!("Warning: {message}");
+                eyelid_common::warn!("Warning: {message}");
                 print_line(&ansi_notice(message));
             }
             Stream::Binary(sink) => {
