@@ -741,8 +741,14 @@ fn stale_sockets_are_evicted_by_age_only() {
     c.socket_table.insert(&socket(1000, 1), None);
     c.socket_table.insert(&socket(1001, now), None);
     c.evict_stale_sockets();
-    assert!(c.socket_table.get(proto::IPPROTO_TCP, 1000).is_none());
-    assert!(c.socket_table.get(proto::IPPROTO_TCP, 1001).is_some());
+    assert!(c
+        .socket_table
+        .get(proto::IPPROTO_TCP, proto::AF_INET, 1000)
+        .is_none());
+    assert!(c
+        .socket_table
+        .get(proto::IPPROTO_TCP, proto::AF_INET, 1001)
+        .is_some());
 
     // A timeout longer than the clock has run evicts nothing instead of underflowing.
     let mut config = quiet_config(None, None);
@@ -750,7 +756,10 @@ fn stale_sockets_are_evicted_by_age_only() {
     let c = Coordinator::new(config).ok().unwrap();
     c.socket_table.insert(&socket(1002, 1), None);
     c.evict_stale_sockets();
-    assert!(c.socket_table.get(proto::IPPROTO_TCP, 1002).is_some());
+    assert!(c
+        .socket_table
+        .get(proto::IPPROTO_TCP, proto::AF_INET, 1002)
+        .is_some());
 }
 
 #[test]

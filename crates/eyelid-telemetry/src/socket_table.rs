@@ -4,7 +4,7 @@
 //! DNS observer to attribute DNS queries to local processes based on client ephemeral ports.
 
 use eyelid_common::events::SocketEvent;
-use eyelid_common::proto::IPPROTO_UDP;
+use eyelid_common::proto::{AF_INET, AF_INET6, IPPROTO_UDP};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -24,17 +24,20 @@ pub struct SocketEntry {
     pub updated_ns: u64,
 }
 
+/// `(protocol, family, local_port)`: an IPv4 and an IPv6 socket may share a port number.
+type Endpoint = (u8, u8, u16);
+
 #[derive(Debug, Default)]
 struct SocketTableInner {
-    /// Maps `(protocol, local_port)` to the active `SocketEntry`.
-    by_endpoint: HashMap<(u8, u16), SocketEntry>,
-    /// Index mapping `pid` to all active `(protocol, local_port)` endpoints owned by that PID.
-    by_pid: HashMap<u32, Vec<(u8, u16)>>,
+    /// Maps each endpoint to the active `SocketEntry`.
+    by_endpoint: HashMap<Endpoint, SocketEntry>,
+    /// Index mapping `pid` to all active endpoints owned by that PID.
+    by_pid: HashMap<u32, Vec<Endpoint>>,
 }
 
 impl SocketTableInner {
     /// Removes an endpoint key from a PID's index, dropping the PID entry if no endpoints remain.
-    fn unindex(&mut self, pid: u32, key: (u8, u16)) {
+    fn unindex(&mut self, pid: u32, key: Endpoint) {
         if let Some(endpoints) = self.by_pid.get_mut(&pid) {
             endpoints.retain(|&k| k != key);
             if endpoints.is_empty() {
@@ -69,10 +72,10 @@ impl SocketTable {
 
     /// Inserts or updates a socket state transition in the table.
     ///
-    /// If an existing entry at `(event.protocol, event.sport)` was previously associated
-    /// with another PID, it is cleanly updated and removed from the previous PID index.
+    /// If an existing entry at `(event.protocol, event.family, event.sport)` was previously
+    /// associated with another PID, it is cleanly updated and removed from the previous PID index.
     pub fn insert(&self, event: &SocketEvent, comm: Option<String>) {
-        let key = (event.protocol, event.sport);
+        let key = (event.protocol, event.family, event.sport);
         let mut inner = self.write();
 
         // An endpoint previously registered to a different PID leaves that PID's index.
@@ -107,10 +110,13 @@ impl SocketTable {
         );
     }
 
-    /// Retrieves an entry matching `(protocol, local_port)`.
-    pub fn get(&self, protocol: u8, local_port: u16) -> Option<SocketEntry> {
+    /// Retrieves an entry matching `(protocol, family, local_port)`.
+    pub fn get(&self, protocol: u8, family: u8, local_port: u16) -> Option<SocketEntry> {
         let inner = self.read();
-        inner.by_endpoint.get(&(protocol, local_port)).cloned()
+        inner
+            .by_endpoint
+            .get(&(protocol, family, local_port))
+            .cloned()
     }
 
     /// Removes all socket entries associated with a terminating process ID.
@@ -140,7 +146,7 @@ impl SocketTable {
     pub fn cleanup_stale(&self, older_than_ns: u64) -> usize {
         let mut inner = self.write();
 
-        let stale_keys: Vec<(u8, u16)> = inner
+        let stale_keys: Vec<Endpoint> = inner
             .by_endpoint
             .iter()
             .filter(|(_, entry)| entry.updated_ns < older_than_ns)
@@ -167,9 +173,10 @@ impl SocketTable {
         self.len() == 0
     }
 
-    pub fn remove(&self, protocol: u8, local_port: u16) -> Option<SocketEntry> {
+    /// Removes the entry matching `(protocol, family, local_port)`.
+    pub fn remove(&self, protocol: u8, family: u8, local_port: u16) -> Option<SocketEntry> {
         let mut inner = self.write();
-        let key = (protocol, local_port);
+        let key = (protocol, family, local_port);
         let entry = inner.by_endpoint.remove(&key)?;
         inner.unindex(entry.pid, key);
         Some(entry)
@@ -178,6 +185,10 @@ impl SocketTable {
 
 impl eyelid_dns::PidResolver for SocketTable {
     /// The UDP socket bound to `client_port`, if its last routed datagram went to `server`.
+    ///
+    /// The family is the server's: UDP entries come from the `fib`/`fib6` routing lookups,
+    /// which report the family on the wire, so a dual-stack socket sending to an IPv4 server
+    /// is recorded as IPv4.
     ///
     /// In-memory only, because this runs on the single DNS thread: the pid and comm were
     /// recorded by the tap thread when the socket was inserted (from the exec event, or a
@@ -188,7 +199,11 @@ impl eyelid_dns::PidResolver for SocketTable {
         client_port: u16,
         server: IpAddr,
     ) -> Option<(u32, Option<String>)> {
-        let entry = self.get(IPPROTO_UDP, client_port)?;
+        let family = match server {
+            IpAddr::V4(_) => AF_INET,
+            IpAddr::V6(_) => AF_INET6,
+        };
+        let entry = self.get(IPPROTO_UDP, family, client_port)?;
         (entry.remote_addr == server).then_some((entry.pid, entry.comm))
     }
 }
@@ -204,12 +219,17 @@ mod tests {
     }
 
     fn ev(pid: u32, protocol: u8, sport: u16, daddr: &str, ts: u64) -> SocketEvent {
+        let daddr = ip(daddr);
+        let (family, saddr) = match daddr {
+            IpAddr::V4(_) => (AF_INET, ip("10.0.0.1")),
+            IpAddr::V6(_) => (AF_INET6, ip("fd00::1")),
+        };
         SocketEvent {
             pid,
             protocol,
-            family: 2,
-            saddr: ip("10.0.0.1"),
-            daddr: ip(daddr),
+            family,
+            saddr,
+            daddr,
             sport,
             dport: 53,
             old_state: 0,
@@ -224,7 +244,7 @@ mod tests {
         let t = SocketTable::new();
         assert!(t.is_empty());
         t.insert(&ev(5, IPPROTO_UDP, 4000, "9.9.9.9", 77), Some("dig".into()));
-        let e = t.get(IPPROTO_UDP, 4000).unwrap();
+        let e = t.get(IPPROTO_UDP, AF_INET, 4000).unwrap();
         assert_eq!(
             e,
             SocketEntry {
@@ -242,11 +262,42 @@ mod tests {
         );
         assert_eq!(t.len(), 1);
         assert_eq!(
-            t.get(IPPROTO_TCP, 4000),
+            t.get(IPPROTO_TCP, AF_INET, 4000),
             None,
             "protocol is part of the key"
         );
-        assert_eq!(t.get(IPPROTO_UDP, 4001), None);
+        assert_eq!(
+            t.get(IPPROTO_UDP, AF_INET6, 4000),
+            None,
+            "family is part of the key"
+        );
+        assert_eq!(t.get(IPPROTO_UDP, AF_INET, 4001), None);
+    }
+
+    #[test]
+    fn ipv4_and_ipv6_sockets_on_one_port_stay_apart() {
+        let t = SocketTable::new();
+        t.insert(&ev(1, IPPROTO_UDP, 4000, "9.9.9.9", 1), Some("v4".into()));
+        t.insert(
+            &ev(2, IPPROTO_UDP, 4000, "2620:fe::fe", 2),
+            Some("v6".into()),
+        );
+        assert_eq!(t.len(), 2, "neither socket overwrites the other");
+        assert_eq!(
+            t.resolve_udp_client(4000, ip("9.9.9.9")),
+            Some((1, Some("v4".into())))
+        );
+        assert_eq!(
+            t.resolve_udp_client(4000, ip("2620:fe::fe")),
+            Some((2, Some("v6".into())))
+        );
+        // Closing one family's socket leaves the other attributed.
+        assert_eq!(t.remove(IPPROTO_UDP, AF_INET6, 4000).unwrap().pid, 2);
+        assert_eq!(t.resolve_udp_client(4000, ip("2620:fe::fe")), None);
+        assert_eq!(t.get(IPPROTO_UDP, AF_INET, 4000).unwrap().pid, 1);
+        assert_eq!(t.remove_pid(2), 0);
+        assert_eq!(t.remove_pid(1), 1);
+        assert!(t.is_empty());
     }
 
     #[test]
@@ -255,7 +306,7 @@ mod tests {
         t.insert(&ev(1, IPPROTO_UDP, 4000, "9.9.9.9", 1), None);
         t.insert(&ev(2, IPPROTO_UDP, 4000, "9.9.9.9", 2), None);
         assert_eq!(t.len(), 1);
-        assert_eq!(t.get(IPPROTO_UDP, 4000).unwrap().pid, 2);
+        assert_eq!(t.get(IPPROTO_UDP, AF_INET, 4000).unwrap().pid, 2);
         // The old PID exiting must not evict the socket now owned by the new PID.
         assert_eq!(t.remove_pid(1), 0);
         assert_eq!(t.len(), 1);
@@ -269,7 +320,7 @@ mod tests {
         t.insert(&ev(1, IPPROTO_UDP, 4000, "9.9.9.9", 1), None);
         t.insert(&ev(1, IPPROTO_UDP, 4000, "8.8.8.8", 2), Some("x".into()));
         assert_eq!(t.len(), 1);
-        let e = t.get(IPPROTO_UDP, 4000).unwrap();
+        let e = t.get(IPPROTO_UDP, AF_INET, 4000).unwrap();
         assert_eq!(
             (e.remote_addr, e.comm.as_deref(), e.updated_ns),
             (ip("8.8.8.8"), Some("x"), 2)
@@ -287,16 +338,17 @@ mod tests {
         assert_eq!(t.remove_pid(1), 0);
         assert_eq!(t.remove_pid(99), 0);
         assert_eq!(t.len(), 1);
-        assert!(t.get(IPPROTO_UDP, 4002).is_some());
+        assert!(t.get(IPPROTO_UDP, AF_INET, 4002).is_some());
     }
 
     #[test]
     fn remove_returns_entry_and_unindexes_pid() {
         let t = SocketTable::new();
         t.insert(&ev(1, IPPROTO_UDP, 4000, "9.9.9.9", 1), None);
-        assert_eq!(t.remove(IPPROTO_UDP, 4001), None);
-        assert_eq!(t.remove(IPPROTO_UDP, 4000).unwrap().pid, 1);
-        assert_eq!(t.remove(IPPROTO_UDP, 4000), None);
+        assert_eq!(t.remove(IPPROTO_UDP, AF_INET, 4001), None);
+        assert_eq!(t.remove(IPPROTO_UDP, AF_INET6, 4000), None);
+        assert_eq!(t.remove(IPPROTO_UDP, AF_INET, 4000).unwrap().pid, 1);
+        assert_eq!(t.remove(IPPROTO_UDP, AF_INET, 4000), None);
         assert_eq!(t.remove_pid(1), 0);
     }
 
@@ -309,7 +361,7 @@ mod tests {
         assert_eq!(t.cleanup_stale(10), 0, "equal timestamp is not stale");
         assert_eq!(t.cleanup_stale(21), 2);
         assert_eq!(t.len(), 1);
-        assert!(t.get(IPPROTO_UDP, 4002).is_some());
+        assert!(t.get(IPPROTO_UDP, AF_INET, 4002).is_some());
         // Purged PIDs leave no index residue.
         assert_eq!(t.remove_pid(1), 0);
         assert_eq!(t.remove_pid(2), 0);

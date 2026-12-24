@@ -624,7 +624,7 @@ impl TapProcessor {
                 self.socket_table.insert(s, comm);
             }
         } else if s.new_state == proto::TCP_CLOSE {
-            self.socket_table.remove(s.protocol, s.sport);
+            self.socket_table.remove(s.protocol, s.family, s.sport);
         }
         self.note_encrypted_dns(s);
         self.check_socket_rules(s);
