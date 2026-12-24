@@ -10,7 +10,7 @@ Needs the tools under Prerequisites. `install.sh` detects the init system: syste
 **1. Build** (as your user):
 
 ```bash
-cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log -p eyelid-notify
+cargo build --release -p eyelid-daemon -p eyelid-init -p eyelid-tui -p eyelid-log -p eyelid-notify
 ```
 
 **2. Install and start** (as root). This creates the `eyelid` accounts, installs the binaries, configs and services, and starts `eyelidd` and `eyelid-notify`. `--viewer` lets your user read the log; log out and back in for the group to apply.
@@ -45,6 +45,23 @@ eyelid-log summary /var/log/eyelid                        # counts, top processe
 eyelid-log filter --type dns_query /var/log/eyelid        # records of one type
 eyelid-log verify --key-file seed.txt /var/log/eyelid     # chain and seals; best run off-host
 ```
+
+**6. Optional: record from early boot.** `eyelid-init` attaches the taps before the init system starts, so udev, module loading and early services are in the log as well (see "Early Boot Monitoring"). `install.sh` does not install it. If the kernel cannot execute the `init=` program it panics (with an initramfs, it drops to a rescue shell instead). So the binary must be on the root filesystem, not on a separate `/usr` that the initramfs does not mount, and you should try it for one boot before making it permanent.
+
+```bash
+sudo install -m 0755 target/release/eyelid-init /usr/local/sbin/eyelid-init
+```
+
+Try it once: at the GRUB menu press `e`, append `init=/usr/local/sbin/eyelid-init` to the line starting with `linux`, and boot with Ctrl-X. If your init is not `/sbin/init`, also append `eyelid_real_init=/path/to/init`. The edit is forgotten at the next boot. Then check:
+
+```bash
+sudo dmesg | grep eyelid-init     # taps attached and pinned in /sys/fs/bpf/eyelid; ...
+grep -o 'init=[^ ]*' /proc/cmdline
+```
+
+`eyelidd`'s start message (syslog on OpenRC, `journalctl -b -u eyelidd` on systemd) then reads `adopted the eBPF taps pinned in /sys/fs/bpf/eyelid (attached 1.2s after boot)`, with the time counted from kernel start, instead of `pinned the eBPF taps in /sys/fs/bpf/eyelid`, which means `eyelidd` loaded the taps itself. A loader failure is logged by `eyelid-init`, and the system boots without early monitoring.
+
+To make it permanent, add the parameter to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub` and regenerate the configuration: `sudo grub-mkconfig -o /boot/grub/grub.cfg`, or `sudo update-grub` on Debian and Ubuntu. Unlike `GRUB_CMDLINE_LINUX`, this variable leaves the recovery entries without the parameter as a fallback. With another boot loader, add it to that loader's kernel command line. To undo, remove the parameter and regenerate the configuration before deleting `/usr/local/sbin/eyelid-init`; `uninstall.sh` does not remove it.
 
 **Next:** detection rules and alert adapters (email, chat, desktop) are in "Detection Rules & Notifications". Installer details are in "Installation"; the init-specific details are in "OpenRC Service Integration" and "systemd Service Integration"; the log layout and how it is verified are in "Log Format and Layout" and "Log Integrity". To uninstall, run `sudo ./scripts/uninstall.sh`; add `--purge` to also remove the configs, the seal key, the log and the accounts.
 
@@ -288,7 +305,7 @@ Encrypted DNS cannot be read, but connections that look like it are logged as `e
 
 The eBPF taps are pinned in the BPF filesystem (`/sys/fs/bpf/eyelid`), so they keep recording into the kernel ring buffer while no daemon runs. `eyelidd` adopts a pinned set at start and drains what it recorded in the meantime; without one it loads and pins a new set. Daemon restarts (log rotation, crashes, upgrades) therefore do not lose process and socket events.
 
-`eyelid-init` attaches the taps before the rest of the system starts. Boot with the kernel parameter `init=/usr/local/sbin/eyelid-init` (with an initramfs this is the init it runs after switching to the real root): as PID 1 it mounts `/proc`, `/sys`, tracefs and the BPF filesystem if they are missing, attaches and pins the taps from a child process, and execs the real init (`eyelid_real_init=<path>` if given, else `/sbin/init`, falling back to `/etc/init`, `/bin/init`, `/bin/sh`) with the same arguments, about 15 ms later. Everything after that — udev and the processes it runs for each device, module loading, mounts, network setup — is in the log once `eyelidd` starts. Loading is fail-open: an error, a crash of the loader child or a load hanging past 10 s is logged to the kernel log and the boot continues without early monitoring.
+`eyelid-init` attaches the taps before the rest of the system starts; installing and enabling it is Quick Start step 6. Boot with the kernel parameter `init=/usr/local/sbin/eyelid-init` (with an initramfs this is the init it runs after switching to the real root): as PID 1 it mounts `/proc`, `/sys`, tracefs and the BPF filesystem if they are missing, attaches and pins the taps from a child process, and execs the real init (`eyelid_real_init=<path>` if given, else `/sbin/init`, falling back to `/etc/init`, `/bin/init`, `/bin/sh`) with the same arguments, about 15 ms later. Everything after that — udev and the processes it runs for each device, module loading, mounts, network setup — is in the log once `eyelidd` starts. Loading is fail-open: an error, a crash of the loader child or a load hanging past 10 s is logged to the kernel log and the boot continues without early monitoring.
 
 - The process snapshot written at daemon start then only contains user-space processes that started before the taps attached (with `eyelid-init`, essentially init itself); everything later comes from the ring buffer backlog, with its original timestamps, after the `boot` line.
 - The ring buffer holds 8 MiB (roughly 25,000 process events). When it fills before the daemon drains it, the kernel counts what it drops and the daemon reports it as a `notice` ("eBPF ring buffer was full: N events lost"); the count survives daemon restarts, so each loss is reported once.
