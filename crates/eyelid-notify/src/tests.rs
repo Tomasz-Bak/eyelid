@@ -71,12 +71,7 @@ fn missing_config_is_optional_only_at_the_default_path() {
 #[test]
 fn deliver_fans_out_by_severity_and_survives_a_failing_adapter() {
     let d = tmp("fanout");
-    let write = |name: &str, body: &str| {
-        let p = d.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        p
-    };
+    let write = |name: &str, body: &str| crate::adapter::tests::script(&d, name, body);
     let all = d.join("all.out");
     let high = d.join("high.out");
     let adapters = vec![

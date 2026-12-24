@@ -1,6 +1,5 @@
 use super::*;
 use crate::notification::Kind;
-use std::os::unix::fs::PermissionsExt;
 
 fn note(severity: Severity) -> Notification {
     Notification {
@@ -19,10 +18,21 @@ fn adapter(command: PathBuf, timeout: Duration) -> Adapter {
     Adapter { name: "t".into(), command, min_severity: Severity::Low, timeout, pass_env: Vec::new() }
 }
 
-fn script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+/// Creates an executable `/bin/sh` script at `dir/name`.
+///
+/// A child process writes it: if this multi-threaded test process held the writable fd, a
+/// sibling test forking an adapter at that moment would inherit it, and executing the script
+/// would fail with ETXTBSY until that child execs.
+pub(crate) fn script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
     let p = dir.join(name);
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(&p)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(format!("#!/bin/sh\n{body}\n").as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success(), "could not create {}", p.display());
     p
 }
 
@@ -100,7 +110,8 @@ fn receives_json_line_and_minimal_env() {
         &d,
         "h.sh",
         &format!(
-            "cat > {o}; echo \"$EYELID_RULE $EYELID_SEVERITY $EYELID_TYPE $EYELID_HOST [$EYELID_PID] [$EYELID_COMM] $EYELID_SUMMARY\" >> {o}; echo \"home=${{HOME-unset}}\" >> {o}",
+            // printf, not echo: dash's echo expands the backslash escapes under test.
+            "cat > {o}; printf '%s\\n' \"$EYELID_RULE $EYELID_SEVERITY $EYELID_TYPE $EYELID_HOST [$EYELID_PID] [$EYELID_COMM] $EYELID_SUMMARY\" \"home=${{HOME-unset}}\" >> {o}",
             o = out.display()
         ),
     );

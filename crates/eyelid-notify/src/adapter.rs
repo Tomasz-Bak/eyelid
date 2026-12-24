@@ -260,4 +260,4 @@ pub fn parse_config(content: &str) -> Result<Vec<Adapter>, String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
