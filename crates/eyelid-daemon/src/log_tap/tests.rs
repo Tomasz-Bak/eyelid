@@ -20,10 +20,10 @@ fn dfid_name(handle_bytes: u32, name: &[u8]) -> Vec<u8> {
     let mut body = vec![0u8; FSID_LEN];
     body.extend_from_slice(&handle_bytes.to_ne_bytes());
     body.extend_from_slice(&1i32.to_ne_bytes());
-    body.extend(std::iter::repeat(0xAB).take(handle_bytes as usize));
+    body.extend(std::iter::repeat_n(0xAB, handle_bytes as usize));
     body.extend_from_slice(name);
     body.push(0);
-    while (INFO_HEADER_LEN + body.len()) % 4 != 0 {
+    while !(INFO_HEADER_LEN + body.len()).is_multiple_of(4) {
         body.push(0);
     }
     let mut r = vec![INFO_TYPE_DFID_NAME, 0];
@@ -215,10 +215,7 @@ fn describe_joins_ops_and_sanitizes_comm() {
 fn sanitize_comm_trims_and_caps() {
     assert_eq!(sanitize_comm(b"bash\n").as_deref(), Some("bash"));
     assert_eq!(sanitize_comm(b"\n"), None);
-    assert_eq!(
-        sanitize_comm(&vec![b'x'; 200]).map(|s| s.len()),
-        Some(COMM_CAP)
-    );
+    assert_eq!(sanitize_comm(&[b'x'; 200]).map(|s| s.len()), Some(COMM_CAP));
 }
 
 #[test]

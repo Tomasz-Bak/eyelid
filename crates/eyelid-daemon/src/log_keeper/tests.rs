@@ -178,7 +178,7 @@ fn retention_stops_at_minimum_age_and_reports_over_budget() {
     };
     let now = 20 * DAY_NS;
     let segs = [
-        seg(1, 10, 1 * DAY_NS),
+        seg(1, 10, DAY_NS),
         seg(2, 10, 18 * DAY_NS),
         seg(3, 10, 19 * DAY_NS),
         seg(4, 0, now),
@@ -296,7 +296,7 @@ fn decoding_rejects_truncation_and_oversized_counts() {
 
     let mut long = vec![VERSION, 1];
     long.extend_from_slice(&((MAX_NOTICE_LEN as u16) + 1).to_le_bytes());
-    long.extend(std::iter::repeat(b'a').take(MAX_NOTICE_LEN + 1));
+    long.extend(std::iter::repeat_n(b'a', MAX_NOTICE_LEN + 1));
     assert!(decode_response(&long).is_err());
 
     let mut bad_utf8 = vec![VERSION, 1, 1, 0, 0xff];

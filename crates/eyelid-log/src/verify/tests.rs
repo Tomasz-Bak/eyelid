@@ -588,10 +588,10 @@ fn torn_tail_of_the_newest_file_is_a_live_write_warning() {
 
     // The same damage in an older file followed by a clean run is the unclean-stop case
     // below; followed by nothing but a later file without a new run it is an error.
-    let p = (|| {
+    let p = {
         let f = std::fs::File::open(&path).unwrap();
         eyelid_logfmt::segment::tail_link(&f).unwrap().unwrap()
-    })();
+    };
     let mut enc = FrameEncoder::new(None);
     let mut next = Vec::new();
     next.extend_from_slice(enc.encode(&Body::SegmentStart(SegmentStart {

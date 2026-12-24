@@ -562,6 +562,13 @@ fn keeper_error(dir: &Path, err: KeeperError) -> io::Error {
     ))
 }
 
+/// Log keeper (client and process), log tamper tap and seal store opened for a binary log.
+type LogServices = (
+    Option<(KeeperClient, KeeperProcess)>,
+    Option<LogTap>,
+    Option<SealStore>,
+);
+
 /// Log directory, keeper, tamper tap and seal state, all opened while still root. Only for the
 /// binary format: ANSI output has no log files. A log directory that cannot be opened and an
 /// unusable sealing configuration stop startup; a missing or unusable seal key and a missing
@@ -570,14 +577,7 @@ fn keeper_error(dir: &Path, err: KeeperError) -> io::Error {
 ///
 /// Order matters: the keeper is forked before the seal key is read, so no key material exists
 /// in the parent when a helper is forked (the exe helper is forked even earlier).
-fn open_log_services(
-    config: &DaemonConfig,
-    notices: &mut Vec<String>,
-) -> io::Result<(
-    Option<(KeeperClient, KeeperProcess)>,
-    Option<LogTap>,
-    Option<SealStore>,
-)> {
+fn open_log_services(config: &DaemonConfig, notices: &mut Vec<String>) -> io::Result<LogServices> {
     if config.format != OutputFormat::Binary {
         return Ok((None, None, None));
     }

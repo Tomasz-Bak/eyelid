@@ -45,7 +45,7 @@ fn dns(full: bool, answers: usize) -> Body {
                 if i % 2 == 0 {
                     v4(&format!("192.0.2.{}", i % 250))
                 } else {
-                    v4(&format!("2001:db8::{:x}", i))
+                    v4(&format!("2001:db8::{i:x}"))
                 }
             })
             .collect(),

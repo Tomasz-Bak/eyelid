@@ -630,7 +630,7 @@ Encrypted DNS
     #[test]
     fn boots_classify_how_the_previous_run_ended() {
         let mut b = SummaryBuilder::new(5);
-        b.add_body(&boot(1 * SEC, Some("0123456789abcdef")));
+        b.add_body(&boot(SEC, Some("0123456789abcdef")));
         b.add_body(&shutdown(2 * SEC));
         b.add_body(&boot(3 * SEC, None));
         b.add_body(&boot(4 * SEC, Some("abc")));
@@ -815,7 +815,7 @@ Encrypted DNS
             details: Vec::new(),
         };
         let mut b = SummaryBuilder::new(5);
-        b.add_body(&Body::Alert(alert(1 * SEC, None, None)));
+        b.add_body(&Body::Alert(alert(SEC, None, None)));
         b.add_body(&Body::Alert(alert(2 * SEC, Some(3), None)));
         let s = b.finish();
         let text = s.to_string();
@@ -850,7 +850,7 @@ Encrypted DNS
         feed(
             &mut b,
             &mut procs,
-            &exec(7, 1, "ev\x1b[2Jil", "/tmp/x\ny", 1 * SEC),
+            &exec(7, 1, "ev\x1b[2Jil", "/tmp/x\ny", SEC),
         );
         feed(
             &mut b,

@@ -80,7 +80,7 @@ impl Seed {
             return None;
         }
         let mut out = [0u8; 32];
-        for (i, pair) in b.chunks_exact(2).enumerate() {
+        for (i, pair) in b.as_chunks::<2>().0.iter().enumerate() {
             match (hex_val(pair[0]), hex_val(pair[1])) {
                 (Some(hi), Some(lo)) => out[i] = hi << 4 | lo,
                 _ => {

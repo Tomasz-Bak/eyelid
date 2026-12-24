@@ -116,7 +116,7 @@ pub fn bpffs_mounted() -> bool {
     };
     // SAFETY: `path` is NUL-terminated and `st` is a valid out-pointer.
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    unsafe { libc::statfs(path.as_ptr(), &mut st) == 0 && st.f_type as i64 == BPF_FS_MAGIC }
+    unsafe { libc::statfs(path.as_ptr(), &mut st) == 0 && st.f_type == BPF_FS_MAGIC }
 }
 
 /// Opens the pinned taps. `Ok(None)`: nothing is pinned. `Err(reason)`: something is pinned

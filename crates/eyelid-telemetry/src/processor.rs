@@ -435,7 +435,7 @@ impl TapProcessor {
             if r.enabled
                 && !r.allow_ports.contains(&s.sport)
                 && !r.allow_comms.contains(name)
-                && !(r.ignore_loopback && s.saddr.is_loopback())
+                && (!r.ignore_loopback || !s.saddr.is_loopback())
                 && dedup_allows(
                     &mut self.recent_alerts,
                     RULE_NEW_LISTENER,

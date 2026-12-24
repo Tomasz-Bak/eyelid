@@ -441,6 +441,10 @@ pub(crate) struct Started {
 }
 
 /// The telemetry stream, shared as `Arc<Stream>`.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one long-lived value per daemon; its size is irrelevant"
+)]
 pub(crate) enum Stream {
     Ansi,
     Binary(Mutex<BinarySink>),

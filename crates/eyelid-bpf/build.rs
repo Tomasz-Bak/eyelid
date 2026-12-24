@@ -23,7 +23,7 @@ fn find_clang() -> Option<PathBuf> {
 
     // 3. Search versioned LLVM paths (/usr/lib/llvm/*/bin/clang)
     for ver in (16..=30).rev() {
-        let candidate = PathBuf::from(format!("/usr/lib/llvm/{}/bin/clang", ver));
+        let candidate = PathBuf::from(format!("/usr/lib/llvm/{ver}/bin/clang"));
         if is_clang(&candidate) {
             return Some(candidate);
         }

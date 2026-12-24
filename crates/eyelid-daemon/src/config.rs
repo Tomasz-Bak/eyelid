@@ -52,7 +52,7 @@ impl FromStr for OutputFormat {
             "binary" => Ok(OutputFormat::Binary),
             other => Err(ConfigError::InvalidValue {
                 key: "format".to_string(),
-                message: format!("unknown format '{}', expected 'ansi' or 'binary'", other),
+                message: format!("unknown format '{other}', expected 'ansi' or 'binary'"),
             }),
         }
     }
@@ -76,13 +76,13 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ConfigError::Io(err) => write!(f, "I/O error: {}", err),
-            ConfigError::Parse(msg) => write!(f, "Parse error: {}", msg),
+            ConfigError::Io(err) => write!(f, "I/O error: {err}"),
+            ConfigError::Parse(msg) => write!(f, "Parse error: {msg}"),
             ConfigError::InvalidValue { key, message } => {
-                write!(f, "Invalid value for '{}': {}", key, message)
+                write!(f, "Invalid value for '{key}': {message}")
             }
-            ConfigError::MissingValue(arg) => write!(f, "Missing value for argument '{}'", arg),
-            ConfigError::UnknownArgument(arg) => write!(f, "Unknown argument '{}'", arg),
+            ConfigError::MissingValue(arg) => write!(f, "Missing value for argument '{arg}'"),
+            ConfigError::UnknownArgument(arg) => write!(f, "Unknown argument '{arg}'"),
         }
     }
 }

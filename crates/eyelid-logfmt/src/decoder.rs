@@ -201,6 +201,10 @@ pub enum Step {
 
 type Decoded = Result<(Body, Option<SealTrailer>), DecodeError>;
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "short-lived per-frame value; boxing Accept would allocate on every decoded frame"
+)]
 enum Cand {
     Accept(Header, Decoded),
     Reject,
@@ -650,7 +654,7 @@ impl StreamDecoder {
                     | TelemetryRecord::SocketState(_)
             )
         ) && !snapshot
-            && self.boot_ts.map_or(true, |b| h.ts >= b)
+            && self.boot_ts.is_none_or(|b| h.ts >= b)
         {
             self.live_seen = true;
         }

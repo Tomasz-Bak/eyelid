@@ -148,19 +148,19 @@ fn records(frames: &[Frame]) -> Vec<&TelemetryRecord> {
 
 /// Config that needs no root and no kernel: no capture, no taps, no log directory.
 fn quiet_config(rules: Option<&Path>, whitelist: Option<&Path>) -> DaemonConfig {
-    let mut config = DaemonConfig::default();
-    config.format = OutputFormat::Ansi;
-    config.observe = false;
-    config.bpf = false;
-    config.rules_path = rules.map(Path::to_path_buf);
+    let mut config = DaemonConfig {
+        format: OutputFormat::Ansi,
+        observe: false,
+        bpf: false,
+        rules_path: rules.map(Path::to_path_buf),
+        ..DaemonConfig::default()
+    };
     config.whitelist_path = whitelist.map(Path::to_path_buf);
     config
 }
 
 fn coordinator(rules: Option<&Path>, whitelist: Option<&Path>) -> Coordinator {
-    Coordinator::new(quiet_config(rules, whitelist))
-        .ok()
-        .expect("coordinator starts without privileges")
+    Coordinator::new(quiet_config(rules, whitelist)).expect("coordinator starts without privileges")
 }
 
 fn processor(c: &Coordinator) -> TapProcessor {

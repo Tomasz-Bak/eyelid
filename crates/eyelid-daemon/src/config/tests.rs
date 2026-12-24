@@ -237,8 +237,10 @@ fn rules_file_rejects_typos_and_bad_values() {
 
 #[test]
 fn validate_sealing_checks_heartbeat_against_epoch() {
-    let mut config = DaemonConfig::default();
-    config.heartbeat_secs = 60;
+    let mut config = DaemonConfig {
+        heartbeat_secs: 60,
+        ..DaemonConfig::default()
+    };
     assert!(config.validate_sealing(900).is_ok());
     config.heartbeat_secs = 900;
     assert!(config.validate_sealing(900).is_ok());
@@ -610,9 +612,11 @@ fn log_bounds_are_inclusive_at_both_ends() {
 
 #[test]
 fn policy_mirrors_the_log_settings() {
-    let mut log = LogConfig::default();
-    log.retain_age = Some(Duration::from_secs(9 * 86_400));
-    log.append_only = false;
+    let log = LogConfig {
+        retain_age: Some(Duration::from_secs(9 * 86_400)),
+        append_only: false,
+        ..LogConfig::default()
+    };
     let policy = log.policy();
     assert_eq!(policy.segment_max_bytes, log.segment_max_bytes);
     assert_eq!(policy.segment_max_age, log.segment_max_age);
@@ -624,8 +628,10 @@ fn policy_mirrors_the_log_settings() {
 
 #[test]
 fn validate_sealing_messages_name_the_heartbeat_key() {
-    let mut config = DaemonConfig::default();
-    config.heartbeat_secs = 0;
+    let mut config = DaemonConfig {
+        heartbeat_secs: 0,
+        ..DaemonConfig::default()
+    };
     let err = config.validate_sealing(900).unwrap_err();
     assert!(
         matches!(&err, ConfigError::InvalidValue { key, .. } if key == "daemon.heartbeat_secs")

@@ -61,7 +61,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, UsageError
         }
     }
 
-    let path = path_arg.unwrap_or_else(|| follow::default_log_path());
+    let path = path_arg.unwrap_or_else(follow::default_log_path);
     Ok(Cli::Run { path, replay_mb })
 }
 

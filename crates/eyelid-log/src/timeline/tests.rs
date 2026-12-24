@@ -268,13 +268,18 @@ fn implicit_instances_need_a_pid_selector_with_agreeing_comm() {
     let sock_rec = sock(42, 1, 2, 0, proto::TCP_ESTABLISHED, T0);
     let dns_rec = dns(Some(42), Some("curl"), "a.b", T0);
     // comm alone, exe alone, hash alone: an exec is required.
-    assert!(run(by_comm("curl"), Filter::default(), &[dns_rec.clone()]).is_empty());
+    assert!(run(
+        by_comm("curl"),
+        Filter::default(),
+        std::slice::from_ref(&dns_rec)
+    )
+    .is_empty());
     let exe_only = Selector {
         pid: Some(42),
         exe: Some("x".into()),
         ..Selector::default()
     };
-    assert!(run(exe_only, Filter::default(), &[dns_rec.clone()]).is_empty());
+    assert!(run(exe_only, Filter::default(), std::slice::from_ref(&dns_rec)).is_empty());
     // pid+comm: the record's own comm must agree; a socket carries none.
     let both = |c: &str| Selector {
         pid: Some(42),
@@ -282,7 +287,12 @@ fn implicit_instances_need_a_pid_selector_with_agreeing_comm() {
         ..Selector::default()
     };
     assert_eq!(
-        run(both("curl"), Filter::default(), &[dns_rec.clone()]).len(),
+        run(
+            both("curl"),
+            Filter::default(),
+            std::slice::from_ref(&dns_rec)
+        )
+        .len(),
         1
     );
     assert!(run(both("wget"), Filter::default(), &[dns_rec]).is_empty());

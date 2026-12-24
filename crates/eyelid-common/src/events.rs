@@ -475,7 +475,7 @@ pub fn format_time(timestamp_ns: u64) -> String {
     let secs = total_secs % 60;
     let mins = (total_secs / 60) % 60;
     let hours = (total_secs / 3600) % 24;
-    format!("{:02}:{:02}:{:02}.{:03}", hours, mins, secs, millis)
+    format!("{hours:02}:{mins:02}:{secs:02}.{millis:03}")
 }
 
 #[cfg(test)]

@@ -152,8 +152,8 @@ fn rig(name: &str, plan: Vec<Plan>, max_bytes: u64) -> Rig {
 fn frames_of(path: &Path) -> Vec<Frame> {
     FrameReader::from_decoder(File::open(path).unwrap(), StreamDecoder::new())
         .map(|item| item.unwrap())
-        .filter_map(|item| match item {
-            Item::Frame(f) => Some(f),
+        .map(|item| match item {
+            Item::Frame(f) => f,
             Item::Anomaly(a) => panic!("anomaly {a:?}"),
         })
         .collect()

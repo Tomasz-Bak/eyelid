@@ -234,7 +234,7 @@ mod tests {
         let mut enc = ok_response("").encode();
         let too_long = (MAX_PATH_LEN + 1) as u16;
         enc[33..35].copy_from_slice(&too_long.to_le_bytes());
-        enc.extend(std::iter::repeat(b'a').take(MAX_PATH_LEN + 1));
+        enc.extend(std::iter::repeat_n(b'a', MAX_PATH_LEN + 1));
         assert_eq!(Response::decode(&enc), None);
     }
 

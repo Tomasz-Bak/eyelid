@@ -322,7 +322,7 @@ pub(crate) fn resolve_target(
         if grp.is_null() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                format!("Target group '{}' not found in system database", group),
+                format!("Target group '{group}' not found in system database"),
             ));
         }
         let gid = (*grp).gr_gid;
@@ -336,7 +336,7 @@ pub(crate) fn resolve_target(
         if pwd.is_null() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                format!("Target user '{}' not found in system database", user),
+                format!("Target user '{user}' not found in system database"),
             ));
         }
         let uid = (*pwd).pw_uid;

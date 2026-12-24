@@ -16,7 +16,7 @@ const TAIL_WINDOW: u64 = 1 << 20;
 
 /// File name of segment `index`: `eyelidd-0000000042.elog`.
 pub fn segment_name(index: u64) -> String {
-    format!("{PREFIX}{index:0width$}{SUFFIX}", width = DIGITS)
+    format!("{PREFIX}{index:0DIGITS$}{SUFFIX}")
 }
 
 /// Inverse of [`segment_name`]; `None` for any other name.
@@ -253,7 +253,10 @@ mod tests {
     fn tail_link_widens_past_garbage() {
         let (mut bytes, _, (link, seq)) = frames(20);
         // Garbage without a magic byte pair, longer than the first window.
-        bytes.extend(std::iter::repeat(0x55u8).take(TAIL_WINDOW as usize + 200 * 1024));
+        bytes.extend(std::iter::repeat_n(
+            0x55u8,
+            TAIL_WINDOW as usize + 200 * 1024,
+        ));
         let t = tail_of(&bytes, "garbage").unwrap();
         assert_eq!(t.link, link);
         assert_eq!(t.seq, seq);
