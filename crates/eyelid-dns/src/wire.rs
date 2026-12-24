@@ -258,3 +258,6 @@ pub fn parse_answer_addrs(packet: &[u8]) -> Vec<IpAddr> {
 
     addrs
 }
+
+#[cfg(test)]
+mod tests;

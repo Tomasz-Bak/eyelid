@@ -304,3 +304,6 @@ fn main() {
     drop(term);
     std::process::exit(0);
 }
+
+#[cfg(test)]
+mod tests;

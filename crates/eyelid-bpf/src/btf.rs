@@ -211,3 +211,6 @@ pub(crate) fn member_byte_offset(btf: &[u8], struct_name: &str, member: &str) ->
         )),
     }
 }
+
+#[cfg(test)]
+mod tests;

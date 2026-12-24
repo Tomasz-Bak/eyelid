@@ -111,3 +111,119 @@ impl Response {
         Some(Self { status, hash, path })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok_response(path: &str) -> Response {
+        Response { status: Status::Ok, hash: [0xAA; 32], path: path.to_string() }
+    }
+
+    #[test]
+    fn request_round_trip_and_layout() {
+        let req = Request::new(0x0102_0304, "bash");
+        let buf = req.encode();
+        assert_eq!(buf.len(), REQUEST_LEN);
+        assert_eq!(&buf[..4], &[4, 3, 2, 1], "pid is little endian");
+        assert_eq!(&buf[4..8], b"bash");
+        assert!(buf[8..].iter().all(|&b| b == 0), "comm is NUL padded");
+        assert_eq!(Request::decode(&buf), Some(req));
+    }
+
+    #[test]
+    fn request_comm_is_truncated_to_15_bytes_keeping_a_nul() {
+        let req = Request::new(1, "a-very-long-command-name");
+        assert_eq!(&req.comm[..15], b"a-very-long-com");
+        assert_eq!(req.comm[15], 0);
+        assert_eq!(Request::new(1, "123456789012345").comm[15], 0);
+    }
+
+    #[test]
+    fn request_decode_requires_exact_length() {
+        let buf = Request::new(1, "x").encode();
+        assert_eq!(Request::decode(&[]), None);
+        assert_eq!(Request::decode(&buf[..REQUEST_LEN - 1]), None);
+        let mut long = buf.to_vec();
+        long.push(0);
+        assert_eq!(Request::decode(&long), None);
+    }
+
+    #[test]
+    fn request_decode_keeps_raw_comm_bytes() {
+        let mut buf = [0xFFu8; REQUEST_LEN];
+        buf[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let req = Request::decode(&buf).unwrap();
+        assert_eq!(req.pid, u32::MAX);
+        assert_eq!(req.comm, [0xFF; COMM_LEN]);
+    }
+
+    #[test]
+    fn response_round_trip_for_every_status() {
+        for status in [Status::Ok, Status::Gone, Status::Mismatch, Status::Unreadable] {
+            let r = Response { status, hash: [7; 32], path: "/usr/bin/ls".into() };
+            assert_eq!(Response::decode(&r.encode()), Some(r));
+        }
+    }
+
+    #[test]
+    fn response_layout_and_failed_constructor() {
+        let enc = ok_response("/a").encode();
+        assert_eq!(enc.len(), 35 + 2);
+        assert_eq!(enc[0], 0);
+        assert_eq!(&enc[33..35], &[2, 0], "path_len is little endian");
+        assert_eq!(&enc[35..], b"/a");
+
+        let failed = Response::failed(Status::Gone);
+        assert_eq!(failed.encode().len(), 35);
+        assert_eq!(Response::decode(&failed.encode()), Some(failed));
+    }
+
+    #[test]
+    fn response_path_is_capped_at_max_path_len() {
+        let r = ok_response(&"a".repeat(MAX_PATH_LEN + 100));
+        let enc = r.encode();
+        assert_eq!(enc.len(), MAX_RESPONSE_LEN);
+        let back = Response::decode(&enc).unwrap();
+        assert_eq!(back.path.len(), MAX_PATH_LEN);
+
+        let exact = ok_response(&"b".repeat(MAX_PATH_LEN));
+        assert_eq!(Response::decode(&exact.encode()), Some(exact));
+    }
+
+    #[test]
+    fn response_decode_rejects_truncated_and_padded_frames() {
+        let enc = ok_response("/usr/bin/ls").encode();
+        for len in 0..enc.len() {
+            assert_eq!(Response::decode(&enc[..len]), None, "len {len}");
+        }
+        let mut padded = enc.clone();
+        padded.push(0);
+        assert_eq!(Response::decode(&padded), None);
+    }
+
+    #[test]
+    fn response_decode_rejects_unknown_status() {
+        let mut enc = ok_response("/x").encode();
+        enc[0] = 4;
+        assert_eq!(Response::decode(&enc), None);
+        enc[0] = 0xFF;
+        assert_eq!(Response::decode(&enc), None);
+    }
+
+    #[test]
+    fn response_decode_rejects_oversized_declared_length() {
+        let mut enc = ok_response("").encode();
+        let too_long = (MAX_PATH_LEN + 1) as u16;
+        enc[33..35].copy_from_slice(&too_long.to_le_bytes());
+        enc.extend(std::iter::repeat(b'a').take(MAX_PATH_LEN + 1));
+        assert_eq!(Response::decode(&enc), None);
+    }
+
+    #[test]
+    fn response_decode_rejects_non_utf8_path() {
+        let mut enc = ok_response("ab").encode();
+        enc[35] = 0xFF;
+        assert_eq!(Response::decode(&enc), None);
+    }
+}

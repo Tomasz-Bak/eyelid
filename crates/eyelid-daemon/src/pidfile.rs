@@ -116,3 +116,102 @@ impl Drop for PidFile {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+    /// Unique scratch directory, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "eyelid-pidfile-{}-{}",
+                std::process::id(),
+                NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn create_writes_the_pid_and_makes_missing_parent_directories() {
+        let s = Scratch::new();
+        let path = s.0.join("run/nested/eyelidd.pid");
+        let pidfile = PidFile::create(&path).unwrap();
+        assert_eq!(pidfile.path(), path);
+        assert!(pidfile.fd() >= 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{}\n", std::process::id()));
+    }
+
+    #[test]
+    fn a_second_daemon_is_refused_and_leaves_the_pid_alone() {
+        let s = Scratch::new();
+        let path = s.0.join("eyelidd.pid");
+        let first = PidFile::create(&path).unwrap();
+        let err = PidFile::create(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(err.to_string().contains(&path.display().to_string()), "{err}");
+        assert!(err.to_string().contains("already locked"), "{err}");
+        // The refused attempt neither truncated the file nor released the first lock.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{}\n", std::process::id()));
+        assert!(PidFile::create(&path).is_err());
+        drop(first);
+    }
+
+    #[test]
+    fn drop_empties_but_keeps_the_file_and_frees_the_lock() {
+        let s = Scratch::new();
+        let path = s.0.join("eyelidd.pid");
+        drop(PidFile::create(&path).unwrap());
+        // Kept, so the lock keeps living on one inode; but it no longer advertises a pid.
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        let again = PidFile::create(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{}\n", std::process::id()));
+        drop(again);
+    }
+
+    #[test]
+    fn a_stale_unlocked_file_is_taken_over_and_fully_overwritten() {
+        let s = Scratch::new();
+        let path = s.0.join("eyelidd.pid");
+        // Left behind by a crashed daemon: no lock, a long dead pid and trailing garbage.
+        std::fs::write(&path, "4194999\nstale stale stale stale stale\n").unwrap();
+        let _pidfile = PidFile::create(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{}\n", std::process::id()));
+    }
+
+    #[test]
+    fn the_descriptor_does_not_leak_into_children() {
+        let s = Scratch::new();
+        let pidfile = PidFile::create(s.0.join("eyelidd.pid")).unwrap();
+        let flags = unsafe { libc::fcntl(pidfile.fd(), libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    }
+
+    #[test]
+    fn unusable_paths_are_errors() {
+        let s = Scratch::new();
+        // A path with an interior NUL cannot be passed to open(2).
+        let err = PidFile::create(PathBuf::from("a\0b")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        // The parent is a regular file.
+        let blocker = s.0.join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        assert!(PidFile::create(blocker.join("eyelidd.pid")).is_err());
+        // The pid file itself is a directory.
+        assert!(PidFile::create(&s.0).is_err());
+    }
+}

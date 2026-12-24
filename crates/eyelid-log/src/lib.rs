@@ -2,6 +2,8 @@
 //! binary (`.elog`) logs.
 
 pub mod coverage;
+#[cfg(test)]
+mod fixtures;
 pub mod filter;
 pub mod input;
 pub mod keys;

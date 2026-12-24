@@ -180,3 +180,6 @@ impl KeyReader {
         self.deadline.map(|d| d.saturating_duration_since(now))
     }
 }
+
+#[cfg(test)]
+mod tests;

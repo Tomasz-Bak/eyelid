@@ -187,3 +187,87 @@ fn sanitize_comm_trims_and_caps() {
     assert_eq!(sanitize_comm(b"\n"), None);
     assert_eq!(sanitize_comm(&vec![b'x'; 200]).map(|s| s.len()), Some(COMM_CAP));
 }
+
+#[test]
+fn unavailable_errors_get_operator_wording() {
+    let dir = Path::new("/var/log/eyelid");
+    let reason = |errno| unavailable_reason(&io::Error::from_raw_os_error(errno), dir);
+    for errno in [libc::EPERM, libc::EACCES] {
+        let r = reason(errno).unwrap();
+        assert!(r.contains("CAP_SYS_ADMIN"), "{r}");
+    }
+    for errno in [libc::ENOENT, libc::ENOTDIR] {
+        assert_eq!(reason(errno).unwrap(), "log directory '/var/log/eyelid' does not exist");
+    }
+    for errno in [libc::ENOSYS, libc::EINVAL, libc::EOPNOTSUPP, libc::ENODEV, libc::EXDEV] {
+        let r = reason(errno).unwrap();
+        assert!(r.starts_with("not supported by this kernel or filesystem: "), "{r}");
+    }
+    // Anything else is a bug worth the full error, not a quiet disable; so is an error
+    // that has no errno at all.
+    assert!(reason(libc::EIO).is_none());
+    assert!(reason(libc::ENOMEM).is_none());
+    assert!(unavailable_reason(&io::Error::other("boom"), dir).is_none());
+}
+
+#[test]
+fn describe_marks_unknown_comm_and_handles_overflow_pid() {
+    let t = Tamper { pid: 0, comm: None, ops: TamperOps::OVERFLOW, path: "/d".into() };
+    assert_eq!(describe(&t), "pid 0 ?: overflow");
+}
+
+#[test]
+fn negative_pid_is_treated_as_unknown_and_never_skipped_by_accident() {
+    let mut p = Pipeline::new(&[0], Path::new("/d"));
+    let t0 = Instant::now();
+    // fanotify reports pid -1 for events it cannot attribute; it maps to pid 0, which a
+    // skip list entry of 0 filters like any other pid, and no comm is looked up for it.
+    let ev = RawEvent { mask: libc::FAN_DELETE, fd: -1, pid: -1, name: Some("x".into()) };
+    assert!(p.admit(&ev, t0, |_| panic!("no comm for pid 0")).is_none());
+    let mut p = Pipeline::new(&[], Path::new("/d"));
+    let t = p.admit(&ev, t0, |_| panic!("no comm for pid 0")).unwrap();
+    assert_eq!((t.pid, t.comm), (0, None));
+}
+
+#[test]
+fn coalesced_and_dropped_events_are_not_counted_as_emitted() {
+    let mut p = Pipeline::new(&[], Path::new("/d"));
+    let t0 = Instant::now();
+    let ev = RawEvent { mask: libc::FAN_ATTRIB, fd: -1, pid: 5, name: Some("a".into()) };
+    assert!(p.admit(&ev, t0, |_| None).is_some());
+    assert!(p.admit(&ev, t0, |_| panic!("comm of a coalesced event")).is_none());
+    assert_eq!((p.emitted, p.coalescer.coalesced), (1, 1));
+}
+
+#[test]
+fn own_comm_is_readable_and_a_missing_process_is_not() {
+    let comm = read_comm(std::process::id()).expect("own /proc/<pid>/comm");
+    assert!(!comm.is_empty() && !comm.contains('\n'));
+    assert!(read_comm(u32::MAX).is_none());
+}
+
+#[test]
+fn printable_replaces_every_control_character() {
+    assert_eq!(printable("a\x1b[31m\n\tb\x7f"), "a?[31m??b?");
+    assert_eq!(printable("plain é"), "plain é");
+}
+
+#[test]
+fn open_either_works_or_fails_as_unavailable() {
+    use std::os::fd::AsFd;
+    let dir = std::env::temp_dir();
+    let handle = std::fs::File::open(&dir).unwrap();
+    match LogTap::open(&dir, handle.as_fd()) {
+        Ok(tap) => {
+            // Privileged: nothing happened in the directory yet, so a poll times out empty.
+            assert!(tap.poll(0).unwrap().is_empty());
+            let shutdown = AtomicBool::new(true);
+            let stats = tap.run(&shutdown, &[], |_, _| panic!("no tamper expected"));
+            assert_eq!(stats, TapStats::default());
+        }
+        Err(err) => {
+            // Unprivileged or unsupported: the failure must be one the daemon treats quietly.
+            assert!(unavailable_reason(&err, &dir).is_some(), "unexpected failure: {err}");
+        }
+    }
+}

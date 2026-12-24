@@ -30,3 +30,6 @@ mod render;
 
 pub use builder::ReportBuilder;
 pub use model::*;
+
+#[cfg(test)]
+mod tests;

@@ -69,3 +69,48 @@ pub fn socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
     // SAFETY: socketpair succeeded, so both descriptors are valid and owned by us.
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn socketpair_preserves_datagram_boundaries_both_ways() {
+        let (a, b) = socketpair().unwrap();
+        send_retry(a.as_raw_fd(), b"one").unwrap();
+        send_retry(a.as_raw_fd(), b"second").unwrap();
+        let mut buf = [0u8; 64];
+        assert_eq!(recv_retry(b.as_raw_fd(), &mut buf).unwrap(), 3);
+        assert_eq!(&buf[..3], b"one");
+        assert_eq!(recv_retry(b.as_raw_fd(), &mut buf).unwrap(), 6);
+        assert_eq!(&buf[..6], b"second");
+        send_retry(b.as_raw_fd(), b"reply").unwrap();
+        assert_eq!(recv_retry(a.as_raw_fd(), &mut buf).unwrap(), 5);
+    }
+
+    #[test]
+    fn recv_returns_zero_after_peer_closes() {
+        let (a, b) = socketpair().unwrap();
+        drop(a);
+        let mut buf = [0u8; 8];
+        assert_eq!(recv_retry(b.as_raw_fd(), &mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn send_to_closed_peer_is_an_error_not_a_signal() {
+        let (a, b) = socketpair().unwrap();
+        drop(b);
+        let err = send_retry(a.as_raw_fd(), b"x").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn socketpair_is_close_on_exec() {
+        let (a, b) = socketpair().unwrap();
+        for fd in [a.as_raw_fd(), b.as_raw_fd()] {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(flags & libc::FD_CLOEXEC != 0);
+        }
+    }
+}

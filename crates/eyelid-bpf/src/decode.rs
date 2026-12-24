@@ -138,3 +138,6 @@ pub fn decode_event(sample: &[u8], realtime_offset_ns: u64) -> Option<TelemetryR
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests;

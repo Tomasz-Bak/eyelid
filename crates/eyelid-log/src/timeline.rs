@@ -101,8 +101,9 @@ pub struct TimelineBuilder {
 }
 
 impl TimelineBuilder {
-    /// `event_filter` only decides which records are kept in `events`; its pid/comm/exe_hash
-    /// criteria are not consulted (it is evaluated against an empty process index).
+    /// `event_filter` only decides which records are kept in `events`. It is evaluated against
+    /// an empty process index, so pid/comm/exe_hash criteria would match each record's own
+    /// fields only; callers select processes with `selector` and leave those criteria unset.
     pub fn new(selector: Selector, event_filter: Filter) -> Self {
         Self {
             selector,
@@ -251,3 +252,6 @@ pub fn render_text(instances: &[ProcessInstance], out: &mut dyn Write) -> io::Re
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

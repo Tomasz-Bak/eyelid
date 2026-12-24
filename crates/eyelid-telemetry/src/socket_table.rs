@@ -183,3 +183,130 @@ impl eyelid_dns::PidResolver for SocketTable {
         (entry.remote_addr == server).then_some((entry.pid, entry.comm))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eyelid_common::proto::{IPPROTO_TCP, TCP_ESTABLISHED};
+    use eyelid_dns::PidResolver;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    fn ev(pid: u32, protocol: u8, sport: u16, daddr: &str, ts: u64) -> SocketEvent {
+        SocketEvent {
+            pid,
+            protocol,
+            family: 2,
+            saddr: ip("10.0.0.1"),
+            daddr: ip(daddr),
+            sport,
+            dport: 53,
+            old_state: 0,
+            new_state: TCP_ESTABLISHED,
+            timestamp_ns: ts,
+            remote_domain: None,
+        }
+    }
+
+    #[test]
+    fn insert_and_get_copy_every_field() {
+        let t = SocketTable::new();
+        assert!(t.is_empty());
+        t.insert(&ev(5, IPPROTO_UDP, 4000, "9.9.9.9", 77), Some("dig".into()));
+        let e = t.get(IPPROTO_UDP, 4000).unwrap();
+        assert_eq!(
+            e,
+            SocketEntry {
+                pid: 5,
+                comm: Some("dig".into()),
+                protocol: IPPROTO_UDP,
+                family: 2,
+                local_addr: ip("10.0.0.1"),
+                remote_addr: ip("9.9.9.9"),
+                local_port: 4000,
+                remote_port: 53,
+                state: TCP_ESTABLISHED,
+                updated_ns: 77,
+            }
+        );
+        assert_eq!(t.len(), 1);
+        assert_eq!(t.get(IPPROTO_TCP, 4000), None, "protocol is part of the key");
+        assert_eq!(t.get(IPPROTO_UDP, 4001), None);
+    }
+
+    #[test]
+    fn same_endpoint_new_pid_moves_ownership() {
+        let t = SocketTable::new();
+        t.insert(&ev(1, IPPROTO_UDP, 4000, "9.9.9.9", 1), None);
+        t.insert(&ev(2, IPPROTO_UDP, 4000, "9.9.9.9", 2), None);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t.get(IPPROTO_UDP, 4000).unwrap().pid, 2);
+        // The old PID exiting must not evict the socket now owned by the new PID.
+        assert_eq!(t.remove_pid(1), 0);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t.remove_pid(2), 1);
+        assert!(t.is_empty());
+    }
+
+    #[test]
+    fn reinsert_same_pid_updates_without_duplicating_index() {
+        let t = SocketTable::new();
+        t.insert(&ev(1, IPPROTO_UDP, 4000, "9.9.9.9", 1), None);
+        t.insert(&ev(1, IPPROTO_UDP, 4000, "8.8.8.8", 2), Some("x".into()));
+        assert_eq!(t.len(), 1);
+        let e = t.get(IPPROTO_UDP, 4000).unwrap();
+        assert_eq!((e.remote_addr, e.comm.as_deref(), e.updated_ns), (ip("8.8.8.8"), Some("x"), 2));
+        assert_eq!(t.remove_pid(1), 1);
+    }
+
+    #[test]
+    fn remove_pid_drops_all_its_sockets_only() {
+        let t = SocketTable::new();
+        t.insert(&ev(1, IPPROTO_UDP, 4000, "9.9.9.9", 1), None);
+        t.insert(&ev(1, IPPROTO_TCP, 4001, "9.9.9.9", 1), None);
+        t.insert(&ev(2, IPPROTO_UDP, 4002, "9.9.9.9", 1), None);
+        assert_eq!(t.remove_pid(1), 2);
+        assert_eq!(t.remove_pid(1), 0);
+        assert_eq!(t.remove_pid(99), 0);
+        assert_eq!(t.len(), 1);
+        assert!(t.get(IPPROTO_UDP, 4002).is_some());
+    }
+
+    #[test]
+    fn remove_returns_entry_and_unindexes_pid() {
+        let t = SocketTable::new();
+        t.insert(&ev(1, IPPROTO_UDP, 4000, "9.9.9.9", 1), None);
+        assert_eq!(t.remove(IPPROTO_UDP, 4001), None);
+        assert_eq!(t.remove(IPPROTO_UDP, 4000).unwrap().pid, 1);
+        assert_eq!(t.remove(IPPROTO_UDP, 4000), None);
+        assert_eq!(t.remove_pid(1), 0);
+    }
+
+    #[test]
+    fn cleanup_stale_is_strictly_older_than_cutoff() {
+        let t = SocketTable::new();
+        t.insert(&ev(1, IPPROTO_UDP, 4000, "9.9.9.9", 10), None);
+        t.insert(&ev(2, IPPROTO_UDP, 4001, "9.9.9.9", 20), None);
+        t.insert(&ev(3, IPPROTO_UDP, 4002, "9.9.9.9", 30), None);
+        assert_eq!(t.cleanup_stale(10), 0, "equal timestamp is not stale");
+        assert_eq!(t.cleanup_stale(21), 2);
+        assert_eq!(t.len(), 1);
+        assert!(t.get(IPPROTO_UDP, 4002).is_some());
+        // Purged PIDs leave no index residue.
+        assert_eq!(t.remove_pid(1), 0);
+        assert_eq!(t.remove_pid(2), 0);
+    }
+
+    #[test]
+    fn resolve_udp_client_requires_udp_and_matching_server() {
+        let t = SocketTable::new();
+        t.insert(&ev(8, IPPROTO_UDP, 4000, "9.9.9.9", 1), Some("dig".into()));
+        t.insert(&ev(9, IPPROTO_TCP, 4001, "9.9.9.9", 1), Some("curl".into()));
+        assert_eq!(t.resolve_udp_client(4000, ip("9.9.9.9")), Some((8, Some("dig".into()))));
+        assert_eq!(t.resolve_udp_client(4000, ip("8.8.8.8")), None, "last datagram went elsewhere");
+        assert_eq!(t.resolve_udp_client(4001, ip("9.9.9.9")), None, "TCP sockets are not UDP clients");
+        assert_eq!(t.resolve_udp_client(1, ip("9.9.9.9")), None);
+    }
+}

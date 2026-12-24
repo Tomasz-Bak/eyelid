@@ -87,3 +87,6 @@ fn udp(seg: &[u8], src: IpAddr, dst: IpAddr) -> Option<Datagram<'_>> {
         payload: &seg[UDP_HEADER..end],
     })
 }
+
+#[cfg(test)]
+mod tests;

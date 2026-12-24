@@ -511,3 +511,6 @@ pub fn run<R: PidResolver>(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,704 @@
+use std::fs::File;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+
+use eyelid_common::events::{ProcessEvent, ProcessExitEvent, SocketEvent};
+use eyelid_common::{proto, Severity};
+use eyelid_logfmt::body::Body;
+use eyelid_logfmt::decoder::{Frame, StreamDecoder};
+use eyelid_logfmt::reader::{FrameReader, Item};
+use eyelid_logfmt::segment::segment_name;
+
+use super::stream::SegmentSource;
+use super::*;
+use crate::log_keeper::Opened;
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+/// Unique scratch directory (canonical, so manifest paths equal their canonical form), removed
+/// on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "eyelid-coord-{name}-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir.canonicalize().unwrap())
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    /// Writes `body` to `name` and returns its path.
+    fn file(&self, name: &str, body: &str) -> PathBuf {
+        let path = self.path(name);
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A source that never delivers a segment; the tests never rotate.
+struct NoSource;
+
+impl SegmentSource for NoSource {
+    fn open(&mut self, _reason: OpenReason) -> Result<Opened, KeeperError> {
+        Err(KeeperError::Lost)
+    }
+
+    fn take_outstanding(&mut self) -> Option<Result<Opened, KeeperError>> {
+        None
+    }
+}
+
+/// Unsealed binary stream writing segment 1 into `<scratch>/log`; returns the stream and the
+/// segment's path.
+fn binary_stream(scratch: &Scratch) -> (Stream, PathBuf) {
+    let logs = scratch.path("log");
+    std::fs::create_dir_all(&logs).unwrap();
+    let segment = logs.join(segment_name(1));
+    let file = std::fs::OpenOptions::new().append(true).create_new(true).open(&segment).unwrap();
+    let opened = Opened {
+        file,
+        segment: 1,
+        prev: None,
+        prev_unreadable: false,
+        retired: Vec::new(),
+        notices: Vec::new(),
+    };
+    let started = Stream::binary_segments(
+        None,
+        0,
+        opened,
+        Box::new(NoSource),
+        logs,
+        u64::MAX,
+        Duration::from_secs(3600),
+    );
+    (started.stream, segment)
+}
+
+/// Every frame of one unsealed segment, without the leading `SegmentStart`.
+fn frames_of(segment: &Path) -> Vec<Frame> {
+    let mut frames: Vec<Frame> = FrameReader::from_decoder(File::open(segment).unwrap(), StreamDecoder::new())
+        .map(|item| match item.unwrap() {
+            Item::Frame(f) => f,
+            Item::Anomaly(a) => panic!("anomaly {a:?}"),
+        })
+        .collect();
+    assert!(matches!(frames.remove(0).body, Body::SegmentStart(_)));
+    frames
+}
+
+fn alerts(frames: &[Frame]) -> Vec<&eyelid_common::Alert> {
+    frames
+        .iter()
+        .filter_map(|f| match &f.body {
+            Body::Alert(a) => Some(a),
+            _ => None,
+        })
+        .collect()
+}
+
+fn notices(frames: &[Frame]) -> Vec<&str> {
+    frames
+        .iter()
+        .filter_map(|f| match &f.body {
+            Body::Notice(n) => Some(n.message.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn reloads(frames: &[Frame]) -> Vec<(&str, u32, &str)> {
+    frames
+        .iter()
+        .filter_map(|f| match &f.body {
+            Body::Reload(r) => Some((r.target.as_str(), r.rules, r.path.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn records(frames: &[Frame]) -> Vec<&TelemetryRecord> {
+    frames
+        .iter()
+        .filter_map(|f| match &f.body {
+            Body::Record(r) => Some(r),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Config that needs no root and no kernel: no capture, no taps, no log directory.
+fn quiet_config(rules: Option<&Path>, whitelist: Option<&Path>) -> DaemonConfig {
+    let mut config = DaemonConfig::default();
+    config.format = OutputFormat::Ansi;
+    config.observe = false;
+    config.bpf = false;
+    config.rules_path = rules.map(Path::to_path_buf);
+    config.whitelist_path = whitelist.map(Path::to_path_buf);
+    config
+}
+
+fn coordinator(rules: Option<&Path>, whitelist: Option<&Path>) -> Coordinator {
+    Coordinator::new(quiet_config(rules, whitelist)).ok().expect("coordinator starts without privileges")
+}
+
+fn processor(c: &Coordinator) -> TapProcessor {
+    TapProcessor::new(Arc::clone(&c.socket_table), Arc::clone(&c.domain_cache), Arc::clone(&c.whitelist), 16)
+        .with_rules(Arc::clone(&c.rules))
+}
+
+fn exec(pid: u32, filename: &Path, timestamp_ns: u64) -> TelemetryRecord {
+    TelemetryRecord::ProcessExec(ProcessEvent {
+        pid,
+        ppid: 1,
+        uid: 1000,
+        gid: 1000,
+        comm: "tool".to_owned(),
+        filename: filename.to_string_lossy().into_owned(),
+        exe_hash: None,
+        exe_path: None,
+        snapshot: false,
+        timestamp_ns,
+    })
+}
+
+fn exit(pid: u32, timestamp_ns: u64) -> TelemetryRecord {
+    TelemetryRecord::ProcessExit(ProcessExitEvent::new(pid, 0, timestamp_ns))
+}
+
+const SEC: u64 = 1_000_000_000;
+/// The mismatch dedup window.
+const DEDUP: u64 = 600 * SEC;
+
+fn hex(byte: &str) -> String {
+    byte.repeat(32)
+}
+
+/// BLAKE3 digest of `path` as the processor computes it.
+fn digest_of(c: &Coordinator, path: &Path) -> String {
+    let mut probe = processor(c);
+    let mut rec = exec(1, path, SEC);
+    probe.process(&mut rec);
+    match rec {
+        TelemetryRecord::ProcessExec(e) => e.exe_hash_hex().expect("file is hashable"),
+        _ => unreachable!(),
+    }
+}
+
+/// `rules.toml` pointing at `manifest`.
+fn rules_toml(scratch: &Scratch, manifest: &Path) -> PathBuf {
+    scratch.file("rules.toml", &format!("[hash_mismatch]\nmanifest = \"{}\"\n", manifest.display()))
+}
+
+#[test]
+fn build_ruleset_needs_a_usable_manifest_only_when_enabled() {
+    let dir = std::env::temp_dir().join(format!("eyelid-coord-rules-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("manifest.b3");
+    let cfg = RulesConfig::parse(&format!("[hash_mismatch]\nseverity = \"high\"\nmanifest = \"{}\"\n", manifest.display()))
+        .unwrap();
+    assert!(build_ruleset(&cfg).unwrap_err().contains("cannot read manifest"));
+    std::fs::write(&manifest, "# nothing\n").unwrap();
+    assert!(build_ruleset(&cfg).unwrap_err().contains("no '<blake3-hash>"));
+    std::fs::write(&manifest, format!("{}  /bin/sh\n", "ab".repeat(32))).unwrap();
+    let built = build_ruleset(&cfg).unwrap();
+    assert_eq!(built.ruleset.enabled_count(), 1);
+    assert_eq!(built.ruleset.hash_mismatch.severity, eyelid_common::Severity::High);
+    assert_eq!(built.manifest, Some((manifest.clone(), 1)));
+    let off = RulesConfig::parse("[hash_mismatch]\nenabled = false\nmanifest = \"/nonexistent\"\n").unwrap();
+    assert_eq!(build_ruleset(&off).unwrap().ruleset.enabled_count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn seal_key_held_by_another_daemon_disables_sealing_with_a_fixed_notice() {
+    let dir = std::env::temp_dir().join(format!("eyelid-coord-lock-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("seal.key");
+    let seed = eyelid_logfmt::seal::Seed::from_hex(&"cd".repeat(32)).unwrap();
+    let _held = SealStore::create_for_test(&path, &seed, 900, 0);
+    let err = SealStore::open(&path).err().expect("the key is locked");
+    let want = "log sealing disabled: seal key in use by another eyelidd";
+    assert_eq!(seal_open_notice(&path, &err, true), want);
+    assert_eq!(seal_open_notice(&path, &err, false), want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unprivileged_seal_open_failure_keeps_the_plan_wording() {
+    let err = io::Error::from_raw_os_error(libc::EACCES);
+    let path = Path::new("/var/lib/eyelid/seal.key");
+    assert_eq!(
+        seal_open_notice(path, &err, false),
+        format!(
+            "log sealing disabled: cannot open seal key at /var/lib/eyelid/seal.key: {err} (run eyelid-log setup-keys)"
+        )
+    );
+    assert_eq!(seal_open_notice(path, &err, true), format!("log sealing disabled: {err}"));
+}
+
+#[test]
+fn manifest_mismatch_alert_follows_the_exec_record() {
+    let s = Scratch::new("alert");
+    let bin = s.file("tool", "payload-A");
+    let manifest = s.file("manifest.b3", &format!("{}  {}\n", hex("ab"), bin.display()));
+    let c = coordinator(Some(&rules_toml(&s, &manifest)), None);
+    let actual = digest_of(&c, &bin);
+    let (stream, segment) = binary_stream(&s);
+    let mut p = processor(&c);
+
+    handle_tap_record(&mut p, &stream, exec(42, &bin, 5 * SEC));
+
+    let frames = frames_of(&segment);
+    assert!(matches!(&frames[0].body, Body::Record(TelemetryRecord::ProcessExec(e)) if e.pid == 42));
+    let found = alerts(&frames);
+    assert_eq!(frames.len(), 2, "record then alert: {frames:?}");
+    assert_eq!(found.len(), 1);
+    let a = found[0];
+    assert_eq!(a.rule, "hash_mismatch");
+    assert_eq!(a.severity, Severity::Critical);
+    assert_eq!((a.pid, a.comm.as_deref(), a.timestamp_ns), (Some(42), Some("tool"), 5 * SEC));
+    assert_eq!(a.summary, format!("binary {} does not match the manifest", bin.display()));
+    let details: Vec<(&str, &str)> = a.details.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let path = bin.to_string_lossy();
+    assert_eq!(
+        details,
+        [
+            ("path", &*path),
+            ("expected", &*hex("ab")),
+            ("actual", actual.as_str()),
+            ("uid", "1000"),
+            ("ppid", "1"),
+        ]
+    );
+}
+
+#[test]
+fn matching_and_unlisted_binaries_raise_no_alert() {
+    let s = Scratch::new("quiet");
+    let listed = s.file("listed", "listed-bin");
+    let unlisted = s.file("unlisted", "other-bin");
+    let manifest_path = s.path("manifest.b3");
+    let c0 = coordinator(None, None);
+    let good = digest_of(&c0, &listed);
+    std::fs::write(&manifest_path, format!("{good}  {}\n", listed.display())).unwrap();
+    let c = coordinator(Some(&rules_toml(&s, &manifest_path)), None);
+    let (stream, segment) = binary_stream(&s);
+    let mut p = processor(&c);
+
+    handle_tap_record(&mut p, &stream, exec(1, &listed, SEC));
+    handle_tap_record(&mut p, &stream, exec(2, &unlisted, 2 * SEC));
+    // A binary that cannot be hashed at all (gone, or a pseudo-path) cannot mismatch either.
+    handle_tap_record(&mut p, &stream, exec(3, &s.path("gone"), 3 * SEC));
+    handle_tap_record(&mut p, &stream, exec(4, Path::new("/proc/self/fd/3"), 4 * SEC));
+
+    let frames = frames_of(&segment);
+    assert!(alerts(&frames).is_empty(), "{frames:?}");
+    assert_eq!(records(&frames).len(), 4, "every exec is still recorded");
+}
+
+#[test]
+fn the_same_mismatch_is_alerted_once_per_window() {
+    let s = Scratch::new("dedup");
+    let bin = s.file("tool", "payload-A");
+    let manifest = s.file("manifest.b3", &format!("{}  {}\n", hex("cd"), bin.display()));
+    let c = coordinator(Some(&rules_toml(&s, &manifest)), None);
+    let (stream, segment) = binary_stream(&s);
+    let mut p = processor(&c);
+    let t0 = 10 * SEC;
+
+    handle_tap_record(&mut p, &stream, exec(1, &bin, t0));
+    handle_tap_record(&mut p, &stream, exec(2, &bin, t0 + DEDUP - 1));
+    handle_tap_record(&mut p, &stream, exec(3, &bin, t0 + DEDUP));
+
+    let frames = frames_of(&segment);
+    let found = alerts(&frames);
+    assert_eq!(found.len(), 2, "suppressed one nanosecond before the window ends, reported at its end");
+    assert_eq!(found[0].pid, Some(1));
+    assert_eq!(found[1].pid, Some(3));
+    assert_eq!(records(&frames).len(), 3, "dedup only affects alerts, never the records");
+}
+
+#[test]
+fn whitelisted_binary_is_hidden_but_a_mismatch_still_alerts() {
+    let s = Scratch::new("whitelisted");
+    let bin = s.file("tool", "payload-A");
+    let c0 = coordinator(None, None);
+    let actual = digest_of(&c0, &bin);
+    let whitelist = s.file("whitelist", &format!("{actual}  {}\n", bin.display()));
+    let manifest = s.file("manifest.b3", &format!("{}  {}\n", hex("ee"), bin.display()));
+    let c = coordinator(Some(&rules_toml(&s, &manifest)), Some(&whitelist));
+    let (stream, segment) = binary_stream(&s);
+    let mut p = processor(&c);
+
+    handle_tap_record(&mut p, &stream, exec(7, &bin, SEC));
+    handle_tap_record(&mut p, &stream, exit(7, 2 * SEC));
+
+    let frames = frames_of(&segment);
+    assert!(records(&frames).is_empty(), "trusted exec and its exit are suppressed: {frames:?}");
+    assert_eq!(alerts(&frames).len(), 1);
+}
+
+#[test]
+fn processor_notices_and_derived_records_are_forwarded() {
+    let s = Scratch::new("derived");
+    let c = coordinator(None, None);
+    let (stream, segment) = binary_stream(&s);
+    let mut p = processor(&c);
+    let dot = TelemetryRecord::SocketState(SocketEvent {
+        pid: 0,
+        protocol: proto::IPPROTO_TCP,
+        family: 2,
+        saddr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        daddr: IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
+        sport: 40_000,
+        dport: 853,
+        old_state: proto::TCP_SYN_SENT,
+        new_state: proto::TCP_ESTABLISHED,
+        timestamp_ns: SEC,
+        remote_domain: None,
+    });
+
+    handle_tap_record(&mut p, &stream, dot);
+
+    let frames = frames_of(&segment);
+    let kinds: Vec<&str> = records(&frames)
+        .iter()
+        .map(|r| match r {
+            TelemetryRecord::SocketState(_) => "socket",
+            TelemetryRecord::EncryptedDns(_) => "encrypted_dns",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(kinds, ["socket", "encrypted_dns"], "the record, then what was derived from it");
+}
+
+#[test]
+fn reload_swaps_the_rules_a_running_processor_uses() {
+    let s = Scratch::new("reload");
+    let bin = s.file("tool", "payload-A");
+    let manifest = s.file("manifest.b3", &format!("{}  {}\n", hex("ab"), bin.display()));
+    let rules = rules_toml(&s, &manifest);
+    let c = coordinator(Some(&rules), None);
+    let actual = digest_of(&c, &bin);
+    let (stream, segment) = binary_stream(&s);
+    let mut p = processor(&c);
+
+    handle_tap_record(&mut p, &stream, exec(1, &bin, SEC));
+    std::fs::write(&manifest, format!("{actual}  {}\n# second entry\n{}  /usr/bin/other\n", bin.display(), hex("12"))).unwrap();
+    c.reload(&stream);
+    handle_tap_record(&mut p, &stream, exec(2, &bin, SEC + 2 * DEDUP));
+
+    let frames = frames_of(&segment);
+    assert_eq!(alerts(&frames).len(), 1, "after the reload the binary matches");
+    assert_eq!(
+        reloads(&frames),
+        [
+            ("rules", 1, rules.to_str().unwrap()),
+            ("manifest", 2, manifest.to_str().unwrap()),
+        ]
+    );
+    assert_eq!(c.rules.read().hash_mismatch.manifest.len(), 2);
+}
+
+#[test]
+fn reload_that_cannot_build_the_rules_keeps_the_previous_ones() {
+    let s = Scratch::new("reload-broken");
+    let bin = s.file("tool", "payload-A");
+    let manifest = s.file("manifest.b3", &format!("{}  {}\n", hex("ab"), bin.display()));
+    let rules = rules_toml(&s, &manifest);
+    let c = coordinator(Some(&rules), None);
+    let (stream, segment) = binary_stream(&s);
+    let retained = |c: &Coordinator| {
+        let r = c.rules.read();
+        r.hash_mismatch.enabled && r.hash_mismatch.manifest.len() == 1
+    };
+    assert!(retained(&c));
+
+    // Typo in the rules file.
+    std::fs::write(&rules, "[hash_mismach]\n").unwrap();
+    c.reload(&stream);
+    assert!(retained(&c));
+    // Manifest without a single valid line.
+    rules_toml(&s, &manifest);
+    std::fs::write(&manifest, "# emptied\n").unwrap();
+    c.reload(&stream);
+    assert!(retained(&c));
+    // Manifest gone.
+    std::fs::remove_file(&manifest).unwrap();
+    c.reload(&stream);
+    assert!(retained(&c));
+    // Rules file gone.
+    std::fs::remove_file(&rules).unwrap();
+    c.reload(&stream);
+    assert!(retained(&c));
+
+    let frames = frames_of(&segment);
+    assert!(reloads(&frames).is_empty(), "a failed reload reports no success: {frames:?}");
+    let messages = notices(&frames);
+    assert_eq!(messages.len(), 4);
+    for (message, want) in messages.iter().zip([
+        "invalid rules file",
+        "has no '<blake3-hash>",
+        "cannot read manifest",
+        "cannot read rules file",
+    ]) {
+        assert!(message.starts_with("rules reload failed: "), "{message}");
+        assert!(message.contains(want), "{message}");
+        assert!(message.ends_with("; previous rules retained"), "{message}");
+    }
+    // The retained rules still detect.
+    let bin_alert = {
+        let mut p = processor(&c);
+        handle_tap_record(&mut p, &stream, exec(1, &bin, SEC));
+        alerts(&frames_of(&segment)).len()
+    };
+    assert_eq!(bin_alert, 1);
+}
+
+#[test]
+fn reload_without_a_rules_path_reports_nothing_for_rules() {
+    let s = Scratch::new("reload-norules");
+    let c = coordinator(None, None);
+    let (stream, segment) = binary_stream(&s);
+    c.reload(&stream);
+    assert!(frames_of(&segment).is_empty());
+}
+
+#[test]
+fn reload_rereads_the_whitelist_and_keeps_it_when_unreadable() {
+    let s = Scratch::new("reload-wl");
+    let bin = s.file("tool", "payload-A");
+    let other = s.file("other", "payload-B");
+    let c0 = coordinator(None, None);
+    let (h_bin, h_other) = (digest_of(&c0, &bin), digest_of(&c0, &other));
+    let whitelist = s.file("whitelist", &format!("{h_bin}  {}\n", bin.display()));
+    let c = coordinator(None, Some(&whitelist));
+    let (stream, segment) = binary_stream(&s);
+    let trusted = |c: &Coordinator, path: &Path, hash: &str| {
+        let mut bytes = [0u8; 32];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&hash[2 * i..2 * i + 2], 16).unwrap();
+        }
+        c.whitelist.is_trusted(&path.to_string_lossy(), &bytes)
+    };
+    assert!(trusted(&c, &bin, &h_bin));
+    assert!(!trusted(&c, &other, &h_other));
+
+    std::fs::write(&whitelist, format!("{h_bin}  {}\n{h_other}  {}\n", bin.display(), other.display())).unwrap();
+    c.reload(&stream);
+    assert!(trusted(&c, &other, &h_other));
+
+    std::fs::remove_file(&whitelist).unwrap();
+    c.reload(&stream);
+    assert!(trusted(&c, &bin, &h_bin), "an unreadable file keeps the loaded whitelist");
+
+    let frames = frames_of(&segment);
+    assert_eq!(reloads(&frames), [("whitelist", 2, whitelist.to_str().unwrap())]);
+}
+
+#[test]
+fn startup_without_rules_path_has_every_rule_disabled() {
+    let c = coordinator(None, None);
+    assert_eq!(c.rules.read().enabled_count(), 0);
+    assert!(c.startup_notices.is_empty());
+    assert!(c.taps.is_none() && c.exe_helper.is_none() && c.keeper.is_none() && c.capture.is_none());
+}
+
+#[test]
+fn startup_refuses_a_missing_or_malformed_rules_file() {
+    let s = Scratch::new("startup-rules");
+    let err = Coordinator::new(quiet_config(Some(&s.path("missing.toml")), None)).err().expect("missing file");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("cannot read rules file"), "{err}");
+    let bad = s.file("bad.toml", "[hash_mismatch]\nseverity = \"urgent\"\n");
+    let err = Coordinator::new(quiet_config(Some(&bad), None)).err().expect("bad severity");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("invalid rules file"), "{err}");
+}
+
+#[test]
+fn startup_with_an_unusable_manifest_disables_only_that_rule_and_says_so() {
+    let s = Scratch::new("startup-manifest");
+    let rules = s.file("rules.toml", &format!("[hash_mismatch]\nseverity = \"low\"\nmanifest = \"{}\"\n", s.path("none.b3").display()));
+    let c = coordinator(Some(&rules), None);
+    assert_eq!(c.startup_notices.len(), 1);
+    assert!(c.startup_notices[0].starts_with("hash_mismatch rule disabled: cannot read manifest"), "{:?}", c.startup_notices);
+    let r = c.rules.read();
+    assert!(!r.hash_mismatch.enabled);
+    assert_eq!(r.hash_mismatch.severity, Severity::Low, "the configured severity survives for a later reload");
+    drop(r);
+
+    // An empty manifest gets the same treatment.
+    let manifest = s.file("empty.b3", "\n");
+    let rules = rules_toml(&s, &manifest);
+    let c = coordinator(Some(&rules), None);
+    assert!(c.startup_notices[0].contains("has no '<blake3-hash>"), "{:?}", c.startup_notices);
+    // ...and a reload that now finds a good manifest enables the rule.
+    std::fs::write(&manifest, format!("{}  /bin/sh\n", hex("ab"))).unwrap();
+    let (stream, _segment) = binary_stream(&s);
+    c.reload(&stream);
+    assert!(c.rules.read().hash_mismatch.enabled);
+}
+
+#[test]
+fn load_whitelist_tolerates_a_missing_or_useless_file() {
+    let s = Scratch::new("load-wl");
+    let mut config = quiet_config(None, None);
+    assert!(load_whitelist(&config).is_empty());
+    config.whitelist_path = Some(s.path("absent"));
+    assert!(load_whitelist(&config).is_empty());
+    config.whitelist_path = Some(s.file("junk", "not a checksum line\n# comment\n"));
+    assert!(load_whitelist(&config).is_empty());
+    config.whitelist_path = Some(s.file("ok", &format!("{}  /nonexistent/a\n{}  /nonexistent/b\n", hex("01"), hex("02"))));
+    assert_eq!(load_whitelist(&config).len(), 2);
+}
+
+#[test]
+fn stale_sockets_are_evicted_by_age_only() {
+    let socket = |sport, updated_ns| SocketEvent {
+        pid: 9,
+        protocol: proto::IPPROTO_TCP,
+        family: 2,
+        saddr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        daddr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        sport,
+        dport: 80,
+        old_state: proto::TCP_SYN_SENT,
+        new_state: proto::TCP_ESTABLISHED,
+        timestamp_ns: updated_ns,
+        remote_domain: None,
+    };
+    let c = coordinator(None, None);
+    let now = eyelid_common::util::now_epoch_ns();
+    c.socket_table.insert(&socket(1000, 1), None);
+    c.socket_table.insert(&socket(1001, now), None);
+    c.evict_stale_sockets();
+    assert!(c.socket_table.get(proto::IPPROTO_TCP, 1000).is_none());
+    assert!(c.socket_table.get(proto::IPPROTO_TCP, 1001).is_some());
+
+    // A timeout longer than the clock has run evicts nothing instead of underflowing.
+    let mut config = quiet_config(None, None);
+    config.stale_socket_timeout_secs = u64::MAX;
+    let c = Coordinator::new(config).ok().unwrap();
+    c.socket_table.insert(&socket(1002, 1), None);
+    c.evict_stale_sockets();
+    assert!(c.socket_table.get(proto::IPPROTO_TCP, 1002).is_some());
+}
+
+#[test]
+fn keeper_errors_name_the_directory_and_the_cause() {
+    let dir = Path::new("/var/log/eyelid");
+    let msg = |e| keeper_error(dir, e).to_string();
+    assert_eq!(
+        msg(KeeperError::Refused("policy".into())),
+        "cannot open a log segment in '/var/log/eyelid': refused: policy"
+    );
+    assert_eq!(msg(KeeperError::Timeout), "cannot open a log segment in '/var/log/eyelid': timed out");
+    assert_eq!(msg(KeeperError::Lost), "cannot open a log segment in '/var/log/eyelid': log keeper lost");
+    assert!(msg(KeeperError::Failed(io::Error::from_raw_os_error(libc::ENOSPC))).contains("No space left"));
+}
+
+#[test]
+fn log_services_depend_on_format_and_directory() {
+    let s = Scratch::new("services");
+    let mut notices = Vec::new();
+    let mut config = quiet_config(None, None);
+
+    // ANSI output has no log files and says nothing.
+    let (keeper, tap, store) = open_log_services(&config, &mut notices).ok().unwrap();
+    assert!(keeper.is_none() && tap.is_none() && store.is_none());
+    assert!(notices.is_empty());
+
+    // Binary to stdout is never sealed.
+    config.format = OutputFormat::Binary;
+    config.log.dir = None;
+    let (keeper, tap, store) = open_log_services(&config, &mut notices).ok().unwrap();
+    assert!(keeper.is_none() && tap.is_none() && store.is_none());
+    assert_eq!(notices, ["log sealing disabled: stdout mode"]);
+
+    // A log directory that cannot be opened stops startup, before anything is forked.
+    config.log.dir = Some(s.path("missing"));
+    let err = open_log_services(&config, &mut notices).err().expect("missing directory");
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert!(err.to_string().starts_with("cannot open the log directory"), "{err}");
+    let plain_file = s.file("file", "x");
+    config.log.dir = Some(plain_file);
+    let err = open_log_services(&config, &mut notices).err().expect("not a directory");
+    assert!(err.to_string().starts_with("cannot open the log directory"), "{err}");
+    std::fs::create_dir(s.path("real")).unwrap();
+    std::os::unix::fs::symlink(s.path("real"), s.path("link")).unwrap();
+    config.log.dir = Some(s.path("link"));
+    let err = open_log_services(&config, &mut notices).err().expect("symlinked directory");
+    assert!(err.to_string().starts_with("cannot open the log directory"), "{err}");
+}
+
+#[test]
+fn seal_store_states_become_notices_or_startup_errors() {
+    let s = Scratch::new("seal");
+    let mut notices = Vec::new();
+    let mut config = quiet_config(None, None);
+
+    config.seal_key = s.path("absent.key");
+    assert!(open_seal_store(&config, &mut notices).unwrap().is_none());
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].starts_with("log sealing disabled: no seal key at "), "{notices:?}");
+    assert!(notices[0].ends_with("(run eyelid-log setup-keys)"), "{notices:?}");
+
+    // A file that is not a seal state only turns sealing off.
+    notices.clear();
+    let junk = s.path("junk.key");
+    std::fs::write(&junk, vec![7u8; 64]).unwrap();
+    std::fs::set_permissions(&junk, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    config.seal_key = junk;
+    assert!(open_seal_store(&config, &mut notices).unwrap().is_none());
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].starts_with("log sealing disabled: "), "{notices:?}");
+
+    // A usable key is returned, unless the heartbeat cannot keep up with its epoch.
+    notices.clear();
+    let key = s.path("good.key");
+    let seed = eyelid_logfmt::seal::Seed::from_hex(&"cd".repeat(32)).unwrap();
+    drop(SealStore::create_for_test(&key, &seed, 900, 0));
+    config.seal_key = key;
+    config.heartbeat_secs = 60;
+    let store = open_seal_store(&config, &mut notices).unwrap().expect("key opens");
+    assert_eq!(store.epoch_len_s(), 900);
+    drop(store);
+    assert!(notices.is_empty());
+    for heartbeat in [0, 901] {
+        config.heartbeat_secs = heartbeat;
+        let err = open_seal_store(&config, &mut notices).err().expect("sealing needs a working heartbeat");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("daemon.heartbeat_secs"), "{err}");
+    }
+}
+
+#[test]
+fn taps_are_refused_without_root() {
+    if privileges::is_root() {
+        return;
+    }
+    let mut notices = Vec::new();
+    let err = load_taps(&quiet_config(None, None), &mut notices).err().expect("not root");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(err.to_string().contains("--no-bpf"), "{err}");
+    let mut config = quiet_config(None, None);
+    config.bpf = true;
+    let err = Coordinator::new(config).err().expect("bpf needs root");
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+}

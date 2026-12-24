@@ -198,3 +198,6 @@ impl Table {
         (out, max_scroll)
     }
 }
+
+#[cfg(test)]
+mod tests;

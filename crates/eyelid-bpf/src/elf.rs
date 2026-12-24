@@ -218,7 +218,7 @@ pub(crate) fn parse_object(bytes: &[u8]) -> std::io::Result<Object> {
 }
 
 pub(crate) fn patch_map_reloc(insns: &mut [u8], byte_off: usize, map_fd: i32) -> std::io::Result<()> {
-    if byte_off + 16 > insns.len() {
+    if byte_off.checked_add(16).is_none_or(|end| end > insns.len()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "relocation offset overruns instruction buffer",
@@ -234,3 +234,6 @@ pub(crate) fn patch_map_reloc(insns: &mut [u8], byte_off: usize, map_fd: i32) ->
     insns[byte_off + 4..byte_off + 8].copy_from_slice(&map_fd.to_le_bytes());
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

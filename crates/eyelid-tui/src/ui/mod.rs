@@ -150,3 +150,6 @@ pub fn render_table(
     let scroll = view.scroll[tab.index()];
     table.render(cols, data_h, scroll, &view.filter)
 }
+
+#[cfg(test)]
+mod tests;

@@ -140,3 +140,6 @@ pub fn format_age(age_ns: u64) -> String {
         format!("{}d", s / SECS_PER_DAY)
     }
 }
+
+#[cfg(test)]
+mod tests;

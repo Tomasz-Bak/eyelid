@@ -134,3 +134,6 @@ impl Filter {
         true
     }
 }
+
+#[cfg(test)]
+mod tests;
