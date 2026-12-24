@@ -111,7 +111,7 @@ scripts/
 
 - Linux kernel 5.8+ (for `BPF_MAP_TYPE_RINGBUF` and CO-RE); 5.15+ for pinned taps (BPF links on tracepoints), 6.5+ for the lost-event counter after the privilege drop
 - Clang 16+ (Clang 22 tested) with BPF target support (`clang -target bpf`)
-- Rust 1.75+ (Edition 2021)
+- Rust 1.88+ (Edition 2021; declared as `rust-version` in `Cargo.toml`)
 
 </details>
 
@@ -598,5 +598,16 @@ The seal key is symmetric. Whoever holds the **seed** can verify seals and also 
    - If root was compromised at time *t*, trust only frames covered by seals from epochs before *t*. Everything later may be forged.
    - Copy the log off-host immediately, then re-key.
    - Sealing provides tamper-evidence, not prevention. For prevention, ship the stream off-host.
+
+</details>
+
+<details>
+<summary><h2>License</h2></summary>
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project, as defined in the Apache-2.0 license, is dual licensed as above, without any additional terms or conditions.
+
+The eBPF programs (`crates/eyelid-bpf/src/bpf/*.bpf.c`) declare the license string `Dual MIT/GPL` to the kernel, which requires a GPL-compatible declaration for the helpers they use; they are offered under MIT or, at your option, the GPL.
+
+Security issues: see [SECURITY.md](SECURITY.md).
 
 </details>

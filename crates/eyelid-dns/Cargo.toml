@@ -2,9 +2,11 @@
 name = "eyelid-dns"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+publish.workspace = true
 description = "Passive DNS observer (AF_PACKET capture, query/response pairing) for Eyelid"
 
 [dependencies]

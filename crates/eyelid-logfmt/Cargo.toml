@@ -2,9 +2,11 @@
 name = "eyelid-logfmt"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+publish.workspace = true
 description = "Framed, hash-chained and forward-secure sealed log format for eyelidd"
 
 [dependencies]

@@ -2,9 +2,11 @@
 name = "eyelid-bpf"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+publish.workspace = true
 description = "Kernel eBPF probes for process and socket lifecycle tracking"
 
 [build-dependencies]

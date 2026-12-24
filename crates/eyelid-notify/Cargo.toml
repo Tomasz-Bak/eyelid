@@ -2,10 +2,12 @@
 name = "eyelid-notify"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Follows the eyelidd log and forwards alerts and tamper events to stderr and an optional hook"
+publish.workspace = true
+description = "Follows the eyelidd log and forwards alerts and tamper events to stderr and adapter programs"
 
 [dependencies]
 eyelid-common = { path = "../eyelid-common" }

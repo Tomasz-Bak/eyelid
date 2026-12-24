@@ -2,9 +2,11 @@
 name = "eyelid-init"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+publish.workspace = true
 description = "Early-boot loader: attaches and pins the eyelid eBPF taps, then runs the real init"
 
 [dependencies]
