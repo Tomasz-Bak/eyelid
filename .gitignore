@@ -8,7 +8,6 @@
 
 # Log files and runtime outputs
 *.log
-*.ndjson
 
 # IDE and editor artifacts
 .idea/

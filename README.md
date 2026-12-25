@@ -104,7 +104,7 @@ cargo build --release -p eyelid-daemon -p eyelid-init -p eyelid-tui -p eyelid-lo
 
 ```bash
 # Install binaries, init scripts and default configs, create the eyelid and eyelid-notify users, enable and start both services
-sudo ./scripts/install.sh [--init openrc|systemd] [--viewer USER] [--purge-legacy]
+sudo ./scripts/install.sh [--init openrc|systemd] [--viewer USER]
 
 # Complete uninstallation and cleanup
 sudo ./scripts/uninstall.sh [--init openrc|systemd] [--purge]
@@ -115,8 +115,6 @@ sudo ./scripts/uninstall.sh [--init openrc|systemd] [--purge]
 - **Installed and enabled.** The `eyelid` and `eyelid-notify` accounts, the binaries, the notifier and its mako adapter, the manual pages, the init scripts or units, and default configs (`eyelid.toml`, `rules.toml`, `notify.toml`, `whitelist.txt`, a comments-only `blocklist.txt`). It enables and starts `eyelidd` and `eyelid-notify`. `eyelid-init` is not installed. The integrity manifest `/etc/eyelid/manifest.b3` is generated only when it is absent (see "Integrity Manifest Management").
 - **Re-installing** keeps existing configs and restarts the services.
 - **Uninstalling** stops both services and removes the code but keeps configs, rules, manifest, seal key, log and accounts (a later install picks them up); `--purge` removes everything, append-only segments included.
-
-**Upgrading from the NDJSON log.** `install.sh` migrates a kept `/etc/eyelid/eyelid.toml` (and, under OpenRC, `/etc/conf.d/eyelidd`) to `format = "binary"` (dropping `log_path` and `EYELID_APPEND_ONLY`) and validates them with the new binary before replacing anything; a failed validation restores the old files and leaves the running install alone. The old `eyelidd.ndjson*` files are not readable by the new `eyelid-log`: archive them first with the old binary, then remove them with `sudo ./scripts/install.sh --purge-legacy` (it stops the service, clears `chattr +a`, deletes the legacy `eyelidd.ndjson*` and `eyelidd.err*` files and starts the service again).
 
 </details>
 
@@ -680,7 +678,6 @@ man/
 docker/
 ├── Dockerfile        # Test image (toolchain, dnsmasq, dig, e2fsprogs, OpenRC)
 ├── Dockerfile.systemd # Test image booting systemd as PID 1 for the systemd stage
-├── fixtures/         # Legacy NDJSON/logrotate install fixtures for the upgrade test
 └── stages.sh         # Test stages run inside the container
 scripts/
 ├── docker-test.sh    # Runs the test stages in containers (no root needed on the host)
@@ -707,7 +704,7 @@ scripts/docker-test.sh systemd  # only install.sh / uninstall.sh under systemd (
 - `eyelidd` with eBPF taps drops to uid 1000 with no capabilities; the exe helper keeps only `CAP_DAC_READ_SEARCH | CAP_SYS_PTRACE`, the log keeper only `CAP_LINUX_IMMUTABLE`, and only the daemon holds the seal key open.
 - Segments are append-only (root's in-place write and unlink are refused), rotate by age, are retired by `retain_age`, and the seal key ratchets with the old slot wiped.
 - The tamper tap names a process that creates and deletes a file in the log directory, and never the daemon or keeper; the helpers die with a `SIGKILL`ed daemon.
-- All seven detection rules (`fileless_exec`, `writable_dir_exec`, `service_shell`, `privilege_change`, `shell_connect`, `new_listener`, `dns_blocklist`) raise their alert, and an `allow_paths` exec stays silent; exec, DNS and TCP records reach the log. `--format ndjson` is rejected, eBPF taps require `--user`, and sealing needs non-zero heartbeats.
+- All seven detection rules (`fileless_exec`, `writable_dir_exec`, `service_shell`, `privilege_change`, `shell_connect`, `new_listener`, `dns_blocklist`) raise their alert, and an `allow_paths` exec stays silent; exec, DNS and TCP records reach the log. eBPF taps require `--user`, and sealing needs non-zero heartbeats.
 - `eyelid-log verify` passes a four-run history spanning a re-key with both seeds, fails with `--strict` on the killed run, with only the new seed, after a one-byte edit and after a middle segment is deleted.
 
 The `install` stage runs `scripts/install.sh` and `scripts/uninstall.sh` as root in a privileged container with OpenRC (Debian's `openrc` package, a stub `localmount` service and `net` declared provided), on release binaries taken from `$CARGO_TARGET_DIR/release`:
@@ -718,7 +715,6 @@ The `install` stage runs `scripts/install.sh` and `scripts/uninstall.sh` as root
 - The notifier service runs as user `eyelid-notify`. A binary whose manifest digest was changed raises a `hash_mismatch` alert when it runs, and that alert reaches each notify.toml adapter whose severity floor it meets (and no other), as JSON; an invalid notify.toml keeps the notifier from starting. The log still verifies afterwards.
 - The audited manifest workflow runs against the live service: `eyelidd manifest diff/refresh/add/remove`, the `manifest-refresh dpkg` hook and the apt drop-in (and the portage `bashrc` block), with `manifest_change` alerts delivered to an adapter; a non-root write is refused.
 - `uninstall.sh` stops both services and removes code but keeps configs, rules, manifest, seal key, log and accounts (a later install picks them up); `--purge` removes everything, append-only segments included.
-- An upgrade from the NDJSON + logrotate install restores the legacy configs when validation fails, and otherwise migrates them, removes the logrotate policy and, with `--purge-legacy`, the old append-only NDJSON logs. The legacy files are kept as fixtures in `docker/fixtures/`.
 
 The `systemd` stage boots `docker/Dockerfile.systemd` (systemd as PID 1, privileged) and runs `install.sh --init systemd` and `uninstall.sh`. It checks:
 

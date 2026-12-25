@@ -78,7 +78,7 @@ else
 fi
 
 # 3. Code-owned file removal
-rm -f /usr/local/bin/eyelidd /usr/local/bin/eyelid-top /usr/local/bin/eyelid-log /usr/local/bin/eyelid-notify /etc/init.d/eyelidd /etc/init.d/eyelid-notify /etc/logrotate.d/eyelidd
+rm -f /usr/local/bin/eyelidd /usr/local/bin/eyelid-top /usr/local/bin/eyelid-log /usr/local/bin/eyelid-notify /etc/init.d/eyelidd /etc/init.d/eyelid-notify
 rm -f /usr/local/lib/systemd/system/eyelidd.service /usr/local/lib/systemd/system/eyelid-notify.service
 if [ "$INIT" = systemd ]; then
     systemctl daemon-reload
@@ -114,7 +114,7 @@ rmdir /usr/local/libexec/eyelid 2>/dev/null || true
 
 # 4. State handling
 if [ "$PURGE" -eq 1 ]; then
-    # Log segments (and legacy NDJSON logs) may be append-only; clear the flag so rm can work.
+    # Log segments may be append-only; clear the flag so rm can work.
     chattr -R -a /var/log/eyelid 2>/dev/null || true
     rm -f /usr/local/lib/tmpfiles.d/eyelid.conf /usr/local/lib/systemd/user/eyelid-notify-desktop.service
     rm -rf /etc/eyelid /var/log/eyelid /var/lib/eyelid /run/eyelidd

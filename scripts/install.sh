@@ -6,9 +6,8 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RELEASE="${CARGO_TARGET_DIR:-$REPO/target}/release"
 
 VIEWER=""
-PURGE_LEGACY=0
 INIT=""
-USAGE="Usage: install.sh [--init openrc|systemd] [--viewer USER] [--purge-legacy]"
+USAGE="Usage: install.sh [--init openrc|systemd] [--viewer USER]"
 
 # 1. Arguments
 while [ $# -gt 0 ]; do
@@ -31,10 +30,6 @@ while [ $# -gt 0 ]; do
                 exit 2
             fi
             shift 2
-            ;;
-        --purge-legacy)
-            PURGE_LEGACY=1
-            shift
             ;;
         -h|--help)
             echo "$USAGE"
@@ -89,9 +84,6 @@ else
     INIT_CMDS="rc-service rc-update"
 fi
 REQUIRED_CMDS="$INIT_CMDS useradd groupadd getent install awk sed grep cp mktemp find mv readlink sort"
-if [ "$PURGE_LEGACY" -eq 1 ]; then
-    REQUIRED_CMDS="$REQUIRED_CMDS chattr"
-fi
 for cmd in $REQUIRED_CMDS; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "install.sh: required command not found: $cmd" >&2
@@ -259,42 +251,6 @@ else
     echo "install.sh: keeping existing /etc/eyelid/blocklist.txt"
 fi
 
-# 5b. Migrate configs kept from the NDJSON install to the binary log (idempotent)
-CONFD=/etc/conf.d/eyelidd
-TOML=/etc/eyelid/eyelid.toml
-
-if [ "$INIT" = openrc ]; then
-    if grep -qiE '^[[:space:]]*EYELID_FORMAT=.?ndjson' "$CONFD" \
-        || grep -qiE '^[[:space:]]*EYELID_OPTS=.*--format[ =]ndjson' "$CONFD" \
-        || grep -qE '^[[:space:]]*EYELID_APPEND_ONLY=' "$CONFD"; then
-        sed -i -E \
-            -e 's/^([[:space:]]*EYELID_FORMAT=)["'"'"']?ndjson["'"'"']?/\1"binary"/I' \
-            -e '/^[[:space:]]*EYELID_OPTS=/s/--format[ =]ndjson/--format binary/g' \
-            -e 's/^# Telemetry streaming output format: "ndjson".*/# Telemetry streaming output format: "binary" (the service default; sealed binary log) or "ansi" (interactive or piped runs only)/' \
-            -e '/^# Make the NDJSON log append-only/d' \
-            -e '/^# "no" also clears the flag at the next start/d' \
-            -e '/^[[:space:]]*EYELID_APPEND_ONLY=/d' \
-            "$CONFD"
-        echo "install.sh: migrated $CONFD to the binary log format"
-    fi
-fi
-
-if grep -qiE '^[[:space:]]*format[[:space:]]*=[[:space:]]*"ndjson"' "$TOML" \
-    || grep -qE '^[[:space:]]*log_path[[:space:]]*=' "$TOML"; then
-    # The log_path comment block (only when both ends are present, so the range cannot run to end of file)
-    if grep -qE '^# Where stdout is expected to be logged' "$TOML" \
-        && grep -qE '^[[:space:]]*log_path[[:space:]]*=' "$TOML"; then
-        sed -i -E '/^# Where stdout is expected to be logged/,/^[[:space:]]*log_path[[:space:]]*=/d' "$TOML"
-    fi
-    sed -i -E \
-        -e 's/^([[:space:]]*format[[:space:]]*=[[:space:]]*)"ndjson"/\1"binary"/I' \
-        -e 's/^# Output format: "ndjson".*/# Output format: "binary" (default for background services; sealed binary log) or "ansi" (interactive or piped runs only)/' \
-        -e 's/^# Seconds between "heartbeat" lines in the NDJSON stream.*/# Seconds between heartbeat frames in the log (0 disables; an error while a seal key exists). `eyelid-log summary` uses them/' \
-        -e '/^[[:space:]]*log_path[[:space:]]*=/d' \
-        "$TOML"
-    echo "install.sh: migrated $TOML to the binary log format"
-fi
-
 # 6b. Ensure the trusted-binary whitelist is wired into existing configs (idempotent)
 if ! grep -qE '^[[:space:]]*whitelist[[:space:]]*=' /etc/eyelid/eyelid.toml; then
     if grep -qE '^\[telemetry\][[:space:]]*$' /etc/eyelid/eyelid.toml; then
@@ -387,9 +343,6 @@ else
     install -D -m 0755 "$REPO/init/openrc/eyelidd.initd" /etc/init.d/eyelidd
     install -D -m 0755 "$REPO/init/openrc/eyelid-notify.initd" /etc/init.d/eyelid-notify
 fi
-
-# The daemon rotates its own log; drop the logrotate policy of older installs
-rm -f /etc/logrotate.d/eyelidd
 
 # Seal state directory (root only); the seal key itself is created by `eyelid-log setup-keys`
 install -d -m 0700 -o root -g root /var/lib/eyelid
@@ -503,29 +456,7 @@ BASHRC_EOF
     fi
 fi
 
-# 9. Legacy NDJSON logs (only on request; the flag may be set on them). The service is stopped first so
-# the old daemon no longer holds them; it is started again below.
-PURGE_FAILED=0
-if [ "$PURGE_LEGACY" -eq 1 ]; then
-    if svc_is_running eyelidd; then
-        svc_stop eyelidd
-    fi
-    for f in /var/log/eyelid/eyelidd.ndjson* /var/log/eyelid/eyelidd.err*; do
-        if [ -e "$f" ]; then
-            if ! chattr -a "$f"; then
-                echo "install.sh: chattr -a failed on legacy log $f" >&2
-            fi
-            if rm -f "$f"; then
-                echo "install.sh: removed legacy log $f"
-            else
-                echo "install.sh: could not remove legacy log $f" >&2
-                PURGE_FAILED=1
-            fi
-        fi
-    done
-fi
-
-# 10. Service start
+# 9. Service start
 svc_enable eyelidd
 svc_start_or_restart eyelidd
 
@@ -542,7 +473,7 @@ if ! svc_is_running eyelidd; then
     exit 1
 fi
 
-# 10b. Notifier (runs after the daemon so its log exists; it waits for the log anyway)
+# 9b. Notifier (runs after the daemon so its log exists; it waits for the log anyway)
 svc_enable eyelid-notify
 svc_start_or_restart eyelid-notify
 
@@ -559,7 +490,7 @@ if ! svc_is_running eyelid-notify; then
     exit 1
 fi
 
-# 11. Summary
+# 10. Summary
 echo "install.sh: service status:"
 svc_status eyelidd
 svc_status eyelid-notify
@@ -599,10 +530,6 @@ if [ ! -e "$SEAL_KEY" ]; then
     else
         echo "install.sh: no seal key at $SEAL_KEY: logs are chained but unsealed. Run as root: eyelid-log setup-keys --path $SEAL_KEY (store the printed seed off-host), then: $RESTART_DAEMON_CMD"
     fi
-fi
-if [ "$PURGE_FAILED" -ne 0 ]; then
-    echo "install.sh: some legacy logs could not be removed (see above)" >&2
-    exit 1
 fi
 echo "install.sh: log directory: /var/log/eyelid (segments eyelidd-*.elog, current.elog)"
 echo "install.sh: dashboard: eyelid-top (requires membership in group eyelid)"

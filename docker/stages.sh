@@ -194,8 +194,6 @@ stage_e2e() {
     mount_log_dir
 
     # --- Rejections -----------------------------------------------------------------------
-    e2e_reject "NDJSON output is gone" "unknown format 'ndjson'" \
-        "$BIN/eyelidd" --config /dev/null --format ndjson
     e2e_reject "eBPF taps require --user" "--user is required with eBPF taps" \
         "$BIN/eyelidd" --config /dev/null --format binary --seal-key /nonexistent/seal.key
 
@@ -436,7 +434,6 @@ EOF
 
 INSTALL=/src/scripts/install.sh
 UNINSTALL=/src/scripts/uninstall.sh
-FIXTURES=/src/docker/fixtures
 
 # run_script LABEL RC SCRIPT ARGS...: SCRIPT must exit RC; its output is kept in $work/LABEL.log.
 run_script() {
@@ -875,23 +872,6 @@ check_manifest_refresh() {
     rm -rf "$MF_HOOKDIR" "$MF_HOOK"
 }
 
-# A legacy (NDJSON + logrotate) install: account, configs, logrotate policy and append-only logs.
-legacy_state() {
-    groupadd --system eyelid
-    useradd --system --gid eyelid --home-dir /var/empty --shell /sbin/nologin --comment "Eyelid daemon" eyelid
-    install -d -m 0755 /etc/eyelid /etc/conf.d /etc/logrotate.d
-    install -m 0644 "$FIXTURES/legacy-eyelid.toml" /etc/eyelid/eyelid.toml
-    install -m 0644 "$FIXTURES/legacy-eyelidd.confd" /etc/conf.d/eyelidd
-    install -m 0644 "$FIXTURES/legacy-logrotate" /etc/logrotate.d/eyelidd
-    install -m 0644 /src/init/whitelist.txt /etc/eyelid/whitelist.txt
-    install -d -o eyelid -g eyelid -m 0750 "$LOG"
-    printf '{"event_type":"boot","timestamp_ns":1}\n' >"$LOG/eyelidd.ndjson"
-    printf '{"event_type":"boot","timestamp_ns":0}\n' >"$LOG/eyelidd.ndjson.1"
-    printf 'Warning: old\n' >"$LOG/eyelidd.err"
-    chown eyelid:eyelid "$LOG"/eyelidd.*
-    chattr +a "$LOG/eyelidd.ndjson" "$LOG/eyelidd.ndjson.1"
-}
-
 cleanup_install() {
     rc-service eyelid-notify stop >/dev/null 2>&1 || true
     rc-service eyelidd stop >/dev/null 2>&1 || true
@@ -958,7 +938,6 @@ stage_install() {
     cmp -s /etc/eyelid/eyelid.toml /src/init/eyelid.toml || fail "fresh eyelid.toml differs from the template"
     cmp -s /etc/conf.d/eyelidd /src/init/openrc/eyelidd.confd || fail "fresh conf.d differs from the template"
     assert_file /var/lib/eyelid "root:root 700"
-    assert_gone /etc/logrotate.d/eyelidd
     rc-update show default | grep -qw eyelidd || fail "eyelidd not in the default runlevel"
     wait_service fresh
     assert_file "$LOG" "eyelid:eyelid 750"
@@ -1073,31 +1052,6 @@ stage_install() {
     if getent passwd eyelid-notify >/dev/null; then fail "purge left user eyelid-notify"; fi
     ok "uninstall --purge removes everything, append-only segments included"
 
-    # --- Upgrade from the NDJSON + logrotate install -----------------------------------------
-    legacy_state
-    sed -i -E 's/^heartbeat_secs[[:space:]]*=.*/heartbeat_secs = "abc"/' /etc/eyelid/eyelid.toml
-    toml_bad="$(md5 /etc/eyelid/eyelid.toml)"
-    confd_legacy="$(md5 /etc/conf.d/eyelidd)"
-    run_script upgrade-invalid 1 "$INSTALL" --purge-legacy
-    [ "$(md5 /etc/eyelid/eyelid.toml)" = "$toml_bad" ] || fail "failed upgrade did not restore the legacy config"
-    [ "$(md5 /etc/conf.d/eyelidd)" = "$confd_legacy" ] || fail "failed upgrade did not restore the legacy conf.d"
-    [ -e /etc/logrotate.d/eyelidd ] && [ -e "$LOG/eyelidd.ndjson" ] || fail "failed upgrade removed legacy files"
-    assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-notify /etc/init.d/eyelid-notify
-    ok "a failed upgrade restores the legacy configs and changes nothing else"
-
-    install -m 0644 "$FIXTURES/legacy-eyelid.toml" /etc/eyelid/eyelid.toml
-    run_script upgrade 0 "$INSTALL" --purge-legacy
-    grep -q '^format = "binary"' /etc/eyelid/eyelid.toml || fail "toml format not migrated"
-    if grep -qE '^[[:space:]]*log_path|ndjson' /etc/eyelid/eyelid.toml; then fail "toml still mentions log_path or ndjson"; fi
-    grep -q '^EYELID_FORMAT="binary"' /etc/conf.d/eyelidd || fail "conf.d format not migrated"
-    if grep -qE 'EYELID_APPEND_ONLY|ndjson' /etc/conf.d/eyelidd; then fail "conf.d still mentions EYELID_APPEND_ONLY or ndjson"; fi
-    assert_gone /etc/logrotate.d/eyelidd "$LOG/eyelidd.ndjson" "$LOG/eyelidd.ndjson.1" "$LOG/eyelidd.err"
-    wait_service upgrade
-    wait_notify upgrade
-    ok "upgrade migrates configs, drops logrotate and purges the legacy logs"
-
-    run_script uninstall-final 0 "$UNINSTALL" --purge
-    assert_gone /etc/eyelid "$LOG"
     rm -rf /etc/portage
     echo "PASS: install"
 }
@@ -1184,7 +1138,7 @@ stage_systemd() {
     cmp -s "$SD_USER/eyelid-notify-desktop.service" /src/init/systemd/eyelid-notify-desktop.service || fail "desktop user unit differs from init/systemd"
     assert_file "$SD_TMPFILES" "root:root 644"
     cmp -s "$SD_TMPFILES" /src/init/systemd/eyelid.tmpfiles || fail "tmpfiles.d entry differs from init/systemd"
-    assert_gone /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify /etc/init.d/eyelidd /etc/init.d/eyelid-notify /etc/logrotate.d/eyelidd
+    assert_gone /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify /etc/init.d/eyelidd /etc/init.d/eyelid-notify
     getent passwd eyelid-notify | grep -q ':/sbin/nologin$' || fail "user eyelid-notify missing or has a login shell"
     [ "$(id -gn eyelid-notify)" = eyelid ] || fail "eyelid-notify's group is not eyelid"
     cmp -s /etc/eyelid/rules.toml /src/init/rules.toml || fail "fresh rules.toml differs from the template"
