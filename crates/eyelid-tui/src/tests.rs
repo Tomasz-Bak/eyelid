@@ -67,13 +67,14 @@ fn tab_switching_keys() {
         ('2', Tab::Connections),
         ('3', Tab::Dns),
         ('4', Tab::Events),
+        ('5', Tab::Devices),
         ('1', Tab::Processes),
     ] {
         handle_key(&mut v, Key::Char(k), 5);
         assert_eq!(v.tab, t);
     }
     handle_key(&mut v, Key::BackTab, 5);
-    assert_eq!(v.tab, Tab::Events);
+    assert_eq!(v.tab, Tab::Devices);
     handle_key(&mut v, Key::Tab, 5);
     assert_eq!(v.tab, Tab::Processes);
 }
@@ -82,7 +83,7 @@ fn tab_switching_keys() {
 fn scrolling_is_per_tab_and_never_negative() {
     let mut v = View::default();
     press(&mut v, &[Key::Up, Key::Char('k'), Key::PageUp]);
-    assert_eq!(v.scroll, [0; 4]);
+    assert_eq!(v.scroll, [0; 5]);
     press(&mut v, &[Key::Down, Key::Char('j'), Key::Down]);
     assert_eq!(v.scroll[0], 3);
     handle_key(&mut v, Key::PageDown, 10);
@@ -197,7 +198,7 @@ fn multibyte_filter_text_backspaces_one_character() {
 fn editing_filter_resets_only_current_tab_scroll() {
     let mut v = View::default();
     handle_key(&mut v, Key::Char('3'), 5);
-    v.scroll = [5, 6, 7, 8];
+    v.scroll = [5, 6, 7, 8, 9];
     press(&mut v, &[Key::Char('/'), Key::Char('a')]);
-    assert_eq!(v.scroll, [5, 6, 0, 8]);
+    assert_eq!(v.scroll, [5, 6, 0, 8, 9]);
 }

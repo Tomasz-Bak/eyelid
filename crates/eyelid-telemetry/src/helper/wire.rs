@@ -1,8 +1,14 @@
 //! Fixed-layout messages exchanged with the exe helper. One message per `SOCK_SEQPACKET`
 //! datagram, so there is no framing; every decoder requires the exact length.
 //!
-//! Request  (20 bytes): `pid: u32 LE`, `comm: [u8; 16]` (NUL padded, at most 15 name bytes).
-//! Response (35 + n bytes): `status: u8`, `hash: [u8; 32]`, `path_len: u16 LE`, `path: [u8; n]`.
+//! Every request starts with a tag byte ([`Message`]):
+//!
+//! - `1` resolve an executable (21 bytes): tag, then `pid: u32 LE`, `comm: [u8; 16]` (NUL padded,
+//!   at most 15 name bytes). Answered with a [`Response`] (35 + n bytes): `status: u8`,
+//!   `hash: [u8; 32]`, `path_len: u16 LE`, `path: [u8; n]`.
+//! - `2` read a privileged sysfs attribute (3 + n bytes): tag, `path_len: u16 LE` (1..=4096),
+//!   `path: [u8; n]` (no NUL). Answered with an [`AttrResponse`] (3 + m bytes): `status: u8`,
+//!   `data_len: u16 LE` (0 unless the status is ok), `data: [u8; m]` (at most 4096).
 
 /// Kernel `TASK_COMM_LEN`.
 pub const COMM_LEN: usize = 16;
@@ -10,6 +16,19 @@ pub const COMM_LEN: usize = 16;
 pub const REQUEST_LEN: usize = 4 + COMM_LEN;
 /// Longest executable path the helper returns (Linux `PATH_MAX`).
 pub const MAX_PATH_LEN: usize = 4096;
+/// Tag of a resolve request.
+pub const TAG_RESOLVE: u8 = 1;
+/// Tag of a sysfs attribute read request.
+pub const TAG_READ_SYS_ATTR: u8 = 2;
+/// Longest attribute path accepted (Linux `PATH_MAX`).
+pub const MAX_ATTR_PATH_LEN: usize = 4096;
+/// Most attribute bytes the helper returns.
+pub const MAX_ATTR_DATA_LEN: usize = 4096;
+const ATTR_HEADER_LEN: usize = 1 + 2;
+/// Largest encoded request in bytes.
+pub const MAX_MESSAGE_LEN: usize = ATTR_HEADER_LEN + MAX_ATTR_PATH_LEN;
+/// Largest encoded attribute response in bytes.
+pub const MAX_ATTR_RESPONSE_LEN: usize = ATTR_HEADER_LEN + MAX_ATTR_DATA_LEN;
 const RESPONSE_HEADER_LEN: usize = 1 + 32 + 2;
 /// Largest encoded response in bytes.
 pub const MAX_RESPONSE_LEN: usize = RESPONSE_HEADER_LEN + MAX_PATH_LEN;
@@ -45,6 +64,132 @@ impl Request {
         let mut comm = [0u8; COMM_LEN];
         comm.copy_from_slice(&buf[4..]);
         Some(Self { pid, comm })
+    }
+}
+
+/// A tagged request datagram.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    Resolve(Request),
+    /// Raw path bytes; the helper validates them, the decoder only bounds them.
+    ReadSysAttr(Vec<u8>),
+}
+
+impl Message {
+    /// Encodes the message. A `ReadSysAttr` path that is empty, over [`MAX_ATTR_PATH_LEN`] or
+    /// contains a NUL cannot be represented and yields `None`.
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Resolve(req) => {
+                let mut out = Vec::with_capacity(1 + REQUEST_LEN);
+                out.push(TAG_RESOLVE);
+                out.extend_from_slice(&req.encode());
+                Some(out)
+            }
+            Self::ReadSysAttr(path) => {
+                if !valid_attr_path(path) {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(ATTR_HEADER_LEN + path.len());
+                out.push(TAG_READ_SYS_ATTR);
+                out.extend_from_slice(&(path.len() as u16).to_le_bytes());
+                out.extend_from_slice(path);
+                Some(out)
+            }
+        }
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        let (&tag, body) = buf.split_first()?;
+        match tag {
+            TAG_RESOLVE => Request::decode(body).map(Self::Resolve),
+            TAG_READ_SYS_ATTR => {
+                if body.len() < 2 {
+                    return None;
+                }
+                let len = u16::from_le_bytes([body[0], body[1]]) as usize;
+                let path = &body[2..];
+                if path.len() != len || !valid_attr_path(path) {
+                    return None;
+                }
+                Some(Self::ReadSysAttr(path.to_vec()))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn valid_attr_path(path: &[u8]) -> bool {
+    !path.is_empty() && path.len() <= MAX_ATTR_PATH_LEN && !path.contains(&0)
+}
+
+/// Outcome of a sysfs attribute read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AttrStatus {
+    /// `data` holds the (possibly truncated) attribute contents.
+    Ok = 0,
+    /// The path is not on the helper's allowlist (after canonicalization).
+    Denied = 1,
+    /// The path is allowed but could not be read.
+    Error = 2,
+}
+
+impl AttrStatus {
+    fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Ok),
+            1 => Some(Self::Denied),
+            2 => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttrResponse {
+    pub status: AttrStatus,
+    pub data: Vec<u8>,
+}
+
+impl AttrResponse {
+    pub fn failed(status: AttrStatus) -> Self {
+        Self {
+            status,
+            data: Vec::new(),
+        }
+    }
+
+    /// Encodes the response; data is cut at [`MAX_ATTR_DATA_LEN`] and dropped unless `Ok`.
+    pub fn encode(&self) -> Vec<u8> {
+        let data: &[u8] = if self.status == AttrStatus::Ok {
+            &self.data[..self.data.len().min(MAX_ATTR_DATA_LEN)]
+        } else {
+            &[]
+        };
+        let mut out = Vec::with_capacity(ATTR_HEADER_LEN + data.len());
+        out.push(self.status as u8);
+        out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < ATTR_HEADER_LEN {
+            return None;
+        }
+        let status = AttrStatus::from_u8(buf[0])?;
+        let len = u16::from_le_bytes([buf[1], buf[2]]) as usize;
+        if len > MAX_ATTR_DATA_LEN
+            || buf.len() != ATTR_HEADER_LEN + len
+            || (status != AttrStatus::Ok && len != 0)
+        {
+            return None;
+        }
+        Some(Self {
+            status,
+            data: buf[ATTR_HEADER_LEN..].to_vec(),
+        })
     }
 }
 
@@ -243,5 +388,129 @@ mod tests {
         let mut enc = ok_response("ab").encode();
         enc[35] = 0xFF;
         assert_eq!(Response::decode(&enc), None);
+    }
+
+    #[test]
+    fn message_resolve_round_trip_and_layout() {
+        let m = Message::Resolve(Request::new(9, "sh"));
+        let enc = m.encode().unwrap();
+        assert_eq!(enc.len(), 1 + REQUEST_LEN);
+        assert_eq!(enc[0], TAG_RESOLVE);
+        assert_eq!(Message::decode(&enc), Some(m));
+    }
+
+    #[test]
+    fn message_attr_round_trip_and_layout() {
+        let m = Message::ReadSysAttr(b"/sys/class/dmi/id/product_serial".to_vec());
+        let enc = m.encode().unwrap();
+        assert_eq!(enc[0], TAG_READ_SYS_ATTR);
+        assert_eq!(&enc[1..3], &[32, 0], "path_len is little endian");
+        assert_eq!(&enc[3..], b"/sys/class/dmi/id/product_serial");
+        assert_eq!(Message::decode(&enc), Some(m));
+
+        let longest = Message::ReadSysAttr(vec![b'a'; MAX_ATTR_PATH_LEN]);
+        let enc = longest.encode().unwrap();
+        assert_eq!(enc.len(), MAX_MESSAGE_LEN);
+        assert_eq!(Message::decode(&enc), Some(longest));
+    }
+
+    #[test]
+    fn message_attr_encode_refuses_unrepresentable_paths() {
+        for bad in [
+            vec![],
+            vec![b'a'; MAX_ATTR_PATH_LEN + 1],
+            b"/sys/a\0b".to_vec(),
+        ] {
+            assert_eq!(Message::ReadSysAttr(bad).encode(), None);
+        }
+    }
+
+    #[test]
+    fn message_decode_rejects_malformed_input() {
+        assert_eq!(Message::decode(&[]), None);
+        assert_eq!(Message::decode(&[0]), None, "tag 0 is unused");
+        assert_eq!(Message::decode(&[3, 0, 0]), None, "unknown tag");
+        // A bare untagged 20 byte request is no longer valid.
+        assert_eq!(Message::decode(&Request::new(1, "x").encode()), None);
+        let resolve = Message::Resolve(Request::new(1, "x")).encode().unwrap();
+        assert_eq!(Message::decode(&resolve[..resolve.len() - 1]), None);
+
+        let attr = Message::ReadSysAttr(b"/sys/x".to_vec()).encode().unwrap();
+        for len in 0..attr.len() {
+            assert_eq!(Message::decode(&attr[..len]), None, "truncated to {len}");
+        }
+        let mut padded = attr.clone();
+        padded.push(b'y');
+        assert_eq!(Message::decode(&padded), None);
+        // Declared length zero, oversize, or containing NUL.
+        assert_eq!(Message::decode(&[TAG_READ_SYS_ATTR, 0, 0]), None);
+        let mut over = vec![TAG_READ_SYS_ATTR];
+        over.extend_from_slice(&((MAX_ATTR_PATH_LEN + 1) as u16).to_le_bytes());
+        over.extend(std::iter::repeat_n(b'a', MAX_ATTR_PATH_LEN + 1));
+        assert_eq!(Message::decode(&over), None);
+        assert_eq!(Message::decode(&[TAG_READ_SYS_ATTR, 2, 0, b'a', 0]), None);
+    }
+
+    #[test]
+    fn attr_response_round_trip_for_every_status() {
+        let ok = AttrResponse {
+            status: AttrStatus::Ok,
+            data: b"SERIAL\n".to_vec(),
+        };
+        assert_eq!(AttrResponse::decode(&ok.encode()), Some(ok));
+        let empty = AttrResponse {
+            status: AttrStatus::Ok,
+            data: vec![],
+        };
+        assert_eq!(AttrResponse::decode(&empty.encode()), Some(empty));
+        for s in [AttrStatus::Denied, AttrStatus::Error] {
+            let r = AttrResponse::failed(s);
+            assert_eq!(r.encode(), vec![s as u8, 0, 0]);
+            assert_eq!(AttrResponse::decode(&r.encode()), Some(r));
+        }
+    }
+
+    #[test]
+    fn attr_response_data_is_capped_and_dropped_on_failure() {
+        let big = AttrResponse {
+            status: AttrStatus::Ok,
+            data: vec![1; MAX_ATTR_DATA_LEN + 10],
+        };
+        let enc = big.encode();
+        assert_eq!(enc.len(), MAX_ATTR_RESPONSE_LEN);
+        assert_eq!(
+            AttrResponse::decode(&enc).unwrap().data.len(),
+            MAX_ATTR_DATA_LEN
+        );
+        let denied = AttrResponse {
+            status: AttrStatus::Denied,
+            data: b"leak".to_vec(),
+        };
+        assert_eq!(denied.encode().len(), 3);
+    }
+
+    #[test]
+    fn attr_response_decode_rejects_malformed_frames() {
+        let enc = AttrResponse {
+            status: AttrStatus::Ok,
+            data: b"abc".to_vec(),
+        }
+        .encode();
+        for len in 0..enc.len() {
+            assert_eq!(AttrResponse::decode(&enc[..len]), None, "len {len}");
+        }
+        let mut padded = enc.clone();
+        padded.push(0);
+        assert_eq!(AttrResponse::decode(&padded), None);
+        let mut bad_status = enc.clone();
+        bad_status[0] = 3;
+        assert_eq!(AttrResponse::decode(&bad_status), None);
+        // Failure statuses never carry data.
+        assert_eq!(AttrResponse::decode(&[1, 1, 0, b'x']), None);
+        // Oversized declared length.
+        let mut over = vec![0u8];
+        over.extend_from_slice(&((MAX_ATTR_DATA_LEN + 1) as u16).to_le_bytes());
+        over.extend(std::iter::repeat_n(0u8, MAX_ATTR_DATA_LEN + 1));
+        assert_eq!(AttrResponse::decode(&over), None);
     }
 }

@@ -11,13 +11,13 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use eyelid_common::util::{hex_encode_32, is_deceptive_char};
+use eyelid_common::conf::{is_reason, is_timestamp, is_token, parse_audit_fields};
+use eyelid_common::util::hex_encode_32;
 
 use crate::checksum::parse_checksum_line;
 
 const ANNOTATION_PREFIX: &str = "#@ ";
 const TOMBSTONE_PREFIX: &str = "#@ removed path=";
-const MAX_REASON_CHARS: usize = 200;
 
 /// Audit record attached to a manifest entry: `#@ changed=… by=… basis=… reason=…`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,58 +47,12 @@ pub struct Tombstone {
     pub reason: String,
 }
 
-fn is_token(s: &str) -> bool {
-    !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || is_deceptive_char(c))
-}
-
-fn is_timestamp(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() != 20 {
-        return false;
-    }
-    let digits = |r: std::ops::Range<usize>| -> Option<u32> {
-        b[r].iter().try_fold(0u32, |acc, &c| {
-            c.is_ascii_digit().then(|| acc * 10 + u32::from(c - b'0'))
-        })
-    };
-    b[4] == b'-'
-        && b[7] == b'-'
-        && b[10] == b'T'
-        && b[13] == b':'
-        && b[16] == b':'
-        && b[19] == b'Z'
-        && digits(0..4).is_some()
-        && digits(5..7).is_some_and(|m| (1..=12).contains(&m))
-        && digits(8..10).is_some_and(|d| (1..=31).contains(&d))
-        && digits(11..13).is_some_and(|h| h < 24)
-        && digits(14..16).is_some_and(|m| m < 60)
-        && digits(17..19).is_some_and(|s| s < 60)
-}
-
-fn is_reason(s: &str) -> bool {
-    !s.is_empty() && s.chars().count() <= MAX_REASON_CHARS && !s.chars().any(is_deceptive_char)
-}
-
-/// Takes `key<value>` off the front of `s`, where the value ends at the first space.
-fn take_field<'a>(s: &'a str, key: &str) -> Option<(&'a str, &'a str)> {
-    s.strip_prefix(key)?.split_once(' ')
-}
-
-/// Parses `changed=… by=… basis=… reason=…` into its four validated fields.
-fn parse_fields(s: &str) -> Option<[&str; 4]> {
-    let (changed, s) = take_field(s, "changed=")?;
-    let (by, s) = take_field(s, "by=")?;
-    let (basis, s) = take_field(s, "basis=")?;
-    let reason = s.strip_prefix("reason=")?;
-    (is_timestamp(changed) && is_token(by) && is_token(basis) && is_reason(reason))
-        .then_some([changed, by, basis, reason])
-}
-
 impl Annotation {
     /// Parses an annotation line (`#@ changed=… by=… basis=… reason=…`, no newline).
     /// Returns `None` for anything else, including tombstones and malformed fields.
     pub fn parse(line: &str) -> Option<Self> {
-        let [changed, by, basis, reason] = parse_fields(line.strip_prefix(ANNOTATION_PREFIX)?)?;
+        let [changed, by, basis, reason] =
+            parse_audit_fields(line.strip_prefix(ANNOTATION_PREFIX)?)?;
         Some(Self {
             changed: changed.to_string(),
             by: by.to_string(),
@@ -141,7 +95,7 @@ impl Tombstone {
     /// Parses a tombstone line (`#@ removed path=… changed=… by=… basis=… reason=…`).
     pub fn parse(line: &str) -> Option<Self> {
         let (path, rest) = line.strip_prefix(TOMBSTONE_PREFIX)?.split_once(' ')?;
-        let [changed, by, basis, reason] = parse_fields(rest)?;
+        let [changed, by, basis, reason] = parse_audit_fields(rest)?;
         is_token(path).then(|| Self {
             path: path.to_string(),
             changed: changed.to_string(),

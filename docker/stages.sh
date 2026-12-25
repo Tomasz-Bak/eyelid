@@ -67,11 +67,12 @@ e2e_reject() {
     fi
 }
 
-# start_daemon NAME: starts eyelidd with $work/eyelid.toml, sets DAEMON, HELPER and KEEPER once
-# it has dropped privileges, forked both helpers and written the boot snapshot.
+# start_daemon NAME [ARGS...]: starts eyelidd with $work/eyelid.toml (and ARGS), sets DAEMON, HELPER
+# and KEEPER once it has dropped privileges, forked both helpers and written the boot snapshot.
 start_daemon() {
     local name="$1" c caps
-    "$BIN/eyelidd" --config "$work/eyelid.toml" --format binary --user tester --group tester \
+    shift
+    "$BIN/eyelidd" --config "$work/eyelid.toml" --format binary --user tester --group tester "$@" \
         >"$work/$name.out" 2>"$work/$name.err" &
     DAEMON=$!
     HELPER="" KEEPER=""
@@ -170,10 +171,377 @@ mount_log_dir() {
 cleanup() {
     local p
     for p in "${DAEMON:-}" "${nc_pid:-}" "${dnsmasq_pid:-}"; do [ -z "$p" ] || kill -9 "$p" 2>/dev/null || true; done
+    hw_cleanup
     sleep 0.2
     chattr -R -a "$LOG" 2>/dev/null || true
     umount "$LOG" 2>/dev/null || true
     rm -rf "$work"
+}
+
+# --- Hardware inventory and device monitoring (e2e runs 5 and 6) -----------------------------
+#
+# Hotplug mechanisms, each probed on its own; one that is unavailable prints `SKIP <mechanism>:
+# <reason>` and the stage goes on:
+#   synthetic uevents  writing add/bind to a real USB device's sysfs `uevent` file makes the kernel
+#                      send a genuine uevent (sender nl_pid 0); needs a physical USB device
+#   usb gadget         dummy_hcd + libcomposite + usb_f_hid + usb_f_mass_storage + configfs: a HID +
+#                      mass storage composite device
+#   scsi_debug         a SCSI disk that appears and disappears (block class)
+#   netdevsim          a network interface that appears and disappears (net class)
+#   forged uevent      a userspace-sent message to the kernel group must be ignored
+# The three module based mechanisms need /lib/modules of the running kernel in the container
+# (scripts/docker-test.sh mounts it read-only when the host has it).
+HW_GADGET=/sys/kernel/config/usb_gadget/eyelid_e2e
+HW_T0=0
+# Modules this stage loaded (not those already loaded on the host), unloaded again by hw_cleanup.
+HW_LOADED=()
+
+skip() { echo "SKIP $1: $2"; }
+
+hw_events() { "$BIN/eyelid-log" filter --type device_event --since "$HW_T0" "$LOG" 2>/dev/null || true; }
+# The alert lines of the log summary: "  TIMESTAMP  SEVERITY  rule  summary".
+hw_alerts() { "$BIN/eyelid-log" summary "$LOG" 2>/dev/null | awk '/^Alerts$/{f=1;next} /^[^ ]/{f=0} f'; }
+# hw_event_seen ACTION CLASS TEXT: a DeviceEvent frame of this run renders "ACTION CLASS TEXT...".
+hw_event_seen() { local t; t="$(hw_events)"; grep -qF -- "[DEVICE]   $1 $2 $3" <<<"$t"; }
+# hw_event_line ACTION CLASS FRAGMENT: the first DeviceEvent line of this run for ACTION CLASS whose
+# text (key, name or devpath) contains FRAGMENT; hw_event_with succeeds when there is one.
+hw_event_line() { hw_events | awk -v p="[DEVICE]   $1 $2 " -v f="$3" 'index($0, p) && index($0, f) { print substr($0, index($0, p)); exit }'; }
+hw_event_with() { [ -n "$(hw_event_line "$@")" ]; }
+# hw_event_key ACTION CLASS FRAGMENT: the item key of that line ("[DEVICE]   ACTION CLASS KEY ["NAME"] (DEVPATH)").
+hw_event_key() { hw_event_line "$@" | sed -E 's/^\[DEVICE\]   [a-z]+ [a-z]+ //; s/ \([^()]*\)$//; s/ "[^"]*"$//'; }
+# hw_assert_device LABEL ACTION CLASS FRAGMENT: such a line is logged within 20 s.
+hw_assert_device() { hw_wait "$1: $2 $3 frame for $4" hw_event_with "$2" "$3" "$4"; }
+# hw_alert_seen RULE TEXT: an alert of RULE whose line contains TEXT.
+hw_alert_seen() { hw_alerts | awk -v r="  $1  " -v s="$2" 'index($0, r) && index($0, s) {f = 1} END {exit !f}'; }
+# hw_wait LABEL CMD...: CMD must succeed within 20 s.
+hw_wait() {
+    local what="$1" n
+    shift
+    for n in $(seq 1 40); do "$@" && return 0; sleep 0.5; done
+    echo "--- device events of this run" >&2; hw_events >&2
+    echo "--- alerts" >&2; hw_alerts >&2
+    fail "hardware: $what not logged within 20s"
+}
+# hw_assert_event LABEL ACTION CLASS TEXT, hw_assert_alert LABEL RULE TEXT
+hw_assert_event() { hw_wait "$1: $2 $3 $4 frame" hw_event_seen "$2" "$3" "$4"; }
+hw_assert_alert() { hw_wait "$1: $2 alert for $3" hw_alert_seen "$2" "$3"; }
+
+# hw_usb_devices: "ID<TAB>PORT<TAB>INTERFACES" per physical (non root hub) USB device now present.
+hw_usb_devices() {
+    "$BIN/eyelidd" hardware show --class usb | awk '
+        function flush() { if (id != "" && port !~ /^usb/) printf "%s\t%s\t%s\n", id, port, ifs }
+        /^usb:/ { flush(); id = $0; port = ""; ifs = ""; next }
+        /^  port=/ { port = substr($0, 8) }
+        /^  interfaces=/ { ifs = substr($0, 14) }
+        END { flush() }'
+}
+# hw_class_keys CLASS: item keys of the live inventory, and of the newest run's log inventory.
+hw_show_keys() { { "$BIN/eyelidd" hardware show --class "$1" | { grep -v '^ ' || true; }; } | sed "s/^$1://" | sort; }
+hw_log_keys() { awk -v c="$1" '/^== /{f = ($2 == c)} f && /^  [^ ]/{print $1}' "$work/hwlog.out" | sort; }
+
+# hw_load_modules MOD...: modprobe each; HW_WHY says what is missing when that fails.
+hw_load_modules() {
+    local m
+    command -v modprobe >/dev/null || { HW_WHY="modprobe is not installed in the image"; return 1; }
+    [ -d "/lib/modules/$(uname -r)" ] || { HW_WHY="/lib/modules/$(uname -r) is not available in the container (the host has none for its running kernel)"; return 1; }
+    for m in "$@"; do
+        [ -d "/sys/module/$m" ] && continue
+        modprobe "$m" 2>"$work/modprobe.err" || { HW_WHY="modprobe $m failed: $(head -n1 "$work/modprobe.err")"; return 1; }
+        HW_LOADED+=("$m")
+    done
+}
+
+hw_gadget_destroy() {
+    local g="$HW_GADGET" f
+    [ -d "$g" ] || return 0
+    echo "" >"$g/UDC" 2>/dev/null || true
+    for f in "$g"/configs/c.1/*.usb0; do [ -L "$f" ] && rm -f "$f"; done
+    rmdir "$g"/configs/c.1/strings/* "$g/configs/c.1" "$g"/functions/* "$g"/strings/* "$g" 2>/dev/null || true
+}
+# hw_scsi_debug_disks: the whole disks scsi_debug provides now, one sysfs name per line.
+hw_scsi_debug_disks() {
+    local d
+    for d in /sys/class/block/*; do
+        [ -e "$d/partition" ] && continue
+        case "$(readlink -f "$d")" in /sys/devices/pseudo_*/adapter*/*) basename "$d" ;; esac
+    done
+}
+# hw_unload MOD: host udev may still hold a just-removed device briefly; retry for 10 s.
+hw_unload() {
+    local n
+    for n in $(seq 1 40); do [ -d "/sys/module/$1" ] || return 0; modprobe -r "$1" 2>/dev/null && return 0; sleep 0.25; done
+    return 1
+}
+hw_cleanup() {
+    local i
+    hw_gadget_destroy
+    [ ! -e /sys/bus/netdevsim/devices/netdevsim77 ] || echo 77 >/sys/bus/netdevsim/del_device 2>/dev/null || true
+    for ((i = ${#HW_LOADED[@]} - 1; i >= 0; i--)); do
+        hw_unload "${HW_LOADED[i]}" || echo "stages.sh: warning: cannot unload kernel module ${HW_LOADED[i]}" >&2
+    done
+    HW_LOADED=()
+}
+
+# hw_gadget_create: a HID keyboard + mass storage gadget (vendor 1209:0e2e, serial E2E0001).
+hw_gadget_create() (
+    set -e
+    g="$HW_GADGET"
+    mkdir "$g"
+    echo 0x1209 >"$g/idVendor"
+    echo 0x0e2e >"$g/idProduct"
+    mkdir "$g/strings/0x409" "$g/configs/c.1"
+    echo E2E0001 >"$g/strings/0x409/serialnumber"
+    echo "eyelid e2e" >"$g/strings/0x409/manufacturer"
+    echo "eyelid e2e composite" >"$g/strings/0x409/product"
+    mkdir "$g/functions/hid.usb0"
+    echo 1 >"$g/functions/hid.usb0/protocol"
+    echo 1 >"$g/functions/hid.usb0/subclass"
+    echo 8 >"$g/functions/hid.usb0/report_length"
+    printf '\x05\x01\x09\x06\xa1\x01\x05\x07\x19\xe0\x29\xe7\x15\x00\x25\x01\x75\x01\x95\x08\x81\x02\x95\x01\x75\x08\x81\x03\x95\x06\x75\x08\x15\x00\x25\x65\x05\x07\x19\x00\x29\x65\x81\x00\xc0' \
+        >"$g/functions/hid.usb0/report_desc"
+    mkdir "$g/functions/mass_storage.usb0"
+    truncate -s 8M "$work/gadget.img"
+    echo "$work/gadget.img" >"$g/functions/mass_storage.usb0/lun.0/file"
+    ln -s "$g/functions/hid.usb0" "$g/configs/c.1/hid.usb0"
+    ln -s "$g/functions/mass_storage.usb0" "$g/configs/c.1/mass_storage.usb0"
+)
+
+hw_gadget_find() { # prints the sysfs name of the gadget's device on the dummy host controller
+    local d
+    for d in /sys/bus/usb/devices/*; do
+        [ -e "$d/idVendor" ] && [ "$(cat "$d/idVendor")" = 1209 ] && { basename "$d"; return 0; }
+    done
+    return 1
+}
+
+hotplug_gadget() {
+    local udc="" key=1209:0e2e:E2E0001 n
+    hw_load_modules dummy_hcd libcomposite usb_f_hid usb_f_mass_storage || { skip "usb gadget" "$HW_WHY"; return 0; }
+    mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config 2>/dev/null \
+        || { skip "usb gadget" "cannot mount configfs"; return 0; }
+    udc="$(ls /sys/class/udc 2>/dev/null | sed -n 1p)"
+    [ -n "$udc" ] || { skip "usb gadget" "no USB device controller after loading dummy_hcd"; return 0; }
+    hw_gadget_create 2>"$work/gadget.err" || { skip "usb gadget" "configfs setup failed: $(head -n1 "$work/gadget.err")"; hw_gadget_destroy; return 0; }
+    echo "$udc" >"$HW_GADGET/UDC" 2>"$work/gadget.err" || { skip "usb gadget" "cannot bind the UDC: $(head -n1 "$work/gadget.err")"; hw_gadget_destroy; return 0; }
+    for n in $(seq 1 40); do hw_gadget_find >/dev/null && break; sleep 0.25; done
+    hw_gadget_find >/dev/null || { skip "usb gadget" "the gadget did not enumerate on dummy_hcd"; hw_gadget_destroy; return 0; }
+    hw_assert_event "gadget" add usb "$key"
+    hw_assert_event "gadget" bind usb "$key"
+    hw_assert_alert "gadget" usb_unknown_device "1209:0e2e"
+    hw_assert_alert "gadget" usb_new_hid "1209:0e2e"
+    hw_assert_alert "gadget" usb_suspicious_composite "1209:0e2e"
+    hw_assert_alert "gadget" usb_mass_storage "1209:0e2e"
+    echo "" >"$HW_GADGET/UDC"
+    hw_assert_event "gadget" remove usb "$key"
+    hw_gadget_destroy
+    ok "usb gadget hotplug: add/bind/remove frames, unknown device, new HID, suspicious composite and mass storage alerts"
+}
+
+# Disks come and go through scsi_debug's add_host knob, so a module already loaded on the host
+# does not matter; a module this stage loaded is unloaded in hw_cleanup.
+hotplug_scsi_debug() {
+    local knob=/sys/bus/pseudo/drivers/scsi_debug/add_host before disk key n
+    if [ ! -d /sys/module/scsi_debug ]; then
+        command -v modprobe >/dev/null || { skip scsi_debug "modprobe is not installed in the image"; return 0; }
+        modprobe scsi_debug add_host=0 2>"$work/modprobe.err" \
+            || { skip scsi_debug "modprobe scsi_debug failed: $(head -n1 "$work/modprobe.err")"; return 0; }
+        HW_LOADED+=(scsi_debug)
+    fi
+    [ -w "$knob" ] || { skip scsi_debug "no writable $knob"; return 0; }
+    before="$(hw_scsi_debug_disks)"
+    echo 1 >"$knob"
+    for n in $(seq 1 40); do
+        disk="$(hw_scsi_debug_disks | grep -vxF -- "$before" | sed -n 1p || true)"
+        [ -n "$disk" ] && break
+        sleep 0.25
+    done
+    [ -n "$disk" ] || { skip scsi_debug "no SCSI disk appeared after adding a scsi_debug host"; return 0; }
+    hw_assert_device "scsi_debug" add block "/block/$disk)"
+    key="$(hw_event_key add block "/block/$disk)")"
+    [ -n "$key" ] || fail "scsi_debug: the add frame for $disk carries no item key"
+    hw_assert_alert "scsi_debug" hardware_change "added: block $key"
+    echo -1 >"$knob"
+    for n in $(seq 1 40); do [ -e "/sys/class/block/$disk" ] || break; sleep 0.25; done
+    [ ! -e "/sys/class/block/$disk" ] || fail "scsi_debug: $disk still present after removing its host"
+    hw_assert_device "scsi_debug" remove block "/block/$disk)"
+    ok "scsi_debug hotplug: block add and remove frames ($disk), hardware_change for the added disk"
+}
+
+hotplug_netdevsim() {
+    hw_load_modules netdevsim || { skip netdevsim "$HW_WHY"; return 0; }
+    [ -e /sys/bus/netdevsim/new_device ] || { skip netdevsim "no /sys/bus/netdevsim/new_device"; return 0; }
+    echo "77 1" >/sys/bus/netdevsim/new_device 2>"$work/netdevsim.err" \
+        || { skip netdevsim "new_device refused: $(head -n1 "$work/netdevsim.err")"; return 0; }
+    local key
+    hw_assert_device "netdevsim" add net "/netdevsim77/"
+    key="$(hw_event_key add net "/netdevsim77/")"
+    [ -n "$key" ] || fail "netdevsim: the add frame carries no item key"
+    hw_assert_alert "netdevsim" hardware_change "added: net $key"
+    echo 77 >/sys/bus/netdevsim/del_device
+    hw_assert_device "netdevsim" remove net "/netdevsim77/"
+    ok "netdevsim hotplug: net add and remove frames, hardware_change for the added interface ($key)"
+}
+
+# Sends "bind" for a usb_device from userspace to the kernel uevent group (needs CAP_NET_BROADCAST):
+# the message carries the sender's portid, not 0, which the daemon must reject.
+hw_forge_uevent() { # DEVPATH
+    perl -e 'use Socket;
+        my $dp = shift;
+        socket(my $s, 16, SOCK_DGRAM, 15) or die "socket: $!\n";
+        bind($s, pack("SSLL", 16, 0, 0, 0)) or die "bind: $!\n";
+        my $m = join("\0", "bind\@$dp", "ACTION=bind", "DEVPATH=$dp", "SUBSYSTEM=usb", "DEVTYPE=usb_device", "SEQNUM=999999") . "\0";
+        send($s, $m, 0, pack("SSLL", 16, 0, 0, 1)) or die "send: $!\n";' "$1"
+}
+
+# check_hardware: runs 5 (inventory, hotplug, alerts) and 6 (--no-devices).
+check_hardware() {
+    local id class first="" ports=() ids=() ifss=() line dev_id dev_port dev_ifs devpath vp
+    local expect_hid=0 expect_comp=0 expect_mass=0 forge_port forge_path
+
+    # Baseline: everything the machine has now, then without one fixed device so the start-up
+    # scan raises hardware_change for it.
+    mkdir -p /etc/eyelid
+    chmod 0755 /etc/eyelid
+    "$BIN/eyelidd" hardware accept --all --reason "e2e baseline" --no-reload >"$work/hwaccept.out" 2>&1 \
+        || { cat "$work/hwaccept.out" >&2; fail "eyelidd hardware accept --all failed"; }
+    assert_file /etc/eyelid/hardware.toml "root:root 644"
+    "$BIN/eyelidd" hardware diff >"$work/hwdiff.out" 2>&1 || { cat "$work/hwdiff.out" >&2; fail "hardware diff differs right after accept --all"; }
+    ok "eyelidd hardware accept --all creates the baseline (root:root 0644); diff is clean"
+    for class in pci block net; do
+        first="$("$BIN/eyelidd" hardware show --class "$class" | { grep -m1 -v '^ ' || true; })"
+        [ -z "$first" ] || break
+    done
+    if [ -n "$first" ]; then
+        "$BIN/eyelidd" hardware remove --reason "e2e: pretend new hardware" --no-reload "$first" >/dev/null
+    else
+        skip "start-up hardware_change" "no pci, block or net item on this host to remove from the baseline"
+    fi
+
+    cat >>"$work/rules.toml" <<EOF
+[hardware_change]
+enabled = true
+classes = "pci dmi block net cpu"
+[usb_unknown_device]
+enabled = true
+[usb_new_hid]
+enabled = true
+[usb_suspicious_composite]
+enabled = true
+[usb_mass_storage]
+enabled = true
+EOF
+    sleep 1
+    HW_T0=$(date +%s)
+    start_daemon run5
+
+    # Boot inventory: one frame set per class, verified digests, equal to the live inventory.
+    local inv
+    inv="$("$L" filter --type hw_inventory --since "$HW_T0" "$LOG")"
+    for class in usb pci dmi block net cpu; do
+        grep -qE "\[HWINV\] +$class [0-9]+ items digest [0-9a-f]{16} \(part 1/[0-9]+\)" <<<"$inv" \
+            || { echo "$inv" >&2; fail "no HwInventory frame for class $class at start"; }
+    done
+    "$L" hardware "$LOG" >"$work/hwlog.out" 2>"$work/hwlog.err" || { cat "$work/hwlog.err" "$work/hwlog.out" >&2; fail "eyelid-log hardware failed (missing part or digest mismatch)"; }
+    [ "$(grep -c '^== ' "$work/hwlog.out")" -eq 6 ] && [ "$(grep '^== ' "$work/hwlog.out" | grep -c '(verified)')" -eq 6 ] \
+        || { cat "$work/hwlog.out" >&2; fail "eyelid-log hardware: not all six classes present with a verified digest"; }
+    ok "daemon logs one HwInventory set per class at start; eyelid-log hardware verifies all six digests"
+    for class in pci cpu dmi; do
+        [ "$(hw_show_keys "$class")" = "$(hw_log_keys "$class")" ] && [ -n "$(hw_show_keys "$class")" ] \
+            || { diff <(hw_show_keys "$class") <(hw_log_keys "$class") >&2 || true; fail "boot inventory of class $class differs from eyelidd hardware show"; }
+    done
+    [ "$(grep -F '== block' "$work/hwlog.out" | awk '{print $3}')" = "$("$BIN/eyelidd" hardware show --class block | grep -c '^block:')" ] \
+        || fail "boot block inventory size differs from eyelidd hardware show"
+    grep -qF "$("$BIN/eyelidd" hardware show --class cpu | tr -d ' ' | grep '^logical_cpus=')" <<<"$(tr -d ' ' <"$work/hwlog.out")" \
+        || fail "cpu attributes in the log differ from eyelidd hardware show"
+    ok "boot inventory matches eyelidd hardware show (pci, dmi and cpu keys, cpu attributes, block count)"
+    if [ -n "$first" ]; then
+        hw_assert_alert "start-up" hardware_change "added: ${first/:/ }"
+        ok "hardware_change alert at start for $first (absent from the baseline)"
+    fi
+
+    # Physical USB devices on this host drive the synthetic-uevent mechanism.
+    while IFS=$'\t' read -r dev_id dev_port dev_ifs; do
+        [ -n "$dev_id" ] || continue
+        ids+=("$dev_id"); ports+=("$dev_port"); ifss+=("$dev_ifs")
+    done < <(hw_usb_devices)
+    if [ "${#ids[@]}" -eq 0 ]; then
+        skip "synthetic uevents" "no physical USB device on this host"
+        skip "forged uevent" "no physical USB device on this host to aim it at"
+    else
+        # Forged first: a userspace message (nl_pid != 0) naming a real device must produce nothing.
+        forge_port="${ports[0]}"
+        forge_path="$(readlink -f "/sys/bus/usb/devices/$forge_port")"
+        forge_path="${forge_path#/sys}"
+        if hw_forge_uevent "$forge_path" >"$work/forge.out" 2>&1; then
+            sleep 2
+            kill -0 "$DAEMON" 2>/dev/null || fail "daemon died after a forged uevent"
+            if hw_events | grep -qF "$forge_path"; then hw_events >&2; fail "a forged uevent (sender nl_pid != 0) was acted on"; fi
+            ok "a uevent forged from userspace is ignored"
+        else
+            skip "forged uevent" "cannot send to the kernel group: $(head -n1 "$work/forge.out")"
+        fi
+
+        # Make every physical USB device unknown: remove it from the baseline and reload.
+        local rm_ids=("${ids[@]}")
+        "$BIN/eyelidd" hardware remove --reason "e2e: pretend new USB devices" --no-reload "${rm_ids[@]}" >/dev/null \
+            || fail "hardware remove of the USB devices failed"
+        kill -HUP "$DAEMON"
+        for id in "${ids[@]}"; do
+            vp="$(awk -F'[:@]' '{print $2":"$3}' <<<"$id")"
+            hw_assert_alert "reload" hardware_baseline_change "$vp"
+        done
+        ok "reload after hardware remove: hardware_baseline_change alert per removed device"
+
+        local i
+        for i in "${!ids[@]}"; do
+            id="${ids[$i]}"
+            devpath="$(readlink -f "/sys/bus/usb/devices/${ports[$i]}")"
+            echo add >"$devpath/uevent"
+            echo bind >"$devpath/uevent"
+        done
+        for i in "${!ids[@]}"; do
+            id="${ids[$i]}"
+            hw_assert_event "uevent replay" add usb "${id#usb:}"
+            hw_assert_event "uevent replay" bind usb "${id#usb:}"
+            vp="$(awk -F'[:@]' '{print $2":"$3}' <<<"$id")"
+            hw_assert_alert "uevent replay" usb_unknown_device "$vp"
+            if [[ " ${ifss[$i]} " == *" 03/"* ]]; then
+                hw_assert_alert "uevent replay" usb_new_hid "$vp"; expect_hid=1
+                if [[ " ${ifss[$i]} " =~ \ (08/|02/|0a/|e0/|ef/04/01) ]]; then hw_assert_alert "uevent replay" usb_suspicious_composite "$vp"; expect_comp=1; fi
+            fi
+            if [[ " ${ifss[$i]} " == *" 08/"* ]]; then hw_assert_alert "uevent replay" usb_mass_storage "$vp"; expect_mass=1; fi
+        done
+        ok "kernel uevents of real USB devices (written to sysfs uevent): add and bind frames, usb_unknown_device"
+        [ "$expect_hid" -eq 1 ] && ok "usb_new_hid on a physical HID device" || skip "usb_new_hid (uevent replay)" "no physical HID device on this host"
+        [ "$expect_comp" -eq 1 ] && ok "usb_suspicious_composite on a physical device" || skip "usb_suspicious_composite (uevent replay)" "no physical composite device on this host"
+        [ "$expect_mass" -eq 1 ] && ok "usb_mass_storage on a physical device" || skip "usb_mass_storage (uevent replay)" "no physical mass storage device on this host"
+        skip "synthetic remove uevent" "a synthetic remove makes udev on the host delete the real device's nodes"
+    fi
+
+    # Virtual devices (dummy, veth) are never reported.
+    ip link add e2edummy0 type dummy
+    ip link del e2edummy0
+    sleep 1
+    if hw_events | grep -q 'e2edummy0'; then hw_events >&2; fail "a virtual network device was reported"; fi
+    ok "virtual network devices raise no device event"
+
+    hotplug_gadget
+    hotplug_scsi_debug
+    hotplug_netdevsim
+
+    kill -0 "$DAEMON" 2>/dev/null || fail "daemon died during the hardware checks"
+    stop_daemon run5
+
+    # --no-devices: no uevent socket, no scan, no device frames.
+    sleep 2
+    local t6
+    t6=$(date +%s)
+    start_daemon run6 --no-devices
+    sleep 3
+    stop_daemon run6
+    [ -n "$("$L" filter --type process_exec --since "$t6" --limit 1 "$LOG")" ] || fail "run6 logged no process records"
+    [ -z "$("$L" filter --type device --since "$t6" "$LOG")" ] || { "$L" filter --type device --since "$t6" "$LOG" >&2; fail "--no-devices still wrote device frames"; }
+    ok "--no-devices writes no DeviceEvent or HwInventory frames"
 }
 
 stage_e2e() {
@@ -426,6 +794,17 @@ EOF
     rm "$work/gone/$middle"
     verify_expect "a deleted middle segment is missing" 1 "is missing" \
         --key-file "$work/seed1.hex" --key-file "$work/seed2.hex" "$work/gone"
+
+    # --- Hardware inventory and device monitoring: after the tamper checks, because these runs
+    # start the retention that retires the middle segment those checks copy.
+    check_hardware
+    for f in "$work"/run5.err "$work"/run6.err; do
+        if grep -qE '^(Error|Daemon runtime error)|without the append-only flag|log sealing disabled|log tap disabled|monitoring disabled|monitoring stopped|device rules disabled' "$f"; then
+            cat "$f" >&2
+            fail "unexpected error or degraded mode in $(basename "$f")"
+        fi
+    done
+    verify_expect "verify after the hardware runs" 0 "result ok" --key-file "$work/seed1.hex" --key-file "$work/seed2.hex" "$LOG"
 
     echo "PASS: e2e"
 }
@@ -872,6 +1251,95 @@ check_manifest_refresh() {
     rm -rf "$MF_HOOKDIR" "$MF_HOOK"
 }
 
+# --- Hardware baseline and device monitoring under the service (install and systemd stages) ---
+
+HWB=/etc/eyelid/hardware.toml
+
+# hw_check_fresh: after a fresh install the installer generated the baseline and the service
+# monitors devices ($work/viewer.txt is the viewer's summary of the log).
+hw_check_fresh() {
+    local L="$BIN/eyelid-log" n
+    assert_file "$HWB" "root:root 644"
+    grep -qF "generated $HWB" "$work/install-fresh.log" || { cat "$work/install-fresh.log" >&2; fail "install.sh did not report generating $HWB"; }
+    "$EYELIDD" hardware diff >"$work/hwdiff.out" 2>&1 || { cat "$work/hwdiff.out" >&2; fail "the generated baseline does not parse or differs from the live inventory (eyelidd hardware diff)"; }
+    "$EYELIDD" hardware show --baseline >/dev/null || fail "eyelidd hardware show --baseline cannot read the generated baseline"
+    grep -q '^#@ .*basis=install' "$HWB" || fail "the generated baseline entries are not annotated basis=install"
+    grep -qE "hardware baseline $HWB: [0-9]+ entries, fingerprint [0-9a-f]{16}" "$work/viewer.txt" || { cat "$work/viewer.txt" >&2; fail "service did not log its hardware baseline"; }
+    if grep -qE 'monitoring disabled|monitoring stopped|device rules disabled' "$work/viewer.txt"; then cat "$work/viewer.txt" >&2; fail "service reports device monitoring or the device rules disabled"; fi
+    "$L" hardware "$LOG" >"$work/hwlog.out" 2>&1 || { cat "$work/hwlog.out" >&2; fail "the service's hardware inventory is incomplete or its digests do not verify"; }
+    n="$(grep -c '^== .*(verified)' "$work/hwlog.out" || true)"
+    [ "$n" -eq 6 ] || { cat "$work/hwlog.out" >&2; fail "service logged $n verified inventory classes, want 6"; }
+    ok "fresh install generated $HWB (root:root 0644, basis install, parses, diff clean); the service logged its baseline and a verified inventory of all six classes"
+}
+
+# hw_check_uevent: the service's device thread receives a kernel uevent (a synthetic `bind`
+# written to a physical USB device's sysfs uevent file) and logs it: the thread could open its
+# uevent socket under the unit's sandbox and the privilege drop.
+hw_check_uevent() {
+    local L="$BIN/eyelid-log" port devpath n
+    port=""
+    for devpath in /sys/bus/usb/devices/*; do
+        case "$(basename "$devpath")" in *:*|usb*) continue ;; esac
+        port="$(basename "$devpath")"
+        break
+    done
+    if [ -z "$port" ]; then
+        skip "service uevent delivery" "no physical USB device on this host to replay a kernel uevent for"
+        return 0
+    fi
+    devpath="$(readlink -f "/sys/bus/usb/devices/$port")"
+    echo bind >"$devpath/uevent" || { skip "service uevent delivery" "cannot write $devpath/uevent"; return 0; }
+    for n in $(seq 1 40); do
+        if [ "$("$L" filter --type device_event --since 1m "$LOG" 2>/dev/null | grep -c 'bind usb ')" -gt 0 ]; then
+            ok "the service logged a kernel uevent (DeviceEvent bind): its device thread opened the uevent socket"
+            return 0
+        fi
+        sleep 0.5
+    done
+    "$L" summary "$LOG" >&2 || true
+    fail "the service logged no DeviceEvent for a kernel uevent within 20s"
+}
+
+# hw_check_admin: `eyelidd hardware remove|accept --reason` against the running service: the file
+# changes (annotated, .prev kept, root:root 0644), the daemon reloads without restarting and
+# logs a medium hardware_baseline_change alert.
+hw_check_admin() {
+    local procs before n
+    before="$(md5 "$HWB")"
+    cp -p "$HWB" "$work/hardware.before"
+    procs="$(pgrep -x eyelidd | sort | tr '\n' ' ')"
+    if "$EYELIDD" hardware remove --no-reload cpu:cpu >/dev/null 2>&1; then fail "eyelidd hardware remove worked without --reason"; fi
+    [ "$(md5 "$HWB")" = "$before" ] || fail "a refused hardware remove changed the baseline"
+
+    n="$(mf_count_alerts "MEDIUM  hardware_baseline_change")"
+    "$EYELIDD" hardware remove --reason "e2e: retire cpu entry" cpu:cpu >"$work/hwremove.out" 2>&1 || { cat "$work/hwremove.out" >&2; fail "eyelidd hardware remove failed"; }
+    [ "$(md5 "$HWB")" != "$before" ] || fail "hardware remove did not change the baseline"
+    cmp -s "$HWB.prev" "$work/hardware.before" || fail "hardware remove did not keep the previous baseline as $HWB.prev"
+    grep -qF "reason=e2e: retire cpu entry" "$HWB" || { cat "$HWB" >&2; fail "the removal is not annotated with its reason"; }
+    assert_file "$HWB" "root:root 644"
+    hw_wait_alert "remove" "$n"
+    [ "$("$EYELIDD" hardware diff >/dev/null 2>&1; echo $?)" -eq 1 ] || fail "hardware diff does not report the removed cpu entry"
+
+    n="$(mf_count_alerts "MEDIUM  hardware_baseline_change")"
+    "$EYELIDD" hardware accept --reason "e2e: accept cpu again" cpu:cpu >"$work/hwaccept.out" 2>&1 || { cat "$work/hwaccept.out" >&2; fail "eyelidd hardware accept failed"; }
+    grep -qF "reason=e2e: accept cpu again" "$HWB" || { cat "$HWB" >&2; fail "the acceptance is not annotated with its reason"; }
+    assert_file "$HWB" "root:root 644"
+    hw_wait_alert "accept" "$n"
+    "$EYELIDD" hardware diff >/dev/null 2>&1 || fail "hardware diff differs after accepting the cpu entry again"
+    svc_up && [ "$(pgrep -x eyelidd | sort | tr '\n' ' ')" = "$procs" ] || fail "the hardware reload restarted or stopped the service"
+    ok "eyelidd hardware remove/accept --reason: annotated, .prev kept, reload (no restart) logs a medium hardware_baseline_change alert; a missing --reason is refused"
+}
+# hw_wait_alert LABEL COUNT: waits until the log holds more medium hardware_baseline_change alerts than COUNT.
+hw_wait_alert() {
+    local n
+    for n in $(seq 1 60); do
+        [ "$(mf_count_alerts "MEDIUM  hardware_baseline_change")" -gt "$2" ] && return 0
+        sleep 0.5
+    done
+    "$BIN/eyelid-log" summary "$LOG" >&2 || true
+    fail "hardware $1: no medium hardware_baseline_change alert within 30s of the reload"
+}
+
 cleanup_install() {
     rc-service eyelid-notify stop >/dev/null 2>&1 || true
     rc-service eyelidd stop >/dev/null 2>&1 || true
@@ -948,6 +1416,7 @@ stage_install() {
     runuser -u tester -- "$L" summary "$LOG" >"$work/viewer.txt" 2>&1 || { cat "$work/viewer.txt" >&2; fail "viewer cannot read the log"; }
     grep -q "log sealing disabled: no seal key" "$work/viewer.txt" || fail "unsealed start not announced in the log"
     ok "fresh install: account, viewer group, files, runlevel, service as eyelid, append-only segment"
+    hw_check_fresh
 
     # --- Sealing, restart and reload under the service ---------------------------------------
     "$L" setup-keys >"$work/seed.out"
@@ -971,8 +1440,15 @@ stage_install() {
     check_manifest_refresh
     verify_expect "log with manifest_change alerts still verifies" 0 "sealed yes" --key-file "$work/seed.hex" "$LOG"
 
+    hw_check_uevent
+    hw_check_admin
+    verify_expect "log with hardware alerts still verifies" 0 "sealed yes" --key-file "$work/seed.hex" "$LOG"
+
     # --- Re-install over a running service ---------------------------------------------------
+    hw_md5="$(md5 "$HWB")"
     run_script install-again 0 "$INSTALL"
+    grep -qF "keeping existing $HWB" "$work/install-again.log" || fail "re-install did not keep the hardware baseline"
+    [ "$(md5 "$HWB")" = "$hw_md5" ] || fail "re-install changed the hardware baseline"
     grep -q "keeping existing /etc/eyelid/eyelid.toml" "$work/install-again.log" || fail "re-install did not keep the config"
     grep -qx 'heartbeat_secs = 5' /etc/eyelid/eyelid.toml || fail "re-install changed the kept config"
     if grep -q "setup-keys" "$work/install-again.log"; then fail "setup-keys hint shown although a seal key exists"; fi
@@ -1015,7 +1491,7 @@ stage_install() {
     assert_gone /usr/local/libexec/eyelid/manifest-refresh /etc/apt/apt.conf.d/80eyelid-manifest
     if grep -q 'eyelid manifest refresh' /etc/portage/bashrc; then cat /etc/portage/bashrc >&2; fail "uninstall left the portage bashrc block"; fi
     assert_man_pages_gone
-    for p in /etc/eyelid/eyelid.toml /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify /var/lib/eyelid/seal.key "$LOG/current.elog"; do
+    for p in /etc/eyelid/eyelid.toml /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml "$HWB" /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify /var/lib/eyelid/seal.key "$LOG/current.elog"; do
         [ -e "$p" ] || fail "uninstall without --purge removed $p"
     done
     getent passwd eyelid >/dev/null || fail "uninstall without --purge removed user eyelid"
@@ -1027,6 +1503,8 @@ stage_install() {
     run_script install-after-uninstall 0 "$INSTALL"
     wait_service reinstall-after-uninstall
     wait_notify reinstall-after-uninstall
+    grep -qF "keeping existing $HWB" "$work/install-after-uninstall.log" || fail "install after uninstall did not keep the hardware baseline"
+    [ "$(md5 "$HWB")" = "$hw_md5" ] || fail "uninstall or a later install changed the hardware baseline"
     cmp -s /etc/portage/bashrc "$work/bashrc.own" || { cat /etc/portage/bashrc >&2; fail "install touched a bashrc that defines post_pkg_postinst"; }
     grep -q 'already defines post_pkg_postinst' "$work/install-after-uninstall.log" || { cat "$work/install-after-uninstall.log" >&2; fail "install did not explain the post_pkg_postinst conflict"; }
     assert_manifest_packaging
@@ -1047,7 +1525,7 @@ stage_install() {
     assert_gone /usr/local/libexec/eyelid/manifest-refresh /etc/apt/apt.conf.d/80eyelid-manifest
     svc_down || fail "purge left eyelidd running"
     notify_down || fail "purge left eyelid-notify running"
-    assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-notify /etc/init.d/eyelidd /etc/init.d/eyelid-notify /etc/eyelid /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify "$LOG" /var/lib/eyelid /run/eyelidd
+    assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-notify /etc/init.d/eyelidd /etc/init.d/eyelid-notify /etc/eyelid /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml "$HWB" "$HWB.prev" /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify "$LOG" /var/lib/eyelid /run/eyelidd
     if getent passwd eyelid >/dev/null || getent group eyelid >/dev/null; then fail "purge left user or group eyelid"; fi
     if getent passwd eyelid-notify >/dev/null; then fail "purge left user eyelid-notify"; fi
     ok "uninstall --purge removes everything, append-only segments included"
@@ -1165,6 +1643,10 @@ stage_systemd() {
     runuser -u tester -- "$L" summary "$LOG" >"$work/viewer.txt" 2>&1 || { cat "$work/viewer.txt" >&2; fail "viewer cannot read the log"; }
     grep -q "log sealing disabled: no seal key" "$work/viewer.txt" || fail "unsealed start not announced in the log"
     ok "fresh install: account, viewer group, files, units, tmpfiles, enabled, service as eyelid, append-only segment"
+    hw_check_fresh
+    if journal_of -u eyelidd | grep -qE 'monitoring disabled|monitoring stopped|device rules disabled'; then
+        journal_of -u eyelidd >&2; fail "the journal reports device monitoring or the device rules disabled (sandbox blocks the uevent socket?)"
+    fi
 
     # --- Journal priorities (daemon stderr prefixes <N>) -------------------------------------
     journal_of -u eyelidd -p warning >"$work/j-warning.txt"
@@ -1261,6 +1743,10 @@ stage_systemd() {
     check_manifest_refresh
     verify_expect "log with manifest_change alerts still verifies" 0 "sealed yes" --key-file "$work/seed.hex" "$LOG"
 
+    hw_check_uevent
+    hw_check_admin
+    verify_expect "log with hardware alerts still verifies" 0 "sealed yes" --key-file "$work/seed.hex" "$LOG"
+
     # --- Readiness: a broken config must fail the start --------------------------------------
     cp -p /etc/eyelid/eyelid.toml "$work/eyelid.toml.good"
     sed -i 's/^heartbeat_secs = 5$/heartbeat_secs = "abc"/' /etc/eyelid/eyelid.toml
@@ -1306,8 +1792,11 @@ stage_systemd() {
 
     # --- Re-install over a running service ---------------------------------------------------
     pid_before="$(main_pid)"
+    hw_md5="$(md5 "$HWB")"
     run_script install-again 0 "$INSTALL" --init systemd
     grep -q "keeping existing /etc/eyelid/eyelid.toml" "$work/install-again.log" || fail "re-install did not keep the config"
+    grep -qF "keeping existing $HWB" "$work/install-again.log" || fail "re-install did not keep the hardware baseline"
+    [ "$(md5 "$HWB")" = "$hw_md5" ] || fail "re-install changed the hardware baseline"
     grep -qx 'heartbeat_secs = 5' /etc/eyelid/eyelid.toml || fail "re-install changed the kept config"
     if grep -q "setup-keys" "$work/install-again.log"; then fail "setup-keys hint shown although a seal key exists"; fi
     wait_service reinstall
@@ -1344,13 +1833,15 @@ stage_systemd() {
     assert_man_pages_gone
     assert_gone "$SD_SYSTEM/eyelidd.service" "$SD_SYSTEM/eyelid-notify.service" /etc/systemd/system/multi-user.target.wants/eyelidd.service /etc/systemd/system/multi-user.target.wants/eyelid-notify.service
     systemctl cat eyelidd >/dev/null 2>&1 && fail "systemd still knows eyelidd.service after uninstall"
-    for p in /etc/eyelid/eyelid.toml /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml /var/lib/eyelid/seal.key "$LOG/current.elog" "$SD_TMPFILES" "$SD_USER/eyelid-notify-desktop.service"; do
+    for p in /etc/eyelid/eyelid.toml /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml "$HWB" /var/lib/eyelid/seal.key "$LOG/current.elog" "$SD_TMPFILES" "$SD_USER/eyelid-notify-desktop.service"; do
         [ -e "$p" ] || fail "uninstall without --purge removed $p"
     done
     getent passwd eyelid >/dev/null || fail "uninstall without --purge removed user eyelid"
     getent passwd eyelid-notify >/dev/null || fail "uninstall without --purge removed user eyelid-notify"
     verify_expect "kept log verifies after uninstall" 0 "result ok" --key-file "$work/seed.hex" "$LOG"
     run_script install-after-uninstall 0 "$INSTALL" --init systemd
+    grep -qF "keeping existing $HWB" "$work/install-after-uninstall.log" || fail "install after uninstall did not keep the hardware baseline"
+    [ "$(md5 "$HWB")" = "$hw_md5" ] || fail "uninstall or a later install changed the hardware baseline"
     wait_service reinstall-after-uninstall
     wait_notify reinstall-after-uninstall
     ok "uninstall keeps configs, key, log, account, tmpfiles and user unit; a later install picks them up"
@@ -1360,7 +1851,7 @@ stage_systemd() {
     svc_down || fail "purge left eyelidd running"
     notify_down || fail "purge left eyelid-notify running"
     assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-notify "$SD_SYSTEM/eyelidd.service" "$SD_SYSTEM/eyelid-notify.service" \
-        "$SD_USER/eyelid-notify-desktop.service" "$SD_TMPFILES" /etc/eyelid "$LOG" /var/lib/eyelid /run/eyelidd
+        "$SD_USER/eyelid-notify-desktop.service" "$SD_TMPFILES" "$HWB" "$HWB.prev" /etc/eyelid "$LOG" /var/lib/eyelid /run/eyelidd
     if systemctl list-unit-files --no-legend 'eyelid*' | grep -q .; then fail "purge left unit files known to systemd"; fi
     if getent passwd eyelid >/dev/null || getent group eyelid >/dev/null; then fail "purge left user or group eyelid"; fi
     if getent passwd eyelid-notify >/dev/null; then fail "purge left user eyelid-notify"; fi

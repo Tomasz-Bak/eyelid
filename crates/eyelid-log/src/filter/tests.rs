@@ -1,5 +1,7 @@
 use super::*;
 use crate::fixtures::*;
+use eyelid_common::DeviceClass;
+use eyelid_logfmt::kind::{FrameKind, KindMask};
 
 fn hash(first: u8, second: u8) -> [u8; 32] {
     let mut h = [0u8; 32];
@@ -272,6 +274,7 @@ fn domain_filter_reads_socket_and_encrypted_dns_domains_only() {
 fn all_criteria_must_hold() {
     let f = Filter {
         types: vec![EventType::DnsQuery],
+        devices: KindMask::empty(),
         pid: Some(10),
         comm: Some("curl".into()),
         domain: Some("example.com".into()),
@@ -291,4 +294,59 @@ fn all_criteria_must_hold() {
         ..f
     }
     .matches(&ok, &index()));
+}
+
+fn devices(kinds: &[FrameKind]) -> Filter {
+    let mut f = Filter::default();
+    for k in kinds {
+        f.devices.insert(*k);
+    }
+    f
+}
+
+#[test]
+fn hardware_frames_are_shown_only_when_selected() {
+    let ev = usb_event(true, "a:1", "A", 10 * SEC);
+    let inv = &inventory(10 * SEC, DeviceClass::Usb, &[vec![usb_item("a:1", "A")]])[0];
+    let none = Filter::default();
+    assert!(!none.matches_device_event(&ev) && !none.matches_hw_inventory(inv));
+
+    let only_events = devices(&[FrameKind::DeviceEvent]);
+    assert!(only_events.matches_device_event(&ev));
+    assert!(!only_events.matches_hw_inventory(inv));
+    let only_inv = devices(&[FrameKind::HwInventory]);
+    assert!(only_inv.matches_hw_inventory(inv) && !only_inv.matches_device_event(&ev));
+    let both = devices(&[FrameKind::DeviceEvent, FrameKind::HwInventory]);
+    assert!(both.matches_device_event(&ev) && both.matches_hw_inventory(inv));
+}
+
+#[test]
+fn selecting_only_hardware_kinds_excludes_records_and_naming_both_keeps_them() {
+    let f = devices(&[FrameKind::DeviceEvent]);
+    assert!(!hits(&f, &exec(10, 1, "x", "/x", SEC)));
+    let mut both = devices(&[FrameKind::DeviceEvent]);
+    both.types.push(EventType::ProcessExec);
+    assert!(hits(&both, &exec(10, 1, "x", "/x", SEC)));
+    assert!(!hits(&both, &exit(10, 0, SEC)));
+    assert!(hits(&Filter::default(), &exec(10, 1, "x", "/x", SEC)));
+}
+
+#[test]
+fn hardware_frames_follow_the_time_window_and_never_match_process_criteria() {
+    let ev = usb_event(true, "a:1", "A", 10 * SEC);
+    let mut f = devices(&[FrameKind::DeviceEvent]);
+    f.since_ns = Some(5 * SEC);
+    f.until_ns = Some(15 * SEC);
+    assert!(f.matches_device_event(&ev));
+    f.since_ns = Some(11 * SEC);
+    assert!(!f.matches_device_event(&ev));
+    f.since_ns = None;
+    f.until_ns = Some(9 * SEC);
+    assert!(!f.matches_device_event(&ev));
+    f.until_ns = None;
+    f.pid = Some(1);
+    assert!(!f.matches_device_event(&ev));
+    f.pid = None;
+    f.domain = Some("example.com".into());
+    assert!(!f.matches_device_event(&ev));
 }

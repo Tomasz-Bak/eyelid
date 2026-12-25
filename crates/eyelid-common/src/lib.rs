@@ -5,12 +5,14 @@
 
 pub mod alert;
 pub mod conf;
+pub mod device;
 pub mod events;
 pub mod journal;
 pub mod proto;
 pub mod util;
 
 pub use alert::{Alert, Severity};
+pub use device::{DeviceAction, DeviceClass, DeviceEvent, DeviceItem, HwInventory};
 pub use events::{
     format_time, DnsAction, DnsEvent, EncryptedDnsBasis, EncryptedDnsEvent, EncryptedDnsKind,
     EventType, ProcessEvent, ProcessExitEvent, SocketEvent, TelemetryRecord,

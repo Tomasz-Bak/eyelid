@@ -4,7 +4,7 @@
 FROM rust:1-trixie
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      clang bind9-dnsutils dnsmasq-base e2fsprogs iproute2 netcat-openbsd procps util-linux \
+      clang bind9-dnsutils dnsmasq-base e2fsprogs iproute2 kmod netcat-openbsd procps util-linux \
       systemd systemd-sysv dbus \
  && rm -rf /var/lib/apt/lists/*
 RUN useradd --create-home --uid 1000 --user-group tester \

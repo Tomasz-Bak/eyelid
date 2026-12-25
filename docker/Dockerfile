@@ -3,7 +3,7 @@
 FROM rust:1-trixie
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      clang bind9-dnsutils dnsmasq-base e2fsprogs iproute2 netcat-openbsd openrc procps util-linux \
+      clang bind9-dnsutils dnsmasq-base e2fsprogs iproute2 kmod netcat-openbsd openrc procps util-linux \
  && rm -rf /var/lib/apt/lists/*
 # uid 1000 matches the usual host user, so the read-only /src bind mount stays readable and the
 # daemon drops to the same uid as in a normal install.

@@ -11,6 +11,7 @@ description = "Reader, filter, summary, process timeline, integrity verification
 
 [dependencies]
 eyelid-common = { path = "../eyelid-common" }
+eyelid-hw = { path = "../eyelid-hw" }
 eyelid-logfmt = { path = "../eyelid-logfmt" }
 libc = "0.2"
 

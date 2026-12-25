@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use eyelid_common::TelemetryRecord;
+use eyelid_common::{DeviceEvent, TelemetryRecord};
 
 use crate::coverage::CoverageGap;
 
@@ -179,6 +179,10 @@ pub struct Report {
     pub events: Vec<TelemetryRecord>,
     pub events_before_window: usize,
     pub events_after_window: usize,
+    /// Device events within the window, the nearest `MAX_DEVICES` of them, in time order.
+    pub devices: Vec<DeviceEvent>,
+    /// Device events within the window, including those not listed.
+    pub devices_total: usize,
 }
 
 impl Report {
@@ -208,6 +212,8 @@ impl Report {
             events: Vec::new(),
             events_before_window: 0,
             events_after_window: 0,
+            devices: Vec::new(),
+            devices_total: 0,
         }
     }
 }

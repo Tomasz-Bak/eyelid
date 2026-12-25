@@ -487,3 +487,133 @@ fn alert_without_pid_or_comm_uses_placeholders() {
     })));
     assert_eq!(m.notice.as_deref(), Some("alert LOW r: s (pid -, ?)"));
 }
+
+mod devices {
+    use super::*;
+    use eyelid_common::device::attr;
+    use eyelid_common::{DeviceAction, DeviceClass, DeviceEvent, DeviceItem, HwInventory};
+
+    fn usb(key: &str, product: &str) -> DeviceItem {
+        DeviceItem::new(
+            DeviceClass::Usb,
+            key,
+            vec![(attr::PRODUCT.to_string(), product.to_string())],
+        )
+    }
+
+    fn event(action: DeviceAction, devpath: &str, item: Option<DeviceItem>, ts: u64) -> Item {
+        frame(Body::DeviceEvent(DeviceEvent {
+            timestamp_ns: ts,
+            action,
+            class: DeviceClass::Usb,
+            devpath: devpath.into(),
+            item,
+        }))
+    }
+
+    fn inventory(part: u16, parts: u16, ts: u64, digest: u8, items: Vec<DeviceItem>) -> Item {
+        frame(Body::HwInventory(HwInventory {
+            timestamp_ns: ts,
+            class: DeviceClass::Usb,
+            part,
+            parts,
+            digest: [digest; 32],
+            items,
+        }))
+    }
+
+    #[test]
+    fn events_are_bounded_and_never_touch_the_header_notice_or_rate() {
+        let mut m = Model::new();
+        for i in 0..(MAX_DEVICE_EVENTS as u64 + 10) {
+            m.ingest(event(DeviceAction::Bind, "/devices/x", None, i));
+        }
+        assert_eq!(m.device_events.len(), MAX_DEVICE_EVENTS);
+        assert_eq!(m.device_events.front().unwrap().timestamp_ns, 10);
+        assert_eq!(m.counters.device_events, MAX_DEVICE_EVENTS as u64 + 10);
+        assert_eq!(m.notice, None);
+        assert_eq!(m.total_events(), 0);
+    }
+
+    #[test]
+    fn add_and_remove_maintain_the_usb_table() {
+        let mut m = Model::new();
+        m.ingest(event(
+            DeviceAction::Add,
+            "/devices/usb1/1-2",
+            Some(usb("046d:c52b:X", "Receiver")),
+            5,
+        ));
+        assert_eq!(m.usb_devices["046d:c52b:X"].since_ns, 5);
+        // A refresh keeps the original arrival time.
+        m.ingest(event(
+            DeviceAction::Rescan,
+            "/devices/usb1/1-2",
+            Some(usb("046d:c52b:X", "Receiver")),
+            9,
+        ));
+        assert_eq!(m.usb_devices["046d:c52b:X"].since_ns, 5);
+        // A remove without an item matches on the device path.
+        m.ingest(event(DeviceAction::Remove, "/devices/usb1/1-2", None, 11));
+        assert!(m.usb_devices.is_empty());
+        assert_eq!(m.device_events.len(), 3);
+    }
+
+    #[test]
+    fn rescan_remove_without_devpath_only_removes_its_own_key() {
+        let mut m = Model::new();
+        m.ingest(inventory(1, 1, 100, 1, vec![usb("a", "A"), usb("b", "B")]));
+        m.ingest(event(DeviceAction::Remove, "", Some(usb("a", "A")), 200));
+        assert_eq!(m.usb_devices.keys().collect::<Vec<_>>(), ["b"]);
+        // No item and no path: nothing can be matched, nothing is removed.
+        m.ingest(event(DeviceAction::Remove, "", None, 300));
+        assert_eq!(m.usb_devices.len(), 1);
+    }
+
+    #[test]
+    fn usb_inventory_replaces_the_table_part_by_part() {
+        let mut m = Model::new();
+        m.ingest(event(
+            DeviceAction::Add,
+            "/d/old",
+            Some(usb("old", "Old")),
+            1,
+        ));
+        m.ingest(inventory(1, 2, 100, 1, vec![usb("a", "A")]));
+        m.ingest(inventory(2, 2, 100, 1, vec![usb("b", "B")]));
+        let mut keys: Vec<_> = m.usb_devices.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["a", "b"], "stale device dropped, both parts kept");
+        // A later inventory (new run) replaces everything again.
+        m.ingest(inventory(1, 1, 200, 2, vec![usb("c", "C")]));
+        assert_eq!(m.usb_devices.keys().collect::<Vec<_>>(), ["c"]);
+        // Other classes do not touch the USB table.
+        m.ingest(frame(Body::HwInventory(HwInventory {
+            timestamp_ns: 300,
+            class: DeviceClass::Pci,
+            part: 1,
+            parts: 1,
+            digest: [3; 32],
+            items: Vec::new(),
+        })));
+        assert_eq!(m.usb_devices.len(), 1);
+    }
+
+    #[test]
+    fn usb_table_is_bounded() {
+        let mut m = Model::new();
+        for i in 0..(MAX_USB_DEVICES as u64 + 5) {
+            m.ingest(event(
+                DeviceAction::Add,
+                &format!("/d/{i}"),
+                Some(usb(&format!("k{i}"), "P")),
+                i,
+            ));
+        }
+        assert_eq!(m.usb_devices.len(), MAX_USB_DEVICES);
+        assert!(!m.usb_devices.contains_key("k0"));
+        assert!(m
+            .usb_devices
+            .contains_key(&format!("k{}", MAX_USB_DEVICES + 4)));
+    }
+}

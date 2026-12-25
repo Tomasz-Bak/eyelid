@@ -13,6 +13,10 @@ eyelidd \- eBPF process, socket and DNS monitor with a sealed binary log
 .B eyelidd manifest
 .RB { diff | refresh | add | remove }
 .RI [ OPTIONS "] [" PATH ...]
+.br
+.B eyelidd hardware
+.RB { show | diff | accept | remove }
+.RI [ OPTIONS "] [" ID ...]
 .SH DESCRIPTION
 .B eyelidd
 records process starts and exits and TCP and UDP socket activity through eBPF
@@ -22,6 +26,12 @@ with its response and the process that sent it.
 It detects connections that look like encrypted DNS (DoT, DoQ, known DoH).
 It hashes executed binaries with BLAKE3 and evaluates detection rules on the
 resulting records.
+It inventories the hardware (USB, PCI, DMI, disks, network interfaces, CPU),
+watches kernel device events and compares both with an audited baseline
+(see
+.BR "HARDWARE BASELINE" ).
+It only logs and alerts about hardware; blocking devices is planned for a
+future release.
 It never sits in the DNS path and never changes resolver settings.
 .PP
 With
@@ -163,6 +173,13 @@ Sets
 in
 .BR [dns] .
 .TP
+.B \-\-no\-devices
+Disable the hardware inventory and the USB and device monitoring.
+Sets
+.B monitor = false
+in
+.BR [devices] .
+.TP
 .BR \-h ", " \-\-help
 Print the usage text and exit.
 .TP
@@ -292,6 +309,26 @@ Needs
 .B response_timeout_ms
 How long a query waits for its response before it is logged as unanswered.
 Default: 5000; must be greater than 0.
+.SS [devices]
+Hardware inventory and device monitoring (reads sysfs only; see
+.BR "HARDWARE BASELINE" ).
+.TP
+.B monitor
+Inventory the hardware at startup, watch kernel device events (uevents) and
+rescan periodically.
+Writes
+.B device_event
+and
+.B hw_inventory
+frames and feeds the device rules of
+.IR rules.toml .
+Default:
+.BR true .
+.TP
+.B rescan_secs
+Seconds between full inventory rescans, which catch what a lost event missed.
+0 disables them; otherwise 60 to 86400.
+Default: 600.
 .SS [telemetry]
 .TP
 .B hash_cache_capacity
@@ -493,7 +530,10 @@ The alert carries the client process and the details
 and
 .BR server .
 .PP
-Reload the ruleset, manifest and blocklist with
+The device rules are described under
+.BR "HARDWARE BASELINE" .
+.PP
+Reload the ruleset, manifest, blocklist and hardware baseline with
 .BR SIGHUP .
 .SH MANIFEST MAINTENANCE
 .B eyelidd manifest
@@ -727,6 +767,263 @@ add instead.
 removes the hook, the drop\-in and the block.
 Entries the hooks cannot verify are left alone and still raise
 .BR hash_mismatch .
+.SH HARDWARE BASELINE
+Unless
+.B monitor = false
+in
+.B [devices]
+(or
+.BR \-\-no\-devices ),
+the daemon records the hardware in the log and compares it with a baseline.
+At start, while still root, it scans six classes: usb, pci, dmi, block (whole
+disks), net (physical interfaces) and cpu, and writes one
+.B hw_inventory
+record set per class.
+Devices under
+.I /devices/virtual/
+are ignored.
+It then reads kernel uevents from a
+.B NETLINK_KOBJECT_UEVENT
+socket (no capability needed; datagrams not sent by the kernel are ignored) and
+writes a
+.B device_event
+frame for each USB, PCI, disk and network device that appears, changes or goes
+away.
+Root\-only sysfs attributes (DMI serials and UUID, disk serials) are read at
+start and, after the privilege drop, through the exe helper, which accepts only
+an allowlist of such files.
+DMI is read only at start.
+Without a working helper
+.RB ( \-\-no\-bpf ,
+helper lost, read denied) later devices lack those attributes; a disk seen again at the same device path keeps its earlier serial when model, size, removable and transport match.
+Two devices of one class with the same key get
+.I #<sysfs\-name>
+appended to the later one.
+A lost event buffer or the periodic rescan
+.RB ( rescan_secs )
+triggers a full rescan.
+.PP
+Alerts arrive after the device is active.
+Eyelid does not block, authorize or deauthorize devices; hardware blocking
+(USBGuard\-style) is planned for a future release.
+.SS Rules
+The baseline is
+.I /etc/eyelid/hardware.toml
+(key
+.B baseline
+in
+.BR [hardware_change] ).
+A missing or invalid file disables all device rules with the notice
+.RB \(lq "device rules disabled: <why>" \(rq .
+A USB device is \(lqknown\(rq when the baseline has its key
+.RI ( vid:pid:serial ,
+or
+.I vid:pid@port
+without a serial).
+The
+.B usb_*
+rules take
+.B allow
+lists: one quoted string of space\-separated
+.I vid:pid
+or
+.I vid:pid:serial
+entries; an allowed device never fires that rule.
+.TP
+.B hardware_change
+(on, high; dmi differences are critical)
+A device of a listed class
+.RB ( classes ,
+default
+.IR "pci dmi block net cpu" ;
+.B usb
+is rejected, USB is judged by the
+.B usb_*
+rules)
+is added, removed or changed against the baseline.
+Removal of removable hardware (USB disks, USB network adapters) and of USB
+devices is never reported.
+Details:
+.BR class ,
+.BR key ,
+.B change
+.RB ( added ,
+.B removed
+or
+.BR changed ),
+.BR changed_attrs ,
+.B old
+and
+.BR new .
+.TP
+.B usb_unknown_device
+(on, medium)
+A USB device that is not in the baseline and not allowed.
+.TP
+.B usb_new_hid
+(on, high)
+An unknown USB device with an HID interface (class 03): the BadUSB pattern.
+.TP
+.B usb_identity_mismatch
+(on, critical)
+A known USB device that now presents other interfaces than the baseline
+recorded.
+.TP
+.B usb_suspicious_composite
+(on, high)
+One device that has an HID interface and a storage or network interface; fires
+even for a known device unless allowed.
+.TP
+.B usb_mass_storage
+(off, low)
+Any USB mass storage interface.
+.PP
+The
+.B usb_*
+alerts carry the details
+.BR key ,
+.BR vendor_id ,
+.BR product_id ,
+.BR serial ,
+.BR manufacturer ,
+.BR product ,
+.B port
+and
+.BR interfaces .
+Every device rule reports the same key at most once per 10 minutes.
+USB identifiers, serials and strings are chosen by the device: a clone with
+identical ids, serial and interfaces cannot be told from the original.
+.SS hardware_baseline_change
+Not a configurable rule.
+On every reload the daemon compares the old and new baseline and raises one
+alert per added, removed or changed item.
+It is
+.B medium
+for an annotated change with basis
+.B operator
+or
+.BR install ,
+and
+.B critical
+for basis
+.BR forced ,
+a hand edit without a new annotation, or any unrecognised change.
+A baseline that changed while the daemon was stopped raises a critical alert at
+the next start.
+At every start, reload and log rotation the daemon writes the notice
+.RB \(lq "hardware baseline <path>: <N> entries, fingerprint <16 hex>" \(rq .
+.SS "eyelidd hardware"
+.B eyelidd hardware
+shows and maintains the baseline.
+It must be the first argument.
+The daemon never writes the baseline.
+.TP
+.BR show " [" \-\-baseline "] [" \-\-class " \fICLASS\fR]... [" ID ...]
+Print the live inventory as
+.IR class:key ,
+followed by one indented
+.I name=value
+line per attribute.
+With
+.B \-\-baseline
+print the baseline file instead, with each item's annotation.
+As non\-root the live inventory omits root\-only attributes and a warning says so.
+.TP
+.BR diff " [" \-\-class " \fICLASS\fR]..."
+Compare the live inventory with the baseline and print
+.RB \(lq "added|removed|changed <class:key>" \(rq ,
+with
+.RB \(lq "  <attr>: <old> \(-> <new>" \(rq
+lines for changes, or
+.RB \(lq "no differences" \(rq .
+Needs root: DMI and disk serials are root\-only, so a non\-root comparison would report false changes (exit 3).
+.TP
+.BR accept " " \-\-reason " \fITEXT\fR " "\fIID\fR..."
+Record the live items in the baseline.
+IDs are
+.I class:key
+as printed by
+.BR show ;
+an ID that is not present now is refused.
+.TP
+.BR accept " " \-\-reason " \fITEXT\fR " \-\-all " [" \-\-class " \fICLASS\fR]..."
+Accept every live difference from the baseline, removals of fixed hardware
+included (they leave a tombstone).
+When the baseline file does not exist, create it from the live inventory with
+basis
+.BR install :
+this is what
+.B install.sh
+runs.
+.TP
+.BR remove " " \-\-reason " \fITEXT\fR " "\fIID\fR..."
+Drop IDs from the baseline and leave a tombstone.
+An ID that is not in the baseline is refused.
+.PP
+.B accept
+and
+.B remove
+require root and a
+.B \-\-reason
+(at most 200 characters; control, bidirectional and other invisible characters
+are refused).
+Basis is
+.BR operator .
+.B \-\-force
+is required to accept a changed known USB identity (its interfaces differ from the
+baseline), to re\-accept a USB or dmi key that has a tombstone, to change the dmi
+item, and to remove the dmi item
+.RB ( "remove dmi:\&..." ,
+or a dmi removal inside
+.BR "accept \-\-all" ).
+It records basis
+.B forced
+and raises a critical alert at the next reload.
+Any refusal means nothing is written.
+.B \-\-class
+restricts
+.BR show ,
+.B diff
+and
+.BR "accept \-\-all" ;
+it is repeatable (usb, pci, dmi, block, net, cpu).
+.B \-\-no\-reload
+does not reload the daemon afterwards.
+.PP
+The write commands act only on the baseline named by
+.B baseline
+in
+.BR [hardware_change] ,
+which must be a root\-owned regular file that is neither a symlink nor
+writable by group or other, and they take a lock on it.
+A baseline that does not parse is never modified.
+The file is written atomically after the previous one has been copied to
+.IR hardware.toml.prev .
+The daemon is reloaded as for
+.BR "eyelidd manifest" ;
+a failed reload is reported and exits 1, but the baseline stays written.
+Each item is preceded by a comment line
+.PP
+.RS
+.EX
+#@ changed=2026\-12\-24T15:04:05Z by=alice basis=operator reason=new docking station
+.EE
+.RE
+.PP
+and a removal appends a
+.B #@ removed
+tombstone at the end of the file.
+.PP
+Exit status:
+.B show
+0 or 1 (failed);
+.B diff
+0 when identical, 1 when they differ, 3 on failure (not root, no or unreadable baseline,
+bad configuration);
+.B accept
+and
+.B remove
+0 or 1 (refused or failed); 2 for a usage error with any command.
 .SH LOG LAYOUT
 With the binary format the log is a directory of segments:
 .PP
@@ -835,6 +1132,12 @@ container pass
 .B \-\-cap\-add SYS_PTRACE \-\-cap\-add DAC_READ_SEARCH
 or run privileged.
 If it dies later the daemon warns once and falls back to hashing by path.
+.PP
+The exe helper also answers a second request, a read of one root\-only sysfs
+attribute (DMI serials and UUID, SCSI VPD pages of disks) for the device
+monitor: it re\-checks an allowlist of such paths (the four dmi serial and UUID files and the vpd pages below a SCSI address), never follows a symlink in
+the last component and returns at most 4096 bytes.
+The requests use a separate channel with a 2 second timeout, so a failed read never affects exe hashing.
 .TP
 .B log keeper
 Keeps only
@@ -1017,6 +1320,20 @@ Package\-manager hook (see
 .TP
 .I /etc/apt/apt.conf.d/80eyelid\-manifest
 apt drop\-in that runs the hook after every dpkg run.
+.TP
+.I /etc/eyelid/hardware.toml
+Hardware baseline for the device rules.
+The installer generates it once if absent
+.RB ( "eyelidd hardware accept \-\-all" ,
+basis
+.BR install );
+afterwards only
+.B eyelidd hardware
+changes it.
+.TP
+.I /etc/eyelid/hardware.toml.prev
+The baseline as it was before the last
+.BR "eyelidd hardware" " write."
 .TP
 .I /etc/eyelid/blocklist.txt
 Domain list for

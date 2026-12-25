@@ -119,3 +119,99 @@ pub(crate) fn enc_dns(
         timestamp_ns: ts,
     })
 }
+
+// ---- hardware frames ---------------------------------------------------------------------
+
+use eyelid_common::device::attr;
+use eyelid_common::{DeviceAction, DeviceClass, DeviceEvent, DeviceItem, HwInventory};
+use eyelid_logfmt::body::Boot;
+
+pub(crate) fn item(class: DeviceClass, key: &str, attrs: &[(&str, &str)]) -> DeviceItem {
+    DeviceItem::new(
+        class,
+        key,
+        attrs
+            .iter()
+            .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+            .collect(),
+    )
+}
+
+pub(crate) fn usb_item(key: &str, product: &str) -> DeviceItem {
+    item(DeviceClass::Usb, key, &[(attr::PRODUCT, product)])
+}
+
+pub(crate) fn device_event(
+    action: DeviceAction,
+    class: DeviceClass,
+    devpath: &str,
+    item: Option<DeviceItem>,
+    ts: u64,
+) -> DeviceEvent {
+    DeviceEvent {
+        timestamp_ns: ts,
+        action,
+        class,
+        devpath: devpath.to_owned(),
+        item,
+    }
+}
+
+/// A USB add (`add = true`) or remove event for `key`.
+pub(crate) fn usb_event(add: bool, key: &str, product: &str, ts: u64) -> DeviceEvent {
+    device_event(
+        if add {
+            DeviceAction::Add
+        } else {
+            DeviceAction::Remove
+        },
+        DeviceClass::Usb,
+        &format!("/devices/pci0000:00/usb1/{key}"),
+        Some(usb_item(key, product)),
+        ts,
+    )
+}
+
+/// The inventory of `class` as the daemon logs it: the real digest, one part per chunk.
+pub(crate) fn inventory(
+    ts: u64,
+    class: DeviceClass,
+    chunks: &[Vec<DeviceItem>],
+) -> Vec<HwInventory> {
+    let all: Vec<DeviceItem> = chunks.iter().flatten().cloned().collect();
+    let digest = eyelid_hw::digest::class_digest(&all);
+    inventory_with_digest(ts, class, digest, chunks)
+}
+
+pub(crate) fn inventory_with_digest(
+    ts: u64,
+    class: DeviceClass,
+    digest: [u8; 32],
+    chunks: &[Vec<DeviceItem>],
+) -> Vec<HwInventory> {
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(i, items)| HwInventory {
+            timestamp_ns: ts,
+            class,
+            part: i as u16 + 1,
+            parts: chunks.len() as u16,
+            digest,
+            items: items.clone(),
+        })
+        .collect()
+}
+
+pub(crate) fn boot(ts: u64) -> Boot {
+    Boot {
+        timestamp_ns: ts,
+        daemon_pid: 1,
+        version: "t".into(),
+        bpf: false,
+        observe: false,
+        boot_id: None,
+        boot_time_ns: None,
+        seal: None,
+    }
+}

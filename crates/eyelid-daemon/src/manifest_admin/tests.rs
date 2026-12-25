@@ -1,5 +1,8 @@
 use super::*;
 use std::cell::Cell;
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 // md5 of "hello\n" and a digest that matches nothing.

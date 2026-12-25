@@ -135,6 +135,7 @@ fn handle_key(view: &mut ui::View, key: keys::Key, page: usize) -> bool {
         Key::Char('2') => view.tab = ui::Tab::Connections,
         Key::Char('3') => view.tab = ui::Tab::Dns,
         Key::Char('4') => view.tab = ui::Tab::Events,
+        Key::Char('5') => view.tab = ui::Tab::Devices,
         Key::Tab => view.tab = view.tab.next(),
         Key::BackTab => view.tab = view.tab.prev(),
         Key::Up | Key::Char('k') => view.scroll[cur] = view.scroll[cur].saturating_sub(1),

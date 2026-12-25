@@ -580,6 +580,9 @@ Log tamper events
 Alerts
   (none)
 
+Devices
+  (none)
+
 Snapshot execs
            0  already-running processes seen at daemon start (not in the exec lists below)
 
@@ -904,5 +907,204 @@ Encrypted DNS
         let s = b.finish();
         assert_eq!((s.first_ns, s.last_ns, s.records), (None, None, 0));
         assert!(s.to_string().starts_with("Span: (no records)\n"));
+    }
+}
+
+mod devices {
+    use super::*;
+    use crate::fixtures::*;
+    use eyelid_common::DeviceClass::{Pci, Usb};
+    use eyelid_common::{DeviceAction, DeviceClass};
+
+    fn feed(b: &mut SummaryBuilder, bodies: Vec<Body>) {
+        for body in bodies {
+            b.add_body(&body);
+        }
+    }
+
+    fn inv(ts: u64, class: DeviceClass, chunks: &[Vec<eyelid_common::DeviceItem>]) -> Vec<Body> {
+        inventory(ts, class, chunks)
+            .into_iter()
+            .map(Body::HwInventory)
+            .collect()
+    }
+
+    #[test]
+    fn empty_log_prints_none() {
+        let text = SummaryBuilder::new(5).finish().to_string();
+        assert!(text.contains("\nDevices\n  (none)\n"), "{text}");
+    }
+
+    #[test]
+    fn counts_usb_devices_and_inventories() {
+        let mut b = SummaryBuilder::new(5);
+        feed(
+            &mut b,
+            vec![
+                Body::Boot(boot(10 * SEC)),
+                Body::DeviceEvent(usb_event(true, "046d:c52b:X", "Receiver", 11 * SEC)),
+                Body::DeviceEvent(usb_event(false, "046d:c52b:X", "Receiver", 15 * SEC)),
+                Body::DeviceEvent(usb_event(true, "046d:c52b:X", "Receiver", 20 * SEC)),
+                Body::DeviceEvent(usb_event(true, "0781:5581:Y", "Cruzer", 12 * SEC)),
+                Body::DeviceEvent(device_event(
+                    DeviceAction::Add,
+                    Pci,
+                    "/devices/pci0000:00/0000:00:1f.3",
+                    None,
+                    13 * SEC,
+                )),
+            ],
+        );
+        let s = b.finish();
+        let d = &s.devices;
+        assert_eq!(d.events_total, 5);
+        assert_eq!(
+            d.by_class_action,
+            vec![
+                (Usb, DeviceAction::Add, 3),
+                (Usb, DeviceAction::Remove, 1),
+                (Pci, DeviceAction::Add, 1)
+            ]
+        );
+        assert_eq!(d.usb.len(), 2);
+        let rx = d.usb.iter().find(|u| u.key == "046d:c52b:X").unwrap();
+        assert_eq!(
+            (rx.first_ns, rx.last_ns, rx.adds, rx.removes),
+            (11 * SEC, 20 * SEC, 2, 1)
+        );
+        assert_eq!(rx.product.as_deref(), Some("Receiver"));
+        let text = s.to_string();
+        assert!(text.contains("\nDevices\n  5 device events\n"), "{text}");
+        assert!(text.contains("  3  usb add"), "{text}");
+        assert!(text.contains("USB devices seen: 2"), "{text}");
+        assert!(
+            text.contains("046d:c52b:X  \"Receiver\"  first 1970-01-01T00:00:11.000Z  last 1970-01-01T00:00:20.000Z  added 2  removed 1"),
+            "{text}"
+        );
+        assert!(text.contains("Inventory: (none logged)"), "{text}");
+    }
+
+    #[test]
+    fn usb_list_is_bounded_with_an_and_more_line() {
+        let mut b = SummaryBuilder::new(5);
+        for i in 0..(MAX_USB_ROWS_FOR_TEST + 7) {
+            b.add_body(&Body::DeviceEvent(usb_event(
+                true,
+                &format!("dev:{i:03}"),
+                "P",
+                (i as u64 + 1) * SEC,
+            )));
+        }
+        let s = b.finish();
+        assert_eq!(s.devices.usb.len(), MAX_USB_ROWS_FOR_TEST + 7);
+        let text = s.to_string();
+        let rows = text.lines().filter(|l| l.starts_with("    dev:")).count();
+        assert_eq!(rows, MAX_USB_ROWS_FOR_TEST);
+        assert!(text.contains("    ... and 7 more"), "{text}");
+        assert!(text.contains(&format!("USB devices seen: {}", MAX_USB_ROWS_FOR_TEST + 7)));
+    }
+    const MAX_USB_ROWS_FOR_TEST: usize = super::super::devices::MAX_USB_ROWS;
+
+    #[test]
+    fn inventory_digest_changes_between_runs_are_marked() {
+        let a = vec![usb_item("a:1", "A")];
+        let ab = vec![usb_item("a:1", "A"), usb_item("b:2", "B")];
+        let mut b = SummaryBuilder::new(5);
+        feed(&mut b, vec![Body::Boot(boot(10 * SEC))]);
+        feed(&mut b, inv(11 * SEC, Usb, std::slice::from_ref(&a)));
+        feed(
+            &mut b,
+            inv(11 * SEC, Pci, &[vec![item(Pci, "0000:00:00.0", &[])]]),
+        );
+        feed(&mut b, vec![Body::Boot(boot(100 * SEC))]);
+        feed(&mut b, inv(101 * SEC, Usb, std::slice::from_ref(&ab)));
+        feed(
+            &mut b,
+            inv(101 * SEC, Pci, &[vec![item(Pci, "0000:00:00.0", &[])]]),
+        );
+        feed(&mut b, vec![Body::Boot(boot(200 * SEC))]);
+        // Same content as run 2, split in two parts.
+        feed(
+            &mut b,
+            inv(201 * SEC, Usb, &[vec![ab[0].clone()], vec![ab[1].clone()]]),
+        );
+        let s = b.finish();
+        let runs = &s.devices.runs;
+        assert_eq!(runs.len(), 3);
+        let usb_changed: Vec<bool> = runs
+            .iter()
+            .map(|r| r.classes.iter().find(|c| c.class == Usb).unwrap().changed)
+            .collect();
+        assert_eq!(usb_changed, [false, true, false]);
+        let pci_changed: Vec<bool> = runs
+            .iter()
+            .filter_map(|r| r.classes.iter().find(|c| c.class == Pci))
+            .map(|c| c.changed)
+            .collect();
+        assert_eq!(pci_changed, [false, false]);
+        assert_eq!(runs[2].classes[0].items, 2);
+        assert_eq!(runs[2].classes[0].parts_seen, 2);
+        let text = s.to_string();
+        assert_eq!(
+            text.matches("CHANGED since the previous run").count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            text.contains("run 2  started 1970-01-01T00:01:40.000Z"),
+            "{text}"
+        );
+        assert!(text.contains("usb    2 items  digest "), "{text}");
+        // USB items in inventories count as seen devices too.
+        assert_eq!(s.devices.usb.len(), 2);
+    }
+
+    #[test]
+    fn incomplete_inventory_and_old_runs_are_bounded_in_text() {
+        let mut b = SummaryBuilder::new(5);
+        for run in 0..(super::super::devices::MAX_RUN_ROWS as u64 + 3) {
+            feed(&mut b, vec![Body::Boot(boot((run + 1) * 100 * SEC))]);
+            let mut parts = inv(
+                (run + 1) * 100 * SEC + SEC,
+                Usb,
+                &[vec![usb_item("a:1", "A")], vec![usb_item("b:2", "B")]],
+            );
+            parts.truncate(1);
+            feed(&mut b, parts);
+        }
+        let text = b.finish().to_string();
+        assert!(text.contains("... 3 earlier runs not shown"), "{text}");
+        assert_eq!(
+            text.matches("incomplete: 1/2 parts").count(),
+            super::super::devices::MAX_RUN_ROWS
+        );
+    }
+
+    #[test]
+    fn hostile_strings_are_escaped() {
+        let mut b = SummaryBuilder::new(5);
+        b.add_body(&Body::DeviceEvent(usb_event(
+            true,
+            "k\x1b[31m",
+            "p\nq",
+            SEC,
+        )));
+        let text = b.finish().to_string();
+        assert!(!text.contains('\x1b'));
+        assert!(text.contains("k\\x1b[31m  \"p\\x0aq\""), "{text}");
+    }
+
+    #[test]
+    fn bidi_characters_are_escaped() {
+        let mut b = SummaryBuilder::new(5);
+        b.add_body(&Body::DeviceEvent(usb_event(
+            true,
+            "k\u{202e}x",
+            "p\u{200b}q",
+            SEC,
+        )));
+        let text = b.finish().to_string();
+        assert!(!text.contains('\u{202e}') && !text.contains('\u{200b}'));
+        assert!(text.contains("k\\u{202e}x  \"p\\u{200b}q\""), "{text}");
     }
 }

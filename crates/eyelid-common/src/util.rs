@@ -36,6 +36,26 @@ pub fn escape_control(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Like [`escape_control`], but also escapes every [`is_deceptive_char`] (bidirectional
+/// overrides, zero-width and format characters, separators): `\xNN` below U+0100, else
+/// `\u{NNNN}`. For text that a device or another untrusted party chose (USB strings).
+pub fn escape_untrusted(s: &str) -> Cow<'_, str> {
+    if !s.chars().any(is_deceptive_char) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        if !is_deceptive_char(c) {
+            out.push(c);
+        } else if u32::from(c) < 0x100 {
+            let _ = write!(out, "\\x{:02x}", u32::from(c));
+        } else {
+            let _ = write!(out, "\\u{{{:04x}}}", u32::from(c));
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// True for characters that change how text displays without being visible: control
 /// characters, bidirectional overrides and isolates, zero-width and other format characters,
 /// and line/paragraph separators. Free text that ends up in alerts (a manifest change reason)
@@ -159,6 +179,16 @@ mod tests {
             "\\x7f\\x85\\x9b\u{a0}"
         );
         assert_eq!(escape_control(""), "");
+    }
+
+    #[test]
+    fn escape_untrusted_escapes_controls_and_deceptive_chars() {
+        assert!(matches!(escape_untrusted("Kingston ✓"), Cow::Borrowed(_)));
+        assert_eq!(
+            escape_untrusted("evil\u{202E}gpj.exe\x1b\u{200B}"),
+            "evil\\u{202e}gpj.exe\\x1b\\u{200b}"
+        );
+        assert_eq!(escape_untrusted("\u{ad}\u{85}"), "\\xad\\x85");
     }
 
     #[test]

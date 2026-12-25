@@ -284,6 +284,31 @@ impl Report {
                 self.events_before_window, self.events_after_window
             )?;
         }
+
+        if self.devices_total > 0 {
+            writeln!(out, "\nDevices near T")?;
+            let marker = self
+                .devices
+                .iter()
+                .position(|e| e.timestamp_ns >= self.at_ns)
+                .unwrap_or(self.devices.len());
+            for (i, ev) in self.devices.iter().enumerate() {
+                if i == marker {
+                    writeln!(out, "---- T = {} ----", format_utc(self.at_ns))?;
+                }
+                writeln!(out, "  {}", crate::device::event_line(ev, false))?;
+            }
+            if marker == self.devices.len() {
+                writeln!(out, "---- T = {} ----", format_utc(self.at_ns))?;
+            }
+            if self.devices_total > self.devices.len() {
+                writeln!(
+                    out,
+                    "  ... and {} more within the window",
+                    self.devices_total - self.devices.len()
+                )?;
+            }
+        }
         Ok(())
     }
 }

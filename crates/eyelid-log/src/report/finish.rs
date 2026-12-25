@@ -13,6 +13,7 @@ use crate::coverage::CoverageGap;
 
 impl ReportBuilder {
     pub fn finish(mut self) -> Report {
+        let (devices, devices_total) = self.take_devices();
         let (pid, at_ns, window_ns) = (self.pid, self.at_ns, self.window_ns);
         let mut events = std::mem::take(&mut self.events);
         events.sort_by_key(|r| r.timestamp_ns());
@@ -246,6 +247,8 @@ impl ReportBuilder {
             events: windowed,
             events_before_window,
             events_after_window,
+            devices,
+            devices_total,
         }
     }
 

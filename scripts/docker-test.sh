@@ -9,8 +9,8 @@ IMAGE="eyelid-test:latest"
 USAGE="Usage: docker-test.sh [unit|e2e|daemon|install|systemd]...   (default: all)
   unit     non-root: warning-free build and the whole unit test suite
   e2e      the three privileged stages below
-  daemon   root: eyelidd with eBPF taps, log keeper, sealing, rotation, retention, verify
-  install  root under OpenRC: install.sh (fresh, re-install, refusals) and uninstall.sh
+  daemon   root: eyelidd with eBPF taps, log keeper, sealing, rotation, retention, verify, hardware inventory and USB hotplug monitoring
+  install  root under OpenRC: install.sh (fresh, re-install, refusals, hardware baseline) and uninstall.sh
   systemd  root under systemd (booted container): install.sh --init systemd, units, readiness, watchdog, journal priorities, sandbox"
 
 stages=()
@@ -40,6 +40,25 @@ docker run "${common[@]}" --network host --user tester "$IMAGE" cargo fetch --lo
 common+=(-e CARGO_NET_OFFLINE=true)
 # --pid=host: the taps report init-namespace pids, which the e2e assertions compare with $$.
 priv=(--privileged --pid=host --user root)
+# The daemon stage's hotplug checks load kernel modules of the host's running kernel (README,
+# "Prerequisites"); each missing module makes its check print a SKIP line.
+HOTPLUG_MODULES=(dummy_hcd libcomposite usb_f_hid usb_f_mass_storage scsi_debug netdevsim)
+kmods="/lib/modules/$(uname -r)"
+if [ -d "$kmods" ]; then priv+=(-v "$kmods:$kmods:ro"); fi
+
+# missing_modules: the HOTPLUG_MODULES neither built in nor present as a module file.
+missing_modules() {
+    local m alt missing=()
+    for m in "${HOTPLUG_MODULES[@]}"; do
+        alt="${m//_/-}"
+        if [ -d "$kmods" ] && { grep -qE "/($m|$alt)\.ko" "$kmods/modules.builtin" 2>/dev/null \
+            || [ -n "$(find "$kmods" \( -name "$m.ko*" -o -name "$alt.ko*" \) -print -quit 2>/dev/null)" ]; }; then
+            continue
+        fi
+        missing+=("$m")
+    done
+    echo "${missing[*]}"
+}
 
 # systemd stage: boots the systemd image as PID 1 in a detached container, runs the stage with
 # `docker exec` and always removes the container. Returns the stage's exit code.
@@ -74,6 +93,8 @@ for stage in "${stages[@]}"; do
     case "$stage" in
         unit) docker run "${common[@]}" --user tester "$IMAGE" bash /src/docker/stages.sh unit ;;
         daemon)
+            missing="$(missing_modules)"
+            [ -z "$missing" ] || echo "docker-test.sh: kernel $(uname -r) lacks hotplug test modules: $missing (their checks will SKIP; see README, Prerequisites)" >&2
             mkdir -p "${EYELID_E2E_OUT:=/tmp/eyelid-e2e}"
             docker run "${common[@]}" "${priv[@]}" -v "$EYELID_E2E_OUT:/out" "$IMAGE" bash /src/docker/stages.sh e2e ;;
         install)

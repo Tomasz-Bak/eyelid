@@ -1387,3 +1387,96 @@ fn render_event_lines_use_the_plain_record_format() {
     }
     assert!(out[..at].contains("x.example"), "{out}");
 }
+
+// ---- device events near T ----------------------------------------------------------------
+
+mod devices {
+    use super::*;
+    use eyelid_common::DeviceClass;
+
+    fn report_with(events: Vec<eyelid_common::DeviceEvent>) -> Report {
+        let mut b = ReportBuilder::new(7, s(100), s(10));
+        feed(&mut b, &[ex(7, 1, "tool", 50)]);
+        for e in &events {
+            b.add_device_event(e);
+        }
+        b.finish()
+    }
+
+    #[test]
+    fn only_events_inside_the_window_are_listed_around_the_t_marker() {
+        let r = report_with(vec![
+            usb_event(true, "early:1", "Early", s(80)),
+            usb_event(true, "in:1", "Before", s(95)),
+            usb_event(false, "in:2", "After", s(104)),
+            usb_event(true, "late:1", "Late", s(120)),
+        ]);
+        assert_eq!(r.devices_total, 2);
+        assert_eq!(r.devices.len(), 2);
+        let t = text(&r);
+        let section = &t[t.find("Devices near T").expect("section")..];
+        let before = section.find("add usb in:1").unwrap();
+        let marker = section.find("---- T = ").unwrap();
+        let after = section.find("remove usb in:2").unwrap();
+        assert!(before < marker && marker < after, "{section}");
+        assert!(!t.contains("early:1") && !t.contains("late:1"), "{t}");
+        assert!(section.contains("[DEVICE]"), "{section}");
+    }
+
+    #[test]
+    fn no_device_events_keep_the_report_unchanged() {
+        let r = report_with(vec![usb_event(true, "far:1", "Far", s(500))]);
+        assert_eq!((r.devices_total, r.devices.len()), (0, 0));
+        assert!(!text(&r).contains("Devices near T"));
+    }
+
+    #[test]
+    fn listing_keeps_the_events_nearest_to_t_and_counts_the_rest() {
+        let events: Vec<_> = (0..30u64)
+            .map(|i| usb_event(true, &format!("k{i:02}"), "P", s(91 + i % 19)))
+            .collect();
+        let r = report_with(events);
+        assert_eq!(r.devices_total, 30);
+        assert_eq!(r.devices.len(), super::super::MAX_DEVICES);
+        let ts: Vec<u64> = r.devices.iter().map(|e| e.timestamp_ns).collect();
+        assert!(ts.windows(2).all(|w| w[0] <= w[1]), "time order");
+        let worst = r
+            .devices
+            .iter()
+            .map(|e| e.timestamp_ns.abs_diff(s(100)))
+            .max()
+            .unwrap();
+        // Everything dropped is at least as far from T as everything kept.
+        assert!(worst <= s(9));
+        assert!(text(&r).contains("... and 10 more within the window"));
+    }
+
+    #[test]
+    fn nearest_events_arriving_last_displace_farther_ones() {
+        // 40 far events first, then 20 events within 1 s of T.
+        let mut events: Vec<_> = (0..40u64)
+            .map(|i| usb_event(true, &format!("far{i:02}"), "P", s(91) + i))
+            .collect();
+        events.extend((0..20u64).map(|i| usb_event(true, &format!("near{i:02}"), "P", s(100) + i)));
+        let r = report_with(events);
+        assert_eq!(r.devices_total, 60);
+        assert_eq!(r.devices.len(), super::super::MAX_DEVICES);
+        assert!(r
+            .devices
+            .iter()
+            .all(|e| e.item.as_ref().unwrap().key.starts_with("near")));
+    }
+
+    #[test]
+    fn hostile_device_strings_are_escaped() {
+        let ev = device_event(
+            eyelid_common::DeviceAction::Add,
+            DeviceClass::Usb,
+            "/devices/x\x1b[2J",
+            Some(usb_item("k\x1b[31m", "p\nq")),
+            s(99),
+        );
+        let t = text(&report_with(vec![ev]));
+        assert!(!t.contains('\x1b'), "{t:?}");
+    }
+}

@@ -33,7 +33,7 @@ sudo eyelid-log setup-keys
 |---|---|---|
 | Restart (e.g. after `setup-keys`) | `sudo rc-service eyelidd restart` | `sudo systemctl restart eyelidd` |
 | Status | `rc-service eyelidd status; rc-service eyelid-notify status` | `systemctl status eyelidd eyelid-notify` |
-| Reload whitelist, rules, manifest | `sudo rc-service eyelidd reload` | `sudo systemctl reload eyelidd` |
+| Reload whitelist, rules, manifest, hardware baseline | `sudo rc-service eyelidd reload` | `sudo systemctl reload eyelidd` |
 | Daemon and notifier messages | syslog, tags `eyelidd` and `eyelid-notify` | `journalctl -u eyelidd -u eyelid-notify` |
 | Start at boot | enabled by `install.sh` (`default` runlevel) | enabled by `install.sh` |
 
@@ -43,6 +43,7 @@ sudo eyelid-log setup-keys
 eyelid-top                                                # live dashboard of the current log
 eyelid-log summary /var/log/eyelid                        # counts, top processes and domains, alerts
 eyelid-log filter --type dns_query /var/log/eyelid        # records of one type
+eyelid-log hardware /var/log/eyelid                       # hardware inventory of the newest run
 eyelid-log verify --key-file seed.txt /var/log/eyelid     # chain and seals; best run off-host
 ```
 
@@ -70,7 +71,7 @@ To make it permanent, add the parameter to `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc
 <details>
 <summary><h2>Architecture</h2></summary>
 
-Eyelid couples kernel-level process and socket tracing via eBPF with a passive DNS observer: plaintext DNS is read off the wire and paired into query/response records, and encrypted DNS (DoT, DoQ, known DoH) is detected from connections. Telemetry records are correlated with process identities and streamed as ANSI badges or written to a hash-chained, forward-secure sealed binary log (`eyelid-logfmt`) read by `eyelid-log` and the `eyelid-top` dashboard. See [ARCHITECTURE.md](ARCHITECTURE.md).
+Eyelid couples kernel-level process and socket tracing via eBPF with a passive DNS observer: plaintext DNS is read off the wire and paired into query/response records, and encrypted DNS (DoT, DoQ, known DoH) is detected from connections. Telemetry records are correlated with process identities and streamed as ANSI badges or written to a hash-chained, forward-secure sealed binary log (`eyelid-logfmt`) read by `eyelid-log` and the `eyelid-top` dashboard. It also inventories the hardware (USB, PCI, DMI, disks, network interfaces, CPU), watches kernel device events and alerts on devices that differ from an audited baseline, such as a new USB keyboard (see "Hardware Inventory & USB Monitoring"). See [ARCHITECTURE.md](ARCHITECTURE.md).
 
 </details>
 
@@ -81,6 +82,15 @@ Eyelid couples kernel-level process and socket tracing via eBPF with a passive D
 - Kernel BTF (`CONFIG_DEBUG_INFO_BTF`, readable as `/sys/kernel/btf/vmlinux`) for the CO-RE field offsets
 - Clang 16+ with BPF target support (`clang -target bpf`; set `CLANG=/path/to/clang` to pick one)
 - Rust 1.88+ (Edition 2021; declared as `rust-version` in `Cargo.toml`)
+- For the `daemon` test stage's hotplug checks only (each missing piece makes its check print `SKIP`, the stage still passes; `scripts/docker-test.sh` lists what is missing before it starts), loadable modules of the running kernel under `/lib/modules/$(uname -r)`:
+
+  | Check | Modules | Kernel options |
+  |---|---|---|
+  | USB gadget (HID + mass storage) | `dummy_hcd`, `libcomposite`, `usb_f_hid`, `usb_f_mass_storage` | `CONFIG_USB_GADGET`, `CONFIG_USB_DUMMY_HCD`, `CONFIG_USB_CONFIGFS`, `CONFIG_USB_CONFIGFS_F_HID`, `CONFIG_USB_CONFIGFS_MASS_STORAGE` (needs `CONFIG_CONFIGFS_FS`) |
+  | Disk hotplug | `scsi_debug` | `CONFIG_SCSI_DEBUG` |
+  | Network interface hotplug | `netdevsim` | `CONFIG_NETDEVSIM` |
+
+  Eyelid itself needs none of these. The stage unloads the modules it loaded when it ends.
 
 </details>
 
@@ -112,9 +122,9 @@ sudo ./scripts/uninstall.sh [--init openrc|systemd] [--purge]
 
 - **Init detection.** systemd when `/run/systemd/system` exists, otherwise OpenRC. `--init openrc|systemd` overrides the detection, for both scripts.
 - **`--viewer USER`** adds that user to group `eyelid`, so they can read the log (log out and back in for the group to apply).
-- **Installed and enabled.** The `eyelid` and `eyelid-notify` accounts, the binaries, the notifier and its mako adapter, the manual pages, the init scripts or units, and default configs (`eyelid.toml`, `rules.toml`, `notify.toml`, `whitelist.txt`, a comments-only `blocklist.txt`). It enables and starts `eyelidd` and `eyelid-notify`. `eyelid-init` is not installed. The integrity manifest `/etc/eyelid/manifest.b3` is generated only when it is absent (see "Integrity Manifest Management").
+- **Installed and enabled.** The `eyelid` and `eyelid-notify` accounts, the binaries, the notifier and its mako adapter, the manual pages, the init scripts or units, and default configs (`eyelid.toml`, `rules.toml`, `notify.toml`, `whitelist.txt`, a comments-only `blocklist.txt`). It enables and starts `eyelidd` and `eyelid-notify`. `eyelid-init` is not installed. The integrity manifest `/etc/eyelid/manifest.b3` and the hardware baseline `/etc/eyelid/hardware.toml` are generated only when absent (see "Integrity Manifest Management" and "Hardware Inventory & USB Monitoring"). A kept `rules.toml` is never rewritten: when it has no device rules the installer prints a hint to copy the `[hardware_change]` and `[usb_*]` sections from `init/rules.toml`.
 - **Re-installing** keeps existing configs and restarts the services.
-- **Uninstalling** stops both services and removes the code but keeps configs, rules, manifest, seal key, log and accounts (a later install picks them up); `--purge` removes everything, append-only segments included.
+- **Uninstalling** stops both services and removes the code but keeps configs, rules, manifest, hardware baseline (`hardware.toml` and `.prev`), seal key, log and accounts (a later install picks them up); `--purge` removes everything, append-only segments included.
 
 </details>
 
@@ -199,6 +209,7 @@ The `eyelidd` binary can be run directly from the command line in standalone mod
 ```
 Usage: eyelidd [OPTIONS]
        eyelidd manifest <diff|refresh|add|remove> [OPTIONS] [PATH...]  (see eyelidd manifest --help)
+       eyelidd hardware <show|diff|accept|remove> [OPTIONS] [ID...]  (see eyelidd hardware --help)
 
 Options:
   -c, --config <PATH>           Path to TOML configuration file [default: /etc/eyelid/eyelid.toml]
@@ -215,6 +226,7 @@ Options:
       --hash <PATH>             Print '<blake3>  <PATH>' whitelist line(s) and exit (repeatable)
       --no-bpf                  Disable eBPF process/socket taps (DNS observer only; needs CAP_NET_RAW instead of root)
       --no-observe              Disable the passive DNS observer (taps only)
+      --no-devices              Disable the hardware inventory and USB/device monitoring
   -h, --help                    Print help information and exit
   -V, --version                 Print version information and exit
 ```
@@ -251,7 +263,7 @@ sudo eyelidd --no-observe --user eyelid --group eyelid
 - **Graceful Shutdown (`SIGINT` / `SIGTERM`):**
   Signals a clean shutdown, reports queries still waiting for a response, flushes telemetry, and empties the PID file (it is left in place on purpose: the `flock` lives on its inode, and unlinking it would let two daemons lock different inodes).
 - **Dynamic Reload (`SIGHUP`):**
-  Re-reads the trusted binary whitelist and the detection rules with their manifest and DNS blocklist, without restarting. Observation continues uninterrupted. One `reload` record is written per reloaded file, and each manifest entry that was added, changed or removed since the last load raises a `manifest_change` alert (the same alert fires if the new rules no longer load the manifest). If the whitelist cannot be read, the previous entries are kept and a warning goes to stderr. If the rules, manifest or blocklist cannot be read or are invalid, the whole previous ruleset is kept and a `notice` is logged.
+  Re-reads the trusted binary whitelist and the detection rules with their manifest, DNS blocklist and hardware baseline, without restarting. Observation continues uninterrupted. One `reload` record is written per reloaded file, and each manifest entry that was added, changed or removed since the last load raises a `manifest_change` alert (the same alert fires if the new rules no longer load the manifest). If the whitelist cannot be read, the previous entries are kept and a warning goes to stderr. If the rules, manifest or blocklist cannot be read or are invalid, the whole previous ruleset is kept and a `notice` is logged.
 
 </details>
 
@@ -421,6 +433,8 @@ Alert details by rule: `fileless_exec` `path`, `uid`, `ppid`; `writable_dir_exec
 A `hash_mismatch` alert carries `path`, `expected` and `actual` digests, `filename` (the literal `execve` path, when it differs from `path`), `uid`, `ppid`, and `snapshot = true` for processes found at daemon start.
 
 The `hash_mismatch` manifest, how to keep it current after upgrades, and the alerts every change produces are described in "Integrity Manifest Management" below.
+
+The device rules (`hardware_change` and the `usb_*` rules) live in the same `rules.toml`; they are described in "Hardware Inventory & USB Monitoring" below.
 
 ### Notifier (`eyelid-notify`)
 
@@ -601,6 +615,93 @@ The daemon also logs `manifest <path>: <N> entries, fingerprint <16 hex>` at eve
 </details>
 
 <details>
+<summary><h2>Hardware Inventory &amp; USB Monitoring</h2></summary>
+
+`eyelidd` records the hardware of the host and watches it change. Every start writes the inventory to the log, kernel device events (a USB stick or keyboard plugged in, a PCI hotplug, a disk or network interface appearing) are logged as they happen, and both are compared with an audited baseline, `/etc/eyelid/hardware.toml`. The device rules in `rules.toml` raise alerts for what differs. Turn it off with `[devices] monitor = false` or `--no-devices`.
+
+**Eyelid only logs and alerts. It does not block, authorize or deauthorize devices.** Hardware blocking (USBGuard-style `authorized=0`) is planned for a future release. Alerts are written after the kernel has bound the device, so a malicious keyboard may already have typed by then.
+
+### What is recorded
+
+| Class | Item key | Attributes (examples) |
+|---|---|---|
+| `usb` | `vid:pid:serial`, or `vid:pid@port` without a serial | `manufacturer`, `product`, `port`, `interfaces` (class/subclass/protocol triples) |
+| `pci` | slot, e.g. `0000:00:1f.3` | `vendor`, `device`, subsystem ids, `class`, `revision` |
+| `dmi` | `dmi` | vendor, product, BIOS, and the root-only serials and UUID |
+| `block` | `wwn:…`, else `serial:<model>:<serial>` | `model`, `serial`, `wwn`, `removable`, `transport` (whole disks only) |
+| `net` | `mac:<permanent address>` | `driver`, `bus`, `perm_addr` (physical interfaces only) |
+| `cpu` | `cpu` | model, family, stepping, `microcode`, `logical_cpus` |
+
+Two devices of one class with the same key (clones sharing a serial) are both kept, the later one as `<key>#<sysfs name>`. Virtual devices (loop, device-mapper, veth, bridges: anything under `/devices/virtual/`) are never recorded. Each class is written at every start as `hw_inventory` records with a digest, and rewritten when the class changes; each add, remove, change, bind or rescan finding is a `device_event` record. DMI serials and disk serials are root-only: they are read while the daemon is still root and, after the privilege drop, through the exe helper (allowlisted sysfs attributes only, on a separate helper channel, so a failed read never affects exe hashing). DMI is read once, at startup, and never rescanned. Events come from the kernel uevent netlink socket (datagrams not sent by the kernel are ignored; no capability is needed); a lost event buffer or `[devices] rescan_secs` (default 600, `0` off, otherwise 60 to 86400) triggers a full rescan.
+
+### Rules
+
+All are in `rules.toml` (settings and shipped defaults in the file); `allow` is one quoted string of space-separated `vid:pid` or `vid:pid:serial` entries. A USB device is *known* when the baseline has its key.
+
+| Rule | Shipped default | Severity | Fires when |
+|---|---|---|---|
+| `hardware_change` | on | high; `dmi` critical | A PCI device, disk, network interface, DMI item or CPU (`classes`, default `pci dmi block net cpu`; `usb` is rejected, USB is judged by the `usb_*` rules) is added, removed or changed against the baseline. Removal of removable hardware (USB disks and network adapters) is never reported |
+| `usb_unknown_device` | on | medium | A USB device that is not in the baseline and not allowed |
+| `usb_new_hid` | on | high | An unknown USB device with a keyboard/mouse/HID interface (BadUSB, "rubber ducky") |
+| `usb_identity_mismatch` | on | critical | A known USB device that now presents other interfaces than the baseline recorded |
+| `usb_suspicious_composite` | on | high | One device that is HID and storage or network at once, even when known |
+| `usb_mass_storage` | off | low | Any USB mass storage interface |
+| `hardware_baseline_change` | always | medium; critical | The baseline file changed at a reload: medium for an annotated `eyelidd hardware` change, critical for `--force` or a hand edit. A baseline changed while the daemon was stopped is critical at the next start |
+
+`hardware_change` and the `usb_*` rules use `[hardware_change] baseline` (default `/etc/eyelid/hardware.toml`). A missing or invalid baseline disables all of them with a notice (`device rules disabled: <why>`). Typical false positives: hardware you add or replace on purpose (accept it, below), a USB device without serial that moves to another port (it has no stable identity), and USB sticks for `usb_mass_storage`. USB ids and serials are chosen by the device: an attack tool that copies a trusted keyboard exactly is only caught when its interfaces differ.
+
+### Baseline workflow
+
+`install.sh` creates `/etc/eyelid/hardware.toml` once, from what is attached at that moment, so install on a system you trust. It is never regenerated. Afterwards it changes only through `eyelidd hardware`:
+
+```bash
+eyelidd hardware show                       # live inventory as class:key plus name=value lines (non-root: warns that root-only attributes are omitted)
+eyelidd hardware show --baseline            # the baseline file, with each item's annotation
+sudo eyelidd hardware diff                  # what differs from the baseline (needs root; exit 1 if anything)
+sudo eyelidd hardware diff --class usb --class pci
+sudo eyelidd hardware accept --reason "new docking station" usb:17ef:1234:ABC123
+sudo eyelidd hardware accept --all --reason "reviewed after RAM and NIC swap"
+sudo eyelidd hardware remove --reason "dock returned" usb:17ef:1234:ABC123
+```
+
+- IDs are `class:key` as printed by `show`. `accept` records the live item; an ID that is not present now is refused. `accept --all` takes every live difference, removals of fixed hardware included.
+- `accept` and `remove` need root and a `--reason` (at most 200 characters). They write atomically under a lock, keep the previous file as `hardware.toml.prev`, annotate each change (`#@ changed=… by=… basis=… reason=…`; removals leave a `#@ removed` tombstone) and reload the daemon (`--no-reload` to skip).
+- `--force` is needed to accept a USB device whose interfaces changed against the baseline, to re-accept a USB or DMI key that has a tombstone, to change the DMI item, and to `remove dmi:…` (also for a DMI removal inside `accept --all`). It records the basis `forced` and raises a critical `hardware_baseline_change` at the next reload.
+- A baseline that does not parse, is not a root-owned regular file or is writable by group or other is never modified. Do not edit it by hand: a hand edit is reported as critical.
+- Exit status: `show` 0 (1 failed); `diff` 0 identical, 1 differs, 3 failed (no or unreadable baseline, or not root: `diff` needs root because DMI and disk serials are root-only); `accept` and `remove` 0 success, 1 refused or failed; 2 usage error for every command.
+- The daemon logs `hardware baseline <path>: <N> entries, fingerprint <16 hex>` at every start, reload and log rotation, which is how a change made while it was stopped is noticed.
+
+### Reading it back
+
+```bash
+eyelid-log filter --type device_event /var/log/eyelid     # plug and unplug events
+eyelid-log filter --type device /var/log/eyelid           # events and inventories
+eyelid-log filter --type process_exec --type device_event /var/log/eyelid
+eyelid-log summary /var/log/eyelid                        # has a Devices section
+eyelid-log timeline --pid 4321 --at 2026-12-25T10:15:00Z  # "Devices near T" lists nearby device events
+eyelid-log hardware /var/log/eyelid                       # inventory of the newest run that logged one
+eyelid-log hardware --run 3 --class usb /var/log/eyelid
+eyelid-log hardware --at 2026-12-24T12:00:00Z /var/log/eyelid
+```
+
+- `--type device_event`, `hw_inventory` or `device` (both) select the new frames; `filter` prints them only when named, so existing output is unchanged. They honour `--since`/`--until`; `--pid`, `--comm`, `--domain` and `--exe-hash` exclude them.
+- **Devices** (in `summary`): event counts by class and action, the USB devices seen with first and last sighting, and per daemon run the item count and digest of each class, flagged `CHANGED since the previous run` when the digest differs.
+- `eyelid-log hardware` reassembles the inventory parts, checks that all are present and recomputes the digest (`verified`, `unverified` or `MISMATCH`). Any warning exits 1. `--run N` counts daemon runs from 1; `--at T` takes the newest inventory per class at or before T; `--class` is repeatable.
+- `eyelid-top` has a **5 Devices** tab (Tab and Shift-Tab cycle through all tabs): recent device events on top, the USB devices present now below, and a `usb N` counter in the counters line. `/` filters both panes.
+
+### Limits
+
+- Alerts follow the device: blocking is not implemented (planned for a future release).
+- Devices present before the daemon started are found by the startup scan, not by events; their alerts carry the scan time.
+- A container with its own network namespace gets no kernel uevents and relies on the periodic rescan.
+- Without a working exe helper (`--no-bpf`, helper lost, read denied) root-only attributes are read only at startup; a disk seen again at the same device path keeps its earlier serial when model, size, removable and transport match, so an identical replacement disk whose serial cannot be read is taken for the old one.
+- Text chosen by a device (USB strings, serials) is escaped in alerts and by `eyelid-log`, bidirectional and zero-width characters as `\u{…}`.
+- The log format gains two frame kinds (15 `device_event`, 16 `hw_inventory`); 0.1.x readers reject a log that contains them.
+- A `rules.toml` kept from an older install has no device rules; copy the `[hardware_change]` and `[usb_*]` sections from `init/rules.toml`, then reload.
+
+</details>
+
+<details>
 <summary><h2>Seal Key Security: Standard Operating Procedure</h2></summary>
 
 The seal key is symmetric. Whoever holds the **seed** can verify seals and also forge them for any epoch. Whoever holds the on-host state (`/var/lib/eyelid/seal.key`) can forge seals from its current epoch onward. Sealing protects history only while the seed stays off-host and old epoch keys are really gone. The baseline below keeps both true.
@@ -645,11 +746,12 @@ crates/
 ├── eyelid-dns        # Passive DNS observer: AF_PACKET capture, wire parser, query/response pairing
 ├── eyelid-bpf        # C eBPF kernel probes with build.rs compilation via Clang; pinning and adoption of the taps
 ├── eyelid-init       # Early-boot loader (eyelid-init): attaches and pins the taps as PID 1, then runs the real init
+├── eyelid-hw         # Hardware inventory (sysfs scanners, uevent socket, digest), audited baseline file, device detection rules
 ├── eyelid-telemetry  # BLAKE3 hasher with inode cache, concurrent SocketTable, whitelist, integrity manifest, DNS blocklist, exe-helper protocol, detection rules
-├── eyelid-logfmt     # Binary log format: frames, hash chain, forward-secure seals, segment history
+├── eyelid-logfmt     # Binary log format: frames (incl. device_event, hw_inventory), hash chain, forward-secure seals, segment history
 ├── eyelid-daemon     # Master coordinator engine, standalone eyelidd binary, signals & privilege dropping
-├── eyelid-tui        # Terminal dashboard (eyelid-top)
-├── eyelid-log        # Log reader: filter, summary, per-process timeline, point-in-time report, verify, setup-keys (eyelid-log)
+├── eyelid-tui        # Terminal dashboard (eyelid-top; Devices tab)
+├── eyelid-log        # Log reader: filter, summary, per-process timeline, point-in-time report, hardware inventory, verify, setup-keys (eyelid-log)
 └── eyelid-notify     # Notifier: follows the log, forwards alerts and tamper events to syslog and adapter programs (eyelid-notify)
 init/
 ├── eyelid.toml       # Production configuration template
@@ -706,6 +808,8 @@ scripts/docker-test.sh systemd  # only install.sh / uninstall.sh under systemd (
 - The tamper tap names a process that creates and deletes a file in the log directory, and never the daemon or keeper; the helpers die with a `SIGKILL`ed daemon.
 - All seven detection rules (`fileless_exec`, `writable_dir_exec`, `service_shell`, `privilege_change`, `shell_connect`, `new_listener`, `dns_blocklist`) raise their alert, and an `allow_paths` exec stays silent; exec, DNS and TCP records reach the log. eBPF taps require `--user`, and sealing needs non-zero heartbeats.
 - `eyelid-log verify` passes a four-run history spanning a re-key with both seeds, fails with `--strict` on the killed run, with only the new seed, after a one-byte edit and after a middle segment is deleted.
+- The hardware inventory: at start the daemon logs one `HwInventory` set per class (usb, pci, dmi, block, net, cpu), `eyelid-log hardware` verifies all six digests, and the boot inventory equals `eyelidd hardware show`. A `hardware_change` alert fires at start for an item missing from the baseline. `--no-devices` writes no device frames.
+- Hotplug, per mechanism, with an explicit `SKIP <mechanism>: <reason>` line when one is unavailable: kernel uevents of real USB devices (`add`/`bind` written to sysfs `uevent`) produce `DeviceEvent` frames and `usb_unknown_device` / `usb_new_hid` (plus `usb_suspicious_composite` / `usb_mass_storage` when the device matches); a `dummy_hcd` + `libcomposite` HID + mass-storage gadget, `scsi_debug` disks and `netdevsim` interfaces need the host's kernel modules (mounted read-only from `/lib/modules`; see "Prerequisites"); a uevent forged from userspace and virtual devices are ignored; a reload after `eyelidd hardware remove` raises `hardware_baseline_change`. Eyelid only logs and alerts; blocking is planned.
 
 The `install` stage runs `scripts/install.sh` and `scripts/uninstall.sh` as root in a privileged container with OpenRC (Debian's `openrc` package, a stub `localmount` service and `net` declared provided), on release binaries taken from `$CARGO_TARGET_DIR/release`:
 
@@ -714,7 +818,8 @@ The `install` stage runs `scripts/install.sh` and `scripts/uninstall.sh` as root
 - A re-install keeps the configs and restarts the service; installs refused for an `ansi` format or an invalid config leave configs, binaries and the running service untouched.
 - The notifier service runs as user `eyelid-notify`. A binary whose manifest digest was changed raises a `hash_mismatch` alert when it runs, and that alert reaches each notify.toml adapter whose severity floor it meets (and no other), as JSON; an invalid notify.toml keeps the notifier from starting. The log still verifies afterwards.
 - The audited manifest workflow runs against the live service: `eyelidd manifest diff/refresh/add/remove`, the `manifest-refresh dpkg` hook and the apt drop-in (and the portage `bashrc` block), with `manifest_change` alerts delivered to an adapter; a non-root write is refused.
-- `uninstall.sh` stops both services and removes code but keeps configs, rules, manifest, seal key, log and accounts (a later install picks them up); `--purge` removes everything, append-only segments included.
+- `install.sh` generates `/etc/eyelid/hardware.toml` (root:root 0644, parses, `eyelidd hardware diff` exits 0) and keeps it on re-install; the service logs its baseline and a verified inventory and receives kernel uevents; `eyelidd hardware remove/accept --reason` annotate the file, keep `.prev`, reload without a restart and raise `hardware_baseline_change`.
+- `uninstall.sh` stops both services and removes code but keeps configs, rules, manifest, hardware baseline, seal key, log and accounts (a later install picks them up); `--purge` removes everything, append-only segments included.
 
 The `systemd` stage boots `docker/Dockerfile.systemd` (systemd as PID 1, privileged) and runs `install.sh --init systemd` and `uninstall.sh`. It checks:
 
@@ -723,6 +828,7 @@ The `systemd` stage boots `docker/Dockerfile.systemd` (systemd as PID 1, privile
 - the capability sets of the daemon, keeper, exe helper and notifier, plus the unit's `CapabilityBoundingSet`;
 - `setup-keys` and `systemctl restart/reload`, with the log verifying afterwards;
 - the same manifest workflow as the `install` stage;
+- the same hardware baseline workflow as the `install` stage, with no "monitoring disabled" notice in the journal (the unit's sandbox lets the device thread open its uevent socket);
 - a `log_tamper` alert reaching the notify adapters (this stage cannot trigger `hash_mismatch`, because systemd must be PID 1 and so `--pid=host` is not possible);
 - a broken `eyelid.toml` failing the restart (readiness);
 - a SIGSTOPped daemon killed and restarted by a 3 s watchdog;

@@ -10,6 +10,7 @@ use eyelid_logfmt::decoder::Anomaly;
 use crate::coverage::{CoverageGap, CoverageTracker};
 use crate::filter::{record_pid, ProcIndex};
 use crate::text::short_id;
+use devices::DevicesBuilder;
 use eyelid_common::util::format_utc;
 
 /// Event types in the fixed order used by `by_type`.
@@ -20,6 +21,9 @@ const ALL_TYPES: [EventType; 5] = [
     EventType::DnsQuery,
     EventType::EncryptedDns,
 ];
+
+mod devices;
+pub use devices::{ClassDigest, DeviceSummary, RunInventory, UsbSeen};
 
 /// How many example locations are kept for integrity anomalies.
 const MAX_EXAMPLES: usize = 5;
@@ -159,6 +163,8 @@ pub struct Summary {
     pub alerts: Vec<Alert>,
     /// All `alert` frames seen, including those beyond the kept list.
     pub alerts_total: u64,
+    /// Device events, USB devices seen and per-run hardware inventory digests.
+    pub devices: DeviceSummary,
     /// `process_exec` records synthesized from the `/proc` scan at daemon start. Counted in
     /// `by_type` but excluded from `top_exec_paths` / `top_exec_comms`.
     pub snapshot_execs: u64,
@@ -225,6 +231,7 @@ pub struct SummaryBuilder {
     log_tamper_total: u64,
     alerts: Vec<Alert>,
     alerts_total: u64,
+    devices: DevicesBuilder,
     snapshot_execs: u64,
     /// Whether the most recent marker was a boot (`true`) or a shutdown (`false`).
     last_marker_boot: Option<bool>,
@@ -265,6 +272,7 @@ impl SummaryBuilder {
             log_tamper_total: 0,
             alerts: Vec::new(),
             alerts_total: 0,
+            devices: DevicesBuilder::default(),
             snapshot_execs: 0,
             last_marker_boot: None,
             reloads: 0,
@@ -300,6 +308,8 @@ impl SummaryBuilder {
             Body::Reload(_) => self.reloads += 1,
             Body::LogTamper(t) => self.add_log_tamper(t),
             Body::Alert(a) => self.add_alert(a),
+            Body::DeviceEvent(ev) => self.devices.event(ev),
+            Body::HwInventory(inv) => self.devices.inventory(inv),
             Body::SegmentStart(_) => self.segments.segments += 1,
             Body::SegmentEnd(_) => self.segments.rotations += 1,
             Body::Retire(r) => {
@@ -332,6 +342,7 @@ impl SummaryBuilder {
         };
         self.last_marker_boot = Some(true);
         self.coverage.boot(b.timestamp_ns);
+        self.devices.boot(b.timestamp_ns);
         self.daemon_starts.push(DaemonStart {
             timestamp_ns: b.timestamp_ns,
             boot_id: b.boot_id.clone(),
@@ -513,6 +524,7 @@ impl SummaryBuilder {
             log_tamper_total: self.log_tamper_total,
             alerts: self.alerts,
             alerts_total: self.alerts_total,
+            devices: self.devices.finish(),
             snapshot_execs: self.snapshot_execs,
             top_exec_paths: self.exec_paths.into_sorted(top),
             top_exec_comms: self.exec_comms.into_sorted(top),
@@ -719,6 +731,8 @@ impl fmt::Display for Summary {
                 writeln!(f, "  ... and {more} more")?;
             }
         }
+
+        self.devices.write(f)?;
 
         writeln!(f, "\nSnapshot execs")?;
         count_row(

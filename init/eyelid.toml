@@ -58,6 +58,20 @@ observe = true
 # How long a query waits for its response before it is logged as unanswered, in milliseconds
 response_timeout_ms = 5000
 
+[devices]
+# Inventory the hardware (USB, PCI, DMI, disks, network interfaces, CPU) at startup, watch kernel
+# device events (USB plug and unplug, PCI hotplug, ...) and rescan periodically. Writes device_event
+# and hw_inventory frames; the hardware_change and usb_* rules in rules.toml raise the alerts.
+# Reads sysfs only; needs no capability. The root-only attributes (DMI serials and UUID, disk
+# serials from SCSI VPD pages) are read at startup while root; afterwards only the exe helper (it
+# runs with the eBPF taps, so not with --no-bpf) can read them. Without it the startup values are
+# kept: DMI is never rescanned, and a disk keeps the serial it had. `--no-devices` turns it off.
+monitor = true
+
+# Seconds between full inventory rescans (0 = off; otherwise 60 - 86400). A rescan catches what a
+# lost device event missed and rewrites an inventory only when it changed.
+rescan_secs = 600
+
 [telemetry]
 # Capacity of BLAKE3 inode cache for process binary hashing
 hash_cache_capacity = 4096

@@ -184,6 +184,8 @@ fn rules_key_and_flag() {
     raw.apply_to(&mut config);
     assert_eq!(config.rules_path, Some(PathBuf::from("/tmp/r.toml")));
     assert!(DaemonConfig::help_text().contains("--rules <PATH>"));
+    assert!(DaemonConfig::help_text()
+        .contains("eyelidd hardware <show|diff|accept|remove> [OPTIONS] [ID...]"));
 }
 
 #[test]
@@ -914,4 +916,220 @@ fn shipped_rules_template_parses_with_the_intended_defaults() {
     assert!(state(cfg.dns_blocklist.as_ref().map(|r| r.enabled)));
     assert!(!state(cfg.new_listener.as_ref().map(|r| r.enabled)));
     assert!(!state(cfg.privilege_change.as_ref().map(|r| r.enabled)));
+    // Hardware and USB: everything on but the noisy mass-storage rule.
+    let hw = cfg.hardware_change.as_ref().expect("hardware_change");
+    assert!(hw.enabled);
+    assert_eq!(hw.severity, Severity::High);
+    assert_eq!(
+        hw.classes,
+        [
+            DeviceClass::Pci,
+            DeviceClass::Dmi,
+            DeviceClass::Block,
+            DeviceClass::Net,
+            DeviceClass::Cpu
+        ]
+    );
+    assert_eq!(hw.baseline, PathBuf::from(DEFAULT_HARDWARE_BASELINE_PATH));
+    for (rule, enabled, severity) in [
+        (&cfg.usb_unknown_device, true, Severity::Medium),
+        (&cfg.usb_new_hid, true, Severity::High),
+        (&cfg.usb_identity_mismatch, true, Severity::Critical),
+        (&cfg.usb_suspicious_composite, true, Severity::High),
+        (&cfg.usb_mass_storage, false, Severity::Low),
+    ] {
+        let rule = rule
+            .as_ref()
+            .expect("usb section missing from init/rules.toml");
+        assert_eq!(rule.enabled, enabled);
+        assert_eq!(rule.severity, severity);
+        assert!(rule.allow.is_empty());
+    }
+}
+
+#[test]
+fn shipped_eyelid_template_keeps_the_device_defaults() {
+    let mut config = DaemonConfig::default();
+    config
+        .apply_toml_str(include_str!("../../../../init/eyelid.toml"))
+        .unwrap();
+    assert_eq!(config.devices, DevicesConfig::default());
+    assert!(config.devices.monitor);
+    assert_eq!(config.devices.rescan_secs, 600);
+}
+
+#[test]
+fn devices_section_defaults_overrides_and_bounds() {
+    let config = DaemonConfig::default();
+    assert!(config.devices.monitor);
+    assert_eq!(config.devices.rescan_secs, DEFAULT_DEVICES_RESCAN_SECS);
+
+    let config = toml("[devices]\nmonitor = false\nrescan_secs = 3600\n").unwrap();
+    assert!(!config.devices.monitor);
+    assert_eq!(config.devices.rescan_secs, 3600);
+
+    for ok in ["0", "60", "86400"] {
+        assert!(
+            toml(&format!("[devices]\nrescan_secs = {ok}\n")).is_ok(),
+            "{ok}"
+        );
+    }
+    for bad in ["1", "59", "86401"] {
+        assert_eq!(
+            invalid_key(toml(&format!("[devices]\nrescan_secs = {bad}\n"))),
+            "devices.rescan_secs"
+        );
+    }
+    assert_eq!(
+        invalid_key(toml("[devices]\nrescan_secs = often\n")),
+        "devices.rescan_secs"
+    );
+    assert_eq!(
+        invalid_key(toml("[devices]\nmonitor = maybe\n")),
+        "devices.monitor"
+    );
+    // A typo in the section is ignored like any unknown key in eyelid.toml.
+    assert!(toml("[devices]\nmonitr = false\n").unwrap().devices.monitor);
+}
+
+#[test]
+fn no_devices_flag_turns_monitoring_off_over_the_file() {
+    let mut config = DaemonConfig::default();
+    let cli = cli(&["eyelidd", "--no-devices"]).unwrap();
+    cli.apply_to(&mut config);
+    assert!(!config.devices.monitor);
+    assert!(cli_err_switch());
+    assert!(DaemonConfig::help_text().contains("--no-devices"));
+}
+
+fn cli_err_switch() -> bool {
+    matches!(
+        cli(&["eyelidd", "--no-devices=yes"]),
+        Err(ConfigError::UnknownArgument(_))
+    )
+}
+
+#[test]
+fn hardware_rule_sections_parse_with_their_defaults() {
+    let rules = RulesConfig::parse("[hardware_change]\n[usb_unknown_device]\n[usb_new_hid]\n[usb_identity_mismatch]\n[usb_suspicious_composite]\n[usb_mass_storage]\n").unwrap();
+    assert_eq!(rules.hardware_change, Some(HardwareChangeConfig::default()));
+    let defaults = |r: &Option<UsbRuleConfig>| {
+        let r = r.as_ref().unwrap();
+        (r.enabled, r.severity, r.allow.len())
+    };
+    assert_eq!(
+        defaults(&rules.usb_unknown_device),
+        (true, Severity::Medium, 0)
+    );
+    assert_eq!(defaults(&rules.usb_new_hid), (true, Severity::High, 0));
+    assert_eq!(
+        defaults(&rules.usb_identity_mismatch),
+        (true, Severity::Critical, 0)
+    );
+    assert_eq!(
+        defaults(&rules.usb_suspicious_composite),
+        (true, Severity::High, 0)
+    );
+    assert_eq!(defaults(&rules.usb_mass_storage), (true, Severity::Low, 0));
+    // Absent sections: not configured, and the device rules built from them are all off.
+    let none = RulesConfig::parse("").unwrap();
+    assert_eq!(
+        none.hardware_baseline(),
+        PathBuf::from(DEFAULT_HARDWARE_BASELINE_PATH)
+    );
+    assert_eq!(
+        none.device_rules(),
+        eyelid_hw::rules::DeviceRules::default()
+    );
+}
+
+#[test]
+fn hardware_rule_sections_accept_overrides() {
+    let rules = RulesConfig::parse(
+        "[hardware_change]\nenabled = false\nseverity = \"critical\"\nclasses = \"dmi  pci dmi\"\nbaseline = \"/tmp/hw.toml\"\n\
+         [usb_new_hid]\nseverity = \"low\"\nallow = \"046D:C52B 0951:1666:AB:CD\"\n\
+         [usb_mass_storage]\nenabled = true\n",
+    )
+    .unwrap();
+    let hw = rules.hardware_change.as_ref().unwrap();
+    assert!(!hw.enabled);
+    assert_eq!(hw.severity, Severity::Critical);
+    assert_eq!(hw.classes, [DeviceClass::Dmi, DeviceClass::Pci]);
+    assert_eq!(hw.baseline, PathBuf::from("/tmp/hw.toml"));
+    let hid = rules.usb_new_hid.as_ref().unwrap();
+    assert_eq!(hid.severity, Severity::Low);
+    assert_eq!(
+        hid.allow,
+        [
+            UsbMatch::parse("046d:c52b").unwrap(),
+            UsbMatch::parse("0951:1666:AB:CD").unwrap()
+        ]
+    );
+    assert_eq!(rules.hardware_baseline(), PathBuf::from("/tmp/hw.toml"));
+
+    // The usb rules use the baseline of [hardware_change], and the built ruleset mirrors the file.
+    let built = rules.device_rules();
+    assert!(!built.hardware_change.enabled);
+    assert_eq!(
+        built.hardware_change.baseline,
+        PathBuf::from("/tmp/hw.toml")
+    );
+    assert_eq!(built.usb_new_hid.allow.len(), 2);
+    assert_eq!(built.usb_new_hid.severity, Severity::Low);
+    assert!(built.usb_mass_storage.enabled);
+    assert!(!built.usb_unknown_device.enabled);
+
+    // Without [hardware_change] the default baseline path still reaches the built rules.
+    let rules = RulesConfig::parse("[usb_unknown_device]\n").unwrap();
+    assert_eq!(
+        rules.device_rules().hardware_change.baseline,
+        PathBuf::from(DEFAULT_HARDWARE_BASELINE_PATH)
+    );
+    assert!(rules.device_rules().usb_unknown_device.enabled);
+}
+
+#[test]
+fn hardware_rule_typos_and_bad_values_are_rejected() {
+    let key_of = |body: &str| match RulesConfig::parse(body) {
+        Err(ConfigError::InvalidValue { key, .. }) => key,
+        other => panic!("expected InvalidValue for {body:?}, got {other:?}"),
+    };
+    assert_eq!(
+        key_of("[hardware_change]\nclasses = \"pci gpu\"\n"),
+        "hardware_change.classes"
+    );
+    assert_eq!(
+        key_of("[hardware_change]\nclasses = \"pci usb\"\n"),
+        "hardware_change.classes"
+    );
+    assert_eq!(
+        key_of("[hardware_change]\nbaseline = \"\"\n"),
+        "hardware_change.baseline"
+    );
+    assert_eq!(
+        key_of("[usb_new_hid]\nallow = \"046d:c52b nonsense\"\n"),
+        "usb_new_hid.allow"
+    );
+    assert_eq!(
+        key_of("[usb_unknown_device]\nallow = \"046d:zzzz\"\n"),
+        "usb_unknown_device.allow"
+    );
+    assert_eq!(
+        key_of("[usb_mass_storage]\nseverity = \"urgent\"\n"),
+        "usb_mass_storage.severity"
+    );
+    let too_many = "046d:c52b ".repeat(MAX_USB_ALLOW + 1);
+    assert_eq!(
+        key_of(&format!("[usb_new_hid]\nallow = \"{too_many}\"\n")),
+        "usb_new_hid.allow"
+    );
+    let parse_err = |body: &str| match RulesConfig::parse(body) {
+        Err(ConfigError::Parse(msg)) => msg,
+        other => panic!("expected Parse error for {body:?}, got {other:?}"),
+    };
+    assert!(parse_err("[hardware_change]\nclass = \"pci\"\n").contains("unknown key 'class'"));
+    assert!(parse_err("[usb_new_hid]\nallows = \"\"\n").contains("unknown key 'allows'"));
+    assert!(parse_err("[usb_new_hid]\nbaseline = \"x\"\n").contains("unknown key 'baseline'"));
+    assert!(parse_err("[usb_new_hids]\n").contains("unknown section [usb_new_hids]"));
+    assert!(parse_err("[hardware_baseline_change]\n").contains("unknown section"));
 }

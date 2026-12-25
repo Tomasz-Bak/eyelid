@@ -7,7 +7,8 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use eyelid_common::conf::{strip_inline_comment, unquote};
-use eyelid_common::Severity;
+use eyelid_common::{DeviceClass, Severity};
+use eyelid_hw::rules::UsbMatch;
 use eyelid_telemetry::rules::{
     list_items, DEFAULT_BLOCKLIST_PATH, DEFAULT_CONNECT_COMMS, DEFAULT_LISTENER_COMMS,
     DEFAULT_LISTENER_PORTS, DEFAULT_PRIVILEGE_PARENTS, DEFAULT_SERVICES, DEFAULT_SHELLS,
@@ -131,6 +132,8 @@ pub struct DaemonConfig {
     pub foreground: bool,
     /// Seconds between `heartbeat` frames in the log; 0 disables them (default: 60).
     pub heartbeat_secs: u64,
+    /// Hardware inventory and USB monitoring (`[devices]`).
+    pub devices: DevicesConfig,
     /// Forward-secure seal state file (`[daemon] seal_key`).
     pub seal_key: PathBuf,
     /// Log directory, rotation and retention (`[log]`).
@@ -162,6 +165,31 @@ pub struct LogConfig {
     pub retain_min_age: Duration,
     /// Set the append-only flag on segments.
     pub append_only: bool,
+}
+
+/// Hardware inventory and device monitoring settings (`[devices]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DevicesConfig {
+    /// Watch kernel device events and take the hardware inventory (default: true).
+    pub monitor: bool,
+    /// Seconds between full inventory rescans; 0 disables them (default: 600).
+    pub rescan_secs: u64,
+}
+
+/// Default `[devices] rescan_secs`.
+pub const DEFAULT_DEVICES_RESCAN_SECS: u64 = 600;
+/// Smallest non-zero `[devices] rescan_secs`.
+pub const MIN_DEVICES_RESCAN_SECS: u64 = 60;
+/// Largest `[devices] rescan_secs` (one day).
+pub const MAX_DEVICES_RESCAN_SECS: u64 = 86_400;
+
+impl Default for DevicesConfig {
+    fn default() -> Self {
+        Self {
+            monitor: true,
+            rescan_secs: DEFAULT_DEVICES_RESCAN_SECS,
+        }
+    }
 }
 
 const KIB: u64 = 1024;
@@ -327,6 +355,7 @@ impl Default for DaemonConfig {
             check_caps: false,
             show_help: false,
             heartbeat_secs: DEFAULT_HEARTBEAT_SECS,
+            devices: DevicesConfig::default(),
             seal_key: PathBuf::from(eyelid_logfmt::DEFAULT_SEAL_KEY_PATH),
             log: LogConfig::default(),
             show_version: false,
@@ -349,6 +378,7 @@ struct RawCli {
     /// `Some(None)` is `--log-dir ""` (stdout mode).
     log_dir: Option<Option<PathBuf>>,
     no_observe: bool,
+    no_devices: bool,
     check_caps: bool,
     show_help: bool,
     show_version: bool,
@@ -379,6 +409,7 @@ impl RawCli {
                 "--check-caps" => cli.check_caps = switch(&inline, &arg)?,
                 "--no-bpf" => cli.no_bpf = switch(&inline, &arg)?,
                 "--no-observe" => cli.no_observe = switch(&inline, &arg)?,
+                "--no-devices" => cli.no_devices = switch(&inline, &arg)?,
                 "-f" | "--foreground" => cli.foreground = Some(switch(&inline, &arg)?),
                 "-c" | "--config" => {
                     cli.config_path = Some(take_value(&flag, inline, &mut args)?.into());
@@ -442,6 +473,9 @@ impl RawCli {
         if self.no_observe {
             config.observe = false;
         }
+        if self.no_devices {
+            config.devices.monitor = false;
+        }
         config.check_caps = self.check_caps;
         config.hash_paths = self.hash_paths;
         config.show_help = self.show_help;
@@ -476,7 +510,8 @@ impl DaemonConfig {
     /// Parses a TOML configuration string and applies settings to `self`.
     pub fn apply_toml_str(&mut self, content: &str) -> Result<(), ConfigError> {
         self.apply_toml_lines(content)?;
-        self.log.validate()
+        self.log.validate()?;
+        self.devices.validate()
     }
 
     fn apply_toml_lines(&mut self, content: &str) -> Result<(), ConfigError> {
@@ -548,6 +583,12 @@ impl DaemonConfig {
                     ("log", "append_only") => {
                         self.log.append_only = parse_bool("log.append_only", val)?;
                     }
+                    ("devices", "monitor") => {
+                        self.devices.monitor = parse_bool("devices.monitor", val)?;
+                    }
+                    ("devices", "rescan_secs") => {
+                        self.devices.rescan_secs = parse_num("devices.rescan_secs", val)?;
+                    }
                     ("dns", "observe") => self.observe = parse_bool("dns.observe", val)?,
                     ("dns", "response_timeout_ms") => {
                         let timeout: u64 = parse_num("dns.response_timeout_ms", val)?;
@@ -608,7 +649,8 @@ impl DaemonConfig {
     pub fn help_text() -> &'static str {
         concat!(
             "Usage: eyelidd [OPTIONS]\n",
-            "       eyelidd manifest <diff|refresh|add|remove> [OPTIONS] [PATH...]  (see eyelidd manifest --help)\n\n",
+            "       eyelidd manifest <diff|refresh|add|remove> [OPTIONS] [PATH...]  (see eyelidd manifest --help)\n",
+            "       eyelidd hardware <show|diff|accept|remove> [OPTIONS] [ID...]  (see eyelidd hardware --help)\n\n",
             "Options:\n",
             "  -c, --config <PATH>           Path to TOML configuration file [default: /etc/eyelid/eyelid.toml]\n",
             "      --format <ansi|binary>    Telemetry output format [default: auto (ansi on TTY, binary otherwise)]\n",
@@ -624,9 +666,25 @@ impl DaemonConfig {
             "      --hash <PATH>             Print '<blake3>  <PATH>' whitelist line(s) and exit (repeatable)\n",
             "      --no-bpf                  Disable eBPF process/socket taps (DNS observer only; needs CAP_NET_RAW instead of root)\n",
             "      --no-observe              Disable the passive DNS observer (taps only)\n",
+            "      --no-devices              Disable the hardware inventory and USB/device monitoring\n",
             "  -h, --help                    Print help information and exit\n",
             "  -V, --version                 Print version information and exit\n"
         )
+    }
+}
+
+impl DevicesConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        let secs = self.rescan_secs;
+        if secs != 0 && !(MIN_DEVICES_RESCAN_SECS..=MAX_DEVICES_RESCAN_SECS).contains(&secs) {
+            return Err(invalid(
+                "devices.rescan_secs",
+                format!(
+                    "must be 0 (off) or between {MIN_DEVICES_RESCAN_SECS} and {MAX_DEVICES_RESCAN_SECS}"
+                ),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -800,6 +858,60 @@ impl Default for DnsBlocklistConfig {
     }
 }
 
+/// Default hardware baseline location for `hardware_change` and the `usb_*` rules.
+pub const DEFAULT_HARDWARE_BASELINE_PATH: &str = "/etc/eyelid/hardware.toml";
+
+/// Settings of the `[hardware_change]` section of `rules.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardwareChangeConfig {
+    pub enabled: bool,
+    pub severity: Severity,
+    /// Inventory classes compared against the baseline.
+    pub classes: Vec<DeviceClass>,
+    /// Baseline file (also used by the `usb_*` rules).
+    pub baseline: PathBuf,
+}
+
+impl Default for HardwareChangeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            severity: Severity::High,
+            classes: vec![
+                DeviceClass::Pci,
+                DeviceClass::Dmi,
+                DeviceClass::Block,
+                DeviceClass::Net,
+                DeviceClass::Cpu,
+            ],
+            baseline: PathBuf::from(DEFAULT_HARDWARE_BASELINE_PATH),
+        }
+    }
+}
+
+/// Settings of one `[usb_*]` section of `rules.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsbRuleConfig {
+    pub enabled: bool,
+    pub severity: Severity,
+    /// Devices the rule never fires for (`vid:pid[:serial]`).
+    pub allow: Vec<UsbMatch>,
+}
+
+impl UsbRuleConfig {
+    /// An enabled rule of the given default severity with an empty allow-list.
+    fn new(severity: Severity) -> Self {
+        Self {
+            enabled: true,
+            severity,
+            allow: Vec::new(),
+        }
+    }
+}
+
+/// Most entries one `allow` list may hold.
+const MAX_USB_ALLOW: usize = 1024;
+
 /// Parsed `rules.toml`. A rule whose section is absent is not configured (disabled).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RulesConfig {
@@ -819,9 +931,73 @@ pub struct RulesConfig {
     pub new_listener: Option<NewListenerConfig>,
     /// The `[dns_blocklist]` section, if present.
     pub dns_blocklist: Option<DnsBlocklistConfig>,
+    /// The `[hardware_change]` section, if present.
+    pub hardware_change: Option<HardwareChangeConfig>,
+    /// The `[usb_unknown_device]` section, if present.
+    pub usb_unknown_device: Option<UsbRuleConfig>,
+    /// The `[usb_new_hid]` section, if present.
+    pub usb_new_hid: Option<UsbRuleConfig>,
+    /// The `[usb_identity_mismatch]` section, if present.
+    pub usb_identity_mismatch: Option<UsbRuleConfig>,
+    /// The `[usb_suspicious_composite]` section, if present.
+    pub usb_suspicious_composite: Option<UsbRuleConfig>,
+    /// The `[usb_mass_storage]` section, if present.
+    pub usb_mass_storage: Option<UsbRuleConfig>,
 }
 
 impl RulesConfig {
+    /// The `usb_*` slot and default severity of a section name.
+    fn usb_slot(&mut self, name: &str) -> Option<(&mut Option<UsbRuleConfig>, Severity)> {
+        Some(match name {
+            "usb_unknown_device" => (&mut self.usb_unknown_device, Severity::Medium),
+            "usb_new_hid" => (&mut self.usb_new_hid, Severity::High),
+            "usb_identity_mismatch" => (&mut self.usb_identity_mismatch, Severity::Critical),
+            "usb_suspicious_composite" => (&mut self.usb_suspicious_composite, Severity::High),
+            "usb_mass_storage" => (&mut self.usb_mass_storage, Severity::Low),
+            _ => return None,
+        })
+    }
+
+    /// The baseline file the device rules use: `[hardware_change] baseline`, else the default.
+    pub fn hardware_baseline(&self) -> PathBuf {
+        self.hardware_change.as_ref().map_or_else(
+            || PathBuf::from(DEFAULT_HARDWARE_BASELINE_PATH),
+            |rule| rule.baseline.clone(),
+        )
+    }
+
+    /// The device rules of this file for `eyelid-hw`. Absent sections stay disabled.
+    pub fn device_rules(&self) -> eyelid_hw::rules::DeviceRules {
+        use eyelid_hw::rules::{DeviceRules, HardwareChangeRule, UsbRule};
+        let usb = |cfg: &Option<UsbRuleConfig>, fallback: UsbRule| {
+            cfg.as_ref().map_or(fallback, |c| UsbRule {
+                enabled: c.enabled,
+                severity: c.severity,
+                allow: c.allow.clone(),
+            })
+        };
+        let mut rules = DeviceRules::default();
+        if let Some(c) = &self.hardware_change {
+            rules.hardware_change = HardwareChangeRule {
+                enabled: c.enabled,
+                severity: c.severity,
+                classes: c.classes.clone(),
+                baseline: c.baseline.clone(),
+            };
+        } else {
+            rules.hardware_change.baseline = self.hardware_baseline();
+        }
+        rules.usb_unknown_device = usb(&self.usb_unknown_device, rules.usb_unknown_device);
+        rules.usb_new_hid = usb(&self.usb_new_hid, rules.usb_new_hid);
+        rules.usb_identity_mismatch = usb(&self.usb_identity_mismatch, rules.usb_identity_mismatch);
+        rules.usb_suspicious_composite = usb(
+            &self.usb_suspicious_composite,
+            rules.usb_suspicious_composite,
+        );
+        rules.usb_mass_storage = usb(&self.usb_mass_storage, rules.usb_mass_storage);
+        rules
+    }
+
     /// Parses `rules.toml`. Security configuration: unknown sections and keys, malformed
     /// lines and bad values are errors rather than being ignored.
     pub fn parse(content: &str) -> Result<Self, ConfigError> {
@@ -860,11 +1036,19 @@ impl RulesConfig {
                     "dns_blocklist" => {
                         rules.dns_blocklist.get_or_insert_with(Default::default);
                     }
-                    other => {
-                        return Err(ConfigError::Parse(format!(
-                            "line {lineno}: unknown section [{other}]"
-                        )));
+                    "hardware_change" => {
+                        rules.hardware_change.get_or_insert_with(Default::default);
                     }
+                    other => match rules.usb_slot(other) {
+                        Some((slot, severity)) => {
+                            slot.get_or_insert_with(|| UsbRuleConfig::new(severity));
+                        }
+                        None => {
+                            return Err(ConfigError::Parse(format!(
+                                "line {lineno}: unknown section [{other}]"
+                            )));
+                        }
+                    },
                 }
                 section = Some(name);
                 continue;
@@ -966,7 +1150,28 @@ impl RulesConfig {
                         rule.blocklist = non_empty_path(&qualified, val)?;
                     }
                 }
-                _ => unreachable!("section names are validated at the header"),
+                "hardware_change" => {
+                    let rule = rules.hardware_change.get_or_insert_with(Default::default);
+                    if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
+                        match key {
+                            "classes" => rule.classes = parse_classes(&qualified, val)?,
+                            "baseline" => rule.baseline = non_empty_path(&qualified, val)?,
+                            _ => return Err(unknown()),
+                        }
+                    }
+                }
+                usb => {
+                    let (slot, severity) = rules
+                        .usb_slot(usb)
+                        .expect("section names are validated at the header");
+                    let rule = slot.get_or_insert_with(|| UsbRuleConfig::new(severity));
+                    if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
+                        if key != "allow" {
+                            return Err(unknown());
+                        }
+                        rule.allow = parse_usb_allow(&qualified, val)?;
+                    }
+                }
             }
         }
         Ok(rules)
@@ -1028,6 +1233,49 @@ fn parse_abs_paths(key: &str, val: &str) -> Result<Vec<String>, ConfigError> {
             Ok(trimmed.to_string())
         })
         .collect()
+}
+
+/// Parses a space-separated list of inventory class names (`pci dmi block net cpu`; `usb` is
+/// covered by the `usb_*` rules and refused here).
+fn parse_classes(key: &str, val: &str) -> Result<Vec<DeviceClass>, ConfigError> {
+    let mut classes = Vec::new();
+    for item in val.split_whitespace() {
+        let class = DeviceClass::parse(item).ok_or_else(|| {
+            invalid(
+                key,
+                format!(
+                    "unknown class '{}', expected pci, dmi, block, net or cpu",
+                    eyelid_common::util::escape_untrusted(item)
+                ),
+            )
+        })?;
+        if class == DeviceClass::Usb {
+            return Err(invalid(
+                key,
+                "usb is not a hardware_change class: USB devices are judged by the usb_* rules"
+                    .to_string(),
+            ));
+        }
+        if !classes.contains(&class) {
+            classes.push(class);
+        }
+    }
+    Ok(classes)
+}
+
+/// Parses a space-separated list of USB allow entries (`vid:pid[:serial]`).
+fn parse_usb_allow(key: &str, val: &str) -> Result<Vec<UsbMatch>, ConfigError> {
+    let mut allow = Vec::new();
+    for item in val.split_whitespace() {
+        if allow.len() >= MAX_USB_ALLOW {
+            return Err(invalid(
+                key,
+                format!("at most {MAX_USB_ALLOW} entries are allowed"),
+            ));
+        }
+        allow.push(UsbMatch::parse(item).map_err(|msg| invalid(key, msg))?);
+    }
+    Ok(allow)
 }
 
 /// Parses a space-separated list of TCP ports.

@@ -21,6 +21,7 @@ pub enum Tab {
     Connections,
     Dns,
     Events,
+    Devices,
 }
 
 impl Tab {
@@ -30,6 +31,7 @@ impl Tab {
             Self::Connections => 1,
             Self::Dns => 2,
             Self::Events => 3,
+            Self::Devices => 4,
         }
     }
 
@@ -38,16 +40,18 @@ impl Tab {
             Self::Processes => Self::Connections,
             Self::Connections => Self::Dns,
             Self::Dns => Self::Events,
-            Self::Events => Self::Processes,
+            Self::Events => Self::Devices,
+            Self::Devices => Self::Processes,
         }
     }
 
     pub fn prev(self) -> Tab {
         match self {
-            Self::Processes => Self::Events,
+            Self::Processes => Self::Devices,
             Self::Connections => Self::Processes,
             Self::Dns => Self::Connections,
             Self::Events => Self::Dns,
+            Self::Devices => Self::Events,
         }
     }
 }
@@ -55,7 +59,7 @@ impl Tab {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
     pub tab: Tab,
-    pub scroll: [usize; 4],
+    pub scroll: [usize; 5],
     pub filter: String,
     pub editing_filter: bool,
     pub paused: bool,
@@ -65,7 +69,7 @@ impl Default for View {
     fn default() -> Self {
         Self {
             tab: Tab::Processes,
-            scroll: [0; 4],
+            scroll: [0; 5],
             filter: String::new(),
             editing_filter: false,
             paused: false,
@@ -120,6 +124,7 @@ pub fn render(model: &Model, view: &View, frame: &Frame) -> Rendered {
         Tab::Connections => views::connections::render(model, view, frame, body_h, cols),
         Tab::Dns => views::dns::render(model, view, frame, body_h, cols),
         Tab::Events => views::events::render(model, view, frame, body_h, cols),
+        Tab::Devices => views::devices::render(model, view, frame, body_h, cols),
     };
 
     let mut lines = Vec::with_capacity(rows);

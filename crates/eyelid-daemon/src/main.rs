@@ -14,8 +14,10 @@ use eyelid_daemon::signals;
 
 fn main() {
     let mut argv = std::env::args_os();
-    if argv.nth(1).is_some_and(|a| a == "manifest") {
-        process::exit(eyelid_daemon::manifest_admin::run(argv.collect()));
+    match argv.nth(1).as_deref().and_then(|a| a.to_str()) {
+        Some("manifest") => process::exit(eyelid_daemon::manifest_admin::run(argv.collect())),
+        Some("hardware") => process::exit(eyelid_daemon::hardware_admin::run(argv.collect())),
+        _ => {}
     }
 
     let config = match DaemonConfig::from_args_and_file(std::env::args()) {

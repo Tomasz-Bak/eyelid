@@ -21,11 +21,13 @@ pub enum FrameKind {
     SegmentEnd = 12,
     Retire = 13,
     Alert = 14,
+    DeviceEvent = 15,
+    HwInventory = 16,
 }
 
 impl FrameKind {
     /// Every kind, in discriminant order.
-    pub const ALL: [FrameKind; 15] = [
+    pub const ALL: [FrameKind; 17] = [
         Self::ProcessExec,
         Self::ProcessExit,
         Self::SocketState,
@@ -41,6 +43,8 @@ impl FrameKind {
         Self::SegmentEnd,
         Self::Retire,
         Self::Alert,
+        Self::DeviceEvent,
+        Self::HwInventory,
     ];
 
     /// Returns the snake_case name of the kind.
@@ -61,6 +65,8 @@ impl FrameKind {
             Self::SegmentEnd => "segment_end",
             Self::Retire => "retire",
             Self::Alert => "alert",
+            Self::DeviceEvent => "device_event",
+            Self::HwInventory => "hw_inventory",
         }
     }
 
@@ -98,7 +104,7 @@ impl std::fmt::Display for FrameKind {
 
 /// A set of frame kinds, bit `1 << kind`. Used for filters; never stored in frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct KindMask(u16);
+pub struct KindMask(u32);
 
 impl KindMask {
     /// The five telemetry record kinds (bits 0..=4).
@@ -140,7 +146,7 @@ mod tests {
             assert_eq!(*k as u8 as usize, i);
             assert_eq!(FrameKind::try_from(i as u8), Ok(*k));
         }
-        assert_eq!(FrameKind::try_from(15), Err(15));
+        assert_eq!(FrameKind::try_from(17), Err(17));
         assert_eq!(FrameKind::try_from(255), Err(255));
     }
 

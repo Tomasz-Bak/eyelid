@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
 use super::boot::same_boot;
-use super::{ExecStep, DEFAULT_DEPTH, MAX_DEPTH, MAX_EXEC_STEPS};
+use super::{ExecStep, DEFAULT_DEPTH, MAX_DEPTH, MAX_DEVICES, MAX_EXEC_STEPS};
 use crate::coverage::CoverageTracker;
 use crate::filter::record_pid;
-use eyelid_common::{ProcessEvent, ProcessExitEvent, TelemetryRecord};
+use eyelid_common::{DeviceEvent, ProcessEvent, ProcessExitEvent, TelemetryRecord};
 use eyelid_logfmt::body::{Boot, Heartbeat, Shutdown};
 
 /// One process lifetime: an exec chain ending at an exit, or implicitly at the next exec of
@@ -105,6 +105,10 @@ pub struct ReportBuilder {
     /// contain T or overlap the target's lifetime.
     pub(super) coverage: CoverageTracker,
     pub(super) depth: usize,
+    /// The `MAX_DEVICES` device events nearest to T seen so far (unordered).
+    pub(super) devices: Vec<DeviceEvent>,
+    /// Device events within the window, including those beyond the held bound.
+    pub(super) devices_total: usize,
 }
 
 impl ReportBuilder {
@@ -124,6 +128,8 @@ impl ReportBuilder {
             last_ts: 0,
             coverage: CoverageTracker::new(),
             depth: DEFAULT_DEPTH,
+            devices: Vec::new(),
+            devices_total: 0,
         }
     }
 
@@ -161,6 +167,36 @@ impl ReportBuilder {
                 cur.clean = true;
             }
         }
+    }
+
+    /// A hardware event; kept when it falls inside the window around T.
+    pub fn add_device_event(&mut self, ev: &DeviceEvent) {
+        let ts = ev.timestamp_ns;
+        let lo = self.at_ns.saturating_sub(self.window_ns);
+        let hi = self.at_ns.saturating_add(self.window_ns);
+        if !(lo..=hi).contains(&ts) {
+            return;
+        }
+        self.devices_total += 1;
+        if self.devices.len() < MAX_DEVICES {
+            self.devices.push(ev.clone());
+            return;
+        }
+        // Full: the farthest kept event makes room for a strictly nearer one.
+        let at = self.at_ns;
+        let dist = |e: &DeviceEvent| e.timestamp_ns.abs_diff(at);
+        if let Some((far, _)) = self.devices.iter().enumerate().max_by_key(|(_, e)| dist(e)) {
+            if dist(ev) < dist(&self.devices[far]) {
+                self.devices[far] = ev.clone();
+            }
+        }
+    }
+
+    /// The `MAX_DEVICES` window events nearest to T, in time order, and the window total.
+    pub(super) fn take_devices(&mut self) -> (Vec<DeviceEvent>, usize) {
+        let mut list = std::mem::take(&mut self.devices);
+        list.sort_by_key(|e| e.timestamp_ns);
+        (list, self.devices_total)
     }
 
     /// A daemon heartbeat; see [`crate::coverage`].

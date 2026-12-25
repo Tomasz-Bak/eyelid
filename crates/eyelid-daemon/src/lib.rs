@@ -3,9 +3,12 @@
 //! Provides CLI parsing, configuration file management, Linux capability inspection,
 //! privilege dropping, POSIX signal handling, and PID file locking.
 
+pub mod admin_common;
 pub mod config;
 pub mod coordinator;
+pub mod devices;
 pub mod exe_helper;
+pub mod hardware_admin;
 pub mod log_guard;
 pub mod log_keeper;
 pub mod log_tap;

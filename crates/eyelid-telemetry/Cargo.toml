@@ -13,4 +13,5 @@ description = "Telemetry processing, BLAKE3 executable hasher, and socket state 
 libc = "0.2"
 eyelid-common = { path = "../eyelid-common" }
 eyelid-dns = { path = "../eyelid-dns" }
+eyelid-hw = { path = "../eyelid-hw" }
 blake3 = { workspace = true, features = ["std"] }

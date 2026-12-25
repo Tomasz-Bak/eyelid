@@ -106,6 +106,7 @@ dependencies = [
  "eyelid-bpf",
  "eyelid-common",
  "eyelid-dns",
+ "eyelid-hw",
  "eyelid-logfmt",
  "eyelid-telemetry",
  "libc",
@@ -117,6 +118,15 @@ dependencies = [
 name = "eyelid-dns"
 version = "0.1.1"
 dependencies = [
+ "eyelid-common",
+ "libc",
+]
+
+[[package]]
+name = "eyelid-hw"
+version = "0.1.1"
+dependencies = [
+ "blake3",
  "eyelid-common",
  "libc",
 ]
@@ -134,6 +144,7 @@ name = "eyelid-log"
 version = "0.1.1"
 dependencies = [
  "eyelid-common",
+ "eyelid-hw",
  "eyelid-logfmt",
  "libc",
 ]
@@ -163,6 +174,7 @@ dependencies = [
  "blake3",
  "eyelid-common",
  "eyelid-dns",
+ "eyelid-hw",
  "libc",
 ]
 

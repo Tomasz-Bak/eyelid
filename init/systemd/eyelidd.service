@@ -29,7 +29,7 @@ SyslogIdentifier=eyelidd
 LimitMEMLOCK=infinity
 
 # Hardening. Trimmed empirically with the docker systemd stage: it passes without CAP_DAC_OVERRIDE,
-# CAP_FOWNER, AF_NETLINK, AF_INET and AF_INET6, and fails without CAP_SETPCAP and CAP_KILL.
+# CAP_FOWNER, AF_INET and AF_INET6, and fails without CAP_SETPCAP and CAP_KILL.
 #   CAP_SYS_ADMIN          fanotify (log tamper tap) and, on kernels before CAP_BPF, the eBPF taps
 #   CAP_NET_RAW            AF_PACKET socket of the DNS observer
 #   CAP_LINUX_IMMUTABLE    log keeper: append-only flag on segments
@@ -56,9 +56,10 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
-# AF_UNIX: journal and sd_notify sockets, helper socketpairs; AF_PACKET: DNS capture. The daemon
-# opens no AF_INET, AF_INET6 or AF_NETLINK sockets.
-RestrictAddressFamilies=AF_UNIX AF_PACKET
+# AF_UNIX: journal and sd_notify sockets, helper socketpairs; AF_PACKET: DNS capture; AF_NETLINK:
+# the kernel uevent socket (NETLINK_KOBJECT_UEVENT, read-only, for USB and hardware change
+# events). The daemon opens no AF_INET or AF_INET6 sockets.
+RestrictAddressFamilies=AF_UNIX AF_PACKET AF_NETLINK
 
 # Deliberately NOT set (each would break monitoring):
 #   ProtectProc= / PrivatePIDs=       the daemon must see every process on the host

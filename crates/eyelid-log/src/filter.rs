@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 
-use eyelid_common::{util, EventType, TelemetryRecord};
+use eyelid_common::{util, DeviceEvent, EventType, HwInventory, TelemetryRecord};
+use eyelid_logfmt::kind::{FrameKind, KindMask};
 
 /// What is known about a process from its most recent exec.
 #[derive(Debug, Clone, Default)]
@@ -41,8 +42,12 @@ impl ProcIndex {
 /// Record selection criteria; every set criterion must hold.
 #[derive(Debug, Clone, Default)]
 pub struct Filter {
-    /// Empty = all types.
+    /// Telemetry record types; empty = all record types, unless only `devices` kinds were
+    /// selected (then no record matches).
     pub types: Vec<EventType>,
+    /// Hardware frame kinds (`device_event`, `hw_inventory`) selected with `--type`. These
+    /// frames are shown only when selected; an empty mask leaves them out.
+    pub devices: KindMask,
     pub pid: Option<u32>,
     pub comm: Option<String>,
     pub domain: Option<String>,
@@ -93,8 +98,38 @@ fn domain_matches(domain: &str, wanted: &str) -> bool {
 }
 
 impl Filter {
+    /// True when any process, name or hash criterion is set: hardware frames carry none of
+    /// those, so they never match.
+    fn has_record_criteria(&self) -> bool {
+        self.pid.is_some()
+            || self.comm.is_some()
+            || self.domain.is_some()
+            || self.exe_hash.is_some()
+    }
+
+    fn in_window(&self, ts: u64) -> bool {
+        !(self.since_ns.is_some_and(|s| ts < s) || self.until_ns.is_some_and(|u| ts > u))
+    }
+
+    /// Whether a `device_event` frame is selected (kind, time window, no process criteria).
+    pub fn matches_device_event(&self, ev: &DeviceEvent) -> bool {
+        self.devices.contains(FrameKind::DeviceEvent)
+            && !self.has_record_criteria()
+            && self.in_window(ev.timestamp_ns)
+    }
+
+    /// Whether a `hw_inventory` frame is selected (kind, time window, no process criteria).
+    pub fn matches_hw_inventory(&self, inv: &HwInventory) -> bool {
+        self.devices.contains(FrameKind::HwInventory)
+            && !self.has_record_criteria()
+            && self.in_window(inv.timestamp_ns)
+    }
+
     /// Callers must have called `procs.observe(rec)` first.
     pub fn matches(&self, rec: &TelemetryRecord, procs: &ProcIndex) -> bool {
+        if self.types.is_empty() && self.devices != KindMask::empty() {
+            return false;
+        }
         if !self.types.is_empty() && !self.types.contains(&rec.event_type()) {
             return false;
         }

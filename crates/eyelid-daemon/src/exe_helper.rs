@@ -57,14 +57,24 @@ pub fn spawn(
     }
     // Name lookups are not async-signal-safe: resolve before forking.
     let (uid, gid) = privileges::resolve_target(user, group)?;
+    // Two channels to the one helper: executable resolution and sysfs attribute reads, so a
+    // stuck attribute read can never delay or disable hashing.
     let (daemon_end, helper_end) = helper::socketpair()?;
+    let (daemon_attr_end, helper_attr_end) = helper::socketpair()?;
     let parent = unsafe { libc::getpid() };
 
     match unsafe { libc::fork() } {
         -1 => Err(io::Error::last_os_error()),
         0 => {
-            drop(daemon_end);
-            let code = match child_main(helper_end, parent, uid, gid, hash_cache_capacity) {
+            drop((daemon_end, daemon_attr_end));
+            let code = match child_main(
+                helper_end,
+                helper_attr_end,
+                parent,
+                uid,
+                gid,
+                hash_cache_capacity,
+            ) {
                 Ok(()) => 0,
                 Err(e) => {
                     eyelid_common::error!("eyelidd: exe helper failed: {e}");
@@ -75,10 +85,10 @@ pub fn spawn(
             unsafe { libc::_exit(code) }
         }
         pid => {
-            drop(helper_end);
+            drop((helper_end, helper_attr_end));
             let process = HelperProcess { pid };
-            let started = HelperClient::new(daemon_end)
-                .and_then(|mut client| client.wait_ready().map(|()| client));
+            let started = HelperClient::new(daemon_end, daemon_attr_end)
+                .and_then(|client| client.wait_ready().map(|()| client));
             match started {
                 Ok(client) => Ok((client, process)),
                 Err(e) => {
@@ -97,14 +107,16 @@ pub fn spawn(
 
 fn child_main(
     sock: OwnedFd,
+    attr_sock: OwnedFd,
     parent: libc::pid_t,
     uid: libc::uid_t,
     gid: libc::gid_t,
     cache: usize,
 ) -> io::Result<()> {
     let sock = at_least_fd3(sock)?;
+    let attr_sock = at_least_fd3(attr_sock)?;
     redirect_stdio_to_null()?;
-    close_fds_except(sock.as_raw_fd());
+    close_fds_except(&[sock.as_raw_fd(), attr_sock.as_raw_fd()]);
 
     // The daemon may already have died between fork and prctl.
     if !privileges::arm_parent_death(parent)? {
@@ -123,7 +135,7 @@ fn child_main(
         return Ok(());
     }
     serve::announce_ready(&sock)?;
-    serve::serve(sock, cache)
+    serve::serve(sock, attr_sock, cache)
 }
 
 /// Moves `fd` out of the stdio range so redirecting 0/1 cannot clobber it.
@@ -156,23 +168,27 @@ pub(crate) fn redirect_stdio_to_null() -> io::Result<()> {
     Ok(())
 }
 
-/// Closes every descriptor above stderr except `keep`.
-pub(crate) fn close_fds_except(keep: libc::c_int) {
-    let keep = keep as u32;
-    unsafe {
-        let below = if keep > 3 {
-            libc::syscall(libc::SYS_close_range, 3u32, keep - 1, 0u32)
-        } else {
-            0
-        };
-        let above = libc::syscall(libc::SYS_close_range, keep + 1, u32::MAX, 0u32);
-        if below != 0 || above != 0 {
-            // Kernels before 5.9 lack close_range.
-            let max = libc::sysconf(libc::_SC_OPEN_MAX).clamp(256, 65_536) as libc::c_int;
-            for fd in 3..max {
-                if fd as u32 != keep {
-                    libc::close(fd);
-                }
+/// Closes every descriptor above stderr except those in `keep`.
+pub(crate) fn close_fds_except(keep: &[libc::c_int]) {
+    let mut keep: Vec<u32> = keep.iter().map(|&fd| fd as u32).collect();
+    keep.sort_unstable();
+    keep.dedup();
+    // The gaps between the kept descriptors: [3, k0), (k0, k1), ..., (kn, MAX].
+    let mut ok = true;
+    let mut next = 3u32;
+    for &k in &keep {
+        if k > next {
+            ok &= unsafe { libc::syscall(libc::SYS_close_range, next, k - 1, 0u32) } == 0;
+        }
+        next = k + 1;
+    }
+    ok &= unsafe { libc::syscall(libc::SYS_close_range, next, u32::MAX, 0u32) } == 0;
+    if !ok {
+        // Kernels before 5.9 lack close_range.
+        let max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }.clamp(256, 65_536) as libc::c_int;
+        for fd in 3..max {
+            if !keep.contains(&(fd as u32)) {
+                unsafe { libc::close(fd) };
             }
         }
     }

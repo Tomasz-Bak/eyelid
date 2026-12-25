@@ -11,8 +11,11 @@ pub mod frame;
 pub mod history;
 pub mod kind;
 pub mod reader;
+pub mod render;
 pub mod seal;
 pub mod segment;
+
+pub use body::split_inventory;
 
 /// Directory holding the log segments.
 pub const DEFAULT_LOG_DIR: &str = "/var/log/eyelid";

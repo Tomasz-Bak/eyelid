@@ -380,6 +380,23 @@ else
     echo "install.sh: keeping existing /etc/eyelid/manifest.b3"
 fi
 
+# 8b2. Hardware baseline for the device rules (only when absent: regenerating it would bless whatever
+# is attached now). `eyelidd hardware accept --all` creates a missing file with basis "install"; later
+# changes go through `eyelidd hardware accept|remove --reason`, which keep a .prev and are alerted on reload.
+if [ ! -e /etc/eyelid/hardware.toml ]; then
+    if /usr/local/bin/eyelidd hardware accept --all --reason "initial baseline by install.sh" --no-reload; then
+        echo "install.sh: generated /etc/eyelid/hardware.toml (hardware baseline; review: eyelidd hardware show; accept later changes: eyelidd hardware accept --reason TEXT ID...)"
+    else
+        echo "install.sh: could not generate /etc/eyelid/hardware.toml; the device rules stay disabled until it exists (retry: eyelidd hardware accept --all --reason TEXT)" >&2
+    fi
+else
+    echo "install.sh: keeping existing /etc/eyelid/hardware.toml"
+fi
+# A kept rules.toml predates the device rules and is never rewritten
+if ! grep -qE '^[[:space:]]*\[(hardware_change|usb_[a-z_]+)\][[:space:]]*(#.*)?$' /etc/eyelid/rules.toml; then
+    echo "install.sh: /etc/eyelid/rules.toml has no device rules; copy the [hardware_change] and [usb_*] sections from $REPO/init/rules.toml to enable hardware and USB monitoring, then: $RELOAD_CMD"
+fi
+
 # 8c. Package-manager integration for manifest refresh (code-owned, idempotent). The hooks only refresh
 # digests the package database confirms (eyelidd manifest refresh --verified-only); every change is
 # alerted by the daemon on the next reload.
@@ -537,6 +554,7 @@ echo "install.sh: reload whitelist without restart: $RELOAD_CMD"
 echo "install.sh: detection rules: /etc/eyelid/rules.toml (reload: $RELOAD_CMD)"
 echo "install.sh: DNS blocklist for the dns_blocklist rule: /etc/eyelid/blocklist.txt (one domain per line; reload: $RELOAD_CMD)"
 echo "install.sh: integrity manifest: /etc/eyelid/manifest.b3; package upgrades refresh it through the apt/portage hook (verified against the package database); otherwise: eyelidd manifest diff, then eyelidd manifest refresh --reason TEXT PATH..."
+echo "install.sh: hardware baseline: /etc/eyelid/hardware.toml; USB and hardware alerts are log-only (blocking is planned); inspect (as root): eyelidd hardware diff, accept: eyelidd hardware accept --reason TEXT ID..."
 echo "install.sh: alerts are logged to $ALERT_LOG by eyelid-notify; add adapter programs (email, chat, ...) in /etc/eyelid/notify.toml, then: $RESTART_NOTIFY_CMD"
 if [ "$INIT" = systemd ]; then
     echo "install.sh: logs: journalctl -u eyelidd -u eyelid-notify"

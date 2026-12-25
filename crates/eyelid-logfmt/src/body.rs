@@ -7,13 +7,18 @@
 use std::net::IpAddr;
 
 use eyelid_common::alert::{ALERT_MAX_DETAILS, ALERT_MAX_KEY, ALERT_MAX_RULE, ALERT_MAX_TEXT};
+use eyelid_common::device::{
+    DEVICE_MAX_ATTRS, DEVICE_MAX_ATTR_NAME, DEVICE_MAX_ATTR_VALUE, DEVICE_MAX_DEVPATH,
+    DEVICE_MAX_KEY,
+};
 use eyelid_common::{
-    Alert, DnsAction, DnsEvent, EncryptedDnsBasis, EncryptedDnsEvent, EncryptedDnsKind,
-    ProcessEvent, ProcessExitEvent, Severity, SocketEvent, TelemetryRecord,
+    Alert, DeviceAction, DeviceClass, DeviceEvent, DeviceItem, DnsAction, DnsEvent,
+    EncryptedDnsBasis, EncryptedDnsEvent, EncryptedDnsKind, HwInventory, ProcessEvent,
+    ProcessExitEvent, Severity, SocketEvent, TelemetryRecord,
 };
 
 use crate::codec::{Dec, DecodeError, Enc};
-use crate::frame::{decode_seal_trailer, SealTrailer};
+use crate::frame::{decode_seal_trailer, SealTrailer, MAX_PAYLOAD};
 use crate::kind::FrameKind;
 
 /// Most DNS answers the encoder writes; more are dropped so a payload stays below
@@ -34,6 +39,8 @@ pub enum Body {
     SegmentEnd(SegmentEnd),
     Retire(Retire),
     Alert(Alert),
+    DeviceEvent(DeviceEvent),
+    HwInventory(HwInventory),
 }
 
 impl Body {
@@ -51,6 +58,8 @@ impl Body {
             Self::SegmentEnd(_) => FrameKind::SegmentEnd,
             Self::Retire(_) => FrameKind::Retire,
             Self::Alert(_) => FrameKind::Alert,
+            Self::DeviceEvent(_) => FrameKind::DeviceEvent,
+            Self::HwInventory(_) => FrameKind::HwInventory,
         }
     }
 
@@ -68,6 +77,8 @@ impl Body {
             Self::SegmentEnd(b) => b.timestamp_ns,
             Self::Retire(b) => b.timestamp_ns,
             Self::Alert(b) => b.timestamp_ns,
+            Self::DeviceEvent(b) => b.timestamp_ns,
+            Self::HwInventory(b) => b.timestamp_ns,
         }
     }
 }
@@ -334,6 +345,9 @@ const SEG_PREV_TRUNCATED: u8 = 1 << 1;
 const SEG_PREV_UNREADABLE: u8 = 1 << 2;
 const SEG_FLAGS: u8 = SEG_PREV | SEG_PREV_TRUNCATED | SEG_PREV_UNREADABLE;
 
+const DEV_ITEM: u8 = 1 << 0;
+const DEV_FLAGS: u8 = DEV_ITEM;
+
 fn flag(cond: bool, bit: u8) -> u8 {
     if cond {
         bit
@@ -408,6 +422,114 @@ fn format_uuid(b: &[u8; 16]) -> String {
         s.push(HEX[(byte & 15) as usize] as char);
     }
     s
+}
+
+// ---- device items --------------------------------------------------------------------------
+
+/// Bytes of the fixed part of an `HwInventory` payload: class, part, parts, digest, count.
+const INV_HEADER_LEN: usize = 1 + 2 + 2 + 32 + 2;
+
+/// Payload budget `split_inventory` fills; the rest of `MAX_PAYLOAD` is margin.
+const INV_PART_BUDGET: usize = MAX_PAYLOAD - 1024;
+
+/// Bytes `put_str_max(s, max)` writes.
+fn str_len(s: &str, max: usize) -> usize {
+    2 + truncated_len(s, max)
+}
+
+/// Length of `s` cut to at most `max` bytes at a char boundary.
+fn truncated_len(s: &str, max: usize) -> usize {
+    let mut n = s.len().min(max);
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    n
+}
+
+/// Bytes `put_item` writes for `item`.
+fn item_len(item: &DeviceItem) -> usize {
+    let attrs = &item.attrs[..item.attrs.len().min(DEVICE_MAX_ATTRS)];
+    1 + str_len(&item.key, DEVICE_MAX_KEY)
+        + 1
+        + attrs
+            .iter()
+            .map(|(k, v)| str_len(k, DEVICE_MAX_ATTR_NAME) + str_len(v, DEVICE_MAX_ATTR_VALUE))
+            .sum::<usize>()
+}
+
+fn put_item(e: &mut Enc<'_>, item: &DeviceItem) {
+    e.put_u8(item.class as u8);
+    e.put_str_max(&item.key, DEVICE_MAX_KEY);
+    let attrs = &item.attrs[..item.attrs.len().min(DEVICE_MAX_ATTRS)];
+    e.put_u8(attrs.len() as u8);
+    for (k, v) in attrs {
+        e.put_str_max(k, DEVICE_MAX_ATTR_NAME);
+        e.put_str_max(v, DEVICE_MAX_ATTR_VALUE);
+    }
+}
+
+fn get_class(d: &mut Dec<'_>) -> Result<DeviceClass, DecodeError> {
+    DeviceClass::from_u8(d.get_u8()?).ok_or(DecodeError::BadEnum {
+        field: "device class",
+    })
+}
+
+/// Reads one item; its class must be `class`.
+fn get_item(d: &mut Dec<'_>, class: DeviceClass) -> Result<DeviceItem, DecodeError> {
+    if get_class(d)? != class {
+        return Err(DecodeError::Invalid("device item class"));
+    }
+    let key = get_str_max(d, DEVICE_MAX_KEY, "device key")?;
+    let count = d.get_u8()? as usize;
+    if count > DEVICE_MAX_ATTRS {
+        return Err(DecodeError::Invalid("device attribute count"));
+    }
+    let mut attrs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let k = get_str_max(d, DEVICE_MAX_ATTR_NAME, "device attribute name")?;
+        let v = get_str_max(d, DEVICE_MAX_ATTR_VALUE, "device attribute value")?;
+        attrs.push((k, v));
+    }
+    Ok(DeviceItem { class, key, attrs })
+}
+
+/// Splits the inventory of one class into `HwInventory` parts whose payloads each stay below
+/// `MAX_PAYLOAD` (sized by the actual encoded length, with margin). Items keep their order;
+/// at least one part is returned, an empty inventory being one part without items. Every part
+/// carries the same `digest`.
+pub fn split_inventory(
+    ts: u64,
+    class: DeviceClass,
+    digest: [u8; 32],
+    items: &[DeviceItem],
+) -> Vec<HwInventory> {
+    let mut chunks: Vec<&[DeviceItem]> = Vec::new();
+    let mut start = 0;
+    let mut used = INV_HEADER_LEN;
+    for (i, item) in items.iter().enumerate() {
+        let n = item_len(item);
+        // The u16 item count caps a part as well; an item never exceeds the budget on its own.
+        if i > start && (used + n > INV_PART_BUDGET || i - start >= u16::MAX as usize) {
+            chunks.push(&items[start..i]);
+            start = i;
+            used = INV_HEADER_LEN;
+        }
+        used += n;
+    }
+    chunks.push(&items[start..]);
+    let parts = chunks.len().min(u16::MAX as usize) as u16;
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| HwInventory {
+            timestamp_ns: ts,
+            class,
+            part: i as u16 + 1,
+            parts,
+            digest,
+            items: c.to_vec(),
+        })
+        .collect()
 }
 
 // ---- encode ------------------------------------------------------------------------------
@@ -510,6 +632,25 @@ pub fn encode_payload(body: &Body, out: &mut Vec<u8>) {
             for (k, v) in details {
                 e.put_str_max(k, ALERT_MAX_KEY);
                 e.put_str_max(v, ALERT_MAX_TEXT);
+            }
+        }
+        Body::DeviceEvent(v) => {
+            e.put_u8(v.action as u8);
+            e.put_u8(v.class as u8);
+            e.put_u8(flag(v.item.is_some(), DEV_ITEM));
+            e.put_str_max(&v.devpath, DEVICE_MAX_DEVPATH);
+            if let Some(item) = &v.item {
+                put_item(&mut e, item);
+            }
+        }
+        Body::HwInventory(v) => {
+            e.put_u8(v.class as u8);
+            e.put_u16(v.part);
+            e.put_u16(v.parts);
+            e.put_bytes(&v.digest);
+            e.put_u16(v.items.len() as u16);
+            for item in &v.items {
+                put_item(&mut e, item);
             }
         }
     }
@@ -825,6 +966,50 @@ pub fn decode_payload(
                 comm,
                 summary,
                 details,
+            })
+        }
+        FrameKind::DeviceEvent => {
+            let action = DeviceAction::from_u8(d.get_u8()?).ok_or(DecodeError::BadEnum {
+                field: "device action",
+            })?;
+            let class = get_class(&mut d)?;
+            let flags = d.get_u8()?;
+            check_flags(flags, DEV_FLAGS)?;
+            let devpath = get_str_max(&mut d, DEVICE_MAX_DEVPATH, "device path")?;
+            let item = if flags & DEV_ITEM != 0 {
+                Some(get_item(&mut d, class)?)
+            } else {
+                None
+            };
+            Body::DeviceEvent(DeviceEvent {
+                timestamp_ns: ts,
+                action,
+                class,
+                devpath,
+                item,
+            })
+        }
+        FrameKind::HwInventory => {
+            let class = get_class(&mut d)?;
+            let part = d.get_u16()?;
+            let parts = d.get_u16()?;
+            if part == 0 || part > parts {
+                return Err(DecodeError::Invalid("inventory part"));
+            }
+            let digest = d.get_array::<32>()?;
+            let count = d.get_u16()? as usize;
+            // Each item is at least 4 bytes, so a forged count cannot outgrow the payload.
+            let mut items = Vec::with_capacity(count.min(d.remaining() / 4));
+            for _ in 0..count {
+                items.push(get_item(&mut d, class)?);
+            }
+            Body::HwInventory(HwInventory {
+                timestamp_ns: ts,
+                class,
+                part,
+                parts,
+                digest,
+                items,
             })
         }
     };

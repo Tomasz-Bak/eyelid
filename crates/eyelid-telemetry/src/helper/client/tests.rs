@@ -1,0 +1,198 @@
+use super::*;
+use crate::helper::socketpair;
+use crate::helper::wire::{Message, MAX_MESSAGE_LEN};
+use std::os::fd::AsRawFd;
+use std::thread::JoinHandle;
+
+type Seen = Vec<Option<Message>>;
+
+/// A fake helper channel that answers each request with the next canned datagram.
+fn fake_channel(replies: Vec<Vec<u8>>) -> (OwnedFd, JoinHandle<Seen>) {
+    let (daemon, helper) = socketpair().unwrap();
+    let t = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let mut buf = [0u8; MAX_MESSAGE_LEN + 1];
+        for reply in replies {
+            let n = recv_retry(helper.as_raw_fd(), &mut buf).unwrap();
+            seen.push(Message::decode(&buf[..n]));
+            send_retry(helper.as_raw_fd(), &reply).unwrap();
+        }
+        seen
+    });
+    (daemon, t)
+}
+
+/// A channel whose helper end never answers (kept open so the daemon side times out).
+fn silent_channel() -> (OwnedFd, OwnedFd) {
+    socketpair().unwrap()
+}
+
+fn client(resolve: OwnedFd, attr: OwnedFd, attr_timeout_ms: u64) -> HelperClient {
+    HelperClient::with_timeouts(
+        resolve,
+        attr,
+        Duration::from_secs(5),
+        Duration::from_millis(attr_timeout_ms),
+    )
+    .unwrap()
+}
+
+fn ok(data: &[u8]) -> Vec<u8> {
+    AttrResponse {
+        status: AttrStatus::Ok,
+        data: data.to_vec(),
+    }
+    .encode()
+}
+
+fn resolve_ok() -> Vec<u8> {
+    Response {
+        status: Status::Ok,
+        hash: [3; 32],
+        path: "/bin/x".into(),
+    }
+    .encode()
+}
+
+#[test]
+fn read_sys_attr_returns_data_and_sends_a_tagged_request_on_the_attr_channel() {
+    let (attr, t) = fake_channel(vec![ok(b"SN1\n")]);
+    let (resolve, _keep) = silent_channel();
+    let c = client(resolve, attr, 2000);
+    let p = Path::new("/sys/class/dmi/id/product_serial");
+    assert_eq!(c.read_sys_attr(p), Some(b"SN1\n".to_vec()));
+    assert_eq!(
+        t.join().unwrap(),
+        vec![Some(Message::ReadSysAttr(
+            p.as_os_str().as_bytes().to_vec()
+        ))]
+    );
+}
+
+#[test]
+fn denied_and_error_replies_yield_none_but_keep_both_channels_alive() {
+    let (attr, ta) = fake_channel(vec![
+        AttrResponse::failed(AttrStatus::Denied).encode(),
+        AttrResponse::failed(AttrStatus::Error).encode(),
+        ok(b"v"),
+    ]);
+    let (resolve, tr) = fake_channel(vec![resolve_ok()]);
+    let c = client(resolve, attr, 2000);
+    let p = Path::new("/sys/x");
+    assert_eq!(c.read_sys_attr(p), None);
+    assert_eq!(c.read_sys_attr(p), None);
+    assert!(matches!(c.resolve(1, "x"), Resolution::Resolved(_)));
+    assert_eq!(PrivReader::read(&c, p), Some(b"v".to_vec()));
+    ta.join().unwrap();
+    tr.join().unwrap();
+}
+
+#[test]
+fn unrepresentable_paths_are_not_sent_and_do_not_disconnect() {
+    let (attr, ta) = fake_channel(vec![ok(b"v")]);
+    let (resolve, _keep) = silent_channel();
+    let c = client(resolve, attr, 2000);
+    assert_eq!(c.read_sys_attr(Path::new("")), None);
+    assert_eq!(c.read_sys_attr(Path::new(&"a".repeat(4097))), None);
+    assert_eq!(c.read_sys_attr(Path::new("/sys/x")), Some(b"v".to_vec()));
+    assert_eq!(ta.join().unwrap().len(), 1, "only the valid read was sent");
+}
+
+#[test]
+fn malformed_attr_reply_disables_attr_reads_for_every_clone_but_not_resolve() {
+    let (attr, ta) = fake_channel(vec![resolve_ok()]); // a resolve reply is not an attr reply
+    let (resolve, tr) = fake_channel(vec![resolve_ok()]);
+    let c = client(resolve, attr, 2000);
+    let other = c.clone();
+    assert_eq!(c.read_sys_attr(Path::new("/sys/x")), None);
+    ta.join().unwrap();
+    assert_eq!(other.read_sys_attr(Path::new("/sys/x")), None);
+    assert!(matches!(other.resolve(1, "x"), Resolution::Resolved(_)));
+    tr.join().unwrap();
+}
+
+#[test]
+fn attr_timeout_leaves_resolve_working() {
+    let (attr, _helper_attr) = silent_channel();
+    let (resolve, tr) = fake_channel(vec![resolve_ok(), resolve_ok()]);
+    let c = client(resolve, attr, 100);
+    assert!(matches!(c.resolve(1, "x"), Resolution::Resolved(_)));
+    assert_eq!(c.read_sys_attr(Path::new("/sys/x")), None);
+    // The attribute channel is now dead for good; hashing is not.
+    assert_eq!(c.read_sys_attr(Path::new("/sys/x")), None);
+    assert!(matches!(c.resolve(2, "x"), Resolution::Resolved(_)));
+    tr.join().unwrap();
+}
+
+#[test]
+fn slow_attr_reply_does_not_block_resolve() {
+    let (attr, _helper_attr) = silent_channel();
+    let (resolve, tr) = fake_channel(vec![resolve_ok()]);
+    let c = client(resolve, attr, 1500);
+    let reader = {
+        let c = c.clone();
+        std::thread::spawn(move || c.read_sys_attr(Path::new("/sys/x")))
+    };
+    std::thread::sleep(Duration::from_millis(100)); // attr read is now waiting on its reply
+    let started = std::time::Instant::now();
+    assert!(matches!(c.resolve(1, "x"), Resolution::Resolved(_)));
+    assert!(started.elapsed() < Duration::from_millis(1000));
+    assert_eq!(reader.join().unwrap(), None);
+    tr.join().unwrap();
+}
+
+#[test]
+fn closed_helper_disconnects_each_channel() {
+    let (r_daemon, r_helper) = socketpair().unwrap();
+    let (a_daemon, a_helper) = socketpair().unwrap();
+    let c = client(r_daemon, a_daemon, 2000);
+    drop((r_helper, a_helper));
+    assert_eq!(c.read_sys_attr(Path::new("/sys/x")), None);
+    assert_eq!(c.resolve(1, "x"), Resolution::Disconnected);
+}
+
+#[test]
+fn resolve_and_attr_reads_interleave_from_two_threads() {
+    fn echo_server(helper: OwnedFd) -> JoinHandle<()> {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; MAX_MESSAGE_LEN + 1];
+            loop {
+                let n = recv_retry(helper.as_raw_fd(), &mut buf).unwrap();
+                if n == 0 {
+                    return;
+                }
+                let reply = match Message::decode(&buf[..n]) {
+                    Some(Message::ReadSysAttr(p)) => ok(&p),
+                    _ => resolve_ok(),
+                };
+                send_retry(helper.as_raw_fd(), &reply).unwrap();
+            }
+        })
+    }
+    let (r_daemon, r_helper) = socketpair().unwrap();
+    let (a_daemon, a_helper) = socketpair().unwrap();
+    let servers = [echo_server(r_helper), echo_server(a_helper)];
+    let c = client(r_daemon, a_daemon, 2000);
+    let workers: Vec<_> = (0..4)
+        .map(|i| {
+            let c = c.clone();
+            std::thread::spawn(move || {
+                for j in 0..100 {
+                    if i % 2 == 0 {
+                        let name = format!("/sys/t{i}/{j}");
+                        assert_eq!(c.read_sys_attr(Path::new(&name)), Some(name.into_bytes()));
+                    } else {
+                        assert!(matches!(c.resolve(j, "x"), Resolution::Resolved(_)));
+                    }
+                }
+            })
+        })
+        .collect();
+    for w in workers {
+        w.join().unwrap();
+    }
+    drop(c);
+    for s in servers {
+        s.join().unwrap();
+    }
+}

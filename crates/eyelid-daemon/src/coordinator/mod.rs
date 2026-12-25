@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 use eyelid_common::events::{DnsEvent, TelemetryRecord};
 use eyelid_dns::{Observer, PacketSocket, ATTRIBUTION_GRACE_MS};
+use eyelid_hw::rules::RULE_HARDWARE_BASELINE_CHANGE;
+use eyelid_hw::sysfs::{DirectReader, HostRoot, PrivReader};
+use eyelid_hw::uevent::{Recv, UeventSocket};
 use eyelid_logfmt::body::{Body, Retire, SealInfo};
 use eyelid_logfmt::decoder::StreamDecoder;
 use eyelid_logfmt::reader::{FrameReader, Item};
@@ -27,6 +30,7 @@ use eyelid_telemetry::{
 };
 
 use crate::config::{DaemonConfig, OutputFormat, RulesConfig};
+use crate::devices::{self, BaselineSource, DeviceMonitor, Hardware, NoPrivReader, SharedHardware};
 use crate::exe_helper::{self, HelperProcess};
 use crate::log_guard;
 use crate::log_keeper::{self, KeeperClient, KeeperError, KeeperProcess, OpenReason};
@@ -91,6 +95,12 @@ pub struct Coordinator {
     manifest_notice: Option<String>,
     /// Alerts raised while starting up (manifest changed while the daemon was stopped).
     startup_alerts: Vec<eyelid_common::Alert>,
+    /// Device rules and hardware baseline, shared with the device thread and swapped on `SIGHUP`.
+    pub hardware: Arc<SharedHardware>,
+    /// The hardware baseline notice written at startup, handed to the stream for every rotation.
+    hardware_notice: Option<String>,
+    /// Uevent socket and startup inventory read while root (`[devices] monitor`).
+    device_boot: Option<DeviceBoot>,
     /// Interval between periodic stale socket cleanups (default `SOCKET_CLEANUP_INTERVAL`).
     pub cleanup_interval: Duration,
     /// Service-manager notifications, connected while still root (inert outside systemd).
@@ -113,12 +123,24 @@ impl Coordinator {
         let domain_cache = Arc::new(DomainCache::new(DEFAULT_DOMAIN_CACHE_CAPACITY));
         let whitelist = load_whitelist(&config);
         let mut startup_notices = Vec::new();
-        let (rules, loaded_manifest) = load_rules(&config, &mut startup_notices)?;
+        let (rules, loaded_manifest, hardware) = load_rules(&config, &mut startup_notices)?;
         // Read the previous run's newest segment before this run opens its own.
-        let startup_alerts = match (&loaded_manifest, config.format, config.log.dir.as_deref()) {
+        let mut startup_alerts = match (&loaded_manifest, config.format, config.log.dir.as_deref())
+        {
             (Some(loaded), OutputFormat::Binary, Some(dir)) => baseline_alerts(dir, loaded),
             _ => Vec::new(),
         };
+        if let (Some(source), OutputFormat::Binary, Some(dir)) =
+            (&hardware.source, config.format, config.log.dir.as_deref())
+        {
+            startup_alerts.extend(hardware_baseline_alerts(dir, source));
+        }
+        let hardware_notice = hardware.source.as_ref().map(BaselineSource::notice);
+        let hardware = Arc::new(SharedHardware::new(hardware));
+        let device_boot = config
+            .devices
+            .monitor
+            .then(|| open_devices(&mut startup_notices));
         let manifest_notice = loaded_manifest.as_ref().map(LoadedManifest::notice);
         let last_manifest = Mutex::new(loaded_manifest.map(LastManifest::from));
         let (taps, exe_helper) = if config.bpf {
@@ -148,6 +170,9 @@ impl Coordinator {
             pkg_root: PathBuf::from("/"),
             manifest_notice,
             startup_alerts,
+            hardware,
+            hardware_notice,
+            device_boot,
             cleanup_interval: SOCKET_CLEANUP_INTERVAL,
             notifier,
         })
@@ -173,6 +198,9 @@ impl Coordinator {
         if let Some(notice) = self.manifest_notice.take() {
             stream.remember_manifest_notice(notice);
         }
+        if let Some(notice) = self.hardware_notice.take() {
+            stream.remember_hardware_notice(notice);
+        }
         let boot = BootInfo::capture(self.config.bpf, self.config.observe);
         let (retired, keeper_notices) = self.keeper_events.take().unwrap_or_default();
         stream.startup(
@@ -185,6 +213,13 @@ impl Coordinator {
         for alert in std::mem::take(&mut self.startup_alerts) {
             stream.alert(&alert);
         }
+        // The exe helper (cloned: the tap thread keeps its own handle) reads the root-only
+        // attributes once the privileges are gone.
+        let priv_reader: Arc<dyn PrivReader> = match &self.exe_helper {
+            Some((client, _)) => Arc::new(client.clone()),
+            None => Arc::new(NoPrivReader),
+        };
+        let device_setup = self.announce_devices(priv_reader, &stream);
         let mut heartbeat = (format == OutputFormat::Binary)
             .then(|| {
                 Heartbeat::new(
@@ -219,21 +254,29 @@ impl Coordinator {
             .chain(keeper_proc.as_ref().map(KeeperProcess::pid))
             .collect();
         let log_tap_handle = self.spawn_log_tap(&shutdown, &stream, skip_pids);
+        let device_live = Arc::new(AtomicU64::new(0));
+        let device_handle = device_setup.and_then(|(monitor, socket)| {
+            self.spawn_device_thread(monitor, socket, &shutdown, &stream, &device_live)
+        });
 
         // Workers that actually run must keep advancing their counters for the watchdog.
         let live: Vec<Arc<AtomicU64>> = [
             observer_handle.is_some().then_some(observer_live),
             tap_handle.is_some().then_some(tap_live),
+            device_handle.is_some().then_some(device_live),
         ]
         .into_iter()
         .flatten()
         .collect();
         let mut watchdog = Watchdog::from_env(Instant::now(), live.len());
-        let status = sd_notify::status_line(
+        let mut status = sd_notify::status_line(
             self.config.bpf,
             self.config.observe,
             self.seal_info.is_some(),
         );
+        if device_handle.is_some() {
+            status.push_str("; devices: on");
+        }
         self.notifier.ready(&status);
 
         let mut last_cleanup = Instant::now();
@@ -272,6 +315,9 @@ impl Coordinator {
         self.notifier.stopping();
         shutdown.store(true, Ordering::Relaxed);
         if let Some(handle) = observer_handle {
+            let _ = handle.join();
+        }
+        if let Some(handle) = device_handle {
             let _ = handle.join();
         }
         // Joined before the tap result is inspected, so every exit path stops it first.
@@ -494,6 +540,62 @@ impl Coordinator {
         (Some(handle), helper_proc)
     }
 
+    /// Writes the startup inventory (`HwInventory` per class) and its alerts, after `Boot` and
+    /// the other startup alerts. Returns the monitor and the uevent socket for the device
+    /// thread; `None` when device monitoring is off.
+    fn announce_devices(
+        &mut self,
+        priv_reader: Arc<dyn PrivReader>,
+        stream: &Stream,
+    ) -> Option<(DeviceMonitor, Option<UeventSocket>)> {
+        let boot = self.device_boot.take()?;
+        let mut monitor = DeviceMonitor::new(
+            HostRoot::system(),
+            priv_reader,
+            Arc::clone(&self.hardware),
+            boot.initial,
+        );
+        monitor.announce(stream);
+        Some((monitor, boot.socket))
+    }
+
+    /// Starts the `devices` thread: kernel device events (when the uevent socket opened), the
+    /// periodic rescan, and the alerts both raise. Failing to spawn only loses device monitoring.
+    fn spawn_device_thread(
+        &self,
+        mut monitor: DeviceMonitor,
+        socket: Option<UeventSocket>,
+        shutdown: &Arc<AtomicBool>,
+        stream: &Arc<Stream>,
+        liveness: &Arc<AtomicU64>,
+    ) -> Option<JoinHandle<()>> {
+        let shutdown = Arc::clone(shutdown);
+        let stream = Arc::clone(stream);
+        let liveness = Arc::clone(liveness);
+        let rescan = (self.config.devices.rescan_secs > 0)
+            .then(|| Duration::from_secs(self.config.devices.rescan_secs));
+        thread::Builder::new()
+            .name("devices".into())
+            .spawn(move || {
+                let mut recv = socket.map(|s| move |timeout_ms: i32| s.recv(timeout_ms));
+                devices::run(
+                    &mut monitor,
+                    recv.as_mut()
+                        .map(|f| f as &mut dyn FnMut(i32) -> io::Result<Recv>),
+                    rescan,
+                    &shutdown,
+                    &liveness,
+                    &*stream,
+                );
+            })
+            .map_err(|err| {
+                eyelid_common::warn!(
+                    "eyelidd: device monitoring disabled: cannot start thread: {err}"
+                )
+            })
+            .ok()
+    }
+
     /// Starts the log tamper tap after the privilege drop with the descriptor opened while still
     /// root; stopped by the same shutdown flag. Failing to spawn only loses the tap.
     fn spawn_log_tap(
@@ -548,9 +650,18 @@ impl Coordinator {
             return;
         };
         let start = Instant::now();
-        let loaded = read_rules_config(path).and_then(|cfg| build_ruleset(&cfg));
+        let monitor_devices = self.config.devices.monitor;
+        let loaded = read_rules_config(path).and_then(|cfg| {
+            let built = build_ruleset(&cfg)?;
+            let hardware = if monitor_devices {
+                Hardware::load(&cfg)?
+            } else {
+                Hardware::disabled()
+            };
+            Ok((built, hardware))
+        });
         match loaded {
-            Ok(built) => {
+            Ok((built, hardware)) => {
                 let enabled = built.ruleset.enabled_count();
                 let was_enabled = self.rules.read().hash_mismatch.enabled;
                 let mut last = self.last_manifest.lock().unwrap_or_else(|e| e.into_inner());
@@ -561,9 +672,24 @@ impl Coordinator {
                     (None, Some(prev)) if was_enabled => vec![hash_mismatch_disabled_alert(prev)],
                     _ => Vec::new(),
                 };
+                let previous_hardware = self.hardware.get();
+                let mut alerts = alerts;
+                alerts.extend(devices::reload_alerts(&previous_hardware, &hardware));
+                let new_baseline = hardware.source.clone();
+                self.hardware.replace(hardware);
                 self.rules.replace(built.ruleset);
                 let elapsed_ms = start.elapsed().as_millis();
                 stream.reload("rules", "Rules", enabled, path, elapsed_ms);
+                if let Some(source) = new_baseline {
+                    stream.reload(
+                        "hardware",
+                        "Hardware baseline",
+                        source.entries,
+                        &source.path,
+                        elapsed_ms,
+                    );
+                    stream.hardware_notice(&source.notice());
+                }
                 if let Some(loaded) = built.manifest {
                     stream.reload(
                         "manifest",
@@ -792,10 +918,34 @@ impl From<LoadedManifest> for LastManifest {
     }
 }
 
-/// Parses a `manifest <path>: <N> entries, fingerprint <hex>` notice into path and fingerprint.
-fn parse_manifest_notice(message: &str) -> Option<(&str, &str)> {
+/// Uevent socket and startup inventory, read while still root.
+struct DeviceBoot {
+    /// `None` when the socket could not be opened: only the periodic rescan runs then.
+    socket: Option<UeventSocket>,
+    /// The full inventory, indexed by class.
+    initial: Vec<devices::Scan>,
+}
+
+/// Opens the kernel uevent socket and scans every device class as root (privileged attributes
+/// such as DMI serials are readable now). A socket that cannot be opened is a notice, not an error.
+fn open_devices(notices: &mut Vec<String>) -> DeviceBoot {
+    let socket = match UeventSocket::open() {
+        Ok(socket) => Some(socket),
+        Err(err) => {
+            notices.push(format!(
+                "device event monitoring disabled: cannot open the uevent socket: {err}"
+            ));
+            None
+        }
+    };
+    let initial = devices::scan_all(&HostRoot::system(), &DirectReader);
+    DeviceBoot { socket, initial }
+}
+
+/// Parses a `<prefix><path>: <N> entries, fingerprint <hex>` notice into path and fingerprint.
+fn parse_fingerprint_notice<'a>(prefix: &str, message: &'a str) -> Option<(&'a str, &'a str)> {
     let (head, fingerprint) = message
-        .strip_prefix("manifest ")?
+        .strip_prefix(prefix)?
         .rsplit_once(", fingerprint ")?;
     let (path, count) = head.rsplit_once(": ")?;
     count.ends_with(" entries").then_some((path, fingerprint))
@@ -806,26 +956,8 @@ fn parse_manifest_notice(message: &str) -> Option<(&str, &str)> {
 /// notice for this path means no baseline and no alert; only the newest segment is read (every
 /// segment starts with the notice, so it holds the latest one).
 fn baseline_alerts(dir: &Path, loaded: &LoadedManifest) -> Vec<eyelid_common::Alert> {
-    let Some((_, newest)) = list_segments(dir).ok().and_then(|mut s| s.pop()) else {
-        return Vec::new();
-    };
-    let Ok(file) = std::fs::File::open(newest) else {
-        return Vec::new();
-    };
     let path = loaded.path.to_string_lossy();
-    let mut baseline = None;
-    for item in FrameReader::from_decoder(file, StreamDecoder::new()) {
-        let Ok(item) = item else { break };
-        let Item::Frame(frame) = item else { continue };
-        if let Body::Notice(notice) = frame.body {
-            if let Some((p, fingerprint)) = parse_manifest_notice(&notice.message) {
-                if p == path {
-                    baseline = Some(fingerprint.to_owned());
-                }
-            }
-        }
-    }
-    match baseline {
+    match last_fingerprint(dir, "manifest ", &path) {
         Some(old) if old != loaded.fingerprint => vec![eyelid_common::Alert {
             timestamp_ns: eyelid_common::util::now_epoch_ns(),
             rule: RULE_MANIFEST_CHANGE.to_owned(),
@@ -837,6 +969,47 @@ fn baseline_alerts(dir: &Path, loaded: &LoadedManifest) -> Vec<eyelid_common::Al
                 ("path".to_owned(), path.into_owned()),
                 ("old".to_owned(), old),
                 ("new".to_owned(), loaded.fingerprint.clone()),
+            ],
+        }],
+        _ => Vec::new(),
+    }
+}
+
+/// The fingerprint the newest log segment last recorded in a `<prefix><path>: ...` notice.
+fn last_fingerprint(dir: &Path, prefix: &str, path: &str) -> Option<String> {
+    let (_, newest) = list_segments(dir).ok().and_then(|mut s| s.pop())?;
+    let file = std::fs::File::open(newest).ok()?;
+    let mut found = None;
+    for item in FrameReader::from_decoder(file, StreamDecoder::new()) {
+        let Ok(item) = item else { break };
+        let Item::Frame(frame) = item else { continue };
+        if let Body::Notice(notice) = frame.body {
+            if let Some((p, fingerprint)) = parse_fingerprint_notice(prefix, &notice.message) {
+                if p == path {
+                    found = Some(fingerprint.to_owned());
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Critical alert when the newest log segment last recorded a different fingerprint for the
+/// hardware baseline: it was edited while the daemon was not running.
+fn hardware_baseline_alerts(dir: &Path, source: &BaselineSource) -> Vec<eyelid_common::Alert> {
+    let path = source.path.to_string_lossy();
+    match last_fingerprint(dir, "hardware baseline ", &path) {
+        Some(old) if old != source.fingerprint => vec![eyelid_common::Alert {
+            timestamp_ns: eyelid_common::util::now_epoch_ns(),
+            rule: RULE_HARDWARE_BASELINE_CHANGE.to_owned(),
+            severity: eyelid_common::Severity::Critical,
+            pid: None,
+            comm: None,
+            summary: "hardware baseline changed while eyelidd was not running".to_owned(),
+            details: vec![
+                ("path".to_owned(), path.into_owned()),
+                ("old".to_owned(), old),
+                ("new".to_owned(), source.fingerprint.clone()),
             ],
         }],
         _ => Vec::new(),
@@ -1178,12 +1351,12 @@ fn build_ruleset(cfg: &RulesConfig) -> Result<BuiltRules, String> {
 fn load_rules(
     config: &DaemonConfig,
     notices: &mut Vec<String>,
-) -> io::Result<(Arc<Rules>, Option<LoadedManifest>)> {
+) -> io::Result<(Arc<Rules>, Option<LoadedManifest>, Hardware)> {
     let Some(path) = &config.rules_path else {
         eyelid_common::info!(
             "eyelidd: no [telemetry] rules configured; detection rules are disabled"
         );
-        return Ok((Arc::new(Rules::default()), None));
+        return Ok((Arc::new(Rules::default()), None, Hardware::disabled()));
     };
     let cfg =
         read_rules_config(path).map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
@@ -1194,12 +1367,26 @@ fn load_rules(
             .map(|(rule, err)| format!("{rule} rule disabled: {err}")),
     );
     notices.extend(built.manifest.as_ref().map(LoadedManifest::notice));
+    // An unusable baseline turns the device rules off, like an unusable manifest does.
+    let hardware = if config.devices.monitor {
+        Hardware::load(&cfg).unwrap_or_else(|err| {
+            notices.push(format!("device rules disabled: {err}"));
+            Hardware::disabled()
+        })
+    } else {
+        Hardware::disabled()
+    };
+    notices.extend(hardware.source.as_ref().map(BaselineSource::notice));
     eyelid_common::info!(
         "eyelidd: loaded {} detection rule(s) from '{}'",
         built.ruleset.enabled_count(),
         path.display()
     );
-    Ok((Arc::new(Rules::new(built.ruleset)), built.manifest))
+    Ok((
+        Arc::new(Rules::new(built.ruleset)),
+        built.manifest,
+        hardware,
+    ))
 }
 
 /// Emits a notice for events the kernel lost to a full ring buffer since the last check.

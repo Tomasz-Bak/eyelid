@@ -18,6 +18,8 @@ const BOOT_CONFIRM: usize = 3;
 const MAX_EXEC_STEPS: usize = 64;
 /// Daemon-down periods listed individually; the total is always exact.
 const MAX_GAPS: usize = 10;
+/// Device events listed in a report (the nearest to T); the total in the window is exact.
+const MAX_DEVICES: usize = 20;
 /// Boot markers without a shared boot id are one system boot when their boot times are this close.
 const BOOT_TIME_TOLERANCE_NS: u64 = 2_000_000_000;
 

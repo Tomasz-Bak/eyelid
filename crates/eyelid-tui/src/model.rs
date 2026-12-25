@@ -1,5 +1,7 @@
 use eyelid_common::proto::{TCP_CLOSE, TCP_ESTABLISHED};
-use eyelid_common::{DnsEvent, TelemetryRecord};
+use eyelid_common::{
+    DeviceAction, DeviceClass, DeviceEvent, DeviceItem, DnsEvent, HwInventory, TelemetryRecord,
+};
 use eyelid_logfmt::body::Body;
 use eyelid_logfmt::reader::Item;
 use std::collections::{HashMap, VecDeque};
@@ -10,6 +12,8 @@ pub const MAX_CONNS: usize = 16_384;
 pub const MAX_DNS_RECENT: usize = 1_000;
 pub const MAX_DOMAINS: usize = 4_096;
 pub const MAX_EVENTS: usize = 5_000;
+pub const MAX_DEVICE_EVENTS: usize = 256;
+pub const MAX_USB_DEVICES: usize = 1_024;
 
 #[derive(Debug, Clone)]
 pub struct Proc {
@@ -47,6 +51,16 @@ pub struct DomainStat {
     pub last_ns: u64,
 }
 
+/// A USB device currently believed present: from the latest `usb` inventory, updated by
+/// add/remove events.
+#[derive(Debug, Clone)]
+pub struct UsbDevice {
+    pub item: DeviceItem,
+    /// Kernel device path; empty for devices known only from an inventory.
+    pub devpath: String,
+    pub since_ns: u64,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Counters {
     pub exec: u64,
@@ -56,6 +70,8 @@ pub struct Counters {
     pub encrypted_dns: u64,
     pub reloads: u64,
     pub anomalies: u64,
+    /// `device_event` frames seen (not part of `Model::total_events`).
+    pub device_events: u64,
 }
 
 #[derive(Debug, Default)]
@@ -71,6 +87,12 @@ pub struct Model {
     pub counters: Counters,
     /// Latest operator notice from the daemon (e.g. the exe helper was lost), shown in the header.
     pub notice: Option<String>,
+    /// Recent device events, newest at back, at most `MAX_DEVICE_EVENTS`.
+    pub device_events: VecDeque<DeviceEvent>,
+    /// Current USB devices by item key, at most `MAX_USB_DEVICES`.
+    pub usb_devices: HashMap<String, UsbDevice>,
+    /// `(timestamp, digest)` of the `usb` inventory whose parts are being collected.
+    usb_inventory: Option<(u64, [u8; 32])>,
 }
 
 /// Removes and returns the entry with the smallest `age` when inserting `incoming` would
@@ -193,8 +215,74 @@ impl Model {
                 | Body::SegmentStart(_)
                 | Body::SegmentEnd(_)
                 | Body::Retire(_) => {}
+                Body::DeviceEvent(ev) => self.apply_device_event(ev),
+                Body::HwInventory(inv) => self.apply_inventory(&inv),
             },
             Item::Anomaly(_) => self.counters.anomalies += 1,
+        }
+    }
+
+    fn insert_usb(&mut self, item: DeviceItem, devpath: String, since_ns: u64) {
+        evict_oldest(&mut self.usb_devices, &item.key, MAX_USB_DEVICES, |d| {
+            d.since_ns
+        });
+        let since_ns = self
+            .usb_devices
+            .get(&item.key)
+            .map_or(since_ns, |d| d.since_ns);
+        self.usb_devices.insert(
+            item.key.clone(),
+            UsbDevice {
+                item,
+                devpath,
+                since_ns,
+            },
+        );
+    }
+
+    /// Keeps the event ring and, for `usb`, the current-device table.
+    fn apply_device_event(&mut self, ev: DeviceEvent) {
+        self.counters.device_events += 1;
+        if ev.class == DeviceClass::Usb {
+            match ev.action {
+                DeviceAction::Remove => {
+                    // Inventory-known devices have no device path; never match on an empty one.
+                    let key = ev.item.as_ref().map(|i| i.key.as_str());
+                    self.usb_devices.retain(|k, d| {
+                        Some(k.as_str()) != key
+                            && (ev.devpath.is_empty() || d.devpath != ev.devpath)
+                    });
+                }
+                DeviceAction::Add
+                | DeviceAction::Change
+                | DeviceAction::Move
+                | DeviceAction::Rescan => {
+                    if let Some(item) = &ev.item {
+                        self.insert_usb(item.clone(), ev.devpath.clone(), ev.timestamp_ns);
+                    }
+                }
+                DeviceAction::Bind | DeviceAction::Unbind => {}
+            }
+        }
+        self.device_events.push_back(ev);
+        if self.device_events.len() > MAX_DEVICE_EVENTS {
+            self.device_events.pop_front();
+        }
+    }
+
+    /// A `usb` inventory replaces the device table; the parts of one inventory share the
+    /// timestamp and digest, and the first part seen of a new inventory starts the replacement.
+    fn apply_inventory(&mut self, inv: &HwInventory) {
+        if inv.class != DeviceClass::Usb {
+            return;
+        }
+        let id = (inv.timestamp_ns, inv.digest);
+        if self.usb_inventory != Some(id) {
+            self.usb_inventory = Some(id);
+            self.usb_devices.clear();
+        }
+        for item in &inv.items {
+            self.insert_usb(item.clone(), String::new(), inv.timestamp_ns);
         }
     }
 

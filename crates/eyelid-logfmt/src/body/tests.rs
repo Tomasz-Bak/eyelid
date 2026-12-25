@@ -261,7 +261,63 @@ fn samples() -> Vec<Body> {
             },
         }));
     }
+    for action in DeviceAction::ALL {
+        v.push(Body::DeviceEvent(DeviceEvent {
+            timestamp_ns: TS,
+            action,
+            class: DeviceClass::Usb,
+            devpath: "/devices/pci0000:00/0000:00:14.0/usb1/1-2".into(),
+            item: (action != DeviceAction::Remove).then(usb_item),
+        }));
+    }
+    v.push(Body::HwInventory(HwInventory {
+        timestamp_ns: TS,
+        class: DeviceClass::Cpu,
+        part: 1,
+        parts: 1,
+        digest: [7; 32],
+        items: Vec::new(),
+    }));
+    v.push(Body::HwInventory(HwInventory {
+        timestamp_ns: TS,
+        class: DeviceClass::Usb,
+        part: 2,
+        parts: 3,
+        digest: [0xEE; 32],
+        items: vec![
+            usb_item(),
+            DeviceItem::new(DeviceClass::Usb, "k", Vec::new()),
+        ],
+    }));
     v
+}
+
+fn usb_item() -> DeviceItem {
+    DeviceItem::new(
+        DeviceClass::Usb,
+        "046d:c52b:XYZ",
+        vec![
+            ("vendor_id".into(), "046d".into()),
+            ("product".into(), "Logitech USB Receiver".into()),
+            ("interfaces".into(), "03/00/00 03/01/01 03/01/02".into()),
+        ],
+    )
+}
+
+/// An item with every field at its limit (multi-byte chars so truncation hits a boundary).
+fn huge_item(class: DeviceClass, tag: usize) -> DeviceItem {
+    DeviceItem {
+        class,
+        key: format!("{tag}{}", "k".repeat(DEVICE_MAX_KEY)),
+        attrs: (0..DEVICE_MAX_ATTRS + 5)
+            .map(|i| {
+                (
+                    format!("{i:02}{}", "é".repeat(DEVICE_MAX_ATTR_NAME)),
+                    format!("a{}", "é".repeat(DEVICE_MAX_ATTR_VALUE)),
+                )
+            })
+            .collect(),
+    }
 }
 
 /// Payload as it appears in a frame: body fields plus a trailer for sealing kinds.
@@ -669,4 +725,283 @@ fn decoding_garbage_as_every_kind_never_panics() {
         decode_payload(FrameKind::DnsQuery, TS, &p),
         Err(DecodeError::Short)
     );
+}
+
+fn inv_payload(class: u8, part: u16, parts: u16, count: u16, items: &[DeviceItem]) -> Vec<u8> {
+    let mut p = Vec::new();
+    let mut e = Enc::new(&mut p);
+    e.put_u8(class);
+    e.put_u16(part);
+    e.put_u16(parts);
+    e.put_bytes(&[0; 32]);
+    e.put_u16(count);
+    for i in items {
+        put_item(&mut e, i);
+    }
+    p
+}
+
+#[test]
+fn device_event_truncates_at_char_boundary_and_drops_extra_attrs() {
+    let body = Body::DeviceEvent(DeviceEvent {
+        timestamp_ns: TS,
+        action: DeviceAction::Add,
+        class: DeviceClass::Pci,
+        devpath: "é".repeat(DEVICE_MAX_DEVPATH),
+        item: Some(huge_item(DeviceClass::Pci, 1)),
+    });
+    let p = wire(&body, SealTrailer::Unsealed);
+    assert!(p.len() <= MAX_PAYLOAD);
+    let (Body::DeviceEvent(got), _) = decode_payload(FrameKind::DeviceEvent, TS, &p).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(got.devpath.len(), DEVICE_MAX_DEVPATH);
+    let item = got.item.unwrap();
+    assert_eq!(item.key.len(), DEVICE_MAX_KEY);
+    assert_eq!(item.attrs.len(), DEVICE_MAX_ATTRS);
+    for (k, v) in &item.attrs {
+        assert!(k.len() <= DEVICE_MAX_ATTR_NAME && k.len() >= DEVICE_MAX_ATTR_NAME - 1);
+        assert_eq!(v.len(), DEVICE_MAX_ATTR_VALUE - 1); // 'a' + 255 two-byte chars; the cut backs off a boundary
+    }
+}
+
+#[test]
+fn device_event_decoder_rejections() {
+    let ok = wire(
+        &Body::DeviceEvent(DeviceEvent {
+            timestamp_ns: TS,
+            action: DeviceAction::Change,
+            class: DeviceClass::Usb,
+            devpath: "/devices/x".into(),
+            item: Some(usb_item()),
+        }),
+        SealTrailer::Unsealed,
+    );
+    assert!(decode_payload(FrameKind::DeviceEvent, TS, &ok).is_ok());
+
+    let mut p = ok.clone();
+    p[0] = 7;
+    assert_eq!(
+        decode_payload(FrameKind::DeviceEvent, TS, &p),
+        Err(DecodeError::BadEnum {
+            field: "device action"
+        })
+    );
+    let mut p = ok.clone();
+    p[1] = 6;
+    assert_eq!(
+        decode_payload(FrameKind::DeviceEvent, TS, &p),
+        Err(DecodeError::BadEnum {
+            field: "device class"
+        })
+    );
+    let mut p = ok.clone();
+    p[2] |= 0x02;
+    assert_eq!(
+        decode_payload(FrameKind::DeviceEvent, TS, &p),
+        Err(DecodeError::BadFlags)
+    );
+    // Item class differs from the event class.
+    let mut p = ok.clone();
+    p[1] = DeviceClass::Pci as u8;
+    assert_eq!(
+        decode_payload(FrameKind::DeviceEvent, TS, &p),
+        Err(DecodeError::Invalid("device item class"))
+    );
+    // Flag says item, none follows.
+    let mut p = ok[..3].to_vec();
+    Enc::new(&mut p).put_str("/d");
+    assert_eq!(
+        decode_payload(FrameKind::DeviceEvent, TS, &p),
+        Err(DecodeError::Short)
+    );
+
+    let hand = |devpath: &str, item: Option<(&str, u8, &str, &str)>| {
+        let mut p = vec![0, 0, u8::from(item.is_some())];
+        let mut e = Enc::new(&mut p);
+        e.put_str(devpath);
+        if let Some((key, n, name, value)) = item {
+            e.put_u8(0);
+            e.put_str(key);
+            e.put_u8(n);
+            if n > 0 && n as usize <= DEVICE_MAX_ATTRS {
+                e.put_str(name);
+                e.put_str(value);
+            }
+        }
+        p
+    };
+    let long = |n: usize| "x".repeat(n);
+    for (p, what) in [
+        (hand(&long(DEVICE_MAX_DEVPATH + 1), None), "device path"),
+        (
+            hand("/d", Some((&long(DEVICE_MAX_KEY + 1), 0, "", ""))),
+            "device key",
+        ),
+        (
+            hand("/d", Some(("k", 1, &long(DEVICE_MAX_ATTR_NAME + 1), "v"))),
+            "device attribute name",
+        ),
+        (
+            hand("/d", Some(("k", 1, "n", &long(DEVICE_MAX_ATTR_VALUE + 1)))),
+            "device attribute value",
+        ),
+        (
+            hand("/d", Some(("k", DEVICE_MAX_ATTRS as u8 + 1, "", ""))),
+            "device attribute count",
+        ),
+    ] {
+        assert_eq!(
+            decode_payload(FrameKind::DeviceEvent, TS, &p),
+            Err(DecodeError::Invalid(what))
+        );
+    }
+    // Boundary values are accepted.
+    let p = hand(
+        &long(DEVICE_MAX_DEVPATH),
+        Some((
+            &long(DEVICE_MAX_KEY),
+            1,
+            &long(DEVICE_MAX_ATTR_NAME),
+            &long(DEVICE_MAX_ATTR_VALUE),
+        )),
+    );
+    assert!(decode_payload(FrameKind::DeviceEvent, TS, &p).is_ok());
+}
+
+#[test]
+fn inventory_round_trips_empty_and_max_size_items() {
+    for items in [Vec::new(), vec![huge_item(DeviceClass::Net, 1); 3]] {
+        let body = Body::HwInventory(HwInventory {
+            timestamp_ns: TS,
+            class: DeviceClass::Net,
+            part: 1,
+            parts: 1,
+            digest: [3; 32],
+            items: items.clone(),
+        });
+        let p = wire(&body, SealTrailer::Unsealed);
+        assert!(p.len() <= MAX_PAYLOAD);
+        let (Body::HwInventory(got), _) = decode_payload(FrameKind::HwInventory, TS, &p).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(got.items.len(), items.len());
+        for (g, i) in got.items.iter().zip(&items) {
+            assert_eq!(g.key.len(), DEVICE_MAX_KEY);
+            assert_eq!(g.attrs.len(), DEVICE_MAX_ATTRS);
+            assert_eq!(
+                g.attrs[..],
+                i.attrs[..DEVICE_MAX_ATTRS]
+                    .iter()
+                    .map(|(k, v)| {
+                        let cut = |s: &str, m: usize| {
+                            let mut n = s.len().min(m);
+                            while !s.is_char_boundary(n) {
+                                n -= 1;
+                            }
+                            s[..n].to_string()
+                        };
+                        (cut(k, DEVICE_MAX_ATTR_NAME), cut(v, DEVICE_MAX_ATTR_VALUE))
+                    })
+                    .collect::<Vec<_>>()[..]
+            );
+        }
+    }
+}
+
+#[test]
+fn inventory_decoder_rejections() {
+    let it = |c: DeviceClass| DeviceItem::new(c, "k", Vec::new());
+    let good = inv_payload(1, 1, 2, 1, &[it(DeviceClass::Pci)]);
+    assert!(decode_payload(FrameKind::HwInventory, TS, &good).is_ok());
+
+    let bad_class = inv_payload(9, 1, 1, 0, &[]);
+    assert_eq!(
+        decode_payload(FrameKind::HwInventory, TS, &bad_class),
+        Err(DecodeError::BadEnum {
+            field: "device class"
+        })
+    );
+    for (part, parts) in [(0, 1), (0, 0), (2, 1), (u16::MAX, 3)] {
+        let p = inv_payload(1, part, parts, 0, &[]);
+        assert_eq!(
+            decode_payload(FrameKind::HwInventory, TS, &p),
+            Err(DecodeError::Invalid("inventory part")),
+            "{part}/{parts}"
+        );
+    }
+    // Item of another class.
+    let p = inv_payload(1, 1, 1, 2, &[it(DeviceClass::Pci), it(DeviceClass::Usb)]);
+    assert_eq!(
+        decode_payload(FrameKind::HwInventory, TS, &p),
+        Err(DecodeError::Invalid("device item class"))
+    );
+    // Count larger than the items present: short, with no huge allocation.
+    let p = inv_payload(1, 1, 1, u16::MAX, &[it(DeviceClass::Pci)]);
+    assert_eq!(
+        decode_payload(FrameKind::HwInventory, TS, &p),
+        Err(DecodeError::Short)
+    );
+    // Count smaller than the items present: trailing bytes.
+    let p = inv_payload(1, 1, 1, 1, &[it(DeviceClass::Pci), it(DeviceClass::Pci)]);
+    assert_eq!(
+        decode_payload(FrameKind::HwInventory, TS, &p),
+        Err(DecodeError::Trailing)
+    );
+}
+
+#[test]
+fn split_inventory_bounds_every_part_and_reassembles() {
+    let digest = [0x42; 32];
+    // Empty class: one part, no items.
+    let parts = split_inventory(TS, DeviceClass::Block, digest, &[]);
+    assert_eq!(parts.len(), 1);
+    assert_eq!((parts[0].part, parts[0].parts), (1, 1));
+    assert!(parts[0].items.is_empty());
+
+    // Large synthetic inventory: unique keys, mixed sizes, several parts.
+    let items: Vec<DeviceItem> = (0..400)
+        .map(|i| {
+            let mut it = huge_item(DeviceClass::Usb, i);
+            it.attrs.truncate(DEVICE_MAX_ATTRS);
+            if i % 3 == 0 {
+                it.attrs.truncate(2);
+            }
+            it
+        })
+        .collect();
+    let parts = split_inventory(TS, DeviceClass::Usb, digest, &items);
+    assert!(parts.len() > 1);
+    let mut joined = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        assert_eq!(part.part as usize, i + 1);
+        assert_eq!(part.parts as usize, parts.len());
+        assert_eq!(part.digest, digest);
+        assert_eq!(part.timestamp_ns, TS);
+        assert!(!part.items.is_empty());
+        let body = Body::HwInventory(part.clone());
+        let p = wire(&body, SealTrailer::Unsealed);
+        assert!(p.len() <= MAX_PAYLOAD - 1024, "part {i}: {} bytes", p.len());
+        let (got, _) = decode_payload(FrameKind::HwInventory, TS, &p).unwrap();
+        let Body::HwInventory(got) = got else {
+            panic!()
+        };
+        joined.extend(got.items);
+    }
+    assert_eq!(joined.len(), items.len());
+    for (g, i) in joined.iter().zip(&items) {
+        assert_eq!(g.key.len(), DEVICE_MAX_KEY);
+        assert_eq!(g.attrs.len(), i.attrs.len());
+    }
+
+    // Small inventory stays in one part and reassembles exactly.
+    let small = vec![
+        usb_item(),
+        DeviceItem::new(DeviceClass::Usb, "z", Vec::new()),
+    ];
+    let parts = split_inventory(TS, DeviceClass::Usb, digest, &small);
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].items, small);
 }

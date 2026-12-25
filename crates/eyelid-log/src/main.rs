@@ -2,7 +2,9 @@ mod cli;
 
 use std::io::{self, BufWriter, Write};
 
+use eyelid_log::device;
 use eyelid_log::filter::{Filter, ProcIndex};
+use eyelid_log::hardware::HardwareBuilder;
 use eyelid_log::input::{self, Flow, Source};
 use eyelid_log::keys;
 use eyelid_log::report::ReportBuilder;
@@ -125,17 +127,23 @@ fn run(run: Run) -> Result<i32, Fail> {
                     let Item::Frame(f) = item else {
                         return Ok(Flow::Continue);
                     };
-                    let Body::Record(rec) = &f.body else {
-                        return Ok(Flow::Continue);
+                    let line = match &f.body {
+                        Body::Record(rec) if filter.matches(rec, procs) => {
+                            if color {
+                                rec.format_ansi()
+                            } else {
+                                rec.format_plain()
+                            }
+                        }
+                        Body::DeviceEvent(ev) if filter.matches_device_event(ev) => {
+                            device::event_line(ev, color)
+                        }
+                        Body::HwInventory(inv) if filter.matches_hw_inventory(inv) => {
+                            device::inventory_line(inv, color)
+                        }
+                        _ => return Ok(Flow::Continue),
                     };
-                    if !filter.matches(rec, procs) {
-                        return Ok(Flow::Continue);
-                    }
-                    if color {
-                        writeln!(out, "{}", rec.format_ansi())?;
-                    } else {
-                        writeln!(out, "{}", rec.format_plain())?;
-                    }
+                    writeln!(out, "{line}")?;
                     printed += 1;
                     Ok(if limit == Some(printed) {
                         Flow::Stop
@@ -183,6 +191,7 @@ fn run(run: Run) -> Result<i32, Fail> {
                         Body::Boot(b) => builder.add_boot(b),
                         Body::Shutdown(s) => builder.add_shutdown(s),
                         Body::Heartbeat(h) => builder.add_heartbeat(h),
+                        Body::DeviceEvent(ev) => builder.add_device_event(ev),
                         _ => {}
                     }
                 }
@@ -218,6 +227,39 @@ fn run(run: Run) -> Result<i32, Fail> {
             })?;
             let instances = builder.finish();
             timeline::render_text(&instances, &mut out)?;
+        }
+        Command::Hardware { select, classes } => {
+            let mut builder = HardwareBuilder::new(select, classes);
+            scan(&sources, &mut integrity, |_, item, _| {
+                if let Item::Frame(f) = item {
+                    match &f.body {
+                        Body::Boot(b) => builder.add_boot(b),
+                        Body::HwInventory(inv) => builder.add_inventory(inv),
+                        _ => {}
+                    }
+                }
+                Ok(Flow::Continue)
+            })?;
+            let report = builder.finish();
+            if report.classes.is_empty() {
+                drop(out);
+                integrity.report();
+                return Err(Fail::Exit(
+                    1,
+                    "eyelid-log: no hardware inventory found in the selected run".to_owned(),
+                ));
+            }
+            report.render_text(&mut out)?;
+            if report.warning_count() > 0 {
+                out.flush()?;
+                drop(out);
+                integrity.report();
+                eprintln!(
+                    "eyelid-log: {} hardware inventory warning(s)",
+                    report.warning_count()
+                );
+                return Ok(1);
+            }
         }
         Command::Verify { .. } | Command::SetupKeys { .. } => unreachable!("handled above"),
     }

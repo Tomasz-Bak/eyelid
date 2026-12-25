@@ -12,6 +12,8 @@ use eyelid_logfmt::segment::segment_name;
 
 use super::stream::SegmentSource;
 use super::*;
+use crate::config::DevicesConfig;
+use crate::devices::NoPrivReader;
 use crate::log_keeper::Opened;
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -153,6 +155,10 @@ fn quiet_config(rules: Option<&Path>, whitelist: Option<&Path>) -> DaemonConfig 
         observe: false,
         bpf: false,
         rules_path: rules.map(Path::to_path_buf),
+        devices: DevicesConfig {
+            monitor: false,
+            ..DevicesConfig::default()
+        },
         ..DaemonConfig::default()
     };
     config.whitelist_path = whitelist.map(Path::to_path_buf);
@@ -961,7 +967,7 @@ fn blocklist_file_missing_disables_the_rule_at_startup_but_empty_is_valid() {
     );
     let config = quiet_config(Some(&rules), None);
     let mut notices = Vec::new();
-    let (loaded, _) = load_rules(&config, &mut notices).unwrap();
+    let (loaded, _, _) = load_rules(&config, &mut notices).unwrap();
     assert_eq!(notices.len(), 1);
     assert!(
         notices[0].starts_with("dns_blocklist rule disabled: cannot read blocklist '"),
@@ -979,7 +985,7 @@ fn blocklist_file_missing_disables_the_rule_at_startup_but_empty_is_valid() {
 
     std::fs::write(&missing, "# only comments\n\n").unwrap();
     let mut notices = Vec::new();
-    let (loaded, _) = load_rules(&config, &mut notices).unwrap();
+    let (loaded, _, _) = load_rules(&config, &mut notices).unwrap();
     assert!(notices.is_empty(), "{notices:?}");
     let rs = loaded.read();
     assert!(rs.dns_blocklist.enabled && rs.dns_blocklist.blocklist.is_empty());
@@ -1460,7 +1466,7 @@ fn startup_compares_the_manifest_with_the_newest_segments_last_notice() {
     let manifest = s.file("manifest.b3", &format!("{}  /usr/bin/ssh\n", hex("11")));
     let rules = rules_toml(&s, &manifest);
     let mut notices = Vec::new();
-    let (_, loaded) = load_rules(&quiet_config(Some(&rules), None), &mut notices).unwrap();
+    let (_, loaded, _) = load_rules(&quiet_config(Some(&rules), None), &mut notices).unwrap();
     let loaded = loaded.expect("manifest loaded");
     let logs = s.path("log");
 
@@ -1485,7 +1491,7 @@ fn startup_compares_the_manifest_with_the_newest_segments_last_notice() {
     // A different fingerprint means the file changed while the daemon was down.
     let edited = s.file("manifest.b3", &format!("{}  /usr/bin/ssh\n", hex("22")));
     let mut notices = Vec::new();
-    let (_, now) = load_rules(&quiet_config(Some(&rules), None), &mut notices).unwrap();
+    let (_, now, _) = load_rules(&quiet_config(Some(&rules), None), &mut notices).unwrap();
     let now = now.unwrap();
     assert_eq!(edited, manifest);
     let alerts = baseline_alerts(&logs, &now);
@@ -1507,7 +1513,7 @@ fn only_the_newest_segment_is_the_baseline() {
     let manifest = s.file("manifest.b3", &format!("{}  /usr/bin/ssh\n", hex("11")));
     let rules = rules_toml(&s, &manifest);
     let mut notices = Vec::new();
-    let (_, loaded) = load_rules(&quiet_config(Some(&rules), None), &mut notices).unwrap();
+    let (_, loaded, _) = load_rules(&quiet_config(Some(&rules), None), &mut notices).unwrap();
     let loaded = loaded.unwrap();
     let (stream, _) = binary_stream(&s);
     stream.notice(&format!(
@@ -1541,4 +1547,288 @@ fn a_stale_tombstone_does_not_cover_a_removal() {
         found[0].detail("note"),
         Some("removed without a new tombstone")
     );
+}
+
+// ---- hardware baseline and device startup -----------------------------------------------
+
+use eyelid_common::{DeviceClass, DeviceItem};
+use eyelid_hw::baseline::{Annotation, Baseline};
+
+fn hw_annotation(by: &str) -> Annotation {
+    Annotation {
+        changed: "2026-12-24T15:04:05Z".into(),
+        by: by.into(),
+        basis: "operator".into(),
+        reason: "test".into(),
+    }
+}
+
+fn pci_item(key: &str) -> DeviceItem {
+    DeviceItem::new(
+        DeviceClass::Pci,
+        key,
+        vec![
+            ("vendor".into(), "8086".into()),
+            ("device".into(), "a0c8".into()),
+        ],
+    )
+}
+
+/// A rules file enabling `hardware_change` on the PCI class and the USB unknown-device rule,
+/// with the baseline at `baseline`.
+fn hardware_rules_toml(scratch: &Scratch, baseline: &Path) -> PathBuf {
+    scratch.file(
+        "rules.toml",
+        &format!(
+            "[hardware_change]\nclasses = \"pci\"\nbaseline = \"{}\"\n[usb_unknown_device]\n",
+            baseline.display()
+        ),
+    )
+}
+
+fn write_baseline(path: &Path, items: &[DeviceItem], by: &str) -> String {
+    let text =
+        Baseline::from_inventory(&[(DeviceClass::Pci, items.to_vec())], hw_annotation(by)).render();
+    std::fs::write(path, &text).unwrap();
+    text
+}
+
+fn hw_config(rules: &Path) -> DaemonConfig {
+    let mut config = quiet_config(Some(rules), None);
+    config.devices.monitor = true;
+    config
+}
+
+#[test]
+fn startup_loads_the_baseline_with_a_notice_or_disables_the_device_rules() {
+    let s = Scratch::new("hw-startup");
+    let baseline = s.path("hardware.toml");
+    let rules = hardware_rules_toml(&s, &baseline);
+
+    // Missing baseline: the rules are off and a notice says why; startup goes on.
+    let mut notices = Vec::new();
+    let (_, _, hw) = load_rules(&hw_config(&rules), &mut notices).unwrap();
+    assert!(hw.source.is_none());
+    assert!(!hw.rules.hardware_change.enabled && !hw.rules.usb_unknown_device.enabled);
+    assert_eq!(notices.len(), 1);
+    assert!(
+        notices[0].starts_with("device rules disabled: cannot read hardware baseline"),
+        "{notices:?}"
+    );
+
+    // Invalid baseline: same.
+    std::fs::write(&baseline, "[[broken\n").unwrap();
+    let mut notices = Vec::new();
+    let (_, _, hw) = load_rules(&hw_config(&rules), &mut notices).unwrap();
+    assert!(hw.source.is_none());
+    assert!(notices[0].starts_with("device rules disabled: invalid hardware baseline"));
+
+    // Usable: the notice carries entry count and fingerprint.
+    let text = write_baseline(&baseline, &[pci_item("0000:00:1f.3")], "alice");
+    let mut notices = Vec::new();
+    let (_, _, hw) = load_rules(&hw_config(&rules), &mut notices).unwrap();
+    assert!(hw.rules.hardware_change.enabled && hw.rules.usb_unknown_device.enabled);
+    assert_eq!(
+        notices,
+        [format!(
+            "hardware baseline {}: 1 entries, fingerprint {}",
+            baseline.display(),
+            Baseline::fingerprint_hex(&text)
+        )]
+    );
+
+    // Monitoring off: the baseline is not even read.
+    let mut notices = Vec::new();
+    let mut config = hw_config(&rules);
+    config.devices.monitor = false;
+    std::fs::remove_file(&baseline).unwrap();
+    let (_, _, hw) = load_rules(&config, &mut notices).unwrap();
+    assert!(hw.source.is_none());
+    assert!(notices.is_empty());
+}
+
+#[test]
+fn startup_compares_the_hardware_baseline_with_the_newest_segments_last_notice() {
+    let s = Scratch::new("hw-baseline-alert");
+    let baseline = s.path("hardware.toml");
+    let rules = hardware_rules_toml(&s, &baseline);
+    write_baseline(&baseline, &[pci_item("0000:00:1f.3")], "alice");
+    let mut notices = Vec::new();
+    let (_, _, before) = load_rules(&hw_config(&rules), &mut notices).unwrap();
+    let before = before.source.unwrap();
+    let logs = s.path("log");
+    std::fs::create_dir_all(&logs).unwrap();
+    assert!(hardware_baseline_alerts(&logs, &before).is_empty());
+
+    let (stream, _) = binary_stream(&s);
+    stream
+        .notice("hardware baseline /other/hardware.toml: 1 entries, fingerprint 0123456789abcdef");
+    assert!(hardware_baseline_alerts(&logs, &before).is_empty());
+    stream.notice(&before.notice());
+    assert!(hardware_baseline_alerts(&logs, &before).is_empty());
+
+    // Edited while the daemon was stopped.
+    write_baseline(
+        &baseline,
+        &[pci_item("0000:00:1f.3"), pci_item("0000:03:00.0")],
+        "mallory",
+    );
+    let mut notices = Vec::new();
+    let (_, _, after) = load_rules(&hw_config(&rules), &mut notices).unwrap();
+    let after = after.source.unwrap();
+    let alerts = hardware_baseline_alerts(&logs, &after);
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].rule, "hardware_baseline_change");
+    assert_eq!(alerts[0].severity, Severity::Critical);
+    assert_eq!(
+        alerts[0].summary,
+        "hardware baseline changed while eyelidd was not running"
+    );
+    assert_eq!(alerts[0].detail("old"), Some(before.fingerprint.as_str()));
+    assert_eq!(alerts[0].detail("new"), Some(after.fingerprint.as_str()));
+    // A manifest notice with the same shape is not mistaken for the hardware baseline.
+    assert!(parse_fingerprint_notice("manifest ", &before.notice()).is_none());
+}
+
+#[test]
+fn startup_writes_the_inventory_of_every_class_then_the_alerts() {
+    let s = Scratch::new("hw-announce");
+    let baseline = s.path("hardware.toml");
+    let rules = hardware_rules_toml(&s, &baseline);
+    write_baseline(&baseline, &[pci_item("0000:00:1f.3")], "alice");
+    let mut c = coordinator(Some(&rules), None);
+    c.config.devices.monitor = true;
+    let mut notices = Vec::new();
+    let (_, _, hw) = load_rules(&hw_config(&rules), &mut notices).unwrap();
+    c.hardware.replace(hw);
+
+    let mut initial = vec![Vec::new(); DeviceClass::ALL.len()];
+    initial[DeviceClass::Pci as usize] = vec![
+        (
+            "/devices/pci0000:00/0000:00:1f.3".into(),
+            pci_item("0000:00:1f.3"),
+        ),
+        (
+            "/devices/pci0000:00/0000:03:00.0".into(),
+            pci_item("0000:03:00.0"),
+        ),
+    ];
+    initial[DeviceClass::Usb as usize] = vec![(
+        "/devices/pci0000:00/usb1/1-2".into(),
+        DeviceItem::new(
+            DeviceClass::Usb,
+            "046d:c52b:XYZ",
+            vec![
+                ("vendor_id".into(), "046d".into()),
+                ("product_id".into(), "c52b".into()),
+                ("interfaces".into(), "03/01/01".into()),
+            ],
+        ),
+    )];
+    c.device_boot = Some(DeviceBoot {
+        socket: None,
+        initial,
+    });
+    let (stream, segment) = binary_stream(&s);
+    stream.notice("boot");
+    let setup = c.announce_devices(Arc::new(NoPrivReader), &stream);
+    assert!(setup.is_some());
+    assert!(c.device_boot.is_none());
+
+    let frames = frames_of(&segment);
+    let order: Vec<String> = frames
+        .iter()
+        .map(|f| match &f.body {
+            Body::Notice(_) => "notice".to_owned(),
+            Body::HwInventory(i) => format!("inv:{}:{}", i.class, i.items.len()),
+            Body::Alert(a) => format!("alert:{}:{}", a.rule, a.detail("key").unwrap_or("-")),
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "notice",
+            "inv:usb:1",
+            "inv:pci:2",
+            "inv:dmi:0",
+            "inv:block:0",
+            "inv:net:0",
+            "inv:cpu:0",
+            "alert:usb_unknown_device:046d:c52b:XYZ",
+            "alert:hardware_change:0000:03:00.0",
+        ]
+    );
+    // The recorded digest is the class digest of the items.
+    let digest = frames.iter().find_map(|f| match &f.body {
+        Body::HwInventory(i) if i.class == DeviceClass::Pci => Some(i.digest),
+        _ => None,
+    });
+    assert_eq!(
+        digest,
+        Some(eyelid_hw::digest::class_digest(&[
+            pci_item("0000:00:1f.3"),
+            pci_item("0000:03:00.0")
+        ]))
+    );
+
+    // Monitoring off: nothing to announce.
+    assert!(c
+        .announce_devices(Arc::new(NoPrivReader), &stream)
+        .is_none());
+}
+
+#[test]
+fn reload_swaps_the_baseline_alerts_on_its_diff_and_keeps_the_old_one_on_failure() {
+    let s = Scratch::new("hw-reload");
+    let baseline = s.path("hardware.toml");
+    let rules = hardware_rules_toml(&s, &baseline);
+    write_baseline(&baseline, &[pci_item("0000:00:1f.3")], "alice");
+    let mut c = coordinator(Some(&rules), None);
+    c.config.devices.monitor = true;
+    let mut notices = Vec::new();
+    let (_, _, hw) = load_rules(&c.config, &mut notices).unwrap();
+    c.hardware.replace(hw);
+    let (stream, segment) = binary_stream(&s);
+
+    // A hand edit adds an item without a fresh annotation: critical alert, new notice.
+    let text = std::fs::read_to_string(&baseline).unwrap();
+    let edited = format!("{text}\n[pci.\"0000:03:00.0\"]\nvendor = \"8086\"\ndevice = \"beef\"\n");
+    std::fs::write(&baseline, &edited).unwrap();
+    c.reload(&stream);
+    let hw = c.hardware.get();
+    assert_eq!(hw.source.as_ref().unwrap().entries, 2);
+    let frames = frames_of(&segment);
+    assert!(
+        reloads(&frames)
+            .iter()
+            .any(|(target, n, path)| *target == "hardware"
+                && *n == 2
+                && *path == baseline.to_str().unwrap()),
+        "{:?}",
+        reloads(&frames)
+    );
+    let found = alerts(&frames);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].rule, "hardware_baseline_change");
+    assert_eq!(found[0].severity, Severity::Critical);
+    assert!(notices_of(&frames)
+        .iter()
+        .any(|n| n.starts_with("hardware baseline ") && n.contains("2 entries")));
+
+    // A broken baseline: the reload fails as a whole and the previous baseline stays.
+    std::fs::write(&baseline, "[[broken\n").unwrap();
+    c.reload(&stream);
+    assert_eq!(c.hardware.get().source.as_ref().unwrap().entries, 2);
+    let frames = frames_of(&segment);
+    let failure = notices_of(&frames)
+        .into_iter()
+        .find(|n| n.starts_with("rules reload failed: invalid hardware baseline"))
+        .expect("failure notice");
+    assert!(failure.ends_with("previous rules retained"));
+    assert_eq!(alerts(&frames).len(), 1);
+}
+
+fn notices_of(frames: &[Frame]) -> Vec<&str> {
+    notices(frames)
 }

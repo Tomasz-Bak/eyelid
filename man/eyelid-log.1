@@ -47,6 +47,16 @@ eyelid\-log \- read, summarise and verify Eyelid sealed binary logs
 .IR N ]
 .RI [ PATH ...]
 .br
+.B eyelid\-log hardware
+.RB [ \-\-run
+.IR N
+|
+.B \-\-at
+.IR T ]
+.RB [ \-\-class
+.IR C ]...
+.RI [ PATH ...]
+.br
 .B eyelid\-log verify
 .RB [ \-\-key\-file
 .IR PATH | \- ]...
@@ -114,7 +124,10 @@ further restrict the events shown.
 With
 .B \-\-at
 it instead prints a point\-in\-time report for one process:
-the process itself, its ancestry, children, siblings, sockets and events around the given time.
+the process itself, its ancestry, children, siblings, sockets and events around the given time,
+followed by a
+.B Devices near T
+section (the 20 device events nearest to the time, when there are any in the window).
 This form needs
 .B \-\-pid
 and cannot be combined with
@@ -126,6 +139,17 @@ and cannot be combined with
 .B \-\-since
 or
 .BR \-\-until .
+.TP
+.B hardware
+Print the hardware inventory the daemon logged, reassembled from its
+.B hw_inventory
+parts: the newest daemon run that logged one by default, or with
+.B \-\-run
+or
+.B \-\-at
+another point.
+See
+.BR HARDWARE .
 .TP
 .B verify
 Check the hash chain, the seals and the segment history, and print one line per run.
@@ -147,8 +171,30 @@ Keep only event type
 .BR socket_state ,
 .B dns_query
 or
-.BR encrypted_dns .
-Repeatable.
+.BR encrypted_dns ;
+or one of the hardware frame kinds
+.B device_event
+or
+.BR hw_inventory ,
+or
+.B device
+for both.
+Repeatable, and record types and hardware kinds may be mixed.
+\fBfilter\fR prints hardware frames only when they are named here, so naming only hardware kinds prints no process records.
+\fB\-\-since\fR and \fB\-\-until\fR apply to them;
+.BR \-\-pid ,
+.BR \-\-comm ,
+.B \-\-domain
+and
+.B \-\-exe\-hash
+exclude them.
+Hardware kinds are not valid for
+.BR timeline ,
+.B \-\-at
+and
+.BR hardware ;
+.B summary
+accepts them but they only filter records.
 .TP
 .BI \-\-pid " N"
 Record pid or client pid.
@@ -214,6 +260,40 @@ Maximum number of ancestry entries shown, from 1 to 64.
 Default 5.
 Needs
 .BR \-\-at .
+.SS hardware
+.TP
+.BI \-\-run " N"
+Show the
+.IR N th
+daemon run (counted from 1 by
+.B Boot
+frames) instead of the newest one that logged an inventory.
+Cannot be combined with
+.BR \-\-at .
+.TP
+.BI \-\-at " T"
+Show, per class, the newest inventory at or before time
+.IR T .
+.TP
+.BI \-\-class " C"
+Only class
+.BR usb ,
+.BR pci ,
+.BR dmi ,
+.BR block ,
+.B net
+or
+.BR cpu .
+Repeatable; default all.
+The filtering options,
+.BR \-\-color ,
+.B \-\-limit
+and the other subcommand options are not valid for
+.BR hardware ;
+.B \-\-run
+and
+.B \-\-class
+are not valid for any other subcommand.
 .SS verify
 .TP
 .BI \-\-key\-file " PATH"
@@ -256,6 +336,63 @@ Print the usage text and exit.
 .TP
 .BR \-V ", " \-\-version
 Print the version and exit.
+.SH DEVICES
+The
+.B summary
+output has a
+.B Devices
+section after
+.BR Alerts :
+the number of device events with one row per class and action
+.RI ( "usb add" ,
+.IR "usb remove" ),
+the USB devices seen
+.RI ( "key  \(dqproduct\(dq  first T  last T  added N  removed N" ,
+at most 20 rows, then
+.IR "... and N more" ),
+and the inventory of each daemon run (the last 10): per class the number of items and
+the first 16 hex digits of the digest, marked
+.B CHANGED since the previous run
+when the digest differs from the nearest earlier run with that class, and
+.B incomplete: i/n parts
+when parts are missing.
+.PP
+.B filter
+prints device frames as
+.RB \(lq "[DEVICE]   add usb <key> \(dq<product>\(dq (<devpath>)" \(rq
+and
+.RB \(lq "[HWINV]    usb 12 items digest <16 hex> (part 1/1)" \(rq
+after the usual time stamp.
+Device and inventory strings come from devices and are escaped like every other
+untrusted string.
+.SH HARDWARE
+.B eyelid\-log hardware
+collects the
+.B hw_inventory
+parts of each selected class, checks that every part is present and recomputes
+the class digest.
+For each class it prints
+.PP
+.RS
+.EX
+== usb  12 items  run 2  <time>  digest <64 hex>  (verified|unverified|MISMATCH)
+  <key>  name=value name=value ...
+.EE
+.RE
+.PP
+preceded by
+.B "  warning: ..."
+lines for a missing part
+.RB ( "digest not verified" ),
+a digest mismatch, duplicate parts, parts that disagree about the digest or part count,
+and a requested class with no inventory.
+Any warning also prints
+.B "eyelid\-log: N hardware inventory warning(s)"
+to standard error and exits 1; no inventory at all is an error and exits 1.
+The inventory is the record set the daemon wrote at start (and again whenever a
+class changed), not a live view: use
+.B "eyelidd hardware show"
+for the current state.
 .SH TIME FORMATS
 Accepted by
 .BR \-\-since ,
@@ -399,6 +536,8 @@ success, even if stream anomalies were seen; these are counted on standard error
 .B 1
 Runtime failure: unreadable input, no instance of the pid for
 .BR "timeline \-\-at" ,
+no inventory or an inventory warning for
+.BR hardware ,
 .B setup\-keys
 failures (including a refusal to overwrite), or
 .B verify

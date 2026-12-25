@@ -9,16 +9,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use eyelid_common::events::TelemetryRecord;
+use eyelid_common::events::{format_time, TelemetryRecord};
 use eyelid_common::util::now_epoch_ns;
-use eyelid_common::Alert;
+use eyelid_common::{Alert, DeviceEvent, HwInventory};
 use eyelid_logfmt::body::{
     Body, Boot, Heartbeat as HeartbeatBody, LogTamper, Notice, NoticeLevel, PrevSegment, Reload,
     Retire, SealInfo, SegmentEnd, SegmentStart, Shutdown,
 };
 use eyelid_logfmt::encoder::FrameEncoder;
+use eyelid_logfmt::render::{format_device_event, format_hw_inventory};
 use eyelid_logfmt::segment::segment_name;
 
+use crate::devices::DeviceSink;
 use crate::log_guard;
 use crate::log_keeper::{KeeperClient, KeeperError, OpenReason, Opened};
 use crate::log_tap::{describe, Tamper};
@@ -239,6 +241,8 @@ pub(crate) struct BinarySink {
     /// The latest manifest fingerprint notice, repeated at the start of every segment so the
     /// newest segment always holds the baseline a later start compares against.
     manifest_notice: Option<String>,
+    /// The same for the hardware baseline fingerprint notice.
+    hardware_notice: Option<String>,
 }
 
 fn saturating_u32(v: impl TryInto<u32>) -> u32 {
@@ -377,6 +381,10 @@ impl BinarySink {
             self.notice_frame(&message);
             self.manifest_notice = Some(message);
         }
+        if let Some(message) = self.hardware_notice.take() {
+            self.notice_frame(&message);
+            self.hardware_notice = Some(message);
+        }
         self.persist_seal();
     }
 
@@ -447,6 +455,24 @@ pub(crate) struct Started {
     pub(crate) notices: Vec<String>,
 }
 
+impl DeviceSink for Stream {
+    fn device_event(&self, event: &DeviceEvent) {
+        Stream::device_event(self, event);
+    }
+
+    fn inventory(&self, part: &HwInventory) {
+        Stream::hw_inventory(self, part);
+    }
+
+    fn alert(&self, alert: &Alert) {
+        Stream::alert(self, alert);
+    }
+
+    fn notice(&self, message: &str) {
+        Stream::notice(self, message);
+    }
+}
+
 /// The telemetry stream, shared as `Arc<Stream>`.
 #[expect(
     clippy::large_enum_variant,
@@ -471,6 +497,7 @@ impl Stream {
             out: Output::Stdout,
             persist_warned: false,
             manifest_notice: None,
+            hardware_notice: None,
         };
         sink.emit(&Body::SegmentStart(SegmentStart {
             timestamp_ns: now_epoch_ns(),
@@ -523,6 +550,7 @@ impl Stream {
             }),
             persist_warned: false,
             manifest_notice: None,
+            hardware_notice: None,
         };
         sink.emit(&start);
 
@@ -623,6 +651,44 @@ impl Stream {
     pub(super) fn manifest_notice(&self, message: &str) {
         self.remember_manifest_notice(message.to_owned());
         self.notice(message);
+    }
+
+    /// Records the hardware baseline notice repeated at every segment rotation, without
+    /// writing it now.
+    pub(super) fn remember_hardware_notice(&self, message: String) {
+        if let Stream::Binary(sink) = self {
+            Self::sink(sink).hardware_notice = Some(message);
+        }
+    }
+
+    /// Writes the hardware baseline fingerprint notice and repeats it at every later segment start.
+    pub(super) fn hardware_notice(&self, message: &str) {
+        self.remember_hardware_notice(message.to_owned());
+        self.notice(message);
+    }
+
+    /// A kernel device event or rescan finding: a `device_event` frame, or a line in ANSI mode.
+    pub(crate) fn device_event(&self, event: &DeviceEvent) {
+        match self {
+            Stream::Ansi => print_line(&format!(
+                "[{}] {}",
+                format_time(event.timestamp_ns),
+                format_device_event(event, true)
+            )),
+            Stream::Binary(sink) => Self::sink(sink).write(&Body::DeviceEvent(event.clone())),
+        }
+    }
+
+    /// One part of a class inventory: an `hw_inventory` frame, or a line in ANSI mode.
+    pub(crate) fn hw_inventory(&self, inv: &HwInventory) {
+        match self {
+            Stream::Ansi => print_line(&format!(
+                "[{}] {}",
+                format_time(inv.timestamp_ns),
+                format_hw_inventory(inv, true)
+            )),
+            Stream::Binary(sink) => Self::sink(sink).write(&Body::HwInventory(inv.clone())),
+        }
     }
 
     /// The frames that follow `SegmentStart` at startup, in the order the history rules need:

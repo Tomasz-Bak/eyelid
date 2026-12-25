@@ -8,24 +8,24 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
-use eyelid_common::util::{format_utc, hex_encode_32, is_deceptive_char, now_epoch_ns};
+use eyelid_common::conf::{is_reason, MAX_REASON_CHARS};
+use eyelid_common::util::hex_encode_32;
 use eyelid_telemetry::{Annotation, Blake3Hasher, ManifestDoc, Tombstone};
 
-use crate::config::{DaemonConfig, RulesConfig, DEFAULT_MANIFEST_PATH};
-use crate::pkgdb::{clean_command, read_regular, PkgDb, Verification};
+use crate::admin_common::{
+    configured_rules, host_path, invoking_user, now_timestamp, open_locked, system_reload,
+    write_with_prev, Locked,
+};
+#[cfg(test)]
+use crate::admin_common::{parse_loginuid, resolve_user};
+use crate::config::DEFAULT_MANIFEST_PATH;
+use crate::pkgdb::{read_regular, PkgDb, Verification};
 use crate::privileges;
 
-/// Daemon configuration file the write commands resolve the manifest from.
-const DEFAULT_CONFIG_PATH: &str = "/etc/eyelid/eyelid.toml";
-
-const MAX_REASON_CHARS: usize = 200;
 /// Basis recorded for removals: nothing in a package database can vouch for them.
 const REMOVE_BASIS: &str = "manual";
 
@@ -53,16 +53,7 @@ Options:
 refresh, add and remove need root. Exit status: 0 success, 1 refused or failed, 2 usage.
 ";
 
-/// Result of asking the running daemon to reload.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReloadOutcome {
-    /// The reload command succeeded (name of the init system's tool).
-    Reloaded(&'static str),
-    /// The service is not running; the change applies at the next start.
-    NotRunning,
-    /// The reload command failed.
-    Failed(String),
-}
+pub use crate::admin_common::ReloadOutcome;
 
 /// Everything the command needs from its environment; injectable for tests.
 pub struct Env<'a> {
@@ -213,40 +204,20 @@ pub fn execute(args: &[String], env: &mut Env, out: &mut dyn Write, err: &mut dy
 
 // ---------------------------------------------------------------- manifest location and trust
 
-/// Where the daemon loads its manifest from: `[telemetry] rules` of the daemon config
-/// (when the file exists) -> that rules file's `[hash_mismatch] manifest`, else the default.
-/// Paths are resolved below `root`.
+/// Where the daemon loads its manifest from: the rules file named by the daemon config's
+/// `[telemetry] rules` -> its `[hash_mismatch] manifest`, else the default. Paths are resolved
+/// below `root`.
 fn configured_manifest(root: &Path) -> Result<PathBuf, String> {
-    let config_file = host_path(root, DEFAULT_CONFIG_PATH);
-    let mut rules_path = None;
-    match fs::read_to_string(&config_file) {
-        Ok(text) => {
-            let mut config = DaemonConfig::default();
-            config
-                .apply_toml_str(&text)
-                .map_err(|e| format!("invalid {}: {e}", config_file.display()))?;
-            rules_path = config.rules_path;
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("cannot read {}: {e}", config_file.display())),
-    }
-    let mut manifest = None;
-    if let Some(rules_path) = rules_path {
-        let file = host_path(root, &rules_path.to_string_lossy());
-        let text = fs::read_to_string(&file)
-            .map_err(|e| format!("cannot read rules file {}: {e}", file.display()))?;
-        let rules = RulesConfig::parse(&text)
-            .map_err(|e| format!("invalid rules file {}: {e}", file.display()))?;
-        manifest = rules.hash_mismatch.map(|h| h.manifest);
-    }
-    let manifest = manifest.unwrap_or_else(|| PathBuf::from(DEFAULT_MANIFEST_PATH));
+    let manifest = configured_rules(root)?
+        .and_then(|r| r.hash_mismatch)
+        .map_or_else(|| PathBuf::from(DEFAULT_MANIFEST_PATH), |h| h.manifest);
     Ok(host_path(root, &manifest.to_string_lossy()))
 }
 
 /// The manifest, opened for modification: directory lock held, content read from the
 /// verified file.
 struct Target {
-    _lock: File,
+    _lock: Locked,
     content: String,
     mode: u32,
 }
@@ -255,53 +226,14 @@ struct Target {
 /// (never a symlink) owned by `owner_uid`, not writable by group or others, with at least
 /// one entry. The checks are made on the opened file, so they cannot race a swap.
 fn open_target(manifest: &Path, owner_uid: u32) -> Result<Target, String> {
-    let dir = manifest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let lock = File::open(dir).map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
-    // SAFETY: flock on a descriptor we own has no memory-safety preconditions.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(format!(
-            "cannot lock {}: {}",
-            dir.display(),
-            io::Error::last_os_error()
-        ));
-    }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(manifest)
-        .map_err(|e| match e.raw_os_error() {
-            Some(libc::ELOOP) => "the manifest is a symlink".to_string(),
-            _ => format!("cannot read the manifest: {e}"),
-        })?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("cannot stat the manifest: {e}"))?;
-    if !meta.is_file() {
-        return Err("the manifest is not a regular file".to_string());
-    }
-    if meta.uid() != owner_uid {
-        return Err(format!(
-            "the manifest is owned by uid {}, expected {owner_uid}",
-            meta.uid()
-        ));
-    }
-    let mode = meta.permissions().mode() & 0o7777;
-    if mode & 0o022 != 0 {
-        return Err(format!(
-            "the manifest is writable by group or others (mode {mode:04o})"
-        ));
-    }
-    let mut content = String::new();
-    file.read_to_string(&mut content)
-        .map_err(|e| format!("cannot read the manifest: {e}"))?;
+    let mut locked = open_locked(manifest, owner_uid, "the manifest", false)?;
+    let content = locked.content.take().unwrap_or_default();
     if ManifestDoc::parse(&content).paths().is_empty() {
         return Err("the manifest has no entries".to_string());
     }
+    let mode = locked.mode;
     Ok(Target {
-        _lock: lock,
+        _lock: locked,
         content,
         mode,
     })
@@ -413,7 +345,7 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 "--reason is longer than {MAX_REASON_CHARS} characters"
             ));
         }
-        if reason.chars().any(is_deceptive_char) {
+        if !is_reason(reason) {
             return Err(
                 "--reason must not contain control, bidirectional or zero-width characters"
                     .to_string(),
@@ -469,10 +401,6 @@ fn escape(s: &str) -> String {
 }
 
 // ---------------------------------------------------------------- helpers
-
-fn host_path(root: &Path, path: &str) -> PathBuf {
-    root.join(path.trim_start_matches('/'))
-}
 
 /// `diff` only: hashes the file, whatever it is.
 fn live_digest(root: &Path, path: &str) -> io::Result<[u8; 32]> {
@@ -695,7 +623,7 @@ fn modify(
             "eyelidd manifest: warning: --force skips package verification; this change will raise a critical manifest_change alert"
         );
     }
-    if let Err(e) = write_manifest(manifest, &target.content, target.mode, &doc.render()) {
+    if let Err(e) = write_with_prev(manifest, &target.content, target.mode, &doc.render()) {
         let _ = writeln!(
             err,
             "eyelidd manifest: cannot write {}: {e}",
@@ -905,149 +833,6 @@ fn plan_remove(opts: &Options, doc: &ManifestDoc, err: &mut dyn Write) -> Plan {
         plan.actions.push(Action::Remove { path: path.clone() });
     }
     plan
-}
-
-// ---------------------------------------------------------------- writing
-
-fn tmp_sibling(path: &Path) -> PathBuf {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    path.with_file_name(format!(
-        ".{name}.tmp.{}.{}",
-        std::process::id(),
-        now_epoch_ns()
-    ))
-}
-
-/// Creates `path` atomically with `mode`: O_EXCL temp file in the same directory,
-/// fsync, rename, fsync of the directory.
-fn atomic_write(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
-    let tmp = tmp_sibling(path);
-    let result = (|| {
-        let mut f: File = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp)?;
-        // The umask may have narrowed the mode.
-        f.set_permissions(fs::Permissions::from_mode(mode))?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-        return result;
-    }
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    File::open(dir)?.sync_all()
-}
-
-/// Keeps the current file (with its mode) as `<manifest>.prev`, then replaces the
-/// manifest with a 0644 file.
-fn write_manifest(manifest: &Path, current: &str, current_mode: u32, new: &str) -> io::Result<()> {
-    let mut prev = manifest.as_os_str().to_owned();
-    prev.push(".prev");
-    atomic_write(Path::new(&prev), current.as_bytes(), current_mode)?;
-    atomic_write(manifest, new.as_bytes(), 0o644)
-}
-
-// ---------------------------------------------------------------- environment
-
-fn now_timestamp() -> String {
-    let s = format_utc(now_epoch_ns());
-    format!("{}Z", &s[..19])
-}
-
-fn is_user_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 64
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '$'))
-}
-
-/// The passwd name of `uid`, else `uid<N>`.
-fn user_of_uid(uid: u32, passwd: &str) -> String {
-    let uid_text = uid.to_string();
-    passwd
-        .lines()
-        .filter_map(|l| {
-            let mut f = l.split(':');
-            let name = f.next()?;
-            f.next()?;
-            (f.next()? == uid_text && is_user_name(name)).then(|| name.to_string())
-        })
-        .next()
-        .unwrap_or_else(|| format!("uid{uid}"))
-}
-
-/// The operator: the user that logged in (`loginuid`, which `sudo` and `su` cannot
-/// change and the caller cannot forge through the environment), else a valid `$SUDO_USER`,
-/// else the real uid's name.
-fn resolve_user(loginuid: Option<u32>, sudo_user: Option<&str>, uid: u32, passwd: &str) -> String {
-    if let Some(login) = loginuid {
-        return user_of_uid(login, passwd);
-    }
-    if let Some(u) = sudo_user.filter(|u| is_user_name(u)) {
-        return u.to_string();
-    }
-    user_of_uid(uid, passwd)
-}
-
-/// `/proc/self/loginuid` content, unless unset (4294967295).
-fn parse_loginuid(text: &str) -> Option<u32> {
-    text.trim().parse::<u32>().ok().filter(|u| *u != u32::MAX)
-}
-
-fn invoking_user() -> String {
-    let loginuid = fs::read_to_string("/proc/self/loginuid")
-        .ok()
-        .and_then(|t| parse_loginuid(&t));
-    let sudo = std::env::var("SUDO_USER").ok();
-    let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
-    resolve_user(loginuid, sudo.as_deref(), uid, &passwd)
-}
-
-fn command_succeeds(program: &str, args: &[&str]) -> Result<bool, io::Error> {
-    clean_command(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-}
-
-/// Reloads the running daemon through the init system.
-fn system_reload() -> ReloadOutcome {
-    let (tool, active, reload): (&'static str, &[&str], &[&str]) =
-        if Path::new("/run/systemd/system").exists() {
-            (
-                "systemctl",
-                &["is-active", "--quiet", "eyelidd"],
-                &["reload", "eyelidd"],
-            )
-        } else {
-            ("rc-service", &["eyelidd", "status"], &["eyelidd", "reload"])
-        };
-    match command_succeeds(tool, active) {
-        Ok(true) => {}
-        Ok(false) => return ReloadOutcome::NotRunning,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return ReloadOutcome::NotRunning,
-        Err(e) => return ReloadOutcome::Failed(format!("{tool}: {e}")),
-    }
-    match command_succeeds(tool, reload) {
-        Ok(true) => ReloadOutcome::Reloaded(tool),
-        Ok(false) => ReloadOutcome::Failed(format!("`{tool} {}` failed", reload.join(" "))),
-        Err(e) => ReloadOutcome::Failed(format!("{tool}: {e}")),
-    }
 }
 
 #[cfg(test)]

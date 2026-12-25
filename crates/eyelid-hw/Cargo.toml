@@ -1,0 +1,15 @@
+[package]
+name = "eyelid-hw"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Hardware inventory (sysfs), kernel uevent monitoring, hardware baseline and device rules"
+
+[dependencies]
+libc = "0.2"
+eyelid-common = { path = "../eyelid-common" }
+blake3 = { workspace = true, features = ["std"] }
