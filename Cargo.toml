@@ -5,7 +5,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 # Verified with rust:1.88 (slice::as_chunks); locked dependencies need at least 1.85.
 rust-version = "1.88"

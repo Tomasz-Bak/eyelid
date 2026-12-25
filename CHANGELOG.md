@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 command-line options, configuration keys and on-disk formats; such changes are listed
 under **Changed** with the migration path.
 
+## [0.1.1] - 2026-12-25
+
+### Removed
+
+- `scripts/install.sh --purge-legacy` and the installer's migration of pre-release NDJSON
+  configurations (`format = "ndjson"`, `log_path`, `EYELID_APPEND_ONLY`). The NDJSON log was
+  never released, so no released install needs either.
+- `install.sh` and `uninstall.sh` no longer delete `/etc/logrotate.d/eyelidd`; no release
+  installs a logrotate policy.
+
 ## [0.1.0] - 2026-12-24
 
 First release.
@@ -46,4 +56,5 @@ First release.
 
 See [ARCHITECTURE.md, section 11](ARCHITECTURE.md#11-known-limitations).
 
+[0.1.1]: https://github.com/Tomasz-Bak/eyelid/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Tomasz-Bak/eyelid/releases/tag/v0.1.0
