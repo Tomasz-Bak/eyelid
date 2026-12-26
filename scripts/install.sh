@@ -7,7 +7,15 @@ RELEASE="${CARGO_TARGET_DIR:-$REPO/target}/release"
 
 VIEWER=""
 INIT=""
-USAGE="Usage: install.sh [--init openrc|systemd] [--viewer USER]"
+EARLY_BOOT=0
+USAGE="Usage: install.sh [--init openrc|systemd] [--viewer USER] [--early-boot]"
+# Early-boot loader (README, "Early Boot Monitoring"); the kernel parameter is never edited here.
+INIT_BIN=/usr/local/sbin/eyelid-init
+
+# cmdline_init: the init= value the running kernel was booted with (last one before "--"), or empty.
+cmdline_init() {
+    awk '{ for (i = 1; i <= NF && $i != "--"; i++) if ($i ~ /^init=/) v = substr($i, 6) } END { print v }' /proc/cmdline 2>/dev/null || true
+}
 
 # 1. Arguments
 while [ $# -gt 0 ]; do
@@ -31,9 +39,15 @@ while [ $# -gt 0 ]; do
             fi
             shift 2
             ;;
+        --early-boot)
+            EARLY_BOOT=1
+            shift
+            ;;
         -h|--help)
             echo "$USAGE"
             echo "  --init: service manager (default: systemd when /run/systemd/system is a directory, else openrc)"
+            echo "  --early-boot: also install the early-boot loader $INIT_BIN (an installed one is always"
+            echo "                updated); the init= kernel parameter that runs it is left to you"
             exit 0
             ;;
         *)
@@ -76,6 +90,21 @@ fi
 if [ ! -f "$RELEASE/eyelid-notify" ]; then
     echo "install.sh: missing $RELEASE/eyelid-notify; build first: cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log -p eyelid-notify" >&2
     exit 1
+fi
+
+# The early-boot loader is installed on request and kept in step with eyelidd once installed: a
+# loader from another build pins taps the daemon discards, losing what they recorded.
+INSTALL_INIT=0
+if [ "$EARLY_BOOT" -eq 1 ] || [ -e "$INIT_BIN" ]; then
+    INSTALL_INIT=1
+    if [ ! -f "$RELEASE/eyelid-init" ]; then
+        if [ "$EARLY_BOOT" -eq 1 ]; then
+            echo "install.sh: missing $RELEASE/eyelid-init; build first: cargo build --release -p eyelid-init" >&2
+        else
+            echo "install.sh: $INIT_BIN is installed and must match the new eyelidd, but $RELEASE/eyelid-init is missing; build first: cargo build --release -p eyelid-init" >&2
+        fi
+        exit 1
+    fi
 fi
 
 if [ "$INIT" = systemd ]; then
@@ -321,6 +350,20 @@ install -D -m 0755 -o root -g root "$RELEASE/eyelidd" /usr/local/bin/eyelidd
 install -D -m 0755 -o root -g root "$RELEASE/eyelid-top" /usr/local/bin/eyelid-top
 install -D -m 0755 -o root -g root "$RELEASE/eyelid-log" /usr/local/bin/eyelid-log
 install -D -m 0755 -o root -g root "$RELEASE/eyelid-notify" /usr/local/bin/eyelid-notify
+# Early-boot loader: replaced atomically (the next boot may exec it as PID 1), after a test run.
+INIT_BIN_STATE=""
+if [ "$INSTALL_INIT" -eq 1 ]; then
+    if [ -e "$INIT_BIN" ]; then INIT_BIN_STATE=updated; else INIT_BIN_STATE=installed; fi
+    install -d -m 0755 -o root -g root "$(dirname "$INIT_BIN")"
+    INIT_TMP="$(mktemp "$(dirname "$INIT_BIN")/.eyelid-init.XXXXXX")"
+    install -m 0755 -o root -g root "$RELEASE/eyelid-init" "$INIT_TMP"
+    if ! "$INIT_TMP" --version >/dev/null; then
+        rm -f "$INIT_TMP"
+        echo "install.sh: $RELEASE/eyelid-init does not run here; $INIT_BIN left unchanged" >&2
+        exit 1
+    fi
+    mv -f "$INIT_TMP" "$INIT_BIN"
+fi
 # Shipped notification adapters (code-owned; operators add their own next to them)
 install -D -m 0755 -o root -g root "$REPO/init/adapters/notify-mako" /usr/local/libexec/eyelid/notify-mako
 # Package-manager hook that refreshes verified manifest digests after upgrades (code-owned)
@@ -556,6 +599,20 @@ echo "install.sh: DNS blocklist for the dns_blocklist rule: /etc/eyelid/blocklis
 echo "install.sh: integrity manifest: /etc/eyelid/manifest.b3; package upgrades refresh it through the apt/portage hook (verified against the package database); otherwise: eyelidd manifest diff, then eyelidd manifest refresh --reason TEXT PATH..."
 echo "install.sh: hardware baseline: /etc/eyelid/hardware.toml; USB and hardware alerts are log-only (blocking is planned); inspect (as root): eyelidd hardware diff, accept: eyelidd hardware accept --reason TEXT ID..."
 echo "install.sh: alerts are logged to $ALERT_LOG by eyelid-notify; add adapter programs (email, chat, ...) in /etc/eyelid/notify.toml, then: $RESTART_NOTIFY_CMD"
+BOOT_INIT="$(cmdline_init)"
+if [ -n "$INIT_BIN_STATE" ]; then
+    if [ "$BOOT_INIT" = "$INIT_BIN" ]; then
+        echo "install.sh: early boot: $INIT_BIN_STATE $INIT_BIN; the kernel command line runs it (init=$INIT_BIN), the new loader takes effect at the next boot"
+    else
+        echo "install.sh: early boot: $INIT_BIN_STATE $INIT_BIN; not active yet: boot once with init=$INIT_BIN added to the kernel command line, check: dmesg | grep eyelid-init, then make it permanent in the boot loader configuration (README, Quick Start step 6)"
+    fi
+    INIT_MOUNT="$(findmnt -n -o TARGET -T "$INIT_BIN" 2>/dev/null || true)"
+    if [ -n "$INIT_MOUNT" ] && [ "$INIT_MOUNT" != / ]; then
+        echo "install.sh: warning: $INIT_BIN is on $INIT_MOUNT, not on the root filesystem; the kernel or initramfs may not see it when it starts init" >&2
+    fi
+elif [ "$BOOT_INIT" = "$INIT_BIN" ]; then
+    echo "install.sh: warning: the kernel command line has init=$INIT_BIN, which is not installed: an initramfs may fall back to its default init (ugrd does; this boot then ran without early monitoring), without one the kernel panics. Install it with: $REPO/scripts/install.sh --early-boot" >&2
+fi
 if [ "$INIT" = systemd ]; then
     echo "install.sh: logs: journalctl -u eyelidd -u eyelid-notify"
     echo "install.sh: desktop notifications (per user, inside the graphical session): systemctl --user enable --now eyelid-notify-desktop"

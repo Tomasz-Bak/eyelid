@@ -4,8 +4,15 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 PURGE=0
+FORCE=0
 INIT=""
-USAGE="Usage: uninstall.sh [--init openrc|systemd] [--purge]"
+USAGE="Usage: uninstall.sh [--init openrc|systemd] [--purge] [--force]"
+INIT_BIN=/usr/local/sbin/eyelid-init
+
+# cmdline_init: the init= value the running kernel was booted with (last one before "--"), or empty.
+cmdline_init() {
+    awk '{ for (i = 1; i <= NF && $i != "--"; i++) if ($i ~ /^init=/) v = substr($i, 6) } END { print v }' /proc/cmdline 2>/dev/null || true
+}
 
 # 1. Arguments and root check
 while [ $# -gt 0 ]; do
@@ -25,9 +32,14 @@ while [ $# -gt 0 ]; do
             PURGE=1
             shift
             ;;
+        --force)
+            FORCE=1
+            shift
+            ;;
         -h|--help)
             echo "$USAGE"
             echo "  --init: service manager (default: systemd when /run/systemd/system is a directory, else openrc)"
+            echo "  --force: remove $INIT_BIN although the running kernel was booted with init=$INIT_BIN"
             exit 0
             ;;
         *)
@@ -48,6 +60,17 @@ fi
 if [ "$EUID" -ne 0 ]; then
     echo "uninstall.sh: must run as root" >&2
     exit 1
+fi
+
+# The early-boot loader may still be the kernel's init=: removing it would make the next boot fall
+# back to the initramfs' default init, or panic without an initramfs. Checked before any change.
+if [ -e "$INIT_BIN" ] && [ "$(cmdline_init)" = "$INIT_BIN" ]; then
+    if [ "$FORCE" -eq 0 ]; then
+        echo "uninstall.sh: the running kernel was booted with init=$INIT_BIN; nothing was changed." >&2
+        echo "uninstall.sh: remove init=$INIT_BIN from the boot loader configuration first, then rerun with --force (/proc/cmdline shows the parameter until the next boot)." >&2
+        exit 1
+    fi
+    echo "uninstall.sh: --force: removing $INIT_BIN although this boot used init=$INIT_BIN; the boot loader configuration must no longer contain it." >&2
 fi
 
 # 2. Service shutdown (the notifier first: it follows the daemon's log)
@@ -79,6 +102,7 @@ fi
 
 # 3. Code-owned file removal
 rm -f /usr/local/bin/eyelidd /usr/local/bin/eyelid-top /usr/local/bin/eyelid-log /usr/local/bin/eyelid-notify /etc/init.d/eyelidd /etc/init.d/eyelid-notify
+rm -f "$INIT_BIN"
 rm -f /usr/local/lib/systemd/system/eyelidd.service /usr/local/lib/systemd/system/eyelid-notify.service
 if [ "$INIT" = systemd ]; then
     systemctl daemon-reload

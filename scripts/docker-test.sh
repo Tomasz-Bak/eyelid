@@ -10,7 +10,7 @@ USAGE="Usage: docker-test.sh [unit|e2e|daemon|install|systemd]...   (default: al
   unit     non-root: warning-free build and the whole unit test suite
   e2e      the three privileged stages below
   daemon   root: eyelidd with eBPF taps, log keeper, sealing, rotation, retention, verify, hardware inventory and USB hotplug monitoring
-  install  root under OpenRC: install.sh (fresh, re-install, refusals, hardware baseline) and uninstall.sh
+  install  root under OpenRC: install.sh (fresh, re-install, refusals, hardware baseline, --early-boot) and uninstall.sh
   systemd  root under systemd (booted container): install.sh --init systemd, units, readiness, watchdog, journal priorities, sandbox"
 
 stages=()

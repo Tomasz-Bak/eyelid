@@ -39,6 +39,11 @@ under **Changed** with the migration path.
   [--run N | --at T] [--class C]...` that reassembles an inventory and re-checks its digest.
 - `eyelid-top`: a Devices tab (key `5`) with recent device events and the USB devices present.
 - Manual pages describe the new subcommands, options and rules.
+- `install.sh --early-boot` installs the early-boot loader as `/usr/local/sbin/eyelid-init`.
+  Every later `install.sh` updates an installed loader so it matches `eyelidd`, and refuses
+  before any change when `eyelid-init` was not built (`cargo build --release -p eyelid-init`).
+  The `init=` kernel parameter is still added by hand. `install.sh` warns when the kernel
+  command line names `init=/usr/local/sbin/eyelid-init` but the loader is not installed.
 
 Eyelid only logs and alerts about hardware. Blocking devices (USBGuard-style) is planned for a
 future release; nothing in this version authorizes or deauthorizes a device.
@@ -59,6 +64,10 @@ future release; nothing in this version authorizes or deauthorizes a device.
   from `init/rules.toml` are added (`install.sh` prints a hint) and the daemon is reloaded.
 - `uninstall.sh` keeps `hardware.toml` and `hardware.toml.prev`; `--purge` removes them with
   `/etc/eyelid`.
+- `uninstall.sh` removes `/usr/local/sbin/eyelid-init`. While the running kernel was booted
+  with `init=/usr/local/sbin/eyelid-init` it refuses before any change; remove the parameter
+  from the boot loader configuration, then rerun with `--force`. Previously the loader was
+  installed and removed by hand.
 
 ## [0.1.1] - 2026-12-25
 

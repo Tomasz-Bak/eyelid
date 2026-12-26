@@ -1340,12 +1340,72 @@ hw_wait_alert() {
     fail "hardware $1: no medium hardware_baseline_change alert within 30s of the reload"
 }
 
+# The install stage reads a fake kernel command line: install.sh and uninstall.sh look at init= in
+# /proc/cmdline, and the host's must not decide the outcome. set_cmdline WORDS... rewrites it.
+INIT_BIN=/usr/local/sbin/eyelid-init
+set_cmdline() { echo "BOOT_IMAGE=/vmlinuz root=/dev/sda1 ro $*" >"$work/cmdline"; }
+fake_cmdline() {
+    set_cmdline
+    mount --bind "$work/cmdline" /proc/cmdline || fail "cannot bind-mount a fake /proc/cmdline"
+    grep -q '^BOOT_IMAGE=/vmlinuz root=/dev/sda1 ro' /proc/cmdline || fail "the fake /proc/cmdline is not visible"
+}
+
+# check_early_boot: install.sh --early-boot installs and then keeps updating the loader; install.sh
+# warns about an init= naming a loader that is missing and refuses to update without a built one;
+# uninstall.sh refuses to remove the loader the running kernel was booted with.
+check_early_boot() {
+    local bin_before
+    set_cmdline "init=$INIT_BIN"
+    run_script install-init-missing 0 "$INSTALL"
+    grep -qF "has init=$INIT_BIN, which is not installed" "$work/install-init-missing.log" \
+        || { cat "$work/install-init-missing.log" >&2; fail "install.sh did not warn about init= naming a missing loader"; }
+    assert_gone "$INIT_BIN"
+    wait_service init-missing
+
+    set_cmdline
+    run_script install-early 0 "$INSTALL" --early-boot
+    assert_file "$INIT_BIN" "root:root 755"
+    cmp -s "$INIT_BIN" "$BIN/eyelid-init" || fail "--early-boot installed a loader that differs from the build"
+    grep -qF "early boot: installed $INIT_BIN; not active yet" "$work/install-early.log" \
+        || { cat "$work/install-early.log" >&2; fail "install.sh --early-boot did not say how to activate the loader"; }
+    if compgen -G "/usr/local/sbin/.eyelid-init.*" >/dev/null; then fail "install.sh left a temporary loader file"; fi
+    wait_service early-boot
+
+    # An installed loader is kept in step with eyelidd on every install, without the option.
+    echo stale >"$INIT_BIN"
+    set_cmdline "init=$INIT_BIN"
+    run_script install-early-update 0 "$INSTALL"
+    cmp -s "$INIT_BIN" "$BIN/eyelid-init" || fail "re-install did not update the installed loader"
+    grep -qF "early boot: updated $INIT_BIN; the kernel command line runs it" "$work/install-early-update.log" \
+        || { cat "$work/install-early-update.log" >&2; fail "re-install did not report the updated loader in use"; }
+    wait_service early-update
+
+    # Without a built loader, an install that would leave the installed one stale is refused.
+    bin_before="$(stat -c %Y /usr/local/bin/eyelidd)"
+    mv "$BIN/eyelid-init" "$work/eyelid-init.built"
+    run_script install-no-loader 1 "$INSTALL"
+    mv "$work/eyelid-init.built" "$BIN/eyelid-init"
+    grep -qF "$INIT_BIN is installed and must match the new eyelidd" "$work/install-no-loader.log" \
+        || { cat "$work/install-no-loader.log" >&2; fail "install.sh did not explain the missing loader build"; }
+    [ "$(stat -c %Y /usr/local/bin/eyelidd)" = "$bin_before" ] || fail "a refused install replaced the binary"
+
+    # uninstall.sh refuses while the running kernel was booted with the loader, before any change.
+    run_script uninstall-init-in-use 1 "$UNINSTALL"
+    grep -qF "booted with init=$INIT_BIN; nothing was changed" "$work/uninstall-init-in-use.log" \
+        || { cat "$work/uninstall-init-in-use.log" >&2; fail "uninstall.sh did not explain the refusal"; }
+    [ -e "$INIT_BIN" ] && [ -e /usr/local/bin/eyelidd ] || fail "a refused uninstall removed files"
+    svc_up || fail "a refused uninstall stopped the service"
+    set_cmdline
+    ok "early boot: --early-boot installs the loader, re-installs keep it in step (and refuse without a build), a missing init= loader is warned about, uninstall refuses while the kernel runs it"
+}
+
 cleanup_install() {
     rc-service eyelid-notify stop >/dev/null 2>&1 || true
     rc-service eyelidd stop >/dev/null 2>&1 || true
     pkill -9 -x eyelid-notify 2>/dev/null || true
     pkill -9 -x eyelidd 2>/dev/null || true
     sleep 0.2
+    umount /proc/cmdline 2>/dev/null || true
     chattr -R -a /var/log 2>/dev/null || true
     umount /var/log 2>/dev/null || true
     rm -rf "$work"
@@ -1358,12 +1418,13 @@ stage_install() {
     [ -e /sys/kernel/tracing/events ] || mount -t tracefs tracefs /sys/kernel/tracing || fail "cannot mount tracefs (run with --privileged)"
     # install.sh takes its binaries from $CARGO_TARGET_DIR/release.
     runuser -u tester -- env CARGO_TARGET_DIR=/target RUSTFLAGS="-D warnings" \
-        cargo build --release --locked -q -p eyelid-daemon -p eyelid-tui -p eyelid-log -p eyelid-notify
+        cargo build --release --locked -q -p eyelid-daemon -p eyelid-init -p eyelid-tui -p eyelid-log -p eyelid-notify
     BIN=/target/release
     local L="$BIN/eyelid-log"
 
     work="$(mktemp -d)"
     trap cleanup_install EXIT
+    fake_cmdline
     # /var/log itself, so uninstall --purge can remove /var/log/eyelid (a mount point could not be).
     mount_appendable /var/log
     mkdir -p /run/openrc
@@ -1384,6 +1445,8 @@ stage_install() {
     getent passwd eyelid | grep -q ':/sbin/nologin$' || fail "user eyelid missing or has a login shell"
     id -nG tester | tr ' ' '\n' | grep -qx eyelid || fail "--viewer did not add tester to group eyelid"
     for b in eyelidd eyelid-top eyelid-log eyelid-notify; do assert_file "/usr/local/bin/$b" "root:root 755"; done
+    assert_gone "$INIT_BIN"
+    if grep -q 'early boot' "$work/install-fresh.log"; then fail "install without --early-boot mentioned the loader"; fi
     assert_file /usr/local/libexec/eyelid/notify-mako "root:root 755"
     cmp -s /usr/local/libexec/eyelid/notify-mako /src/init/adapters/notify-mako || fail "notify-mako differs from the shipped adapter"
     assert_man_pages
@@ -1478,6 +1541,9 @@ stage_install() {
     svc_up || fail "a refused install stopped the service"
     ok "refused installs (ansi format, invalid config) change nothing"
 
+    # --- Early-boot loader -------------------------------------------------------------------
+    check_early_boot
+
     # --- Uninstall keeping state, then install again -----------------------------------------
     run_script uninstall-keep 0 "$UNINSTALL"
     for _ in $(seq 1 50); do svc_down && break; sleep 0.1; done
@@ -1486,7 +1552,7 @@ stage_install() {
     for _ in $(seq 1 50); do notify_down && break; sleep 0.1; done
     notify_down || fail "uninstall left eyelid-notify running"
     if rc-update show default 2>/dev/null | grep -qw eyelid-notify; then fail "uninstall left eyelid-notify in the runlevel"; fi
-    assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-top /usr/local/bin/eyelid-log /etc/init.d/eyelidd
+    assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-top /usr/local/bin/eyelid-log /etc/init.d/eyelidd "$INIT_BIN"
     assert_gone /usr/local/bin/eyelid-notify /etc/init.d/eyelid-notify /usr/local/libexec/eyelid/notify-mako
     assert_gone /usr/local/libexec/eyelid/manifest-refresh /etc/apt/apt.conf.d/80eyelid-manifest
     if grep -q 'eyelid manifest refresh' /etc/portage/bashrc; then cat /etc/portage/bashrc >&2; fail "uninstall left the portage bashrc block"; fi
@@ -1513,22 +1579,27 @@ stage_install() {
     # A bashrc with a BEGIN marker but no END marker is never rewritten, by install or uninstall
     printf '# local\nMAKEOPTS="-j2"\n# BEGIN eyelid manifest refresh\npost_pkg_postinst() { echo half; }\n' >/etc/portage/bashrc
     cp -p /etc/portage/bashrc "$work/bashrc.unpaired"
-    run_script install-unpaired 0 "$INSTALL"
+    run_script install-unpaired 0 "$INSTALL" --early-boot
     cmp -s /etc/portage/bashrc "$work/bashrc.unpaired" || { cat /etc/portage/bashrc >&2; fail "install rewrote a bashrc with an unpaired BEGIN marker"; }
     grep -q 'unpaired or repeated' "$work/install-unpaired.log" || { cat "$work/install-unpaired.log" >&2; fail "install did not explain the unpaired markers"; }
     wait_service reinstall-unpaired
     wait_notify reinstall-unpaired
 
     # --- Uninstall --purge -------------------------------------------------------------------
-    run_script uninstall-purge 0 "$UNINSTALL" --purge
+    # --force removes the loader although the running kernel was booted with it.
+    [ -e "$INIT_BIN" ] || fail "install --early-boot after an uninstall did not install the loader"
+    set_cmdline "init=$INIT_BIN"
+    run_script uninstall-purge 0 "$UNINSTALL" --purge --force
+    grep -qF -- "--force: removing $INIT_BIN" "$work/uninstall-purge.log" || { cat "$work/uninstall-purge.log" >&2; fail "uninstall --force did not warn about the loader in use"; }
+    set_cmdline
     cmp -s /etc/portage/bashrc "$work/bashrc.unpaired" || { cat /etc/portage/bashrc >&2; fail "uninstall rewrote a bashrc with an unpaired BEGIN marker"; }
     assert_gone /usr/local/libexec/eyelid/manifest-refresh /etc/apt/apt.conf.d/80eyelid-manifest
     svc_down || fail "purge left eyelidd running"
     notify_down || fail "purge left eyelid-notify running"
-    assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-notify /etc/init.d/eyelidd /etc/init.d/eyelid-notify /etc/eyelid /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml "$HWB" "$HWB.prev" /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify "$LOG" /var/lib/eyelid /run/eyelidd
+    assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-notify "$INIT_BIN" /etc/init.d/eyelidd /etc/init.d/eyelid-notify /etc/eyelid /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml "$HWB" "$HWB.prev" /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify "$LOG" /var/lib/eyelid /run/eyelidd
     if getent passwd eyelid >/dev/null || getent group eyelid >/dev/null; then fail "purge left user or group eyelid"; fi
     if getent passwd eyelid-notify >/dev/null; then fail "purge left user eyelid-notify"; fi
-    ok "uninstall --purge removes everything, append-only segments included"
+    ok "uninstall --purge --force removes everything, append-only segments and the loader in use included"
 
     rm -rf /etc/portage
     echo "PASS: install"
