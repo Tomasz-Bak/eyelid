@@ -28,6 +28,19 @@ pub struct LogSource {
     label: String,
     frames: FrameSplitter,
     ended: bool,
+    /// Where the source was opened; `None` for descriptors.
+    opened_at: Option<ReplayStart>,
+}
+
+/// Where a followed file source began delivering: see [`LogSource::replay_start`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayStart {
+    /// Canonical segment file.
+    pub path: PathBuf,
+    /// Segment index of that file, when it is a named segment.
+    pub segment: Option<u64>,
+    /// Byte offset in that file.
+    pub offset: u64,
 }
 
 /// Reassembles frames from arbitrarily split byte chunks.
@@ -42,6 +55,15 @@ struct FrameSplitter {
     /// Set after a seek to exact EOF: the first frame is legitimately mid-segment, so a
     /// `MissingSegmentStart` anomaly for it is dropped.
     expect_mid_segment: bool,
+    /// File offset the decoder's offset 0 corresponds to (a tail seek starts mid-file).
+    base: u64,
+    /// Absolute offset of the first frame ever delivered.
+    first_offset: Option<u64>,
+    /// Segment index and canonical path of the file holding that frame.
+    first_file: Option<(Option<u64>, PathBuf)>,
+    /// Segment of the data being decoded: the verified index of the open file, taken over by
+    /// each `SegmentStart` frame; `None` when unknown. Handed out with every item.
+    segment: Option<u64>,
 }
 
 impl FrameSplitter {
@@ -51,18 +73,25 @@ impl FrameSplitter {
             dec,
             next_segment: None,
             expect_mid_segment: false,
+            base: 0,
+            first_offset: None,
+            first_file: None,
+            segment: None,
         }
     }
 
-    /// Forgets buffered bytes and decoder state: a new file starts at offset 0.
-    fn reset(&mut self) {
+    /// Forgets buffered bytes and decoder state: a new file, whose verified segment index is
+    /// `segment` (`None` when unknown), starts at offset 0.
+    fn reset(&mut self, segment: Option<u64>) {
+        self.segment = segment;
         self.buf.clear();
         self.dec.reset();
         self.next_segment = None;
         self.expect_mid_segment = false;
+        self.base = 0;
     }
 
-    fn drain(&mut self, at_eof: bool, on: &mut dyn FnMut(Item)) {
+    fn drain(&mut self, at_eof: bool, on: &mut dyn FnMut(Item, Option<u64>)) {
         let mut start = 0;
         loop {
             match self.dec.next(&self.buf[start..], at_eof) {
@@ -70,10 +99,15 @@ impl FrameSplitter {
                 Step::Frame { frame, consumed } => {
                     start += consumed;
                     self.expect_mid_segment = false;
-                    if let Body::SegmentEnd(end) = &frame.body {
-                        self.next_segment = Some(end.next_segment);
+                    if self.first_offset.is_none() {
+                        self.first_offset = Some(self.base + frame.offset);
                     }
-                    on(Item::Frame(frame));
+                    match &frame.body {
+                        Body::SegmentEnd(end) => self.next_segment = Some(end.next_segment),
+                        Body::SegmentStart(start) => self.segment = Some(start.segment),
+                        _ => {}
+                    }
+                    on(Item::Frame(frame), self.segment);
                 }
                 Step::Anomaly { anomaly, consumed } => {
                     start += consumed;
@@ -81,20 +115,20 @@ impl FrameSplitter {
                     if first && matches!(anomaly, Anomaly::MissingSegmentStart { .. }) {
                         continue;
                     }
-                    on(Item::Anomaly(anomaly));
+                    on(Item::Anomaly(anomaly), self.segment);
                 }
             }
         }
         self.buf.drain(..start);
     }
 
-    fn feed(&mut self, chunk: &[u8], on: &mut dyn FnMut(Item)) {
+    fn feed(&mut self, chunk: &[u8], on: &mut dyn FnMut(Item, Option<u64>)) {
         self.buf.extend_from_slice(chunk);
         self.drain(false, on);
     }
 
     /// Reports a torn final frame at end of input.
-    fn finish(&mut self, on: &mut dyn FnMut(Item)) {
+    fn finish(&mut self, on: &mut dyn FnMut(Item, Option<u64>)) {
         self.drain(true, on);
         self.buf.clear();
     }
@@ -143,7 +177,7 @@ impl FileSource {
         &mut self,
         frames: &mut FrameSplitter,
         limit: usize,
-        on: &mut dyn FnMut(Item),
+        on: &mut dyn FnMut(Item, Option<u64>),
     ) -> io::Result<usize> {
         let mut buf = [0u8; READ_BUF_BYTES];
         let mut total = 0;
@@ -158,8 +192,38 @@ impl FileSource {
             self.offset += n as u64;
             total += n;
             frames.feed(&buf[..n], on);
+            if frames.first_offset.is_some() && frames.first_file.is_none() {
+                frames.first_file = Some(self.canonical());
+            }
         }
         Ok(total)
+    }
+
+    /// Segment index and canonical path of the open file, verified against its identity: a
+    /// rotation between resolving the path and looking at the file must not name the wrong
+    /// segment. The path alone may then still be known, but the segment is `None`.
+    fn canonical(&self) -> (Option<u64>, PathBuf) {
+        let same_file = |p: &Path| std::fs::metadata(p).is_ok_and(|m| identity(&m) == self.file_id);
+        let index_of = |p: &Path| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(parse_segment_name)
+        };
+        for _ in 0..3 {
+            if let Ok(resolved) = std::fs::canonicalize(&self.path) {
+                if same_file(&resolved) {
+                    return (index_of(&resolved), resolved);
+                }
+            }
+        }
+        // The path moved on to another file: the open one is still `index` next to it.
+        if let (Some(i), Some(dir)) = (self.index, self.segment_dir()) {
+            let p = dir.join(segment_name(i));
+            if same_file(&p) {
+                return (Some(i), p);
+            }
+        }
+        (None, self.path.clone())
     }
 
     /// Directory holding the segment `path` currently resolves to.
@@ -197,8 +261,10 @@ impl FileSource {
         self.file_id = identity(&file.metadata()?);
         self.path_id = id;
         self.file = file;
-        self.index = index;
         self.offset = 0;
+        // The path may have moved on between resolving and opening: keep only a verified index.
+        self.index = index;
+        self.index = self.canonical().0;
         Ok(true)
     }
 
@@ -244,15 +310,25 @@ impl LogSource {
 
         let mut frames = FrameSplitter::new(dec);
         frames.expect_mid_segment = at_eof_boundary;
+        frames.base = offset;
+        let mut fs = FileSource {
+            file,
+            path: path.to_path_buf(),
+            file_id: id,
+            path_id: id,
+            index: resolved_index(path),
+            offset,
+        };
+        let (segment, canonical) = fs.canonical();
+        fs.index = segment;
+        frames.segment = segment;
         Ok(LogSource {
-            inner: SourceInner::File(FileSource {
-                file,
-                path: path.to_path_buf(),
-                file_id: id,
-                path_id: id,
-                index: resolved_index(path),
+            opened_at: Some(ReplayStart {
+                path: canonical,
+                segment,
                 offset,
             }),
+            inner: SourceInner::File(fs),
             label: path.display().to_string(),
             frames,
             ended: false,
@@ -281,6 +357,7 @@ impl LogSource {
             label: label.to_string(),
             frames: FrameSplitter::new(StreamDecoder::new()),
             ended: false,
+            opened_at: None,
         })
     }
 
@@ -301,6 +378,30 @@ impl LogSource {
         }
     }
 
+    /// The file and byte offset where the first frame this source delivered starts (after an
+    /// unanchored seek the decoder resyncs, so that is the frame's start, not the seek
+    /// offset). Before any frame was delivered: where the source was opened. `None` for
+    /// descriptor sources.
+    pub fn replay_start(&self) -> Option<ReplayStart> {
+        match (&self.frames.first_offset, &self.frames.first_file) {
+            (Some(offset), Some((segment, path))) => Some(ReplayStart {
+                path: path.clone(),
+                segment: *segment,
+                offset: *offset,
+            }),
+            _ => self.opened_at.clone(),
+        }
+    }
+
+    /// The named segment being followed and how many bytes of it were read so far; `None`
+    /// for descriptor sources and files that are not named segments.
+    pub fn position(&self) -> Option<(u64, u64)> {
+        match &self.inner {
+            SourceInner::File(fs) => fs.index.map(|i| (i, fs.offset)),
+            SourceInner::Fd { .. } => None,
+        }
+    }
+
     pub fn is_ended(&self) -> bool {
         self.ended
     }
@@ -309,7 +410,11 @@ impl LogSource {
         &self.label
     }
 
-    pub fn read_items(&mut self, max_bytes: usize, on: &mut dyn FnMut(Item)) -> io::Result<usize> {
+    pub fn read_items(
+        &mut self,
+        max_bytes: usize,
+        on: &mut dyn FnMut(Item, Option<u64>),
+    ) -> io::Result<usize> {
         match &mut self.inner {
             SourceInner::File(fs) => {
                 let frames = &mut self.frames;
@@ -341,15 +446,16 @@ impl LogSource {
                                             None => false,
                                         };
                                         if followed {
-                                            frames.reset();
+                                            frames.reset(fs.index);
                                         } else {
                                             fs.path_id = id;
                                             let new_file = open_log(&fs.path)?;
                                             fs.file_id = identity(&new_file.metadata()?);
                                             fs.file = new_file;
-                                            fs.index = target;
                                             fs.offset = 0;
-                                            frames.reset();
+                                            fs.index = target;
+                                            fs.index = fs.canonical().0;
+                                            frames.reset(fs.index);
                                         }
                                     } else {
                                         fs.path_id = id;
@@ -369,7 +475,7 @@ impl LogSource {
                 if cur_len < fs.offset {
                     fs.file.seek(SeekFrom::Start(0))?;
                     fs.offset = 0;
-                    frames.reset();
+                    frames.reset(fs.index);
                 }
 
                 // 3. Read what is left of the budget
@@ -380,7 +486,7 @@ impl LogSource {
                     if !fs.follow_segment(next)? && !fs.follow_link(next)? {
                         break;
                     }
-                    frames.reset();
+                    frames.reset(fs.index);
                     total += fs.pump(frames, max_bytes.saturating_sub(total), on)?;
                 }
                 Ok(total)

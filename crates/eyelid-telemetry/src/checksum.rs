@@ -51,7 +51,9 @@ mod tests {
             format!("{HASH} /bin/ls # note"),
         ] {
             let (hash, path) = parse_checksum_line(&line).unwrap();
-            assert_eq!(hash[31], 1);
+            let mut want = [0u8; 32];
+            want[31] = 1;
+            assert_eq!(hash, want);
             assert_eq!(path, "/bin/ls");
         }
     }

@@ -77,7 +77,21 @@ fn field_boundaries_cannot_be_shifted() {
 
 #[test]
 fn empty_inventory_is_stable_and_distinct() {
-    assert_eq!(class_digest(&[]), class_digest(&[]));
     assert_ne!(class_digest(&[]), class_digest(&sample()));
     assert_ne!(class_digest(&[]), [0u8; 32]);
+}
+
+/// Golden vectors: printed once from the current implementation and pasted, so any change to
+/// the digest framing (domain string, count, field encoding, ordering) fails here.
+#[test]
+fn golden_digest_vectors() {
+    let hex = |d: [u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(
+        hex(class_digest(&[])),
+        "deecccc0af2e3923bf0c2555b6e47fd2261d1673878f56b27150643c1b0bfba7"
+    );
+    assert_eq!(
+        hex(class_digest(&sample())),
+        "c8ecd8c255b67fe57404151229044c18cef0dd936a4bb36368717b7ecdfef4c8"
+    );
 }

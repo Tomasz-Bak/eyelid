@@ -701,12 +701,11 @@ Encrypted DNS
         assert_eq!(s.coverage_gaps_total, 1);
         let g = &s.coverage_gaps[0];
         assert_eq!((g.start_ns, g.end_ns), (4 * SEC, 100 * SEC));
+        assert_eq!(g.detail, "no heartbeat for 1m36s (expected every 1s)");
         let text = s.to_string();
-        assert!(text.contains(&format!(
-            "\nCoverage gaps\n  1970-01-01T00:00:04.000Z .. 1970-01-01T00:01:40.000Z  heartbeat_gap  {}\n",
-            g.detail
-        )), "{text}");
-        assert!(g.detail.starts_with("no heartbeat for "));
+        assert!(text.contains(
+            "\nCoverage gaps\n  1970-01-01T00:00:04.000Z .. 1970-01-01T00:01:40.000Z  heartbeat_gap  no heartbeat for 1m36s (expected every 1s)\n"
+        ), "{text}");
     }
 
     #[test]
@@ -735,6 +734,13 @@ Encrypted DNS
     #[test]
     fn notices_and_reloads_are_rendered() {
         let mut b = SummaryBuilder::new(5);
+        b.add_body(&Body::Reload(Reload {
+            timestamp_ns: 1,
+            target: "rules".into(),
+            rules: 1,
+            elapsed_ms: 1,
+            path: "/x".into(),
+        }));
         for m in ["first", "second"] {
             b.add_body(&Body::Notice(Notice {
                 timestamp_ns: 1,
@@ -746,7 +752,7 @@ Encrypted DNS
         assert_eq!(s.notices, ["first", "second"]);
         assert!(s
             .to_string()
-            .contains("\nNotices\n  first\n  second\n\nReloads\n           0  reload markers\n"));
+            .contains("\nNotices\n  first\n  second\n\nReloads\n           1  reload markers\n"));
     }
 
     fn tamper(ts: u64, comm: Option<&str>) -> Body {
@@ -930,13 +936,7 @@ mod devices {
     }
 
     #[test]
-    fn empty_log_prints_none() {
-        let text = SummaryBuilder::new(5).finish().to_string();
-        assert!(text.contains("\nDevices\n  (none)\n"), "{text}");
-    }
-
-    #[test]
-    fn counts_usb_devices_and_inventories() {
+    fn counts_usb_device_events_by_class_and_action() {
         let mut b = SummaryBuilder::new(5);
         feed(
             &mut b,

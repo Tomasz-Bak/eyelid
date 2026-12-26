@@ -186,11 +186,56 @@ fn real_socket_object_has_three_tracepoints_and_known_maps() {
         .any(|p| p.map_relocs.iter().any(|(_, n)| n == "sk_pids")));
 }
 
+/// Corrupts one field of every section header of the real object (the header table sits at
+/// EOF, so plain truncation never reaches section parsing) and expects a clean error.
 #[test]
-fn every_truncation_of_real_object_errors_without_panic() {
-    for len in (0..PROCESS_BPF_ELF.len()).step_by(61) {
-        assert!(parse_object(&PROCESS_BPF_ELF[..len]).is_err(), "len {len}");
+fn corrupt_section_header_fields_of_real_object_are_rejected() {
+    let shoff = u64::from_le_bytes(PROCESS_BPF_ELF[0x28..0x30].try_into().unwrap()) as usize;
+    let shnum = u16::from_le_bytes(PROCESS_BPF_ELF[0x3C..0x3E].try_into().unwrap()) as usize;
+    assert!(parse_object(PROCESS_BPF_ELF).is_ok());
+    let u32_at = |at: usize| u32::from_le_bytes(PROCESS_BPF_ELF[at..at + 4].try_into().unwrap());
+    let u64_at = |at: usize| u64::from_le_bytes(PROCESS_BPF_ELF[at..at + 8].try_into().unwrap());
+    let strndx = u16::from_le_bytes(PROCESS_BPF_ELF[0x3E..0x40].try_into().unwrap()) as usize;
+    let names = &PROCESS_BPF_ELF[u64_at(shoff + strndx * 64 + 24) as usize..];
+    let name_of = |i: usize| {
+        let n = u32_at(shoff + i * 64) as usize;
+        &names[n..n + names[n..].iter().position(|&b| b == 0).unwrap()]
+    };
+    let mut linked = 0;
+    for i in 0..shnum {
+        let h = shoff + i * 64;
+        let ty = u32::from_le_bytes(PROCESS_BPF_ELF[h + 4..h + 8].try_into().unwrap());
+        let mutate = |at: usize, bytes: &[u8]| {
+            let mut m = PROCESS_BPF_ELF.to_vec();
+            m[h + at..h + at + bytes.len()].copy_from_slice(bytes);
+            parse_object(&m)
+        };
+        let len = PROCESS_BPF_ELF.len() as u64;
+        // sh_offset past EOF, sh_size past EOF, sh_size overflowing offset + size.
+        assert!(
+            mutate(24, &(len + 1).to_le_bytes()).is_err(),
+            "sh_offset {i}"
+        );
+        assert!(mutate(32, &(len + 1).to_le_bytes()).is_err(), "sh_size {i}");
+        assert!(
+            mutate(32, &u64::MAX.to_le_bytes()).is_err(),
+            "sh_size max {i}"
+        );
+        // sh_name beyond the section-name string table.
+        assert!(mutate(0, &u32::MAX.to_le_bytes()).is_err(), "sh_name {i}");
+        // Dangling sh_link on the relocation sections of programs (the only ones whose
+        // links are followed) and on the symbol table they reference.
+        let info = u32_at(h + 44) as usize;
+        let reloc_of_program = ty == SHT_REL && name_of(info).starts_with(b"tracepoint/");
+        if reloc_of_program || ty == 2 {
+            linked += 1;
+            assert!(mutate(40, &0xffffu32.to_le_bytes()).is_err(), "sh_link {i}");
+        }
     }
+    assert!(
+        linked >= 3,
+        "object must carry program relocations and a symtab: {linked}"
+    );
 }
 
 #[test]
@@ -429,19 +474,28 @@ fn patch_map_reloc_sets_pseudo_map_fd_and_preserves_other_fields() {
 
 #[test]
 fn patch_map_reloc_rejects_bad_offsets_and_opcodes() {
-    let mut insns = ld_imm64();
+    // Two instruction slots: offset 1 is in bounds but holds a zero opcode byte.
+    let mut insns = vec![0u8; 32];
+    insns[0] = BPF_LD_IMM64;
+    let e = patch_map_reloc(&mut insns, 1, 3).unwrap_err();
     assert!(
-        patch_map_reloc(&mut insns, 1, 3).is_err(),
-        "wrong opcode at offset 1"
+        e.to_string().contains("got 0x00"),
+        "wrong opcode at offset 1: {e}"
     );
     insns[0] = 0xb7;
     let e = patch_map_reloc(&mut insns, 0, 3).unwrap_err();
-    assert!(e.to_string().contains("0xb7"), "{e}");
+    assert!(e.to_string().contains("got 0xb7"), "{e}");
     insns[0] = BPF_LD_IMM64;
     // The 16-byte instruction must fit entirely.
-    assert!(patch_map_reloc(&mut insns, 8, 3).is_err());
-    assert!(patch_map_reloc(&mut insns, 16, 3).is_err());
-    assert!(patch_map_reloc(&mut [], 0, 3).is_err());
+    for off in [17, 24, 32] {
+        let e = patch_map_reloc(&mut insns, off, 3).unwrap_err();
+        assert!(
+            e.to_string().contains("overruns instruction buffer"),
+            "offset {off}: {e}"
+        );
+    }
+    let e = patch_map_reloc(&mut [], 0, 3).unwrap_err();
+    assert!(e.to_string().contains("overruns instruction buffer"), "{e}");
     patch_map_reloc(&mut insns, 0, 3).unwrap();
 }
 
@@ -449,5 +503,6 @@ fn patch_map_reloc_rejects_bad_offsets_and_opcodes() {
 #[test]
 fn patch_map_reloc_huge_offset_errors_instead_of_panicking() {
     let mut insns = ld_imm64();
-    assert!(patch_map_reloc(&mut insns, usize::MAX - 7, 3).is_err());
+    let e = patch_map_reloc(&mut insns, usize::MAX - 7, 3).unwrap_err();
+    assert!(e.to_string().contains("overruns instruction buffer"), "{e}");
 }

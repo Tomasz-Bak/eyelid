@@ -1,0 +1,553 @@
+.TH EYELID\-TOP 1 2026-12-26 "Eyelid 0.1.1" "Eyelid Manual"
+.SH NAME
+eyelid\-top \- live terminal dashboard over the Eyelid binary log
+.SH SYNOPSIS
+.B eyelid\-top
+.RB [ \-\-replay\-mb
+.IR N ]
+.RB [ \-\-history\-mb
+.IR N ]
+.RB [ \-\-no\-history ]
+.RB [ \-\-baseline
+.IR PATH ]
+.RI [ PATH | \- ]
+.br
+.B eyelid\-top
+.B \-\-snapshot
+.IB COLS x ROWS\fR[\fB: TAB \fR]
+.RI [ OPTIONS ]
+.RI [ PATH | \- ]
+.br
+.B eyelid\-top
+.B \-\-export\-alerts
+.I FILE
+.RB [ \-\-format
+.BR jsonl | csv ]
+.RB [ \-\-force ]
+.RI [ OPTIONS ]
+.RI [ PATH | \- ]
+.br
+.B eyelid\-top
+.RB { \-h | \-\-help | \-V | \-\-version }
+.SH DESCRIPTION
+.B eyelid\-top
+follows the binary log written by
+.BR eyelidd (8)
+and shows alerts, hardware, processes, connections, DNS queries and raw events on one screen.
+It only reads.
+It never writes to the log, to the hardware baseline or to anything else except a file it is told to export alerts to.
+.PP
+The log must be readable: run it as root or as a member of group
+.BR eyelid .
+.PP
+At start it replays the end of the existing log (see
+.BR \-\-replay\-mb ),
+then follows it live.
+In the background it also reads the older part of the current daemon run, so the Alerts and Hardware tabs do not start empty
+(see
+.BR HISTORY ).
+.SH OPTIONS
+.TP
+.I PATH
+Binary Eyelid log to follow.
+Default
+.IR /var/log/eyelid/current.elog .
+.TP
+.B \-
+Read a binary Eyelid log from standard input.
+Standard input must not be a terminal.
+There is no history backfill.
+.TP
+.BI \-\-replay\-mb " N"
+Replay at most
+.I N
+MiB of the existing log at start.
+Default 16.
+0 starts at the end of the log.
+.TP
+.BI \-\-history\-mb " N"
+Read at most
+.I N
+MiB of the current daemon run from before the replay window, to fill the Alerts and Hardware tabs.
+The oldest segments beyond the budget are left out.
+Default 256.
+.TP
+.B \-\-no\-history
+Do not read the older part of the run.
+.TP
+.BI \-\-baseline " PATH"
+Hardware baseline the Hardware tab compares devices with.
+Default
+.IR /etc/eyelid/hardware.toml .
+.TP
+.BI \-\-snapshot " COLS" x ROWS\fR[\fB: TAB \fR]
+Print one screen as plain text, without escape sequences, and exit.
+.I COLS
+and
+.I ROWS
+are 1 to 1000.
+.I TAB
+is
+.BR alerts ,
+.BR hardware ,
+.BR processes ,
+.BR connections ,
+.B dns
+or
+.BR events ;
+default
+.BR alerts .
+No terminal is needed.
+See
+.BR "HEADLESS MODES" .
+.TP
+.BI \-\-export\-alerts " FILE"
+Write every alert and log tamper event of the run to
+.I FILE
+and exit.
+See
+.BR "ALERT EXPORT" .
+.TP
+.BR \-\-format " " jsonl | csv
+Export format for
+.BR \-\-export\-alerts .
+Default: CSV when
+.I FILE
+ends in
+.I .csv
+(any case), otherwise JSON lines.
+.TP
+.B \-\-force
+Replace an existing export file.
+.TP
+.BR \-h ", " \-\-help
+Print the usage text and exit.
+.TP
+.BR \-V ", " \-\-version
+Print the version and exit.
+.PP
+Options take their value as
+.BI \-\-name " value"
+or
+.BI \-\-name = value\fR.
+.B \-\-snapshot
+and
+.B \-\-export\-alerts
+cannot be combined.
+.B \-\-format
+and
+.B \-\-force
+need
+.BR \-\-export\-alerts .
+.SH TABS
+Header: title, log source, LIVE, PAUSED or ENDED, events per second, the number of unseen alerts by severity (highest first) and the history state.
+A warning from the daemon turns the header red and is shown last, so on a narrow terminal it is cut off before the status, the alert counts or the history state.
+Below it a counter line, the tab bar, the tab and a footer with key hints and transient messages.
+.PP
+Every list has a selection that follows its row, not its position: rows arriving or being evicted do not move it.
+.TP
+.B 1 Alerts
+Alerts and log tamper events, newest first; unseen ones in bold.
+Columns:
+.BR "TIME UTC" ,
+.BR SEV ,
+.BR RULE ,
+.BR PID ,
+.BR COMM ,
+.BR SUMMARY .
+Up to 10000 are kept; the oldest are dropped.
+.TP
+.B 2 Hardware
+A class list (usb, pci, dmi, block, net, cpu) with columns
+.BR CLASS ,
+.B PRES
+(present now),
+.B NEW
+and
+.B CHG
+(new and changed items against the baseline),
+.B MISS
+(baseline items not present) and
+.BR INVENTORY ;
+the items of the selected class with
+.BR STATUS ,
+.BR KEY ,
+.BR DEVICE ,
+.B PRESENT
+and
+.BR "LAST CHANGE" ;
+and the recent device events (columns
+.BR "TIME UTC" ,
+.BR ACTION ,
+.BR CLASS ,
+.BR KEY ,
+.BR DEVICE ).
+The baseline line above the panes names the baseline file and its state.
+See
+.BR "HARDWARE BASELINE" .
+.TP
+.B 3 Processes
+Live processes:
+.BR PID ,
+.BR PPID ,
+.BR UID ,
+.BR AGE ,
+.BR COMM ,
+.B HASH
+(BLAKE3 prefix of the executable) and
+.BR PATH .
+.TP
+.B 4 Connections
+Live sockets:
+.BR PID ,
+.BR COMM ,
+.BR PARENT ,
+.BR PROTO ,
+.BR AGE ,
+.B LOCAL
+and
+.BR REMOTE .
+.TP
+.B 5 DNS
+Recent queries:
+.BR "TIME UTC" ,
+.BR ACTION ,
+.BR RCODE ,
+.BR PID ,
+.BR COMM ,
+.BR SERVER ,
+.BR TYPE ,
+.B LAT
+(latency) and
+.BR DOMAIN ;
+beside them the domains seen with
+.BR QUERIES ,
+.B "LAST UTC"
+and
+.BR DOMAIN .
+.TP
+.B 6 Events
+The raw event lines in arrival order.
+.SH KEYS
+.SS Anywhere
+.TP
+.BR 1 \- 6 ", " Tab ", " Shift\-Tab
+Switch tab.
+.TP
+.BR Up / Down ", " j / k
+Move the selection.
+.TP
+.BR PgUp / PgDn
+Move by a page.
+.TP
+.BR Home / End ", " g / G
+First and last row.
+.TP
+.B /
+Filter the list: case\-insensitive substring over the cells.
+.B Enter
+keeps the filter,
+.B Esc
+clears it.
+.TP
+.B Enter
+Details of the selected row in a popup.
+.TP
+.B S
+Summary of the current daemon run (as
+.B "eyelid\-log summary"
+would print it).
+.TP
+.B p
+Pause or resume.
+While paused the log is not read; it is caught up on resume.
+.TP
+.B ?
+Help.
+.TP
+.BR q ", " Ctrl\-C
+Quit.
+.SS Popups
+.TP
+.B Esc
+Close.
+Cancels a scan in progress.
+.TP
+.BR Up / Down ", " j / k ", " PgUp / PgDn ", " Home / End
+Scroll.
+.TP
+.B /
+Search; then
+.B n
+and
+.B N
+for the next and previous match.
+.TP
+.B q
+Close.
+.SS Alerts
+.TP
+.B s
+Cycle the severity floor: all, medium and above, high and above, critical.
+.TP
+.B a
+Mark all alerts seen.
+Opening an alert marks it seen.
+Seen state lives in memory only.
+.TP
+.B e
+Export the listed alerts (floor and filter applied).
+See
+.BR "ALERT EXPORT" .
+.TP
+.B r
+(In an alert's details, when it has a pid.)
+Report of that process at the time of the alert.
+.TP
+.B t
+(Same place.)
+Timeline of that process.
+.TP
+.B h
+(In the details of a device alert.)
+Jump to that item in the Hardware tab.
+.SS Hardware
+.TP
+.BR Left / Right
+Move between the class list and the item list.
+.TP
+.B Enter
+Item details: attributes, baseline attributes with the changed ones marked, the baseline annotation (who and why) and the alerts that name the item.
+.TP
+.B a
+Show the command an administrator runs to accept the device into the baseline.
+.B eyelid\-top
+never runs it.
+.SS Processes, Connections
+.TP
+.B Enter
+Report for the process at the current time.
+.TP
+.B t
+Timeline of the process.
+.SS DNS
+.TP
+.BR Left / Right
+Move between the queries and the domains.
+.PP
+Reports, timelines and summaries are computed from the current run in the background, within the
+.B \-\-history\-mb
+budget; the popup shows
+.B scanning N%
+meanwhile.
+.SH HISTORY
+Without history the Alerts and Hardware tabs show only what is in the replay window.
+With it, a background scan reads the segments of the
+.I current daemon run
+that precede the replay window, newest first within
+.BR \-\-history\-mb ,
+and merges them in at the point where the replay window begins; no frame is counted twice.
+A run starts at the segment whose
+.B Boot
+frame follows its start marker; earlier runs are never read.
+The header shows
+.B history N%
+while the scan runs and nothing when it is complete, otherwise:
+.TP
+.B history truncated
+The run is larger than the budget; the oldest segments were left out.
+.TP
+.B history approximate
+Live device frames that arrived during the scan could not all be kept, or hardware frames were seen before the scan began; the hardware state is the history overlaid with what was live and may be slightly off.
+.TP
+.B history: MESSAGE
+The scan failed; the tabs show what the replay window holds.
+.PP
+There is no history for standard input or when
+.B \-\-no\-history
+is given.
+The scan reads the directory that holds
+.IR PATH .
+.SH HARDWARE BASELINE
+The Hardware tab compares every item with the baseline file (see
+.BR eyelidd (8),
+.BR "hardware show|diff|accept|remove" ).
+The comparison is read\-only and uses the file as it is now; the file is re\-read within a few seconds of a change.
+Statuses:
+.TP
+.B known
+Matches a baseline entry.
+.TP
+.B NEW
+Not in the baseline.
+.TP
+.B CHANGED
+In the baseline with different attributes; the details list them.
+.TP
+.B tombstoned
+Removed from the baseline on purpose.
+.TP
+.B MISSING
+In the baseline but not present.
+.TP
+.B no baseline
+The file is missing, unreadable or invalid.
+The baseline line says which, with the reason.
+.PP
+Per\-class inventory check: the digest of the logged inventory is re\-computed once all parts are present:
+.BR verified ,
+.B incomplete
+or
+.BR MISMATCH .
+.PP
+The status in this tab is
+.IR "what the file says" ,
+not what the daemon enforces.
+The daemon's alerts are authoritative: the daemon uses the baseline it loaded at start or at the last reload.
+When the daemon has logged the fingerprint of the baseline it loaded and the file now has another, the baseline line shows
+.B WARNING: the daemon has not loaded this file's current content
+with the daemon's fingerprint, and a note when the daemon uses a different file.
+Reload the daemon (SIGHUP) after changing the baseline.
+USB items are compared too; the
+.B [hardware_change] classes
+setting only affects which classes the daemon alerts on.
+.SH ALERT EXPORT
+Press
+.B e
+in the Alerts tab, or use
+.BR \-\-export\-alerts .
+.PP
+Formats:
+.TP
+.B jsonl
+One JSON object per line: the alert notification object (schema
+.BR v
+1, ending in the provenance
+.BR src ,
+with unique
+.B details
+keys) that
+.BR eyelid\-notify (1)
+passes to its adapters.
+.BR eyelid\-log (1)
+.B verify\-json
+checks such a file against the log.
+.TP
+.B csv
+Header
+.B time,timestamp_ns,type,severity,rule,host,pid,comm,summary,details,segment,seq,link
+and one row per alert.
+The last three columns are the provenance
+.B src
+of the JSON object, empty when unknown.
+Every field is double\-quoted with
+.B """"
+for a quote.
+Untrusted text (comm, summary, details) has control, bidirectional and zero\-width characters escaped as
+.B \ex..
+or
+.BR \eu{...} .
+A field that begins with
+.BR = ,
+.BR + ,
+.BR \- ,
+.BR @ ,
+a tab or a carriage return gets a leading
+.B '
+so that a spreadsheet does not run it as a formula.
+.I details
+is
+.B key=value
+pairs joined by
+.BR "; " .
+A missing pid or comm is an empty field.
+.PP
+The file is created with mode 0600 and without following a symbolic link.
+Without
+.B \-\-force
+an existing file is an error and is not touched.
+With it the new content is written to a temporary file in the same directory and renamed over the old one when complete; an aborted export leaves no partial file.
+.PP
+Interactive export: the prompt is prefilled with
+.BI ./eyelid\-alerts\- YYYYMMDDTHHMMSS Z .jsonl
+(UTC); a name ending in
+.I .csv
+exports CSV.
+If the file exists, the prompt asks
+.B "overwrite? y/N"
+and replaces it only on
+.BR y .
+The result or the error is shown in the footer.
+.PP
+The headless export writes all alerts and log tamper events of the run, oldest first, and prints
+.B eyelid\-top: exported N alerts to FILE
+on standard error.
+.SH HEADLESS MODES
+.B \-\-snapshot
+and
+.B \-\-export\-alerts
+need no terminal.
+Both load the replay window and run the history scan to the end first, so the result is complete.
+.TP
+.B \-\-snapshot
+Prints the screen of the given tab, trailing blanks removed.
+.TP
+.B \-\-export\-alerts
+Writes the file as described above.
+It fails with status 1 if the history scan failed, instead of exporting a partial set.
+.SH FILES
+.TP
+.I /var/log/eyelid/current.elog
+Default log.
+.TP
+.I /etc/eyelid/hardware.toml
+Default hardware baseline.
+.SH EXIT STATUS
+.TP
+.B 0
+Normal exit, snapshot printed or alerts exported.
+.TP
+.B 1
+Runtime failure: the log cannot be opened or read (a permission error prints a hint about group
+.BR eyelid ),
+a terminal error, a read error while following, a failed history scan in
+.BR \-\-export\-alerts ,
+or the export failed (including an existing file without
+.BR \-\-force ).
+.TP
+.B 2
+Usage error (unknown option, bad value, invalid combination), or standard input being a terminal with
+.BR \- .
+.SH EXAMPLES
+Watch the live log:
+.PP
+.RS
+.EX
+eyelid\-top
+.EE
+.RE
+.PP
+Print the hardware tab, 200 by 50:
+.PP
+.RS
+.EX
+eyelid\-top \-\-snapshot 200x50:hardware
+.EE
+.RE
+.PP
+Export every alert as CSV:
+.PP
+.RS
+.EX
+eyelid\-top \-\-export\-alerts alerts.csv
+.EE
+.RE
+.SH SECURITY
+Everything shown comes from the log, which holds text chosen by local processes and devices.
+All of it is sanitized before it reaches the terminal: control, bidirectional and zero\-width characters never act on it.
+Exports escape the same characters.
+The dashboard cannot change the daemon, the log or the baseline.
+.SH SEE ALSO
+.BR eyelidd (8),
+.BR eyelid\-log (1),
+.BR eyelid\-notify (1)

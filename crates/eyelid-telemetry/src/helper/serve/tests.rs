@@ -144,27 +144,39 @@ fn production_allowlist_denies_paths_outside_sys() {
     use eyelid_hw::sysfs::is_privileged_attr;
     let t = Tmp::new("prod");
     symlink("/etc", t.path("etc")).unwrap();
-    for path in [
-        "/etc/passwd",
-        "/proc/self/environ",
-        "/sys/kernel/notes",
-        "/sys/class/dmi/id/modalias",
-        "/sys/class/dmi/id/../id/product_serial",
-        "/sysfoo/class/dmi/id/product_serial",
+    for (path, want) in [
+        ("/etc/passwd", AttrStatus::Denied),
+        ("/proc/self/environ", AttrStatus::Denied),
+        ("/sys/kernel/notes", AttrStatus::Denied),
+        ("/sys/class/dmi/id/../id/product_serial", AttrStatus::Denied),
+        // Its parent does not exist, so canonicalization fails before the allowlist runs.
+        ("/sysfoo/class/dmi/id/product_serial", AttrStatus::Error),
     ] {
-        let r = read_attr(path.as_bytes(), is_privileged_attr);
-        assert_ne!(r.status, AttrStatus::Ok, "{path}");
-        assert!(r.data.is_empty());
+        assert_eq!(
+            read_attr(path.as_bytes(), is_privileged_attr),
+            AttrResponse::failed(want),
+            "{path}"
+        );
     }
     let via_link = t.path("etc/passwd");
     assert_eq!(
         attr(&via_link, is_privileged_attr),
         AttrResponse::failed(AttrStatus::Denied)
     );
-    assert_eq!(
-        read_attr(b"/etc/passwd", is_privileged_attr).status,
-        AttrStatus::Denied
-    );
+}
+
+#[test]
+fn resolve_returns_hash_and_path_of_a_live_matching_process() {
+    let pid = std::process::id();
+    let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap();
+    let comm = comm.trim_end_matches('\n');
+    let exe = fs::read_link("/proc/self/exe").unwrap();
+    let want_hash = *blake3::hash(&fs::read(&exe).unwrap()).as_bytes();
+
+    let r = Resolver::new(4).resolve(&Request::new(pid, comm));
+    assert_eq!(r.status, Status::Ok);
+    assert_eq!(r.path, exe.to_str().unwrap());
+    assert_eq!(r.hash, want_hash);
 }
 
 #[test]

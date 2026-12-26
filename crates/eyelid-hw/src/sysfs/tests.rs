@@ -30,7 +30,7 @@ impl Fx {
         HostRoot::new(self.sys(), self.root.join("proc"))
     }
 
-    /// Writes `sys/<rel>` (or any path under the root when `rel` starts with `proc/`).
+    /// Writes `sys/<rel>`; `put_proc` writes under `proc/`.
     fn put(&self, rel: &str, content: impl AsRef<[u8]>) {
         let p = self.sys().join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -250,7 +250,6 @@ fn usb_key_is_bounded_and_duplicate_serials_stay_distinct() {
     fx.usb(&format!("{XHCI}/usb1/1-3"), "1111", "2222", Some("CLONE"));
     let items = fx.host().scan(DeviceClass::Usb, &NoPriv);
     assert_eq!(items.len(), 3);
-    assert!(items.iter().all(|i| i.key.len() <= DEVICE_MAX_KEY));
     let mut keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
     keys.dedup();
     assert_eq!(keys.len(), 3);
@@ -259,8 +258,9 @@ fn usb_key_is_bounded_and_duplicate_serials_stay_distinct() {
     assert!(items.windows(2).all(|w| w[0].key < w[1].key));
     let big = items
         .iter()
-        .find(|i| i.key.starts_with("1111:2222:SSS"))
-        .unwrap();
+        .find(|i| i.key == format!("1111:2222:{}", "S".repeat(246)))
+        .expect("key is clamped to DEVICE_MAX_KEY bytes");
+    assert_eq!(big.key.len(), DEVICE_MAX_KEY);
     assert_eq!(big.attr("serial").unwrap().len(), 400);
 }
 
@@ -459,13 +459,17 @@ fn block_scan_nvme_sata_usb_and_exclusions() {
 
     // Without privileged reads the SATA disk falls back to its path.
     let bare = fx.host().scan(DeviceClass::Block, &NoPriv);
-    assert_eq!(bare.len(), 3);
-    assert!(bare
-        .iter()
-        .any(|i| i.key.starts_with("path:") && i.attr("transport") == Some("sata")));
-    assert!(bare.iter().all(
-        |i| i.attr("serial").is_some() == i.key.contains("serial") || i.key.starts_with("wwn:")
-    ));
+    let bare_keys: Vec<&str> = bare.iter().map(|i| i.key.as_str()).collect();
+    assert_eq!(
+        bare_keys,
+        [
+            "path:/devices/pci0000:00/0000:00:14.0/usb1/1-2/1-2:1.1/host6/target6:0:0/6:0:0:0/block/sdb",
+            "path:/devices/pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0/block/sda",
+            "wwn:eui.0025385b71b01234",
+        ]
+    );
+    assert_eq!(bare[1].attr("transport"), Some("sata"));
+    assert_eq!(bare[1].attr("serial"), None);
 }
 
 #[test]
@@ -473,7 +477,12 @@ fn block_item_at_rejects_partitions_and_virtual() {
     let fx = block_fixture();
     let host = fx.host();
     let nvme = "/devices/pci0000:00/0000:00:1d.0/0000:3d:00.0/nvme/nvme0/nvme0n1";
-    assert!(host.item_at(DeviceClass::Block, nvme, &NoPriv).is_some());
+    assert_eq!(
+        host.item_at(DeviceClass::Block, nvme, &NoPriv),
+        host.scan(DeviceClass::Block, &NoPriv)
+            .into_iter()
+            .find(|i| i.key.starts_with("wwn:"))
+    );
     assert_eq!(
         host.item_at(DeviceClass::Block, &format!("{nvme}/nvme0n1p1"), &NoPriv),
         None
@@ -652,10 +661,7 @@ fn cpuinfo_first_block_and_processor_count() {
         Some("11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz")
     );
     // Fields that vary at runtime are not part of the identity.
-    assert!(item
-        .attrs
-        .iter()
-        .all(|(n, _)| n != "cpu MHz" && n != "flags"));
+    assert_eq!(item.attrs.len(), 7);
 }
 
 #[test]
@@ -835,7 +841,7 @@ fn missing_trees_scan_empty() {
 }
 
 #[test]
-fn real_host_scan_does_not_panic() {
+fn real_host_scan_is_sorted_and_bounded() {
     let host = HostRoot::system();
     for class in [DeviceClass::Pci, DeviceClass::Cpu] {
         let items = host.scan(class, &DirectReader);
@@ -845,8 +851,11 @@ fn real_host_scan_does_not_panic() {
             assert!(i.attrs.len() <= DEVICE_MAX_ATTRS);
         }
     }
-    // The ioctl path must be safe for odd names.
-    for n in ["", "lo", "no-such-if", "0123456789abcdef0", "a\0b"] {
-        let _ = ethtool_perm_addr(n);
+}
+
+#[test]
+fn ethtool_perm_addr_rejects_unusable_names() {
+    for n in ["", "0123456789abcdef0", "a\0b", "no-such-if"] {
+        assert_eq!(ethtool_perm_addr(n), None, "{n:?}");
     }
 }

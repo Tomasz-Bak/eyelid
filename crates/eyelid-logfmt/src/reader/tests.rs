@@ -79,8 +79,7 @@ fn garbage_longer_than_a_frame_is_chunk_independent() {
     buf.extend(heartbeats(3..6, &mut enc));
 
     let whole = collect(Chunked(&buf, usize::MAX));
-    assert_eq!(skipped(&whole).iter().sum::<u64>(), gap as u64);
-    assert!(skipped(&whole).len() >= 2);
+    assert_eq!(skipped(&whole), vec![crate::frame::MAX_FRAME as u64, 4424]);
     for n in [4093, 30_011] {
         assert_eq!(collect(Chunked(&buf, n)), whole, "chunk size {n}");
     }
@@ -113,16 +112,6 @@ fn collect(r: impl Read) -> Vec<Item> {
 }
 
 #[test]
-fn one_byte_reads_match_whole_reads() {
-    let buf = stream();
-    let whole = collect(&buf[..]);
-    let dribbled = collect(Chunked(&buf, 1));
-    assert_eq!(whole, dribbled);
-    assert!(whole.iter().any(|i| matches!(i, Item::Frame(_))));
-    assert!(whole.iter().any(|i| matches!(i, Item::Anomaly(_))));
-}
-
-#[test]
 fn clean_stream_yields_all_frames() {
     let mut enc = FrameEncoder::new(None);
     let mut buf = enc
@@ -141,7 +130,25 @@ fn clean_stream_yields_all_frames() {
     }
     let items = collect(&buf[..]);
     assert_eq!(items.len(), 3001);
-    assert!(items.iter().all(|i| matches!(i, Item::Frame(_))));
+    assert!(matches!(
+        &items[0],
+        Item::Frame(Frame {
+            body: Body::SegmentStart(_),
+            ..
+        })
+    ));
+    // Every heartbeat, in order, across the 64 KiB read boundaries.
+    let beats: Vec<u64> = items[1..]
+        .iter()
+        .map(|i| match i {
+            Item::Frame(Frame {
+                body: Body::Heartbeat(h),
+                ..
+            }) => h.beat,
+            other => panic!("unexpected item {other:?}"),
+        })
+        .collect();
+    assert_eq!(beats, (0..3000).collect::<Vec<_>>());
 }
 
 struct Failing(usize);

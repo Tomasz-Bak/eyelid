@@ -236,8 +236,11 @@ impl Response {
     }
 
     pub fn encode(&self) -> Vec<u8> {
+        let mut n = self.path.len().min(MAX_PATH_LEN);
+        while !self.path.is_char_boundary(n) {
+            n -= 1;
+        }
         let path = self.path.as_bytes();
-        let n = path.len().min(MAX_PATH_LEN);
         let mut out = Vec::with_capacity(RESPONSE_HEADER_LEN + n);
         out.push(self.status as u8);
         out.extend_from_slice(&self.hash);
@@ -352,6 +355,15 @@ mod tests {
 
         let exact = ok_response(&"b".repeat(MAX_PATH_LEN));
         assert_eq!(Response::decode(&exact.encode()), Some(exact));
+    }
+
+    #[test]
+    fn response_path_is_cut_at_a_char_boundary() {
+        // U+FFFD is 3 bytes; 1400 of them is 4200 bytes, and byte 4096 falls inside a char.
+        let r = ok_response(&"\u{FFFD}".repeat(1400));
+        let back = Response::decode(&r.encode()).expect("frame must stay decodable");
+        assert_eq!(back.path, "\u{FFFD}".repeat(1365));
+        assert_eq!(back.path.len(), 4095);
     }
 
     #[test]

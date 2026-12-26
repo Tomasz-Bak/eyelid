@@ -360,11 +360,6 @@ fn response_without_parseable_question_is_ignored() {
     p[2] = 0x81;
     p[3] = 0x80;
     assert!(feed(&mut o, server(), client(), &p, t0, 1).is_empty());
-    assert_eq!(
-        o.take_malformed_suppressed(),
-        0,
-        "header parsed fine: not malformed"
-    );
 }
 
 #[test]
@@ -446,7 +441,12 @@ fn nat_copy_after_window_is_a_new_query() {
         t0 + NAT_COPY_WINDOW,
         2,
     );
-    assert_eq!(o.pending.len(), 2);
+    // Both queries are independent and each times out on its own.
+    let evs = o.expire(t0 + NAT_COPY_WINDOW + TIMEOUT);
+    assert_eq!(
+        evs.iter().map(|e| e.client_addr).collect::<Vec<_>>(),
+        [sock(2, 1000), sock(3, 1000)]
+    );
 }
 
 #[test]
@@ -484,10 +484,12 @@ fn nat_aliases_are_bounded_and_deduplicated() {
         3,
     );
     assert!(evs[0].unsolicited);
+    // sock(103, 1) is the 4th distinct alias: stored only if the three copies of
+    // sock(100, 1) counted once.
     let evs = feed(
         &mut o,
         server(),
-        sock(101, 1),
+        sock(103, 1),
         &reply(1, "a.test", &[]),
         t0,
         4,

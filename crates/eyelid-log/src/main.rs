@@ -1,20 +1,23 @@
 mod cli;
 
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufRead, BufWriter, Write};
 
 use eyelid_log::device;
+use eyelid_log::export::{self, ExportFile, ExportWriter};
 use eyelid_log::filter::{Filter, ProcIndex};
 use eyelid_log::hardware::HardwareBuilder;
-use eyelid_log::input::{self, Flow, Source};
+use eyelid_log::input::{self, Event, Flow, Source};
 use eyelid_log::keys;
 use eyelid_log::report::ReportBuilder;
 use eyelid_log::summary::SummaryBuilder;
 use eyelid_log::timeline::{self, TimelineBuilder};
 use eyelid_log::verify;
+use eyelid_log::verify_json;
 use eyelid_logfmt::body::Body;
-use eyelid_logfmt::reader::Item;
+use eyelid_logfmt::notification::{Kind, Notification};
+use eyelid_logfmt::reader::{Item, SegmentTracker};
 
-use cli::{parse_args, Cli, Command, Run, UsageError, USAGE};
+use cli::{parse_args, AlertsOpts, Cli, Command, Run, UsageError, USAGE};
 
 /// Why a run ended early.
 enum Fail {
@@ -83,6 +86,79 @@ where
     })
 }
 
+/// Whether `n` passes the `alerts` selection.
+fn alert_selected(n: &Notification, opts: &AlertsOpts, filter: &Filter) -> bool {
+    opts.kinds.contains(&n.kind)
+        && opts.min_severity.is_none_or(|min| n.severity >= min)
+        && (opts.rules.is_empty() || opts.rules.contains(&n.rule))
+        && filter.since_ns.is_none_or(|t| n.timestamp_ns >= t)
+        && filter.until_ns.is_none_or(|t| n.timestamp_ns <= t)
+}
+
+/// Exports the selected notifications of `sources` to stdout or a file; returns how many.
+fn export_alerts(
+    sources: &[Source],
+    opts: &AlertsOpts,
+    filter: &Filter,
+    integrity: &mut Integrity,
+    out: &mut dyn Write,
+) -> Result<u64, Fail> {
+    let host = opts.host.clone().unwrap_or_else(export::host_name);
+    let now_ns = eyelid_common::util::now_epoch_ns();
+    // Only stdout can be a terminal; files and pipes keep the exact JSON.
+    let to_terminal = opts.output.is_none() && unsafe { libc::isatty(1) } == 1;
+    let want_anomalies = opts.kinds.contains(&Kind::Anomaly);
+    let mut write_all = |sink: &mut dyn Write| -> Result<u64, Fail> {
+        let mut writer = ExportWriter::new(sink, opts.format, &host)?.terminal_safe(to_terminal);
+        // The segment a frame was read from: each source starts at its own file's segment
+        // and `SegmentStart` frames take over.
+        let mut segments = SegmentTracker::new(None);
+        input::scan_events(sources, &[], &mut |source, event| {
+            let item = match event {
+                Event::Begin => {
+                    segments = SegmentTracker::new(source.segment());
+                    return Ok(Flow::Continue);
+                }
+                Event::Item(item) => item,
+                Event::End | Event::Vanished => return Ok(Flow::Continue),
+            };
+            if let Item::Anomaly(a) = item {
+                integrity.note(source, a);
+            }
+            segments.observe(item);
+            let n = match item {
+                Item::Frame(f) => Notification::from_frame(f, segments.current()),
+                Item::Anomaly(a) if want_anomalies => {
+                    Some(Notification::from_anomaly(a, &input::label(source), now_ns))
+                }
+                Item::Anomaly(_) => None,
+            };
+            if let Some(n) = n.filter(|n| alert_selected(n, opts, filter)) {
+                writer.write(&n)?;
+            }
+            Ok(Flow::Continue)
+        })?;
+        let count = writer.count();
+        writer.finish()?;
+        Ok(count)
+    };
+    match &opts.output {
+        None => write_all(out),
+        Some(path) => {
+            let mut file = ExportFile::create(path, opts.force)
+                .map_err(|e| Fail::Exit(1, format!("eyelid-log: {}: {e}", path.display())))?;
+            let count = write_all(&mut file)?;
+            file.commit()
+                .map_err(|e| Fail::Exit(1, format!("eyelid-log: {}: {e}", path.display())))?;
+            eprintln!(
+                "eyelid-log: exported {count} notifications to {}",
+                path.display()
+            );
+            Ok(count)
+        }
+    }
+}
+
 /// Runs the subcommand; the value is the process exit code.
 fn run(run: Run) -> Result<i32, Fail> {
     let Run {
@@ -112,6 +188,35 @@ fn run(run: Run) -> Result<i32, Fail> {
                 .map_err(|e| Fail::Exit(2, format!("eyelid-log: {e}")))?;
             let sources = input::expand(&paths)?;
             let code = verify::run(&sources, &seeds, strict, &mut out)?;
+            out.flush()?;
+            return Ok(code);
+        }
+        Command::VerifyJson {
+            json,
+            key_files,
+            strict,
+        } => {
+            let seeds = key_files
+                .iter()
+                .map(|k| verify::read_seed(k))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| Fail::Exit(2, format!("eyelid-log: {e}")))?;
+            let mut lines: Box<dyn BufRead> = if json == "-" {
+                if unsafe { libc::isatty(0) } == 1 {
+                    return Err(Fail::Exit(
+                        2,
+                        "eyelid-log: stdin is a terminal; pipe the JSON lines into it or pass a file to --json"
+                            .to_owned(),
+                    ));
+                }
+                Box::new(io::stdin().lock())
+            } else {
+                let file = std::fs::File::open(&json)
+                    .map_err(|e| Fail::Exit(1, format!("eyelid-log: cannot read {json}: {e}")))?;
+                Box::new(io::BufReader::new(file))
+            };
+            let sources = input::expand(&paths)?;
+            let code = verify_json::run(&mut *lines, &sources, &seeds, strict, &mut out)?;
             out.flush()?;
             return Ok(code);
         }
@@ -261,7 +366,12 @@ fn run(run: Run) -> Result<i32, Fail> {
                 return Ok(1);
             }
         }
-        Command::Verify { .. } | Command::SetupKeys { .. } => unreachable!("handled above"),
+        Command::Alerts(opts) => {
+            export_alerts(&sources, &opts, &filter, &mut integrity, &mut out)?;
+        }
+        Command::Verify { .. } | Command::VerifyJson { .. } | Command::SetupKeys { .. } => {
+            unreachable!("handled above")
+        }
     }
 
     out.flush()?;

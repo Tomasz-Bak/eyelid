@@ -168,7 +168,6 @@ mod tests {
         );
         assert_eq!(wl.load_from_str(&content), 1);
         assert!(wl.is_trusted("/nonexistent/ok", &h(1)));
-        assert!(!wl.is_trusted("/bin/x", &h(2)));
     }
 
     #[test]

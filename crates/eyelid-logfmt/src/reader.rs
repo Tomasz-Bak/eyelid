@@ -2,6 +2,7 @@
 
 use std::io::{self, ErrorKind, Read};
 
+use crate::body::Body;
 use crate::decoder::{Anomaly, Frame, Step, StreamDecoder};
 
 /// Bytes requested per read.
@@ -12,6 +13,35 @@ const CHUNK: usize = 64 * 1024;
 pub enum Item {
     Frame(Frame),
     Anomaly(Anomaly),
+}
+
+/// Follows which segment the items being read belong to: starts from the segment the reader
+/// was opened in (`None` when unknown, e.g. stdin) and switches on each `SegmentStart` frame.
+/// Observe an item before building a notification from it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SegmentTracker {
+    current: Option<u64>,
+}
+
+impl SegmentTracker {
+    pub fn new(initial: Option<u64>) -> Self {
+        Self { current: initial }
+    }
+
+    pub fn observe(&mut self, item: &Item) {
+        if let Item::Frame(Frame {
+            body: Body::SegmentStart(s),
+            ..
+        }) = item
+        {
+            self.current = Some(s.segment);
+        }
+    }
+
+    /// The segment of the last observed position, `None` when not known yet.
+    pub fn current(&self) -> Option<u64> {
+        self.current
+    }
 }
 
 /// Iterates the frames and anomalies of a byte stream. An I/O error is yielded once; the

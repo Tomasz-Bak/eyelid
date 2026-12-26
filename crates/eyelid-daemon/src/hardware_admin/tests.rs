@@ -157,28 +157,71 @@ impl Drop for Fx {
 #[test]
 fn usage_errors() {
     let fx = Fx::new();
-    for args in [
-        &[][..],
-        &["bogus"],
-        &["accept", "--all"],
-        &["accept", "--reason", "r"],
-        &["accept", "--reason", "r", "--all", "usb:x"],
-        &["accept", "--reason", "r", "--class", "usb", "usb:x"],
-        &["accept", "--reason", "r", "--class", "gpu", "--all"],
-        &["accept", "--reason", "r", "nocolon"],
-        &["accept", "--reason", "r", "gpu:x"],
-        &["accept", "--reason", "  ", "usb:x"],
-        &["accept", "--reason", "bad\u{202e}text", "usb:x"],
-        &["accept", "--reason", &"x".repeat(201), "usb:x"],
-        &["remove", "--reason", "r"],
-        &["remove", "--reason", "r", "--all"],
-        &["show", "--force"],
-        &["diff", "--reason", "r"],
-        &["show", "--bogus"],
-        &["show", "--all=1"],
-    ] {
+    let long = "x".repeat(201);
+    let cases: [(&[&str], &str); 18] = [
+        (&[], "missing command"),
+        (&["bogus"], "unknown command 'bogus'"),
+        (&["accept", "--all"], "--reason is required"),
+        (
+            &["accept", "--reason", "r"],
+            "accept needs either --all or one or more IDs",
+        ),
+        (
+            &["accept", "--reason", "r", "--all", "usb:x"],
+            "accept needs either --all or one or more IDs",
+        ),
+        (
+            &["accept", "--reason", "r", "--class", "usb", "usb:x"],
+            "--class only applies to accept --all",
+        ),
+        (
+            &["accept", "--reason", "r", "--class", "gpu", "--all"],
+            "unknown class 'gpu' (usb pci dmi block net cpu)",
+        ),
+        (
+            &["accept", "--reason", "r", "nocolon"],
+            "'nocolon' is not an ID (expected CLASS:KEY)",
+        ),
+        (
+            &["accept", "--reason", "r", "gpu:x"],
+            "unknown class in ID 'gpu:x'",
+        ),
+        (
+            &["accept", "--reason", "  ", "usb:x"],
+            "--reason must not be empty",
+        ),
+        (
+            &["accept", "--reason", "bad\u{202e}text", "usb:x"],
+            "--reason must not contain control, bidirectional or zero-width characters",
+        ),
+        (
+            &["accept", "--reason", &long, "usb:x"],
+            "--reason is longer than 200 characters",
+        ),
+        (&["remove", "--reason", "r"], "remove needs one or more IDs"),
+        (
+            &["remove", "--reason", "r", "--all"],
+            "--all does not apply to this command",
+        ),
+        (
+            &["show", "--force"],
+            "--force does not apply to this command",
+        ),
+        (
+            &["diff", "--reason", "r"],
+            "--reason does not apply to this command",
+        ),
+        (&["show", "--bogus"], "unknown option '--bogus'"),
+        (&["show", "--all=1"], "--all takes no value"),
+    ];
+    for (args, msg) in cases {
         let ran = fx.run(args);
         assert_eq!(ran.code, 2, "{args:?}: {}", ran.err);
+        assert!(
+            ran.err.starts_with(&format!("eyelidd hardware: {msg}\n")),
+            "{args:?}: {}",
+            ran.err
+        );
         assert!(ran.err.contains("Usage:"), "{args:?}");
     }
     let help = fx.run(&["accept", "--help"]);
@@ -198,6 +241,8 @@ fn show_prints_live_inventory_escaped() {
     assert!(ran.out.contains("  product_name=Box\\x1b[2J\n"));
     assert!(!ran.out.contains('\x1b'));
     let only = fx.run(&["show", "--class", "dmi"]);
+    assert_eq!(only.code, 0, "{}", only.err);
+    assert!(only.out.starts_with("dmi:dmi\n"), "{}", only.out);
     assert!(!only.out.contains("usb:"));
     let id = fx.run(&["show", &format!("usb:{KEY}")]);
     assert!(id.out.starts_with(&format!("usb:{KEY}\n")) && !id.out.contains("dmi:"));
@@ -363,7 +408,14 @@ fn dmi_change_needs_force_but_other_changes_do_not() {
     let fx = Fx::new();
     fx.install_baseline();
     fx.write("sys/class/dmi/id/product_name", "Other\n");
-    assert_eq!(fx.run(&["accept", "--reason", "r", "dmi:dmi"]).code, 1);
+    let before = fx.baseline();
+    let refused = fx.run(&["accept", "--reason", "r", "dmi:dmi"]);
+    assert_eq!(refused.code, 1);
+    assert_eq!(
+        refused.err,
+        "eyelidd hardware: refusing dmi:dmi: its identity changed (product_name); use --force to accept it anyway\neyelidd hardware: nothing written\n"
+    );
+    assert_eq!(fx.baseline(), before);
     let forced = fx.run(&[
         "accept",
         "--reason",
@@ -643,8 +695,14 @@ fn remove_then_accept_cannot_launder_identity_changes() {
         .code,
         0
     );
+    let before = fx.baseline();
     let refused = fx.run(&["accept", "--reason", "r", "dmi:dmi"]);
     assert_eq!(refused.code, 1);
+    assert_eq!(
+        refused.err,
+        "eyelidd hardware: refusing dmi:dmi: it was removed from the baseline earlier; use --force to accept it anyway\neyelidd hardware: nothing written\n"
+    );
+    assert_eq!(fx.baseline(), before);
     let forced = fx.run(&[
         "accept",
         "--all",

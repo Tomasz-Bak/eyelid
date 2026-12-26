@@ -1,0 +1,62 @@
+#!/bin/sh
+# eyelid-notify adapter: appends every notification it receives, as one JSON object per line, to
+# /var/log/eyelid-notify/alerts.jsonl (mode 0640, group eyelid, so log viewers can read it).
+# Enabled in the shipped /etc/eyelid/notify.toml:
+#   [adapter.file]
+#   command = "/usr/local/libexec/eyelid/notify-file"
+#
+# When the file reaches 16 MiB it is renamed to alerts.jsonl.1 (replacing the previous one) and a
+# new file is started, so it never takes more than about 32 MiB. Both settings can be changed with
+# variables set in eyelid-notify's environment and listed in the adapter's pass_env:
+#   NOTIFY_FILE_PATH     absolute path of the file (its directory must exist and be writable)
+#   NOTIFY_FILE_MAX_KB   rotation size in KiB; 0 never rotates
+#
+# The file is a convenience copy for tools (jq, grep, a SIEM forwarder), not evidence: the
+# notifier's account can rewrite it. The sealed log in /var/log/eyelid stays the record
+# (eyelid-log alerts exports the same objects from it, and eyelid-log verify-json --json FILE checks
+# each line against the log through its "src" key). JSON escapes control characters; other
+# text (bidi marks, non-ASCII) is stored as logged, so view it with jq or less rather than cat.
+set -u
+umask 027
+
+file="${NOTIFY_FILE_PATH:-/var/log/eyelid-notify/alerts.jsonl}"
+max_kb="${NOTIFY_FILE_MAX_KB:-16384}"
+
+fail() {
+    echo "notify-file: $*" >&2
+    exit 1
+}
+
+# One notification per run: a single JSON object on one line. Read it, then drain the rest so
+# eyelid-notify's writer never blocks on a full pipe.
+line=""
+IFS= read -r line || true
+cat >/dev/null
+
+case "$line" in
+    '{'*'}') ;;
+    *) fail "input is not one JSON object on one line" ;;
+esac
+case "$file" in
+    /*) ;;
+    *) fail "NOTIFY_FILE_PATH must be an absolute path: $file" ;;
+esac
+case "$max_kb" in
+    '' | *[!0-9]*) fail "NOTIFY_FILE_MAX_KB must be a number of KiB: $max_kb" ;;
+esac
+
+dir="${file%/*}"
+[ -d "${dir:-/}" ] || fail "directory ${dir:-/} does not exist (the service creates /var/log/eyelid-notify)"
+# The directory belongs to the notifier's account; a symlink there was not made by this adapter.
+for f in "$file" "$file.1"; do
+    [ ! -L "$f" ] || fail "$f is a symlink; refusing to write through it"
+done
+
+if [ "$max_kb" -gt 0 ] && [ -f "$file" ]; then
+    size=$(wc -c <"$file") || fail "cannot read the size of $file"
+    if [ "$size" -ge $((max_kb * 1024)) ]; then
+        mv -f -- "$file" "$file.1" || fail "cannot rotate $file"
+    fi
+fi
+
+printf '%s\n' "$line" >>"$file" || fail "cannot append to $file"

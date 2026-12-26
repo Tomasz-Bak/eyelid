@@ -6,9 +6,13 @@
 # notification at or above its min_severity:
 #   - run directly: no shell, no arguments, as user eyelid-notify, one notification at a time
 #   - stdin: one JSON object and a newline
-#       {"type":"alert|log_tamper|notice|anomaly","rule":...,"severity":"low|medium|high|critical",
+#       {"v":1,"type":"alert|log_tamper|notice|anomaly","rule":...,"severity":"low|medium|high|critical",
 #        "time":"YYYY-MM-DDTHH:MM:SS.mmmZ","timestamp_ns":...,"host":...,"pid":N|null,
-#        "comm":...|null,"summary":...,"details":{"key":"value",...}}
+#        "comm":...|null,"summary":...,"details":{"key":"value",...},
+#        "src":{"segment":N|null,"seq":N,"link":"32 hex"}|null}
+#     Check "v" (1) and ignore keys you do not know. details keys are unique (a repeated key is
+#     renamed key#2, key#3, ...). src names the log frame (link identifies it; null for anomaly);
+#     eyelid-log verify-json checks a line against the log. host is not in the log.
 #   - environment: only PATH=/usr/bin:/bin, EYELID_TYPE, EYELID_RULE, EYELID_SEVERITY, EYELID_HOST,
 #     EYELID_PID (empty when unknown), EYELID_COMM, EYELID_SUMMARY (control characters escaped),
 #     and the variables named in pass_env, copied from eyelid-notify's own environment
@@ -25,10 +29,17 @@
 # timeout_secs = 10             optional: 1..3600, default 10
 # pass_env = "NAME OTHER"       optional: upper-case variable names (not PATH or EYELID_*)
 #
-# Shipped adapter: /usr/local/libexec/eyelid/notify-mako shows desktop notifications (notify-send
-# to mako). It needs the desktop user's session bus, so use it from a per-user eyelid-notify
-# started in the session, not from this system service (see README "Desktop notifications").
+# Shipped adapters:
+#   - /usr/local/libexec/eyelid/notify-file appends every notification as one JSON line to
+#     /var/log/eyelid-notify/alerts.jsonl (0640, group eyelid; rotated to alerts.jsonl.1 at 16 MiB;
+#     NOTIFY_FILE_PATH and NOTIFY_FILE_MAX_KB through pass_env change that). Enabled below.
+#   - /usr/local/libexec/eyelid/notify-mako shows desktop notifications (notify-send to mako). It
+#     needs the desktop user's session bus, so use it from a per-user eyelid-notify started in the
+#     session, not from this system service (see README "Desktop notifications").
 #
+[adapter.file]
+command = "/usr/local/libexec/eyelid/notify-file"
+
 # Example: mail critical events through the local MTA with a small script of your own.
 #[adapter.email]
 #command = "/usr/local/libexec/eyelid/notify-email"

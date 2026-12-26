@@ -179,11 +179,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "eyelid-tui"
+name = "eyelid-top"
 version = "0.1.1"
 dependencies = [
  "eyelid-common",
+ "eyelid-hw",
+ "eyelid-log",
  "eyelid-logfmt",
+ "eyelid-tui",
+]
+
+[[package]]
+name = "eyelid-tui"
+version = "0.1.1"
+dependencies = [
  "libc",
 ]
 

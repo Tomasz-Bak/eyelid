@@ -103,4 +103,91 @@ mod tests {
         assert_eq!(unquote("\""), "\"");
         assert_eq!(unquote("bare"), "bare");
     }
+
+    #[test]
+    fn timestamp_validator() {
+        assert!(is_timestamp("2026-12-24T15:04:05Z"));
+        assert!(is_timestamp("0000-01-01T00:00:00Z"));
+        assert!(is_timestamp("9999-12-31T23:59:59Z"));
+        for bad in [
+            "",
+            "2026-12-24T15:04:05",
+            "2026-12-24T15:04:05z",
+            "2026-12-24 15:04:05Z",
+            "2026-12-24T15:04:05.1Z",
+            "2026-13-24T15:04:05Z",
+            "2026-00-24T15:04:05Z",
+            "2026-12-00T15:04:05Z",
+            "2026-12-32T15:04:05Z",
+            "2026-12-24T24:04:05Z",
+            "2026-12-24T15:60:05Z",
+            "2026-12-24T15:04:60Z",
+            "2026-12-24T15:04:+5Z",
+            "+026-12-24T15:04:05Z",
+            "2026/12/24T15:04:05Z",
+            "2026-12-24T15-04-05Z",
+        ] {
+            assert!(!is_timestamp(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn token_and_reason_validators() {
+        assert!(is_token("alice"));
+        assert!(is_token("sha256:ab-cd"));
+        for bad in ["", "a b", "a\tb", "a\u{202E}b", "a\u{200B}", "a\nb"] {
+            assert!(!is_token(bad), "{bad:?}");
+        }
+        assert!(is_reason("replaced the disk, new serial"));
+        assert!(is_reason(&"é".repeat(MAX_REASON_CHARS)));
+        assert!(!is_reason(&"é".repeat(MAX_REASON_CHARS + 1)));
+        for bad in ["", "a\nb", "a\u{202E}b", "a\u{2028}b", "a\u{FEFF}"] {
+            assert!(!is_reason(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn take_field_cuts_at_first_space() {
+        assert_eq!(
+            take_field("by=bob basis=x", "by="),
+            Some(("bob", "basis=x"))
+        );
+        assert_eq!(take_field("by= x", "by="), Some(("", "x")));
+        assert_eq!(take_field("by=bob", "by="), None);
+        assert_eq!(take_field("bye=bob x", "by="), None);
+        assert_eq!(take_field("x by=bob y", "by="), None);
+    }
+
+    #[test]
+    fn audit_fields_parse_into_four_values() {
+        assert_eq!(
+            parse_audit_fields(
+                "changed=2026-12-24T15:04:05Z by=alice basis=manual reason=new disk, same model"
+            ),
+            Some([
+                "2026-12-24T15:04:05Z",
+                "alice",
+                "manual",
+                "new disk, same model"
+            ])
+        );
+        for bad in [
+            "",
+            "changed=2026-12-24T15:04:05Z by=alice basis=manual",
+            "changed=2026-12-24T15:04:05Z by=alice basis=manual reason=",
+            "changed=yesterday by=alice basis=manual reason=x",
+            "changed=2026-12-24T15:04:05Z by= basis=manual reason=x",
+            "changed=2026-12-24T15:04:05Z by=alice basis= reason=x",
+            "by=alice changed=2026-12-24T15:04:05Z basis=manual reason=x",
+            "changed=2026-12-24T15:04:05Z by=alice basis=manual reason=a\u{202E}b",
+            "changed=2026-12-24T15:04:05Z by=alice basis=manual note=x",
+        ] {
+            assert_eq!(parse_audit_fields(bad), None, "{bad:?}");
+        }
+        let long = format!(
+            "changed=2026-12-24T15:04:05Z by=a basis=b reason={}",
+            "x".repeat(MAX_REASON_CHARS + 1)
+        );
+        assert_eq!(parse_audit_fields(&long), None);
+    }
 }

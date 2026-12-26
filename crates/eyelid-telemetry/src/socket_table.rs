@@ -295,6 +295,7 @@ mod tests {
         assert_eq!(t.remove(IPPROTO_UDP, AF_INET6, 4000).unwrap().pid, 2);
         assert_eq!(t.resolve_udp_client(4000, ip("2620:fe::fe")), None);
         assert_eq!(t.get(IPPROTO_UDP, AF_INET, 4000).unwrap().pid, 1);
+        assert!(!t.read().by_pid.contains_key(&2), "pid 2 fully unindexed");
         assert_eq!(t.remove_pid(2), 0);
         assert_eq!(t.remove_pid(1), 1);
         assert!(t.is_empty());
@@ -349,6 +350,7 @@ mod tests {
         assert_eq!(t.remove(IPPROTO_UDP, AF_INET6, 4000), None);
         assert_eq!(t.remove(IPPROTO_UDP, AF_INET, 4000).unwrap().pid, 1);
         assert_eq!(t.remove(IPPROTO_UDP, AF_INET, 4000), None);
+        assert!(t.read().by_pid.is_empty(), "pid index is cleaned");
         assert_eq!(t.remove_pid(1), 0);
     }
 
@@ -363,8 +365,9 @@ mod tests {
         assert_eq!(t.len(), 1);
         assert!(t.get(IPPROTO_UDP, AF_INET, 4002).is_some());
         // Purged PIDs leave no index residue.
-        assert_eq!(t.remove_pid(1), 0);
-        assert_eq!(t.remove_pid(2), 0);
+        let mut pids: Vec<u32> = t.read().by_pid.keys().copied().collect();
+        pids.sort();
+        assert_eq!(pids, [3]);
     }
 
     #[test]

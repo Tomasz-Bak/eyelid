@@ -10,6 +10,20 @@ under **Changed** with the migration path.
 
 ### Added
 
+- `eyelid-log verify-json --json FILE|- [--key-file F]... [--strict] [PATH...]` checks notification
+  JSON lines (`eyelid-log alerts`, `notify-file`'s `alerts.jsonl`, `eyelid-top` exports) against
+  the sealed log: each line is parsed strictly, the frame named by `src.link` is looked up, the
+  notification rebuilt from it must equal the line (`MISMATCH <field>`, `not found`,
+  `invalid: ...`, `unverifiable` for anomalies) and the seal covering the frame is reported
+  (`valid`, `unchecked`, `unsealed`, `not yet covered`) or fails the line (`SEAL INVALID`, `LATE`,
+  `CHAIN BROKEN`, `NOT COVERED`, `STRIPPED`, `UNCHECKED`; `--strict` also fails unsealed, unchecked,
+  not yet covered and unverifiable lines). A frame is covered only by a seal reached through an
+  unbroken chain and continuous segments. `host` is not covered, and on a run that declared no
+  sealing it proves consistency with the log, not authenticity.
+- CSV exports of `eyelid-log alerts` and `eyelid-top` gain the columns `segment,seq,link` after
+  `details`, the same provenance as the JSON `src`.
+- `eyelid_logfmt::json`, a strict RFC 8259 parser (no duplicate keys, depth limit 64) used by
+  `verify-json`, and `SegmentTracker` to learn the segment of a frame while reading.
 - Hardware inventory and USB monitoring in `eyelidd`. At every start it records six classes
   (`usb`, `pci`, `dmi`, `block`, `net`, `cpu`) as `hw_inventory` frames with a digest, and while
   running it logs kernel device events (USB, PCI, disk and network device add, remove, change,
@@ -37,7 +51,32 @@ under **Changed** with the migration path.
 - `eyelid-log`: `--type device_event|hw_inventory|device` for `filter`, a `Devices` section in
   `summary`, `Devices near T` in `timeline --pid N --at T`, and the new `eyelid-log hardware
   [--run N | --at T] [--class C]...` that reassembles an inventory and re-checks its digest.
-- `eyelid-top`: a Devices tab (key `5`) with recent device events and the USB devices present.
+- `eyelid-top` is rebuilt as a dashboard with six tabs (`1` Alerts, `2` Hardware, `3` Processes,
+  `4` Connections, `5` DNS, `6` Events). Selections follow their row while rows arrive, `/`
+  filters, Enter opens details, `S` summarizes the current run, `?` shows the keys.
+  - Alerts: every alert and log tamper event of the run, with a severity floor (`s`), unseen
+    markers (`a`) and drill-downs to the process report and timeline of an alert (`r`, `t`) and
+    to its device (`h`).
+  - Hardware: all six device classes with each item compared to the hardware baseline file
+    (`known`, `NEW`, `CHANGED`, `tombstoned`, `MISSING`), the inventory digest check, recent device
+    events and item details. A warning shows when the daemon logged another baseline fingerprint
+    than the file has now. `a` shows the `eyelidd hardware accept` command; `eyelid-top` itself
+    never writes anything.
+  - Reports, timelines and summaries of a process or the whole run open in a popup.
+  - History: at start the current daemon run before the replay window is read in the
+    background (`--history-mb`, default 256; `--no-history`), so alerts and devices are not
+    lost to a short replay. The header shows progress, `history truncated` or
+    `history approximate`.
+  - `e` exports the listed alerts; `eyelid-top --export-alerts FILE [--format jsonl|csv]
+    [--force]` does the same without a terminal. `--snapshot COLSxROWS[:TAB]` prints one screen
+    as plain text. `--baseline PATH` names another baseline file.
+- `eyelid-log alerts`: exports the alerts of the log, oldest first, as JSON lines (the alert
+  object `eyelid-notify` passes to adapters) or CSV, with `--min-severity`, `--rule`, `--kind`
+  (default `alert,log_tamper`), `--since`, `--until`, `--host` and `-o FILE [--force]`. Export
+  files are created with mode 0600 and never replaced without `--force`. CSV fields are quoted
+  and escaped, and a leading `=`, `+`, `-`, `@`, tab or CR is neutralised so a spreadsheet does
+  not run it.
+- `man eyelid-top`; `install.sh` installs it and `uninstall.sh` removes it.
 - Manual pages describe the new subcommands, options and rules.
 - `install.sh --early-boot` installs the early-boot loader as `/usr/local/sbin/eyelid-init`.
   Every later `install.sh` updates an installed loader so it matches `eyelidd`, and refuses
@@ -45,11 +84,30 @@ under **Changed** with the migration path.
   The `init=` kernel parameter is still added by hand. `install.sh` warns when the kernel
   command line names `init=/usr/local/sbin/eyelid-init` but the loader is not installed.
 
+- Shipped notification adapter `/usr/local/libexec/eyelid/notify-file`, enabled in the
+  `notify.toml` template: it appends every notification as one JSON line to
+  `/var/log/eyelid-notify/alerts.jsonl` (`0640`, readable by group `eyelid`), rotated to
+  `alerts.jsonl.1` at 16 MiB. `NOTIFY_FILE_PATH` and `NOTIFY_FILE_MAX_KB` (through `pass_env`)
+  change the file and the size. An existing `notify.toml` is kept; `install.sh` prints a hint
+  when it lacks the `[adapter.file]` table. `uninstall.sh --purge` removes
+  `/var/log/eyelid-notify`.
+
 Eyelid only logs and alerts about hardware. Blocking devices (USBGuard-style) is planned for a
 future release; nothing in this version authorizes or deauthorizes a device.
 
 ### Changed
 
+- Notification JSON payload v1 (adapter stdin, `alerts.jsonl`, `eyelid-log alerts`, `eyelid-top`
+  exports): every object now starts with `"v":1` and ends with
+  `"src":{"segment":N|null,"seq":N,"link":"<32 hex>"}` (`null` for `anomaly`). Adapters that
+  match the exact key set, the exact line text or the last key must be updated; they should check
+  `v` and ignore keys they do not know. A `details` key that occurs more than once is now
+  renamed from its second occurrence on (`key`, `key#2`, `key#3`), so `details` keys are unique.
+- `eyelid-top`: tabs are renumbered (Alerts `1`, Hardware `2`, Processes `3`, Connections `4`,
+  DNS `5`, Events `6`). Alerts and log tamper events are rows in the Alerts tab and no longer
+  replace the header message; the header turns red only for a daemon notice.
+- The terminal UI code is a separate crate, `eyelid-tui`; `eyelid-top` itself contains no
+  `unsafe` code. Build the dashboard with `-p eyelid-top`.
 - Log format: new frame kinds 15 (`device_event`) and 16 (`hw_inventory`). The format version
   stays 1, but 0.1.x readers (`eyelid-log`, `eyelid-top`, `eyelid-notify` of 0.1.x) reject a log
   that contains these frames. Upgrade the readers together with the daemon, or keep logs

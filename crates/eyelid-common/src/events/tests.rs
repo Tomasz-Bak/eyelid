@@ -164,20 +164,6 @@ fn qtype_and_rcode_names() {
 }
 
 #[test]
-fn exit_event_new_has_no_duration() {
-    let e = ProcessExitEvent::new(3, -1, 99);
-    assert_eq!(
-        e,
-        ProcessExitEvent {
-            pid: 3,
-            exit_code: -1,
-            duration_ms: None,
-            timestamp_ns: 99
-        }
-    );
-}
-
-#[test]
 fn exe_hash_hex_is_lowercase_64_chars() {
     let mut p = exec_event();
     assert_eq!(p.exe_hash_hex(), None);
@@ -187,44 +173,6 @@ fn exe_hash_hex_is_lowercase_64_chars() {
     p.exe_hash = Some(h);
     let hex = p.exe_hash_hex().unwrap();
     assert_eq!(hex, format!("ab{}0f", "00".repeat(30)));
-}
-
-#[test]
-fn from_impls_pick_the_matching_variant_and_timestamp() {
-    let mut p = exec_event();
-    p.timestamp_ns = 1;
-    let r: TelemetryRecord = p.into();
-    assert_eq!(
-        (r.event_type(), r.timestamp_ns()),
-        (EventType::ProcessExec, 1)
-    );
-
-    let r: TelemetryRecord = ProcessExitEvent::new(1, 0, 2).into();
-    assert_eq!(
-        (r.event_type(), r.timestamp_ns()),
-        (EventType::ProcessExit, 2)
-    );
-
-    let mut s = sock_event();
-    s.timestamp_ns = 3;
-    let r: TelemetryRecord = s.into();
-    assert_eq!(
-        (r.event_type(), r.timestamp_ns()),
-        (EventType::SocketState, 3)
-    );
-
-    let mut d = dns_event();
-    d.timestamp_ns = 4;
-    let r: TelemetryRecord = d.into();
-    assert_eq!((r.event_type(), r.timestamp_ns()), (EventType::DnsQuery, 4));
-
-    let mut e = enc_event();
-    e.timestamp_ns = 5;
-    let r: TelemetryRecord = e.into();
-    assert_eq!(
-        (r.event_type(), r.timestamp_ns()),
-        (EventType::EncryptedDns, 5)
-    );
 }
 
 #[test]
@@ -374,15 +322,18 @@ fn record_lines_escape_host_controlled_names() {
 }
 
 #[test]
-fn ansi_codes_differ_per_record_kind() {
+fn ansi_codes_per_record_kind() {
+    let mut malformed = dns_event();
+    malformed.action = DnsAction::Malformed;
     let recs: Vec<TelemetryRecord> = vec![
         exec_event().into(),
         ProcessExitEvent::new(1, 0, 0).into(),
         sock_event().into(),
         dns_event().into(),
         enc_event().into(),
+        malformed.into(),
     ];
-    let mut codes: Vec<String> = recs
+    let codes: Vec<String> = recs
         .iter()
         .map(|r| {
             let a = r.format_ansi();
@@ -390,7 +341,15 @@ fn ansi_codes_differ_per_record_kind() {
             a[start..a.find('m').unwrap()].to_string()
         })
         .collect();
-    codes.sort();
-    codes.dedup();
-    assert_eq!(codes.len(), 5);
+    assert_eq!(
+        codes,
+        [
+            "\x1b[1;36",
+            "\x1b[0;90",
+            "\x1b[0;35",
+            "\x1b[1;32",
+            "\x1b[1;33",
+            "\x1b[1;35"
+        ]
+    );
 }

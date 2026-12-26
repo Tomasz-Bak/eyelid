@@ -283,6 +283,11 @@ fn accept_bounds_items_like_compare_does() {
     let text = b.render();
     assert_eq!(Baseline::parse(&text).unwrap(), b);
     assert!(compare(&b, DeviceClass::Usb, &[scanned]).is_empty());
+    let i = b.items(DeviceClass::Usb).next().unwrap();
+    assert_eq!(i.key.len(), DEVICE_MAX_KEY);
+    assert_eq!(i.attr("product"), Some("é".repeat(256).as_str()));
+    assert_eq!(i.attr("Bad Name"), None);
+    assert_eq!(i.attr("vendor_id"), Some("046d"));
 }
 
 #[test]
@@ -341,8 +346,7 @@ fn from_inventory_annotates_every_item() {
 #[test]
 fn fingerprint_is_16_hex_and_content_sensitive() {
     let a = Baseline::fingerprint_hex("a");
-    assert_eq!(a.len(), 16);
-    assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(a, blake3::hash(b"a").to_hex()[..16]);
     assert_ne!(a, Baseline::fingerprint_hex("b"));
 }
 
@@ -459,11 +463,31 @@ fn compare_ignores_duplicate_keys_and_unbounded_values() {
         item(DeviceClass::Pci, "s", &[("vendor", "1")]),
         ann("install"),
     );
-    let cur = vec![
-        item(DeviceClass::Pci, "s", &[("vendor", "1")]),
-        item(DeviceClass::Pci, "s", &[("vendor", "1")]),
-    ];
-    assert!(compare(&b, DeviceClass::Pci, &cur).is_empty());
+    // Of several items with one key the first counts.
+    let one = item(DeviceClass::Pci, "s", &[("vendor", "1")]);
+    let two = item(DeviceClass::Pci, "s", &[("vendor", "2")]);
+    assert!(compare(&b, DeviceClass::Pci, &[one.clone(), two.clone()]).is_empty());
+    assert!(matches!(
+        &compare(&b, DeviceClass::Pci, &[two, one])[..],
+        [ItemDiff::Changed { new, .. }] if new.attr("vendor") == Some("2")
+    ));
+
+    // A value past the bound is compared in its clamped form.
+    let mut b = Baseline::default();
+    b.accept(
+        item(
+            DeviceClass::Pci,
+            "s",
+            &[("vendor", &"x".repeat(DEVICE_MAX_ATTR_VALUE))],
+        ),
+        ann("install"),
+    );
+    let long = item(
+        DeviceClass::Pci,
+        "s",
+        &[("vendor", &"x".repeat(DEVICE_MAX_ATTR_VALUE + 50))],
+    );
+    assert!(compare(&b, DeviceClass::Pci, &[long]).is_empty());
 }
 
 #[test]

@@ -10,7 +10,7 @@ Needs the tools under Prerequisites. `install.sh` detects the init system: syste
 **1. Build** (as your user):
 
 ```bash
-cargo build --release -p eyelid-daemon -p eyelid-init -p eyelid-tui -p eyelid-log -p eyelid-notify
+cargo build --release -p eyelid-daemon -p eyelid-init -p eyelid-top -p eyelid-log -p eyelid-notify
 ```
 
 **2. Install and start** (as root). This creates the `eyelid` accounts, installs the binaries, configs and services, and starts `eyelidd` and `eyelid-notify`. `--viewer` lets your user read the log; log out and back in for the group to apply.
@@ -40,11 +40,13 @@ sudo eyelid-log setup-keys
 **5. Look at what it records:**
 
 ```bash
-eyelid-top                                                # live dashboard of the current log
+eyelid-top                                                # live dashboard: alerts, hardware, processes, connections, DNS
 eyelid-log summary /var/log/eyelid                        # counts, top processes and domains, alerts
+eyelid-log alerts --min-severity high --format csv -o a.csv  # export alerts (JSON lines or CSV)
 eyelid-log filter --type dns_query /var/log/eyelid        # records of one type
 eyelid-log hardware /var/log/eyelid                       # hardware inventory of the newest run
 eyelid-log verify --key-file seed.txt /var/log/eyelid     # chain and seals; best run off-host
+eyelid-log verify-json --json /var/log/eyelid-notify/alerts.jsonl --key-file seed.txt /var/log/eyelid  # alert lines vs the log
 ```
 
 **6. Optional: record from early boot.** `eyelid-init` attaches the taps before the init system starts, so udev, module loading and early services are in the log as well (see "Early Boot Monitoring"). `install.sh --early-boot` installs it as `/usr/local/sbin/eyelid-init`; later runs of `install.sh` keep an installed loader in step with `eyelidd`, with or without the option. Adding the kernel parameter that runs it stays a manual step. What happens when the `init=` program is missing depends on the boot path. Without an initramfs the kernel panics. With an initramfs, its init decides: ugrd, for example, warns on the console and starts `/sbin/init`, so the system boots normally without early monitoring and only `Running init: /sbin/init` appears in `dmesg`; other initramfs generators may drop to a rescue shell. So the binary must be on the root filesystem, not on a separate `/usr` that the initramfs does not mount, and you should try it for one boot and check `dmesg` (below) before making it permanent.
@@ -102,7 +104,7 @@ Eyelid couples kernel-level process and socket tracing via eBPF with a passive D
 cargo check --workspace
 
 # Build daemon, early-boot loader, TUI, log tool and notifier binaries in release mode
-cargo build --release -p eyelid-daemon -p eyelid-init -p eyelid-tui -p eyelid-log -p eyelid-notify
+cargo build --release -p eyelid-daemon -p eyelid-init -p eyelid-top -p eyelid-log -p eyelid-notify
 ```
 
 </details>
@@ -337,7 +339,7 @@ With `--format binary` (the service default) `eyelidd` writes the log itself, so
 └── current.elog -> eyelidd-0000000002.elog
 ```
 
-Each segment starts with a `SegmentStart` frame and ends with `SegmentEnd` (rotation), `Shutdown` (clean stop) or nothing (crash). Every frame carries a BLAKE3 link to the previous one, across segments and runs, so any reader detects edited, deleted or inserted frames. Read it with `eyelid-log` (`filter`, `summary`, `timeline`, `verify`); `eyelid-top` follows `current.elog`. There is no JSON output.
+Each segment starts with a `SegmentStart` frame and ends with `SegmentEnd` (rotation), `Shutdown` (clean stop) or nothing (crash). Every frame carries a BLAKE3 link to the previous one, across segments and runs, so any reader detects edited, deleted or inserted frames. Read it with `eyelid-log` (`filter`, `summary`, `timeline`, `verify`, `verify-json`); `eyelid-top` follows `current.elog`. There is no JSON output.
 
 Rotation and retention are done by the daemon (through a small forked log keeper that holds only `CAP_LINUX_IMMUTABLE`), not by logrotate. Configure them in `[log]` of `/etc/eyelid/eyelid.toml` (`--log-dir` overrides `dir`):
 
@@ -361,7 +363,7 @@ A custom `[log] dir` must exist and be `eyelid:eyelid` `0750` (the services only
 <summary><h2>Log Integrity</h2></summary>
 
 - **Append-only.** The keeper sets `chattr +a` on every segment it creates (`[log] append_only`), so the kernel refuses truncate, rename, delete and in-place writes until root clears the flag. Where the filesystem does not support it, the daemon writes a notice and carries on. The keeper holds only `CAP_LINUX_IMMUTABLE`, plus `CAP_DAC_OVERRIDE | CAP_FOWNER` when the daemon runs as root without `--user`.
-- **Tamper tap.** `eyelidd` marks the log directory with `fanotify` (Linux 5.9+) and writes a `log_tamper` frame (pid, `comm`, operations) for every create, delete, rename, `chattr` or close-after-write not made by the daemon or keeper; `eyelid-top` turns its header red. The tap is best-effort: it is skipped with one `eyelidd: log tap disabled: <reason>` line when the kernel refuses, and it cannot see root clearing the flag and killing the daemon.
+- **Tamper tap.** `eyelidd` marks the log directory with `fanotify` (Linux 5.9+) and writes a `log_tamper` frame (pid, `comm`, operations) for every create, delete, rename, `chattr` or close-after-write not made by the daemon or keeper; `eyelid-top` lists it in its Alerts tab. The tap is best-effort: it is skipped with one `eyelidd: log tap disabled: <reason>` line when the kernel refuses, and it cannot see root clearing the flag and killing the daemon.
 - **Chain.** Always on, unkeyed: anyone can run `eyelid-log verify` and see a `ChainBreak`, sequence gap or missing segment at the exact offset.
 - **Seals.** Heartbeat, rotation and shutdown frames carry a forward-secure keyed MAC (modelled on journald FSS). The key ratchets once per epoch (15 minutes by default; `setup-keys --epoch` sets it, 1m to 1d) and the old key is overwritten, so root at time t cannot forge frames sealed before t. Without a seal key the daemon runs unsealed (chained only) and `verify` says so.
 
@@ -387,7 +389,7 @@ eyelid-log verify --strict /var/log/eyelid   # also fails on unclean stops, a to
 <details>
 <summary><h2>Detection Rules &amp; Notifications</h2></summary>
 
-`eyelidd` checks telemetry against a ruleset and writes each match to the log as a separate `alert` frame. `eyelid-notify` follows the log and forwards alerts, log tamper events, daemon notices and log integrity anomalies. `eyelid-log summary` lists alerts in its **Alerts** section, and `eyelid-top` shows the latest alert, notice or tamper message in its red header.
+`eyelidd` checks telemetry against a ruleset and writes each match to the log as a separate `alert` frame. `eyelid-notify` follows the log and forwards alerts, log tamper events, daemon notices and log integrity anomalies. `eyelid-log summary` lists alerts in its **Alerts** section, `eyelid-top` lists them in its Alerts tab (a daemon notice turns its header red), and `eyelid-log alerts` or `eyelid-top --export-alerts` exports them as JSON lines or CSV (see Dashboard).
 
 ```mermaid
 flowchart LR
@@ -487,14 +489,52 @@ Adapters keep their own settings (recipients, tokens) in their own files. Unknow
 The input an adapter receives:
 
 ```json
-{"type":"alert","rule":"hash_mismatch","severity":"critical","time":"2026-12-19T10:04:05.123Z","timestamp_ns":1797674645123000000,"host":"web1","pid":4242,"comm":"ls","summary":"binary /usr/bin/ls does not match the manifest","details":{"path":"/usr/bin/ls","expected":"7f1e…","actual":"02a9…","uid":"0","ppid":"4100"}}
+{"v":1,"type":"alert","rule":"hash_mismatch","severity":"critical","time":"2026-12-19T10:04:05.123Z","timestamp_ns":1797674645123000000,"host":"web1","pid":4242,"comm":"ls","summary":"binary /usr/bin/ls does not match the manifest","details":{"path":"/usr/bin/ls","expected":"7f1e…","actual":"02a9…","uid":"0","ppid":"4100"},"src":{"segment":3,"seq":1042,"link":"9c41d0e7a2b35f6819ae04c7d2b8f130"}}
 ```
+
+- **`v`** is the schema version, the number `1`. An adapter must check it and ignore keys it does not know; a change that removes or retypes a field raises `v`.
+- **`details`** is an object of string values with unique keys. A key a notification carries more than once is renamed from its second occurrence on: `key`, `key#2`, `key#3`, … (the same in JSON and CSV).
+- **`src`** is the last key and says where the notification came from: `seq` is the frame's sequence number in its segment, `link` its 16-byte chain link as 32 lowercase hex digits (enough to find the frame), `segment` the segment index, or `null` when the reader does not know it. `src` is `null` for `anomaly` notifications, which have no frame. `eyelid-log verify-json` uses it to check a line against the log (below).
+- **`host`** is the name of the machine that produced the JSON. It is not in the log, so nothing can verify it.
 
 All `details` values are strings. Process-controlled text (`comm`, paths, `summary`) is escaped in the JSON and in the stderr line, but an adapter must still treat it as untrusted, for example before putting it into a mail header or a shell command.
 
+### Alert file (`notify-file`)
+
+The shipped template enables one adapter for the system service, `/usr/local/libexec/eyelid/notify-file`:
+
+```toml
+[adapter.file]
+command = "/usr/local/libexec/eyelid/notify-file"
+```
+
+It appends every notification, the JSON object above, as one line to `/var/log/eyelid-notify/alerts.jsonl`. The file is `0640 eyelid-notify:eyelid`, so members of group `eyelid` can read it, e.g. `jq 'select(.severity == "critical")' /var/log/eyelid-notify/alerts.jsonl` or a log shipper for a SIEM.
+- **Rotation:** at 16 MiB the file is renamed to `alerts.jsonl.1`, replacing the previous one, so both together stay around 32 MiB.
+- **Settings:** set `NOTIFY_FILE_PATH` (absolute path; the directory must exist and be writable by the notifier) or `NOTIFY_FILE_MAX_KB` (`0` never rotates) in eyelid-notify's environment and list them in the adapter's `pass_env`.
+- **Directory:** `/var/log/eyelid-notify` (`0750 eyelid-notify:eyelid`) is created by the tmpfiles entry (systemd) or the init script (OpenRC). The systemd unit allows writes there and nowhere else.
+- **Not evidence:** the notifier's account can rewrite the file. The sealed log in `/var/log/eyelid` stays the record, and `eyelid-log alerts` exports the same objects from it.
+- **Upgrades:** an existing `notify.toml` is never rewritten. `install.sh` prints a hint when it lacks the `[adapter.file]` table; add the table to enable the file. `uninstall.sh` keeps `/var/log/eyelid-notify`, `--purge` removes it.
+
+The adapter refuses to write through a symlink and rejects input that is not one JSON object on one line. JSON escapes control characters, but other text (bidi marks, non-ASCII) is stored as logged, so read the file with `jq` or `less` rather than `cat`.
+
+#### Checking a JSON line against the log
+
+Because the file is not evidence, `eyelid-log verify-json` checks each line against the sealed log: it parses the line strictly, finds the frame named by `src.link`, rebuilds the notification from that frame and compares it with the line (key order ignored; `host` is taken from the line):
+
+```bash
+eyelid-log verify-json --json /var/log/eyelid-notify/alerts.jsonl --key-file seed.txt /var/log/eyelid
+eyelid-log alerts --min-severity high | eyelid-log verify-json --json - /var/log/eyelid   # a pipeline
+```
+
+Each line gets one result: `verified (seal valid|unchecked|unsealed|not yet covered)`, `MISMATCH <field path>` (an edited field), `not found` (no frame with that link, for example a forged link or a retired segment), `invalid: <reason>`, `unverifiable (src is null)` for anomalies, or `SEAL <STATE> (<why>)`. A summary line follows: `lines N verified V mismatch M not_found F invalid I unverifiable U seal_failed S result ok|failed (host is not covered by the log)`. Decoder anomalies met while scanning give a warning on stderr pointing to `eyelid-log verify`.
+
+A notification frame has no seal of its own. It is covered by the next seal-bearing frame (heartbeat, rotation, shutdown), and only if every frame from it up to that seal is linked and the segment boundaries continue (the next file's `SegmentStart` names the previous segment, seq and link). `not yet covered` is only for frames after the last seal of the last scanned file, the live tail. The `SEAL` states are: `INVALID` (forged or damaged seal), `LATE`, `CHAIN BROKEN` (the chain breaks at or after the frame, before its seal), `NOT COVERED` (no intact seal follows the frame, for example the tail of a crashed segment or a next segment that does not continue the previous one), `STRIPPED` (an unsealed trailer in a run whose `Boot` declared sealing) and `UNCHECKED` (the seal does not verify with the given key files; only with `--key-file`). With `--strict`, `UNSEALED`, `UNCHECKED` and `NOT YET COVERED` fail as well as unverifiable lines; given any `--key-file`, an unchecked seal fails. Exit status 0 only when every line is verified (unverifiable lines too, without `--strict`), 1 otherwise (also an unreadable `--json` file or a missing log), 2 on a usage error. `host` is not covered.
+
+This proves that the line says what the log says, not that the log is intact: `eyelid-log verify` is still what proves the log itself. Authenticity needs a sealed run. In a run whose `Boot` declared no sealing, a forger who rewrites or appends correctly linked frames cannot be told from the genuine run, so on unsealed logs `verify-json` proves consistency with the log file as it is, not authenticity.
+
 ### Desktop notifications (mako)
 
-`install.sh` ships one adapter, `/usr/local/libexec/eyelid/notify-mako`. It shows each notification as a desktop notification with `notify-send` (libnotify) through the session's notification daemon: mako, or any other `org.freedesktop.Notifications` server.
+`install.sh` also ships `/usr/local/libexec/eyelid/notify-mako`. It shows each notification as a desktop notification with `notify-send` (libnotify) through the session's notification daemon: mako, or any other `org.freedesktop.Notifications` server.
 
 Only the logged-in user can reach their session bus, so this adapter runs in a second, per-user `eyelid-notify` started from the compositor, not in the system service. That user must be able to read the log; install with `--viewer USER` or add them to group `eyelid`.
 
@@ -688,7 +728,7 @@ eyelid-log hardware --at 2026-12-24T12:00:00Z /var/log/eyelid
 - `--type device_event`, `hw_inventory` or `device` (both) select the new frames; `filter` prints them only when named, so existing output is unchanged. They honour `--since`/`--until`; `--pid`, `--comm`, `--domain` and `--exe-hash` exclude them.
 - **Devices** (in `summary`): event counts by class and action, the USB devices seen with first and last sighting, and per daemon run the item count and digest of each class, flagged `CHANGED since the previous run` when the digest differs.
 - `eyelid-log hardware` reassembles the inventory parts, checks that all are present and recomputes the digest (`verified`, `unverified` or `MISMATCH`). Any warning exits 1. `--run N` counts daemon runs from 1; `--at T` takes the newest inventory per class at or before T; `--class` is repeatable.
-- `eyelid-top` has a **5 Devices** tab (Tab and Shift-Tab cycle through all tabs): recent device events on top, the USB devices present now below, and a `usb N` counter in the counters line. `/` filters both panes.
+- `eyelid-top` has a **2 Hardware** tab: the six classes, each item with its status against the baseline (`known`, `NEW`, `CHANGED`, `tombstoned`, `MISSING`) and its inventory check, and recent device events; Enter shows an item. `a` shows the `eyelidd hardware accept` command (see Dashboard).
 
 ### Limits
 
@@ -699,6 +739,46 @@ eyelid-log hardware --at 2026-12-24T12:00:00Z /var/log/eyelid
 - Text chosen by a device (USB strings, serials) is escaped in alerts and by `eyelid-log`, bidirectional and zero-width characters as `\u{…}`.
 - The log format gains two frame kinds (15 `device_event`, 16 `hw_inventory`); 0.1.x readers reject a log that contains them.
 - A `rules.toml` kept from an older install has no device rules; copy the `[hardware_change]` and `[usb_*]` sections from `init/rules.toml`, then reload.
+
+</details>
+
+<details>
+<summary><h2>Dashboard (<code>eyelid-top</code>)</h2></summary>
+
+`eyelid-top` is a read-only live view of the log. It needs read access to the log: root or membership in group `eyelid` (`install.sh --viewer USER`). It never writes to the log or the baseline; the only file it ever writes is an alert export you ask for.
+
+```
+Usage: eyelid-top [--replay-mb N] [--history-mb N] [--no-history] [--baseline PATH]
+                  [--snapshot COLSxROWS[:TAB]]
+                  [--export-alerts FILE [--format jsonl|csv] [--force]] [PATH|-]
+```
+
+At start it replays the last 16 MiB of the log (`--replay-mb`), then follows it. In the background it also reads the older part of the **current daemon run** (at most `--history-mb`, default 256) and merges it in at the point where the replay begins, so the Alerts and Hardware tabs do not start empty. The header shows `history N%` while it runs, `history truncated` when the run is larger than the budget and `history approximate` when live device frames could not all be reconciled. `--no-history` skips it; standard input (`-`) has none.
+
+| Tab | Shows |
+|---|---|
+| `1` Alerts | alerts and log tamper events, newest first; unseen ones in bold; the header counts unseen alerts by severity |
+| `2` Hardware | the six device classes, their items with a status against the baseline file, and recent device events |
+| `3` Processes | live processes with parent, age, hash and path |
+| `4` Connections | live sockets with owning process |
+| `5` DNS | recent queries and the domains seen |
+| `6` Events | the raw event lines |
+
+Keys: `1`-`6`, Tab and Shift-Tab switch tabs; Up/Down or `j`/`k`, PgUp/PgDn, Home/End or `g`/`G` move the selection (it follows its row while rows arrive); `/` filters; Enter shows details of the row; `S` summarizes the current run; `p` pauses; `?` shows help; `q` or Ctrl-C quits. In Alerts, `s` cycles the severity floor (all, medium+, high+, critical), `a` marks all seen and `e` exports the listed rows; in an alert's details `r` shows a report and `t` a timeline of its process, `h` jumps to its device. In Hardware, Left/Right switch panes and `a` shows the `eyelidd hardware accept` command for the device (it is never run for you). In Processes and Connections, Enter is the process report and `t` its timeline.
+
+**Hardware statuses** compare every item with `/etc/eyelid/hardware.toml` (`--baseline PATH`): `known`, `NEW`, `CHANGED`, `tombstoned`, `MISSING` (in the baseline, not present) or `no baseline`. This is what the *file* says. The daemon's alerts are authoritative: it uses the baseline it loaded, and when it has logged a different fingerprint than the file has now, the tab warns that the daemon has not loaded the file's current content (reload with `sudo rc-service eyelidd reload` or `sudo systemctl reload eyelidd`). Each class also shows whether its logged inventory digest is `verified`, `incomplete` or `MISMATCH`.
+
+**Alert export.** `e` in the Alerts tab asks for a file name (prefilled `./eyelid-alerts-<UTC time>.jsonl`; `.csv` gives CSV), asks before replacing an existing file and exports the rows currently listed. Without a terminal:
+
+```bash
+eyelid-top --export-alerts alerts.jsonl                  # every alert and log tamper event of the run
+eyelid-top --export-alerts alerts.csv --force            # CSV from the extension; replace the file
+eyelid-top --snapshot 200x50:hardware                    # one screen as plain text (alerts|hardware|processes|connections|dns|events)
+eyelid-log alerts --min-severity high --since 1d         # the same export straight from the log files
+eyelid-log alerts --format csv -o alerts.csv /var/log/eyelid
+```
+
+JSON lines are the alert object `eyelid-notify` hands to adapters (schema `v` 1, with `src` provenance; see Adapters), and `eyelid-log verify-json` checks them against the log. CSV has the columns `time,timestamp_ns,type,severity,rule,host,pid,comm,summary,details,segment,seq,link` (the last three are `src`, empty when unknown or absent; repeated `details` keys are renamed `key#2`, …), every field quoted, untrusted text escaped, and a leading `'` on fields that start with `=`, `+`, `-`, `@`, tab or CR so spreadsheets do not run them. Export files are created `0600` and an existing file is never replaced without `--force` (or the `y` at the prompt). `eyelid-log alerts` selects with `--min-severity`, `--rule`, `--kind alert|log_tamper|notice|anomaly` (default `alert,log_tamper`), `--since`, `--until`, `--host`. Exit status 0 on success, 1 on failure, 2 on a usage error. See `man eyelid-top` and `man eyelid-log`.
 
 </details>
 
@@ -751,8 +831,9 @@ crates/
 ├── eyelid-telemetry  # BLAKE3 hasher with inode cache, concurrent SocketTable, whitelist, integrity manifest, DNS blocklist, exe-helper protocol, detection rules
 ├── eyelid-logfmt     # Binary log format: frames (incl. device_event, hw_inventory), hash chain, forward-secure seals, segment history
 ├── eyelid-daemon     # Master coordinator engine, standalone eyelidd binary, signals & privilege dropping
-├── eyelid-tui        # Terminal dashboard (eyelid-top; Devices tab)
-├── eyelid-log        # Log reader: filter, summary, per-process timeline, point-in-time report, hardware inventory, verify, setup-keys (eyelid-log)
+├── eyelid-tui        # Terminal UI framework (library): raw terminal, buffer, widgets, event loop; the only unsafe code of the UI
+├── eyelid-top        # Terminal dashboard (eyelid-top binary): tabs, history backfill, baseline comparison, alert export; no unsafe
+├── eyelid-log        # Log reader: filter, summary, per-process timeline, point-in-time report, hardware inventory, alert export, verify, setup-keys (eyelid-log)
 └── eyelid-notify     # Notifier: follows the log, forwards alerts and tamper events to syslog and adapter programs (eyelid-notify)
 init/
 ├── eyelid.toml       # Production configuration template
@@ -760,6 +841,7 @@ init/
 ├── blocklist.txt     # DNS blocklist template (comments only)
 ├── notify.toml       # Notification adapter list template
 ├── adapters/
+│   ├── notify-file   # Alert file adapter (JSON lines in /var/log/eyelid-notify, enabled by default)
 │   └── notify-mako   # Desktop notification adapter (notify-send to mako)
 ├── whitelist.txt     # Trusted executable hash whitelist template
 ├── hooks/
@@ -777,7 +859,8 @@ init/
 man/
 ├── eyelidd.8         # Daemon manual page (section 8)
 ├── eyelid-log.1      # Log reader manual page
-└── eyelid-notify.1   # Notifier manual page
+├── eyelid-notify.1   # Notifier manual page
+└── eyelid-top.1      # Dashboard manual page
 docker/
 ├── Dockerfile        # Test image (toolchain, dnsmasq, dig, e2fsprogs, OpenRC)
 ├── Dockerfile.systemd # Test image booting systemd as PID 1 for the systemd stage
@@ -811,10 +894,11 @@ scripts/docker-test.sh systemd  # only install.sh / uninstall.sh under systemd (
 - `eyelid-log verify` passes a four-run history spanning a re-key with both seeds, fails with `--strict` on the killed run, with only the new seed, after a one-byte edit and after a middle segment is deleted.
 - The hardware inventory: at start the daemon logs one `HwInventory` set per class (usb, pci, dmi, block, net, cpu), `eyelid-log hardware` verifies all six digests, and the boot inventory equals `eyelidd hardware show`. A `hardware_change` alert fires at start for an item missing from the baseline. `--no-devices` writes no device frames.
 - Hotplug, per mechanism, with an explicit `SKIP <mechanism>: <reason>` line when one is unavailable: kernel uevents of real USB devices (`add`/`bind` written to sysfs `uevent`) produce `DeviceEvent` frames and `usb_unknown_device` / `usb_new_hid` (plus `usb_suspicious_composite` / `usb_mass_storage` when the device matches); a `dummy_hcd` + `libcomposite` HID + mass-storage gadget, `scsi_debug` disks and `netdevsim` interfaces need the host's kernel modules (mounted read-only from `/lib/modules`; see "Prerequisites"); a uevent forged from userspace and virtual devices are ignored; a reload after `eyelidd hardware remove` raises `hardware_baseline_change`. Eyelid only logs and alerts; blocking is planned.
+- With the USB gadget: `eyelid-top --snapshot` lists the gadget in the Hardware tab as `NEW` against the baseline and `usb_new_hid` in the Alerts tab; `eyelid-top --export-alerts` writes `0600` JSON lines and CSV files that contain the alert, refuses to replace a file without `--force`; `eyelid-log alerts` selects the alert and writes a `0600` CSV file.
 
 The `install` stage runs `scripts/install.sh` and `scripts/uninstall.sh` as root in a privileged container with OpenRC (Debian's `openrc` package, a stub `localmount` service and `net` declared provided), on release binaries taken from `$CARGO_TARGET_DIR/release`:
 
-- A fresh install with `--viewer` creates the account and group membership, installs binaries, init script and templates, adds the runlevel entry, starts the service as user `eyelid` with an append-only segment, and hints at `setup-keys`; the viewer can read the log.
+- A fresh install with `--viewer` creates the account and group membership, installs binaries, init script and templates, adds the runlevel entry, starts the service as user `eyelid` with an append-only segment, and hints at `setup-keys`; the viewer can read the log and render `eyelid-top --snapshot`; the man pages (`eyelid-top.1` included) are installed and removed.
 - After `setup-keys` and `rc-service eyelidd restart` the service seals and its log verifies; `rc-service eyelidd reload` is recorded.
 - A re-install keeps the configs and restarts the service; installs refused for an `ansi` format or an invalid config leave configs, binaries and the running service untouched.
 - The notifier service runs as user `eyelid-notify`. A binary whose manifest digest was changed raises a `hash_mismatch` alert when it runs, and that alert reaches each notify.toml adapter whose severity floor it meets (and no other), as JSON; an invalid notify.toml keeps the notifier from starting. The log still verifies afterwards.

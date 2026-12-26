@@ -227,7 +227,13 @@ mod tests {
         e.put_u32(0x0304_0506);
         e.put_u64(u64::MAX - 1);
         e.put_i32(i32::MIN);
-        assert_eq!(&out[1..3], &[0x02, 0x01]);
+        assert_eq!(
+            out,
+            [
+                0xAB, 0x02, 0x01, 0x06, 0x05, 0x04, 0x03, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                0xFF, 0x00, 0x00, 0x00, 0x80
+            ]
+        );
         let mut d = Dec::new(&out);
         assert_eq!(d.get_u8(), Ok(0xAB));
         assert_eq!(d.get_u16(), Ok(0x0102));

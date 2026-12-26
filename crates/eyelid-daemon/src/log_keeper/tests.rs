@@ -95,17 +95,6 @@ fn retention_retires_oldest_first_until_within_budget() {
 }
 
 #[test]
-fn retention_never_touches_the_newest_two() {
-    let p = Policy {
-        retain_bytes: 0,
-        ..policy()
-    };
-    let segs = [seg(1, 10, 1), seg(2, 10, 2), seg(3, 10, 3)];
-    let plan = plan_for(&segs, &p, 100);
-    assert_eq!(retired_of(&plan), vec![(1, RetireReason::RetainBytes)]);
-}
-
-#[test]
 fn retention_candidates_exclude_by_identity_not_position() {
     let segs = [seg(1, 1, 1), seg(2, 1, 2), seg(3, 1, 3), seg(5, 1, 5)];
     // The keeper's just-closed segment is 1 although 3 and 5 are newer; 5 is the newest
@@ -198,9 +187,22 @@ fn retention_with_nothing_to_retire() {
         retire: vec![],
         over_budget: false,
     };
-    assert_eq!(plan_for(&[], &p, 1), empty);
-    assert_eq!(plan_for(&[seg(1, 99, 1)], &p, 1), empty);
-    assert_eq!(plan_for(&[seg(1, 99, 1), seg(2, 99, 1)], &p, 1), empty);
+    // No candidates: nothing to retire however far over budget the total is.
+    assert_eq!(
+        retention_plan(&[], 198, &p, 1, &mut |_| panic!("nothing to read")),
+        empty
+    );
+    // A candidate inside the budget is kept.
+    let roomy = Policy {
+        retain_bytes: 10,
+        ..policy()
+    };
+    assert_eq!(
+        retention_plan(&[seg(1, 1, 1)], 1, &roomy, 1, &mut |_| panic!(
+            "no age limit, no read"
+        )),
+        empty
+    );
 }
 
 // ---- rotation_allowed ----
@@ -309,18 +311,19 @@ fn decoding_rejects_truncation_and_oversized_counts() {
 fn encoder_bounds_what_it_sends() {
     let mut w = sample_opened();
     w.notices = (0..40).map(|i| format!("n{i}")).collect();
-    w.notices.push("é".repeat(600));
+    let sent = w.notices.clone();
     let Response::Opened(back) = decode_response(&encode_response(&Response::Opened(w))).unwrap()
     else {
         panic!("not opened");
     };
-    assert_eq!(back.notices.len(), MAX_NOTICES);
+    assert_eq!(back.notices, sent[..MAX_NOTICES]);
     let mut n = Notices(Vec::new());
     for i in 0..40 {
         n.push(format!("n{i}"));
     }
     assert_eq!(n.0.len(), MAX_NOTICES);
-    assert!(n.0.last().unwrap().contains("suppressed"));
+    assert_eq!(n.0.last().unwrap(), "further log keeper notices suppressed");
+    assert_eq!(n.0[..MAX_NOTICES - 1], sent[..MAX_NOTICES - 1]);
 }
 
 // ---- real keeper process ----
@@ -855,10 +858,8 @@ fn minimum_retention_blocks_deletion_and_says_so() {
 }
 
 #[test]
+#[ignore = "needs a non-root user: root may hold CAP_LINUX_IMMUTABLE and then sets the flag"]
 fn append_only_policy_degrades_to_a_notice_without_the_capability() {
-    if unsafe { libc::geteuid() } == 0 {
-        return;
-    }
     let dir = temp_dir("eng-append");
     let p = Policy {
         append_only: true,

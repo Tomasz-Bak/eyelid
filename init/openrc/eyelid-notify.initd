@@ -26,6 +26,8 @@ depend() {
 }
 
 start_pre() {
+    # Output directory of the shipped notify-file adapter
+    checkpath --directory --owner "${EYELID_NOTIFY_USER:-eyelid-notify}:eyelid" --mode 0750 /var/log/eyelid-notify
     ${command} ${EYELID_NOTIFY_OPTS} --check-config >/dev/null
 }
 

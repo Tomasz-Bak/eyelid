@@ -496,7 +496,10 @@ fn writes_need_root_but_diff_does_not() {
         fx.assert_untouched(&original, &ran);
     }
     let ran = fx.run_as(false, ReloadOutcome::NotRunning, &["diff"]);
+    // Exit 1 means "differences found"; a root refusal would also print to stderr.
     assert_eq!(ran.code, 1);
+    assert!(ran.err.is_empty(), "{}", ran.err);
+    assert!(ran.out.contains("changed /usr/bin/ssh "), "{}", ran.out);
     assert_eq!(ran.reloads, 0);
 }
 
@@ -505,40 +508,102 @@ fn invalid_arguments_exit_2_and_write_nothing() {
     let original = two_entries();
     let fx = Fx::new(&original);
     let long = "x".repeat(201);
-    let cases: Vec<Vec<&str>> = vec![
-        vec!["refresh", "--reason", "r", "usr/bin/ssh"],
-        vec!["refresh", "--reason", "r", "/usr/bin/ssh x"],
-        vec!["refresh", "--reason", "r", "/usr/bin/../bin/ssh"],
-        vec!["refresh", "--reason", "r", "/usr/bin/"],
-        vec!["refresh", "--reason", "r", "/usr//bin/ssh"],
-        vec!["refresh", "--reason", "r", "/usr/bin/ss\tx"],
-        vec!["refresh", "/usr/bin/ssh"],
-        vec!["refresh", "--reason", "", "/usr/bin/ssh"],
-        vec!["refresh", "--reason", "two\nlines", "/usr/bin/ssh"],
-        vec!["refresh", "--reason", &long, "/usr/bin/ssh"],
-        vec!["refresh", "--reason", "r"],
-        vec!["add", "--reason", "r"],
-        vec!["add", "--reason", "r", "--all", "/usr/bin/ssh"],
-        vec!["remove", "--reason", "r", "--force", "/usr/bin/ssh"],
-        vec![
-            "refresh",
-            "--force",
-            "--verified-only",
-            "--reason",
-            "r",
-            "/usr/bin/ssh",
-        ],
-        vec!["refresh", "--bogus", "/usr/bin/ssh"],
-        vec!["diff", "--reason", "r"],
-        vec!["frobnicate"],
-        vec![],
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (
+            vec!["refresh", "--reason", "r", "usr/bin/ssh"],
+            "path 'usr/bin/ssh' is not absolute",
+        ),
+        (
+            vec!["refresh", "--reason", "r", "/usr/bin/ssh x"],
+            "path '/usr/bin/ssh x' contains whitespace or control characters",
+        ),
+        (
+            vec!["refresh", "--reason", "r", "/usr/bin/../bin/ssh"],
+            "path '/usr/bin/../bin/ssh' is not a normalized file path",
+        ),
+        (
+            vec!["refresh", "--reason", "r", "/usr/bin/"],
+            "path '/usr/bin/' is not a normalized file path",
+        ),
+        (
+            vec!["refresh", "--reason", "r", "/usr//bin/ssh"],
+            "path '/usr//bin/ssh' is not a normalized file path",
+        ),
+        (
+            vec!["refresh", "--reason", "r", "/usr/bin/ss\tx"],
+            "path '/usr/bin/ss\\tx' contains whitespace or control characters",
+        ),
+        (vec!["refresh", "/usr/bin/ssh"], "--reason is required"),
+        (
+            vec!["refresh", "--reason", "", "/usr/bin/ssh"],
+            "--reason must not be empty",
+        ),
+        (
+            vec!["refresh", "--reason", "two\nlines", "/usr/bin/ssh"],
+            "--reason must not contain control, bidirectional or zero-width characters",
+        ),
+        (
+            vec!["refresh", "--reason", &long, "/usr/bin/ssh"],
+            "--reason is longer than 200 characters",
+        ),
+        (
+            vec!["refresh", "--reason", "r"],
+            "refresh needs PATH, --package or --all",
+        ),
+        (
+            vec!["add", "--reason", "r"],
+            "at least one PATH is required",
+        ),
+        (
+            vec!["add", "--reason", "r", "--all", "/usr/bin/ssh"],
+            "--all does not apply to this command",
+        ),
+        (
+            vec!["remove", "--reason", "r", "--force", "/usr/bin/ssh"],
+            "--force does not apply to this command",
+        ),
+        (
+            vec![
+                "refresh",
+                "--force",
+                "--verified-only",
+                "--reason",
+                "r",
+                "/usr/bin/ssh",
+            ],
+            "--force and --verified-only are incompatible",
+        ),
+        (
+            vec!["refresh", "--bogus", "/usr/bin/ssh"],
+            "unknown option '--bogus'",
+        ),
+        (
+            vec!["diff", "--reason", "r"],
+            "--reason does not apply to this command",
+        ),
+        (vec!["frobnicate"], "unknown command 'frobnicate'"),
     ];
-    for args in cases {
+    for (args, msg) in cases {
         let ran = fx.run(&args);
         assert_eq!(ran.code, 2, "{args:?}: {}", ran.err);
-        assert!(ran.err.contains("Usage: eyelidd manifest"), "{args:?}");
+        assert!(
+            ran.err.starts_with(&format!(
+                "eyelidd manifest: {msg}\n\nUsage: eyelidd manifest"
+            )),
+            "{args:?}: {}",
+            ran.err
+        );
         fx.assert_untouched(&original, &ran);
     }
+    // No command at all (the harness would otherwise append --manifest as the command).
+    let ran = fx.run_args(true, ReloadOutcome::Reloaded("systemctl"), &[]);
+    assert_eq!(ran.code, 2);
+    assert!(
+        ran.err.starts_with("eyelidd manifest: missing command\n"),
+        "{}",
+        ran.err
+    );
+    fx.assert_untouched(&original, &ran);
 }
 
 #[test]
@@ -588,7 +653,10 @@ fn diff_reports_each_entry_and_the_exit_status() {
 
     let ran = fx.run(&["diff", "/usr/bin/fresh"]);
     assert_eq!(ran.code, 0);
-    assert_eq!(ran.out.lines().count(), 1);
+    assert_eq!(
+        ran.out,
+        format!("ok /usr/bin/fresh {c}…→{c}…\n", c = &cur()[..16])
+    );
 
     let ran = fx.run(&["diff", "/usr/bin/fresh", "/usr/bin/tool"]);
     assert_eq!(ran.code, 1);
@@ -825,5 +893,8 @@ fn option_without_its_value_is_a_usage_error() {
         .iter()
         .map(|s| s.to_string())
         .collect();
-    assert!(parse_args(&args).is_err());
+    assert_eq!(
+        parse_args(&args).err().as_deref(),
+        Some("--reason needs a text")
+    );
 }

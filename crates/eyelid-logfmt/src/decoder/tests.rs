@@ -167,7 +167,8 @@ fn clean_run_decodes_without_anomalies() {
     assert_eq!(frames[1].offset, fr[0].len() as u64);
     // Unsealed heartbeats say so; other kinds have no seal.
     assert_eq!(frames[0].seal, SealCheck::NotApplicable);
-    assert!(frames.iter().any(|f| f.seal == SealCheck::Unsealed));
+    // Four heartbeats in the loop (i = 9, 19, 29, 39) plus the closing one.
+    assert_eq!(seals(&frames), vec![SealCheck::Unsealed; 5]);
 }
 
 #[test]
@@ -216,15 +217,40 @@ fn swapped_frames_break_at_both() {
     parts.swap(20, 21);
     let (frames, anomalies) = decode_all(&parts.concat());
     assert_eq!(frames.len(), 50);
-    let breaks: Vec<u64> = anomalies
-        .iter()
-        .filter(|a| a.name() == "chain-break")
-        .map(Anomaly::offset)
-        .collect();
     // Frame 22 was chained after the old frame 21, so it breaks too; the first two are
     // the swapped frames themselves.
-    assert_eq!(breaks[..2], [offs[20], offs[20] + fr[21].len() as u64]);
-    assert!(!breaks.contains(&offs[23]));
+    assert_eq!(
+        anomalies,
+        [
+            Anomaly::ChainBreak {
+                offset: offs[20],
+                seq: 21
+            },
+            Anomaly::SeqGap {
+                offset: offs[20],
+                expected: 20,
+                got: 21
+            },
+            Anomaly::ChainBreak {
+                offset: offs[21],
+                seq: 20
+            },
+            Anomaly::SeqGap {
+                offset: offs[21],
+                expected: 22,
+                got: 20
+            },
+            Anomaly::ChainBreak {
+                offset: offs[22],
+                seq: 22
+            },
+            Anomaly::SeqGap {
+                offset: offs[22],
+                expected: 21,
+                got: 22
+            },
+        ]
+    );
 }
 
 #[test]
@@ -234,12 +260,32 @@ fn inserted_frame_is_chain_break_and_seq_gap() {
     parts.insert(21, fr[10].clone());
     let (frames, anomalies) = decode_all(&parts.concat());
     assert_eq!(frames.len(), 51);
-    let n = names(&anomalies);
-    assert!(n.contains(&"chain-break"), "{n:?}");
-    assert!(n.contains(&"seq-gap"), "{n:?}");
-    // Verification resumes after the foreign frame.
-    let last = anomalies.last().unwrap().offset();
-    assert!(last <= parts[..23].iter().map(Vec::len).sum::<usize>() as u64);
+    let offs = offsets(&parts);
+    // The foreign frame (seq 10) breaks and gaps, and the real frame 21 after it does too;
+    // verification then resumes.
+    assert_eq!(
+        anomalies,
+        [
+            Anomaly::ChainBreak {
+                offset: offs[21],
+                seq: 10
+            },
+            Anomaly::SeqGap {
+                offset: offs[21],
+                expected: 21,
+                got: 10
+            },
+            Anomaly::ChainBreak {
+                offset: offs[22],
+                seq: 21
+            },
+            Anomaly::SeqGap {
+                offset: offs[22],
+                expected: 11,
+                got: 21
+            },
+        ]
+    );
 }
 
 #[test]
@@ -730,16 +776,13 @@ fn file_not_starting_with_segment_start_is_reported() {
     let fr = run50();
     // Drop the SegmentStart: the Boot is now the first frame.
     let (frames, anomalies) = decode_all(&fr[1..].concat());
-    assert!(!frames.is_empty());
-    assert!(
-        anomalies.contains(&Anomaly::MissingSegmentStart { offset: 0 }),
-        "{anomalies:?}"
-    );
-    // Decoding went on past it.
-    assert!(frames.iter().any(|f| f.seq == 49));
+    assert_eq!(anomalies, [Anomaly::MissingSegmentStart { offset: 0 }]);
+    // Decoding went on past it: every remaining frame came out.
+    assert_eq!(frames.len(), 49);
+    assert_eq!(frames.last().unwrap().seq, 49);
     // The next_file decoder reports likewise.
     let (_, anomalies) = decode_with(StreamDecoder::new().next_file(), &fr[1..].concat());
-    assert!(anomalies.contains(&Anomaly::MissingSegmentStart { offset: 0 }));
+    assert_eq!(anomalies, [Anomaly::MissingSegmentStart { offset: 0 }]);
 }
 
 #[test]
@@ -777,7 +820,7 @@ fn run_seal_info_carries_into_next_file() {
         at += consumed;
     }
     let carried = dec.run_seal_info().cloned();
-    assert_eq!(carried.as_ref().map(|i| i.run), Some(1));
+    assert_eq!(carried, Some(info(&s)));
 
     let prev = PrevSegment {
         segment: 0,
@@ -785,9 +828,13 @@ fn run_seal_info_carries_into_next_file() {
         seq,
         truncated: false,
     };
+    // A record in epoch 0 stays unsealed until a Shutdown in epoch 3: that seal is Late only
+    // when the run's seal info (epoch geometry) was carried over from the first file.
     let mut second = enc.encode(&seg_start(SEC + 3, 1, Some(prev))).to_vec();
+    second.extend_from_slice(enc.encode(&exit(9, SEC + 3)));
+    enc.ratchet_to(3);
     second.extend_from_slice(enc.encode(&Body::Shutdown(Shutdown {
-        timestamp_ns: SEC + 4,
+        timestamp_ns: 3 * EPOCH_LEN_S as u64 * SEC + 5,
         boot_id: None,
     })));
     let dec = StreamDecoder::new()
@@ -795,7 +842,17 @@ fn run_seal_info_carries_into_next_file() {
         .with_run_seal_info(carried);
     let (frames, anomalies) = decode_with(dec, &second);
     assert!(anomalies.is_empty(), "{anomalies:?}");
-    assert_eq!(seals(&frames), vec![SealCheck::Valid { epoch: 0 }]);
+    assert_eq!(
+        seals(&frames),
+        vec![SealCheck::Late {
+            epoch: 3,
+            frames_epoch: 0
+        }]
+    );
+    let dec = StreamDecoder::new().with_seed(&s).with_run_seal_info(None);
+    let (frames, anomalies) = decode_with(dec, &second);
+    assert!(anomalies.is_empty(), "{anomalies:?}");
+    assert_eq!(seals(&frames), vec![SealCheck::Valid { epoch: 3 }]);
 }
 
 #[test]
@@ -805,7 +862,14 @@ fn segment_start_not_at_file_offset_zero_is_bad_seq() {
     // A second SegmentStart (same bytes as the first: its own link is checked too).
     parts.push(fr[0].clone());
     let (_, anomalies) = decode_all(&parts.concat());
-    assert!(names(&anomalies).contains(&"bad-seq"), "{anomalies:?}");
+    assert_eq!(
+        anomalies,
+        [Anomaly::BadSeq {
+            offset: (fr[0].len() + fr[1].len()) as u64,
+            seq: 0,
+            kind: FrameKind::SegmentStart
+        }]
+    );
 }
 
 #[test]
@@ -820,9 +884,23 @@ fn bad_link_and_undecodable_payload_is_corrupt_and_resyncs() {
         *b = 0xFF;
     }
     let (frames, anomalies) = decode_all(&buf);
-    assert_eq!(anomalies.first().map(Anomaly::name), Some("corrupt"));
-    assert_eq!(anomalies.first().map(Anomaly::offset), Some(offs[20]));
+    assert_eq!(
+        anomalies,
+        [
+            Anomaly::Corrupt {
+                offset: offs[20],
+                skipped: fr[20].len() as u64,
+                reason: "undefined flag bit set".into()
+            },
+            Anomaly::SeqGap {
+                offset: offs[21],
+                expected: 20,
+                got: 21
+            },
+        ]
+    );
     // The decoder recovers at the next frame.
-    assert!(frames.iter().any(|f| f.seq == 21));
-    assert!(frames.iter().any(|f| f.seq == 49));
+    assert_eq!(frames.len(), 49);
+    assert_eq!(frames[20].seq, 21);
+    assert_eq!(frames.last().unwrap().seq, 49);
 }

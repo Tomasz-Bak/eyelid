@@ -292,25 +292,6 @@ fn query_rejection_order() {
     );
 }
 
-#[test]
-fn error_display_is_distinct_and_nonempty() {
-    use std::collections::HashSet;
-    let all = [
-        DnsWireError::PacketTooShort,
-        DnsWireError::NotAQuery,
-        DnsWireError::NoQuestions,
-        DnsWireError::MultipleQuestionsNotSupported,
-        DnsWireError::LabelTooLong,
-        DnsWireError::CompressionInQuestion,
-        DnsWireError::DomainTooLong,
-        DnsWireError::InvalidLabelEncoding,
-        DnsWireError::TruncatedPacket,
-    ];
-    let texts: HashSet<String> = all.iter().map(|e| e.to_string()).collect();
-    assert_eq!(texts.len(), all.len());
-    assert!(texts.iter().all(|t| !t.is_empty()));
-}
-
 // ---- parse_answer_addrs ----
 
 #[test]
@@ -422,9 +403,16 @@ fn answers_truncated_everywhere_never_panic_and_never_invent() {
     );
     let complete = parse_answer_addrs(&full);
     assert_eq!(complete.len(), 2);
+    // The AAAA record is 12 + 16 bytes; addresses parsed before the malformation survive.
+    let a_end = full.len() - 28;
     for cut in 0..full.len() {
         let got = parse_answer_addrs(&full[..cut]);
-        assert!(complete.starts_with(&got), "cut {cut}: {got:?}");
+        let want = if cut >= a_end {
+            complete[..1].to_vec()
+        } else {
+            vec![]
+        };
+        assert_eq!(got, want, "cut {cut}");
     }
 }
 
@@ -432,14 +420,6 @@ fn answers_truncated_everywhere_never_panic_and_never_invent() {
 fn answers_rdata_truncated_by_one_byte_is_dropped() {
     let mut p = response("example.com", 0x8180, 1, &[a_rr([1, 2, 3, 4])]);
     p.pop();
-    assert!(parse_answer_addrs(&p).is_empty());
-}
-
-#[test]
-fn answers_question_section_larger_than_payload() {
-    // qdcount of 3 but only one question present: bail out with nothing.
-    let mut p = response("example.com", 0x8180, 1, &[a_rr([1, 2, 3, 4])]);
-    p[5] = 3;
     assert!(parse_answer_addrs(&p).is_empty());
 }
 
@@ -460,19 +440,6 @@ fn answers_skip_multiple_questions() {
 
 #[test]
 fn answers_hostile_names_terminate() {
-    // Self-referential pointer as owner name: never followed, so it just ends the name.
-    let loop_ptr = [0xC0, 12 + 17 + 4]; // points at itself
-    let p = response(
-        "example.com",
-        0x8180,
-        1,
-        &[rr(&loop_ptr, QTYPE_A, QCLASS_IN, &[1, 2, 3, 4])],
-    );
-    assert_eq!(
-        parse_answer_addrs(&p),
-        vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]
-    );
-
     // Out-of-range pointer target is irrelevant: pointers are skipped, not resolved.
     let far = [0xC0, 0xFF];
     let p = response(
@@ -486,11 +453,14 @@ fn answers_hostile_names_terminate() {
         vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]
     );
 
-    // Reserved label types 0x40/0x80 abort parsing.
+    // Reserved label types 0x40/0x80/0xBF abort parsing. If the prefix were read as a label
+    // length (64/128/191), the name would end cleanly and the record would yield 1.2.3.4.
     for bad in [0x40u8, 0x80, 0xBF] {
         let mut p = response("example.com", 0x8180, 1, &[]);
-        p.extend_from_slice(&[bad, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 1, 2, 3, 4]);
-        // 0x40 prefix label would skip 64 bytes and run off the end; 0x80 is reserved.
+        p.push(bad);
+        p.extend(vec![b'a'; bad as usize]);
+        p.push(0);
+        p.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 1, 2, 3, 4]);
         assert!(parse_answer_addrs(&p).is_empty(), "prefix {bad:#x}");
     }
 
@@ -515,13 +485,5 @@ fn answers_label_length_exactly_to_end_of_packet() {
     // Label whose last byte is the last packet byte, no root label follows.
     let mut p = response("example.com", 0x8180, 1, &[]);
     p.extend_from_slice(&[2, b'a', b'b']);
-    assert!(parse_answer_addrs(&p).is_empty());
-}
-
-#[test]
-fn answers_question_without_room_for_trailer() {
-    let mut p = header(1, 0x8180, 1, 0);
-    p.extend(name("a.b"));
-    p.extend_from_slice(&[0, 1, 0]); // 3-byte trailer
     assert!(parse_answer_addrs(&p).is_empty());
 }

@@ -24,7 +24,29 @@ fn plain_and_control_bytes() {
 
 #[test]
 fn every_known_escape_sequence_maps() {
-    for (seq, key) in SEQUENCES {
+    let table: [(&[u8], Key); 20] = [
+        (b"\x1b[A", Key::Up),
+        (b"\x1bOA", Key::Up),
+        (b"\x1b[B", Key::Down),
+        (b"\x1bOB", Key::Down),
+        (b"\x1b[C", Key::Right),
+        (b"\x1bOC", Key::Right),
+        (b"\x1b[D", Key::Left),
+        (b"\x1bOD", Key::Left),
+        (b"\x1b[3~", Key::Delete),
+        (b"\x1b[5~", Key::PageUp),
+        (b"\x1b[6~", Key::PageDown),
+        (b"\x1b[1~", Key::Home),
+        (b"\x1b[7~", Key::Home),
+        (b"\x1b[H", Key::Home),
+        (b"\x1bOH", Key::Home),
+        (b"\x1b[4~", Key::End),
+        (b"\x1b[8~", Key::End),
+        (b"\x1b[F", Key::End),
+        (b"\x1bOF", Key::End),
+        (b"\x1b[Z", Key::BackTab),
+    ];
+    for (seq, key) in table {
         assert_eq!(
             decode_partial(seq, false),
             (vec![key], seq.len()),
@@ -62,18 +84,15 @@ fn esc_handling() {
 
 #[test]
 fn partial_sequences_wait_unless_flushed() {
-    for partial in [&b"\x1b["[..], b"\x1b[1", b"\x1b[1;", b"\x1bO", b"a\x1b"] {
-        let (keys, used) = decode_partial(partial, false);
-        let consumed_all = used == partial.len();
-        assert!(!consumed_all, "{partial:?} must keep its tail");
-        assert!(keys.len() <= 1);
-        let (_, used_flush) = decode_partial(partial, true);
+    for partial in [&b"\x1b["[..], b"\x1b[1", b"\x1b[1;", b"\x1bO"] {
+        assert_eq!(decode_partial(partial, false), (vec![], 0), "{partial:?}");
         assert_eq!(
-            used_flush,
-            partial.len(),
-            "flush consumes everything: {partial:?}"
+            decode_partial(partial, true),
+            (vec![], partial.len()),
+            "{partial:?}"
         );
     }
+    assert_eq!(decode_partial(b"a\x1b", false), (vec![Key::Char('a')], 1));
     // Flushing an incomplete CSI drops it; it is never typed as characters.
     assert_eq!(dec(b"\x1b[1;"), Vec::<Key>::new());
     assert_eq!(dec(b"\x1bO"), Vec::<Key>::new());

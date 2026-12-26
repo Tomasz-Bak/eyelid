@@ -108,7 +108,7 @@ if [ "$INIT" = systemd ]; then
     systemctl daemon-reload
 fi
 # Shipped adapters; the directory stays when it holds operator-added adapters
-rm -f /usr/local/libexec/eyelid/notify-mako /usr/local/libexec/eyelid/manifest-refresh
+rm -f /usr/local/libexec/eyelid/notify-mako /usr/local/libexec/eyelid/notify-file /usr/local/libexec/eyelid/manifest-refresh
 # Package-manager hooks: the apt drop-in and the portage bashrc block (the rest of bashrc is kept)
 rm -f /etc/apt/apt.conf.d/80eyelid-manifest
 if [ -f /etc/portage/bashrc ] && grep -q '^# \(BEGIN\|END\) eyelid manifest refresh$' /etc/portage/bashrc; then
@@ -133,7 +133,7 @@ if [ -f /etc/portage/bashrc ] && grep -q '^# \(BEGIN\|END\) eyelid manifest refr
     fi
 fi
 # Manual pages
-rm -f /usr/local/share/man/man8/eyelidd.8 /usr/local/share/man/man1/eyelid-log.1 /usr/local/share/man/man1/eyelid-notify.1
+rm -f /usr/local/share/man/man8/eyelidd.8 /usr/local/share/man/man1/eyelid-log.1 /usr/local/share/man/man1/eyelid-notify.1 /usr/local/share/man/man1/eyelid-top.1
 rmdir /usr/local/libexec/eyelid 2>/dev/null || true
 
 # 4. State handling
@@ -141,7 +141,7 @@ if [ "$PURGE" -eq 1 ]; then
     # Log segments may be append-only; clear the flag so rm can work.
     chattr -R -a /var/log/eyelid 2>/dev/null || true
     rm -f /usr/local/lib/tmpfiles.d/eyelid.conf /usr/local/lib/systemd/user/eyelid-notify-desktop.service
-    rm -rf /etc/eyelid /var/log/eyelid /var/lib/eyelid /run/eyelidd
+    rm -rf /etc/eyelid /var/log/eyelid /var/log/eyelid-notify /var/lib/eyelid /run/eyelidd
     rm -f /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify /run/eyelid-notify.pid
     if getent passwd eyelid-notify >/dev/null 2>&1; then
         userdel eyelid-notify
@@ -154,8 +154,8 @@ if [ "$PURGE" -eq 1 ]; then
     fi
 else
     if [ "$INIT" = systemd ]; then
-        echo "uninstall.sh: kept /etc/eyelid (rules.toml, blocklist.txt, manifest.b3, hardware.toml, notify.toml), /var/log/eyelid, /var/lib/eyelid, the tmpfiles entry, the desktop user unit and users eyelid, eyelid-notify (use --purge to remove)"
+        echo "uninstall.sh: kept /etc/eyelid (rules.toml, blocklist.txt, manifest.b3, hardware.toml, notify.toml), /var/log/eyelid, /var/log/eyelid-notify, /var/lib/eyelid, the tmpfiles entry, the desktop user unit and users eyelid, eyelid-notify (use --purge to remove)"
     else
-        echo "uninstall.sh: kept /etc/eyelid (rules.toml, blocklist.txt, manifest.b3, hardware.toml, notify.toml), /etc/conf.d/eyelidd, /etc/conf.d/eyelid-notify, /var/log/eyelid, /var/lib/eyelid and users eyelid, eyelid-notify (use --purge to remove)"
+        echo "uninstall.sh: kept /etc/eyelid (rules.toml, blocklist.txt, manifest.b3, hardware.toml, notify.toml), /etc/conf.d/eyelidd, /etc/conf.d/eyelid-notify, /var/log/eyelid, /var/log/eyelid-notify, /var/lib/eyelid and users eyelid, eyelid-notify (use --purge to remove)"
     fi
 fi

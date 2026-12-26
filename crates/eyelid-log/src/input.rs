@@ -21,6 +21,16 @@ pub enum Source {
     },
 }
 
+impl Source {
+    /// The segment index of the file, when its name has one; `None` for stdin.
+    pub fn segment(&self) -> Option<u64> {
+        match self {
+            Source::Stdin => None,
+            Source::File { segment, .. } => *segment,
+        }
+    }
+}
+
 /// Whether a scan continues after an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flow {

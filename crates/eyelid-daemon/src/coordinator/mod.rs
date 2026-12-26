@@ -1410,7 +1410,16 @@ fn load_taps(
     config: &DaemonConfig,
     notices: &mut Vec<String>,
 ) -> io::Result<(eyelid_bpf::Taps, (HelperClient, HelperProcess))> {
-    if !privileges::is_root() {
+    load_taps_as(config, notices, privileges::is_root())
+}
+
+/// [`load_taps`] with the "running as root" fact supplied by the caller.
+fn load_taps_as(
+    config: &DaemonConfig,
+    notices: &mut Vec<String>,
+    is_root: bool,
+) -> io::Result<(eyelid_bpf::Taps, (HelperClient, HelperProcess))> {
+    if !is_root {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "eBPF taps require starting eyelidd as root (privileges are dropped to --user/--group after loading); pass --no-bpf to run the DNS observer only",

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use eyelid_common::conf::{strip_inline_comment, unquote};
 use eyelid_common::Severity;
 
-use crate::notification::{sanitize, Notification};
+use eyelid_logfmt::notification::{sanitize, Notification};
 
 /// Default adapter configuration file.
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/eyelid/notify.toml";

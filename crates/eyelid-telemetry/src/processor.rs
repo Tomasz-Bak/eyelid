@@ -241,7 +241,7 @@ impl TapProcessor {
             e.timestamp_ns
         };
         let comm = e.comm.as_str();
-        let parent = self.live.get(&e.ppid);
+        let parent = self.live.get(&e.ppid).filter(|_| e.ppid != e.pid);
         let alerts = &mut self.alerts;
         let recent = &mut self.recent_alerts;
         let mut raise =

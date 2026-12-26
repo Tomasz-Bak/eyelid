@@ -3,7 +3,6 @@
 //! `notify.toml` (one JSON line on stdin each).
 
 mod adapter;
-mod notification;
 
 use std::io;
 use std::path::Path;
@@ -17,7 +16,7 @@ use eyelid_logfmt::follow::{self, LogSource, READ_CHUNK_MAX};
 use eyelid_logfmt::reader::Item;
 
 use adapter::{Adapter, DEFAULT_CONFIG_PATH};
-use notification::Notification;
+use eyelid_logfmt::notification::{self, Notification};
 
 /// Sleep between polls when the log has nothing new.
 const IDLE_SLEEP: Duration = Duration::from_millis(250);
@@ -109,10 +108,17 @@ fn load_adapters(cfg: &Config) -> Result<Vec<Adapter>, String> {
     adapter::parse_config(&content).map_err(|e| format!("{path}: {e}"))
 }
 
-/// Converts one log item into a notification at or above `min`, if it is one.
-fn notification_for(item: Item, source: &str, now_ns: u64, min: Severity) -> Option<Notification> {
+/// Converts one log item read from `segment` (when known) into a notification at or above
+/// `min`, if it is one.
+fn notification_for(
+    item: Item,
+    segment: Option<u64>,
+    source: &str,
+    now_ns: u64,
+    min: Severity,
+) -> Option<Notification> {
     let n = match item {
-        Item::Frame(f) => Notification::from_body(&f.body)?,
+        Item::Frame(f) => Notification::from_frame(&f, segment)?,
         Item::Anomaly(a) => Notification::from_anomaly(&a, source, now_ns),
     };
     (n.severity >= min).then_some(n)
@@ -128,8 +134,8 @@ fn pump(
     out: &mut dyn FnMut(Notification),
 ) -> io::Result<usize> {
     let label = src.label().to_owned();
-    src.read_items(READ_CHUNK_MAX, &mut |item| {
-        if let Some(n) = notification_for(item, &label, now_epoch_ns(), min) {
+    src.read_items(READ_CHUNK_MAX, &mut |item, segment| {
+        if let Some(n) = notification_for(item, segment, &label, now_epoch_ns(), min) {
             out(n);
         }
     })

@@ -104,6 +104,17 @@ impl Alert {
         )
     }
 
+    /// The first detail key that appears more than once, if any. Rules must emit unique keys;
+    /// writers rename repeats (`key#2`) so the JSON `details` object stays well-formed.
+    pub fn duplicate_detail_key(&self) -> Option<&str> {
+        self.details.iter().enumerate().find_map(|(i, (k, _))| {
+            self.details[..i]
+                .iter()
+                .any(|(p, _)| p == k)
+                .then_some(k.as_str())
+        })
+    }
+
     /// The value of detail `key`, if present.
     pub fn detail(&self, key: &str) -> Option<&str> {
         self.details
@@ -118,11 +129,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn severity_names_round_trip_and_order() {
-        for s in Severity::ALL {
-            assert_eq!(s.as_str().parse::<Severity>(), Ok(s));
-            assert_eq!(Severity::from_u8(s as u8), Some(s));
+    fn duplicate_detail_key_reports_the_first_repeat() {
+        let mut a = Alert {
+            timestamp_ns: 0,
+            rule: "r".into(),
+            severity: Severity::Low,
+            pid: None,
+            comm: None,
+            summary: String::new(),
+            details: vec![],
+        };
+        assert_eq!(a.duplicate_detail_key(), None);
+        for k in ["a", "b", "c", "b", "a"] {
+            a.details.push((k.into(), "v".into()));
         }
+        assert_eq!(a.duplicate_detail_key(), Some("b"));
+        a.details.truncate(3);
+        a.details.push(("a#2".into(), "v".into()));
+        assert_eq!(a.duplicate_detail_key(), None);
+    }
+
+    #[test]
+    fn severity_names_wire_values_and_order() {
+        assert_eq!(
+            Severity::ALL.map(|s| (s.as_str(), s as u8)),
+            [("low", 1), ("medium", 2), ("high", 3), ("critical", 4)]
+        );
+        assert_eq!("high".parse::<Severity>(), Ok(Severity::High));
+        assert_eq!(Severity::from_u8(3), Some(Severity::High));
         assert!(Severity::Low < Severity::Critical);
         assert_eq!(
             "urgent".parse::<Severity>(),

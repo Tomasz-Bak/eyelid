@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+//! Terminal key decoding.
+
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10,6 +13,9 @@ pub enum Key {
     BackTab,
     Up,
     Down,
+    Left,
+    Right,
+    Delete,
     PageUp,
     PageDown,
     Home,
@@ -18,10 +24,13 @@ pub enum Key {
 }
 
 /// Complete `ESC [` and `ESC O` sequences that map to a key; any other sequence is skipped.
-const SEQUENCES: [(&[u8], Key); 15] = [
+const SEQUENCES: [(&[u8], Key); 20] = [
     (b"\x1b[Z", Key::BackTab),
     (b"\x1b[A", Key::Up),
     (b"\x1b[B", Key::Down),
+    (b"\x1b[C", Key::Right),
+    (b"\x1b[D", Key::Left),
+    (b"\x1b[3~", Key::Delete),
     (b"\x1b[5~", Key::PageUp),
     (b"\x1b[6~", Key::PageDown),
     (b"\x1b[H", Key::Home),
@@ -32,6 +41,8 @@ const SEQUENCES: [(&[u8], Key); 15] = [
     (b"\x1b[8~", Key::End),
     (b"\x1bOA", Key::Up),
     (b"\x1bOB", Key::Down),
+    (b"\x1bOC", Key::Right),
+    (b"\x1bOD", Key::Left),
     (b"\x1bOH", Key::Home),
     (b"\x1bOF", Key::End),
 ];

@@ -229,15 +229,12 @@ mod tests {
     }
 
     #[test]
-    fn positions_wrap_via_mask_and_double_mapped_tail_is_readable() {
+    fn positions_wrap_via_mask_and_read_past_size() {
         let mut ring = Ring::new();
-        // Record starts at offset 56 (pos 120 & 63), payload spills into the mirrored region.
+        // Record starts at offset 56 (pos 120 & 63); its payload is read contiguously
+        // past `SIZE` (the kernel's double mapping makes that region valid).
         let start = SIZE as u64 * 2 - 8;
         let end = ring.put(start, 0, b"wrapping-payload");
-        // Mirror the spilled bytes into the head like the kernel's double mapping.
-        let spill = (end & (SIZE as u64 - 1)) as usize;
-        let tail: Vec<u8> = ring.bytes()[SIZE..SIZE + spill].to_vec();
-        ring.bytes_mut()[..spill].copy_from_slice(&tail);
         let (got, n, cons) = drain(&ring, start, end);
         assert_eq!(got, vec![b"wrapping-payload".to_vec()]);
         assert_eq!((n, cons), (1, end));
@@ -252,9 +249,7 @@ mod tests {
         let (got, n, cons) = drain(&ring, off as u64, off as u64 + 8);
         assert!(got.is_empty());
         assert_eq!(n, 0);
-        assert!(
-            cons > off as u64 + 8,
-            "consumer must still advance past the bad record"
-        );
+        // 56 + ((128 + 8 + 7) & !7): header and alignment included.
+        assert_eq!(cons, 192);
     }
 }

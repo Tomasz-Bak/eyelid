@@ -25,8 +25,11 @@ graph TD
     bpf --> common
     dns --> common
     logfmt --> common
-    tui[eyelid-tui] --> common
-    tui --> logfmt
+    top[eyelid-top] --> common
+    top --> logfmt
+    top --> hw
+    top --> log
+    top --> tui[eyelid-tui]
     log[eyelid-log] --> common
     log --> logfmt
     notify[eyelid-notify] --> common
@@ -44,12 +47,13 @@ graph TD
 | `eyelid-init` | Early-boot loader (`eyelid-init`): as PID 1 mounts the pseudo filesystems it needs, attaches and pins the taps from a child, then execs the real init; `--load`/`--unload` outside PID 1 | binary only | `libc` |
 | `eyelid-telemetry` | Process binary BLAKE3 hashing with inode cache, concurrent socket tracking table, domain cache, whitelist filtering, detection rules (nine rules, including the integrity manifest and the DNS blocklist), encrypted-DNS classification, the exe-helper client, server and wire protocol (`helper`, including the privileged sysfs attribute read; `HelperClient` implements `eyelid_hw::sysfs::PrivReader`), and the event processor | `Blake3Hasher`, `DEFAULT_HASH_CACHE_CAPACITY`, `SocketTable`, `SocketEntry`, `DomainCache`, `DEFAULT_DOMAIN_CACHE_CAPACITY`, `Whitelist`, `Blocklist`, `DnsRuleChecker`, `Manifest`, `ManifestDoc`, `ManifestChange`, `Rules`, `Ruleset`, `HelperClient`, `TapProcessor` | `libc`, `blake3` |
 | `eyelid-daemon` | Coordinator daemon (`eyelidd`): CLI and TOML configuration, privilege phases and capability confinement, signal handling, the forked exe helper and log keeper, fanotify log tap, orphaned-output guard, seal state, boot `/proc` snapshot, systemd `sd_notify`/watchdog, PID file, the device monitoring thread and hardware baseline handling (`devices`), the `eyelidd manifest` maintenance command with package-database verification, and the `eyelidd hardware` baseline command (`hardware_admin`) | `Coordinator`, `DaemonConfig`, `OutputFormat` (`ansi`, `binary`), `SealStore`, `PidFile`, `log_keeper`, `ConfigError`, `privileges::{drop_privileges, drop_capabilities, confine_with_caps}`, `sd_notify::{Notifier, Watchdog}`, `manifest_admin::run`, `hardware_admin::run`, `devices` | `libc`, `md-5`, `sha2` (plus workspace crates `eyelid-common`, `eyelid-dns`, `eyelid-bpf`, `eyelid-telemetry`, `eyelid-logfmt`, `eyelid-hw`) |
-| `eyelid-tui` | Terminal user interface dashboard (`eyelid-top`) for real-time telemetry monitoring (tabs 1-5; tab 5 lists device events and the USB devices present) | `Model`, `Terminal`, `View`, `Tab` | `libc` (plus workspace crates `eyelid-common`, `eyelid-logfmt`) |
-| `eyelid-logfmt` | Binary log format (version 1): frame encoder and total, sans-IO stream decoder, BLAKE3 hash chain, forward-secure seals, segment listing, cross-segment history verification, and a live follower of `current.elog` across rotations. Frame kinds 15 (`DeviceEvent`) and 16 (`HwInventory`), `split_inventory` and the one-line `render` functions for them | `FrameEncoder`, `StreamDecoder`, `FrameReader`, `FrameKind`, `KindMask`, `Anomaly`, `HistoryVerifier`, `SealKey`, `follow::LogSource`, `segment_name`, `list_segments`, `tail_link`, `DEFAULT_LOG_DIR`, `DEFAULT_SEAL_KEY_PATH` | `libc`, `blake3` (plus workspace crate `eyelid-common`) |
-| `eyelid-log` | Log reader library and `eyelid-log` CLI: filter, summary, process timeline, point-in-time report (`timeline --at`, with the devices near T), device frames in `filter` and `summary`, `hardware` (reassembled inventory, digest re-check), `verify` (chain, seals, segment history), `setup-keys` (create the seal state) | `filter::Filter`, `summary::SummaryBuilder`, `timeline::TimelineBuilder`, `report::ReportBuilder`, `hardware` | `libc` (plus workspace crates `eyelid-common`, `eyelid-logfmt`, `eyelid-hw`) |
+| `eyelid-tui` | Terminal UI framework (library): the terminal backend (raw mode, window size, signals, `poll`, `isatty`; the only `unsafe` of the UI), key decoding, a styled cell `Buffer` whose write path sanitizes text and flushes diffs, layout, widgets (keyed-selection `Table`, `Pager`, `Popup`, `LineEdit`, `TabBar`, `StatusLine`), the `app` event loop (`App`, `run`, `render_once`) and `worker::Job` for background work | `app::{App, Control, run, render_once}`, `buffer::{Buffer, Rect}`, `text::sanitize`, `widgets::*`, `worker::Job`, `term` | `libc` (no workspace crates) |
+| `eyelid-top` | Dashboard (`eyelid-top`), no `unsafe`: tabs Alerts, Hardware, Processes, Connections, DNS and Events, history backfill of the current daemon run, hardware comparison with the baseline file, drill-down reports, alert export, and the headless `--snapshot` and `--export-alerts` modes | `app::Top`, `model::{Model, HistoryFold, BaselineView}`, `tabs::*`, `export`, `jobs`, `headless` | none (workspace crates `eyelid-tui`, `eyelid-log`, `eyelid-hw`, `eyelid-logfmt`, `eyelid-common`) |
+| `eyelid-logfmt` | Binary log format (version 1): frame encoder and total, sans-IO stream decoder, BLAKE3 hash chain, forward-secure seals, segment listing, cross-segment history verification, and a live follower of `current.elog` across rotations. Frame kinds 15 (`DeviceEvent`) and 16 (`HwInventory`), `split_inventory` and the one-line `render` functions for them | `FrameEncoder`, `StreamDecoder`, `FrameReader`, `FrameKind`, `KindMask`, `Anomaly`, `HistoryVerifier`, `SealKey`, `follow::{LogSource, ReplayStart}`, `notification::{Notification, Provenance, SCHEMA_VERSION}`, `json::{parse, Value}` (strict RFC 8259 parser), `reader::SegmentTracker`, `segment_name`, `list_segments`, `tail_link`, `DEFAULT_LOG_DIR`, `DEFAULT_SEAL_KEY_PATH` | `libc`, `blake3` (plus workspace crate `eyelid-common`) |
+| `eyelid-log` | Log reader library and `eyelid-log` CLI: filter, summary, process timeline, point-in-time report (`timeline --at`, with the devices near T), device frames in `filter` and `summary`, `hardware` (reassembled inventory, digest re-check), `verify` (chain, seals, segment history), `verify-json` (checks notification JSON lines against the log, `verify_json`), `setup-keys` (create the seal state), `alerts` (export as JSON lines or CSV with `segment,seq,link` provenance columns, `export`) and `backfill` (plan and scan the segments of the newest daemon run up to a cutoff, used by `eyelid-top`) | `filter::Filter`, `summary::SummaryBuilder`, `timeline::TimelineBuilder`, `report::ReportBuilder`, `hardware`, `backfill::{plan, scan, Cutoff}`, `export::{ExportWriter, ExportFile, Format}` | `libc` (plus workspace crates `eyelid-common`, `eyelid-logfmt`, `eyelid-hw`) |
 | `eyelid-notify` | Notifier (`eyelid-notify`): follows the log, turns `Alert`, `LogTamper` and `Notice` frames and decoder anomalies into notifications, writes them to stderr (syslog) and fans them out as JSON on stdin to the adapter programs of `notify.toml` | binary only | `libc` (plus workspace crates `eyelid-common`, `eyelid-logfmt`) |
 
-External dependencies are `libc` and `blake3` everywhere, plus `md-5` and `sha2` in `eyelid-daemon` only (`pkgdb`, which verifies package-database digests for `eyelidd manifest`).
+External dependencies are `libc` and `blake3` everywhere (`eyelid-top` has none of its own; its terminal access is `eyelid-tui`'s `libc`), plus `md-5` and `sha2` in `eyelid-daemon` only (`pkgdb`, which verifies package-database digests for `eyelidd manifest`).
 
 ## 3. Runtime Process Model
 
@@ -199,13 +203,32 @@ flowchart LR
     Tap -->|log_tamper| STDOUT
     LOGFILE -->|Follow current.elog| NOTIFY[eyelid-notify<br/>stderr/syslog + adapters]
     LOGFILE -.->|close_write, attrib, create,<br/>delete, moved, dir gone| Tap
-    LOGFILE -->|Tail current.elog| TUI
+    LOGFILE -->|Tail current.elog + backfill of the run| TUI
     LOGFILE -->|Read / report| LOGCLI
 ```
 
 Device frames (`device_event`, `hw_inventory`) and the alerts of the device rules come from the device thread; `hardware_baseline_change` alerts come from the coordinator at start and on reload.
 
 The whitelist suppresses only exec and exit records; the detection rules are still evaluated on trusted binaries (a whitelisted exec can still raise an alert). Routing records for UDP/53 and /853 (FIB events) are bookkeeping and are suppressed after they update the `SocketTable`. Manifest alerts (`manifest_change`, the `hash_mismatch` disabled alert, the start-up baseline alert) come from the coordinator at start and on reload, not from `TapProcessor`; `dns_blocklist` alerts come from the observer thread.
+
+### 4.1 `eyelid-top` data flow
+
+`eyelid-top` reads the log; it never writes to it, to the baseline or to anything else except an export file the user names.
+
+1. **Replay and live tail.** `LogSource::open_file` replays the last `--replay-mb` of `current.elog` into the `Model`, then the tail is polled on every tick (and on readiness of its file descriptor). `LogSource::replay_start()` reports the segment and byte offset of the first frame the source delivered; with the segment directory that is the **cutoff**: everything before it was not seen by the live path, everything from it on was.
+2. **Backfill.** Unless `--no-history` (or the input is stdin), the model starts buffering live device frames and a `Job` (a worker thread with a cancel flag and progress) runs `eyelid_log::backfill::plan` for the newest daemon run up to the cutoff segment (a run starts at the segment whose second frame is `Boot`; `--history-mb` drops the oldest segments, which is reported as truncated) and `backfill::scan`, which delivers only frames that start before the cutoff offset. The scan folds alerts and the hardware state (`HistoryFold`) with the same code as the live model.
+3. **Merge at the cutoff.** When the scan completes, `Model::merge_history` merges the alerts in time order, takes the folded hardware state and re-applies the buffered live frames on top. The cutoff guarantees that no frame is in both parts. The merge reports when it could not be exact (buffer overflow) and the header then says `history approximate`.
+4. **Hardware view.** Items are compared with the baseline file (`BaselineView`, re-read when its stat changes) and, separately, with the baseline the daemon announced in its `Notice` (`hardware baseline <path>: N entries, fingerprint F`). The file-side status is informational; a different daemon fingerprint is shown as a warning because the daemon's alerts are authoritative.
+5. **Drill-downs.** Reports, timelines and summaries are further `Job`s over the current run with the same plan/scan and a cutoff at the end of the live segment; the popup shows progress and Esc cancels.
+6. **Headless modes** (`--snapshot`, `--export-alerts`) run steps 1-3 synchronously and then render one frame with `render_once` or write the export through `eyelid_log::export` (`ExportFile`: mode 0600, `O_NOFOLLOW`; a temporary file renamed over the target with `--force`; removed on failure).
+
+### 4.2 The TUI framework: unsafe boundary and write path
+
+`eyelid-tui` holds everything the dashboard needs from the terminal, so that `eyelid-top` itself is `#![forbid(unsafe_code)]` and has no direct `libc` dependency.
+
+- **Unsafe boundary.** All `unsafe` code of the UI is in the `term` module (termios raw mode, `TIOCGWINSZ`, signal handlers for `SIGWINCH`, `SIGINT`, `SIGTERM` and `SIGHUP`, `poll`, `isatty`). Every other module begins with `#![forbid(unsafe_code)]`. The terminal is restored on every exit path, including panics (a panic hook, since release builds abort).
+- **Sanitizing write path.** Text from the log (comm, paths, domains, device strings) reaches the screen only through `Buffer`. Writing text always passes `text::sanitize`: control, C1, bidirectional and zero-width characters are replaced and every character takes one column, so untrusted text cannot move the cursor, change styles or spoof the layout. Only the framework's own glyphs (borders, arrows, bars) use an internal unsanitized path. The diff flush then emits only changed cells.
+- **Event loop.** `app::run` polls the terminal and the file descriptors the `App` names (the log tail, job wake pipes) with the tick timeout; `render_once` renders into a `Buffer` without a terminal, which is how `--snapshot` and the view tests work.
 
 ## 5. Socket PID Attribution
 
@@ -362,7 +385,7 @@ Field order is normative. Optional fields are written in brackets.
 
 ### Alert Frame
 
-A detection rule matched. The rules live in `/etc/eyelid/rules.toml` (`[telemetry] rules`, `--rules`) and are evaluated by `TapProcessor` on every exec (including boot-time snapshot execs) and on TCP socket state changes; `dns_blocklist` is evaluated in the DNS observer. An alert follows the record that raised it. Alerts are not sealed themselves; the next heartbeat seal covers them like any other frame. In ANSI mode one prints as `[<time>] [ALERT]    CRITICAL hash_mismatch PID: <pid> COMM: <comm> <summary>`. They are never written to stderr. `eyelid-log summary` lists them under **Alerts**, `eyelid-top` turns its header red with `alert <SEVERITY> <rule>: <summary> (pid <pid>, <comm>)`, and `eyelid-notify` forwards them.
+A detection rule matched. The rules live in `/etc/eyelid/rules.toml` (`[telemetry] rules`, `--rules`) and are evaluated by `TapProcessor` on every exec (including boot-time snapshot execs) and on TCP socket state changes; `dns_blocklist` is evaluated in the DNS observer. An alert follows the record that raised it. Alerts are not sealed themselves; the next heartbeat seal covers them like any other frame. In ANSI mode one prints as `[<time>] [ALERT]    CRITICAL hash_mismatch PID: <pid> COMM: <comm> <summary>`. They are never written to stderr. `eyelid-log summary` lists them under **Alerts**, `eyelid-top` lists them in its Alerts tab (and exports them), and `eyelid-notify` forwards them. `eyelid_logfmt::notification::Notification` is the one JSON alert object shared by `eyelid-notify` (adapter stdin, `notify-file`), `eyelid-log alerts` and the `eyelid-top` export; its schema is described in "Notification JSON v1" below.
 
 - Every string has a hard bound (table above), so the worst case stays below `MAX_PAYLOAD`; the encoder truncates at a char boundary and drops details past 8, while the decoder rejects longer fields, an empty rule and an unknown severity.
 - `hash_mismatch`: the exec'd binary is listed in the integrity manifest (`b3sum` format, same parser as the whitelist) and its digest differs. Lookup tries the helper-resolved path, then the literal `execve` path; only without a helper-resolved path is the literal path canonicalized. Unlisted or unhashable binaries never fire. The same `(path, actual digest)` is reported at most once per 10 minutes (table of 4,096 entries, cleared when full). Details, in order: `path`, `expected`, `actual`, `filename` (only when it differs from `path`), `uid`, `ppid`, `snapshot` (`true` only for snapshot execs, whose alert timestamp is the scan time rather than the process start).
@@ -373,6 +396,27 @@ A detection rule matched. The rules live in `/etc/eyelid/rules.toml` (`[telemetr
 ### Notice Frame
 
 Operator-visible warnings from the daemon (the exe helper was lost, events lost to a full eBPF ring buffer, pinned taps discarded, sealing disabled, keeper messages) are `Notice` frames. `eyelid-top` turns the header red and shows the message until restart. In ANSI mode this prints as `[WARN]     <message>`, and the daemon also writes `Warning: <message>` to stderr.
+
+### Notification JSON v1
+
+`Notification::to_json` writes one line, fields in this order:
+
+```
+{"v":1,"type":T,"rule":R,"severity":S,"time":"YYYY-MM-DDTHH:MM:SS.mmmZ","timestamp_ns":N,
+ "host":H,"pid":N|null,"comm":S|null,"summary":S,"details":{"k":"v",...},"src":SRC}
+```
+
+- **Versioning.** `v` is `SCHEMA_VERSION` (1). Consumers must check it and ignore keys they do not know. Adding a field keeps `v`; removing, retyping or reordering the meaning of one raises it. The key set is therefore not fixed and `src` is not the last key of every future version.
+- **`details`.** An object of string values with unique keys. The second and later occurrence of a key is renamed `key#2`, `key#3`, … in order of appearance (counting on if the new name is taken). The same `unique_detail_keys` rule serves the JSON and the CSV writer. Daemon alerts never carry a duplicate key (checked by `Alert::duplicate_detail_key`, asserted in the encoder and in the rule tests); the renaming covers notices and hand-built objects.
+- **Provenance `src`.** `{"segment":N|null,"seq":N,"link":"<32 hex>"}` for notifications built from a log frame (`alert`, `log_tamper`, `notice`): `seq` is the frame's sequence number in its segment (0 is `SegmentStart`), `link` its 16-byte chain link, `segment` the index of the segment the frame was read from (`SegmentTracker` learns it from `SegmentStart`; `null` for stdin before the first one). `link` alone identifies the frame. `null` for `anomaly` notifications, which come from decoder findings and have no frame. CSV exports carry the same three values as the columns `segment,seq,link`.
+- **`host`** is the name of the host that produced the line (notifier or exporter). It is not in the log.
+- **Strict parser.** `eyelid_logfmt::json::parse` accepts exactly one RFC 8259 value: no trailing data, no duplicate object keys, no raw control characters in strings, lone surrogates rejected, nesting depth at most 64. Numbers keep their literal. It exists so that the checker rejects what `jq` or `JSON::PP` would silently accept.
+
+`eyelid-log verify-json --json FILE|- [--key-file F]... [--strict] [PATH...]` reads such lines (lines up to 1 MiB), parses each strictly, requires `v` 1 and the schema fields, finds the frame named by `src.link` with one scan of the log, rebuilds the notification with `Notification::from_frame` and `to_json` (host from the line) and compares the result structurally with the line (key order ignored, numbers by value), naming the first differing field path. Results per line are `verified (seal valid|unchecked|unsealed|not yet covered)`, `MISMATCH <path>`, `not found`, `invalid: <reason>`, `unverifiable (src is null)` and `SEAL <STATE> (<why>)`, with a summary line `lines N verified V mismatch M not_found F invalid I unverifiable U seal_failed S result ok|failed (host is not covered by the log)`. Exit 0 only when every line is verified (unverifiable lines too, without `--strict`), 1 otherwise (also an unreadable `--json` file or a missing log), 2 on a usage error.
+
+Coverage rule. A notification frame has no seal of its own; the next seal-bearing frame (heartbeat, `SegmentEnd`, `Shutdown`) covers it only if every frame from it up to that seal is chain-linked and the segment boundaries continue (the next file's `SegmentStart` carries the previous segment, seq and link). `not yet covered` is only for frames after the last seal of the last scanned file (the live tail). Otherwise the line fails with a `SEAL` state: `INVALID` (forged or damaged seal), `LATE`, `CHAIN BROKEN` (the chain breaks at or after the frame, before its seal), `NOT COVERED` (no intact seal follows: the tail of a crashed segment, or a next segment that does not continue the previous one), `STRIPPED` (an unsealed trailer in a run whose `Boot` declared sealing) and `UNCHECKED` (the seal does not verify with the given key files; only with `--key-file`). `--strict` additionally fails `UNSEALED`, `UNCHECKED`, `NOT YET COVERED` and unverifiable lines; with any `--key-file`, unchecked fails.
+
+What it proves, against `eyelid-log verify`: `verify-json` shows that a line is exactly what the log frame says (summary, details, rule, time, pid, comm and `src`), so an edited or invented line is caught, and it reports the seal state of the frame. It does not check segment history or the run counter, and counts decoder anomalies met while scanning as a warning on stderr pointing to `verify`. `host` is not covered by anything, and a line whose frame was retired is `not found`. Known limit: in a run whose `Boot` declared no sealing, a forger who rewrites or appends correctly linked frames is indistinguishable from the genuine run; only sealed runs give authenticity, and on unsealed logs `verify-json` proves consistency with the log file as it is.
 
 ### Boot and Shutdown Frames
 
@@ -400,7 +444,7 @@ In binary mode `eyelidd` writes a liveness frame every `[daemon] heartbeat_secs`
 
 ### LogTamper Frame
 
-The `log-tap` thread writes one `LogTamper` frame per reported event (section 10.4, control 6). `eyelid-top` turns its header red with `log tamper: <ops joined by ,> by pid <pid> (<comm or ?>)`; ANSI mode prints `[TAMPER] pid <n> <comm>: <ops>` (control characters in `comm` replaced by `?`) and the daemon also writes `Warning: log tamper: ...` to stderr. Identical `(pid, ops, path)` within 1 s are reported once, and at most 20 reports per second are emitted; the rest are dropped and counted in a stderr line at shutdown.
+The `log-tap` thread writes one `LogTamper` frame per reported event (section 10.4, control 6). `eyelid-top` lists it in its Alerts tab as a `log_tamper` row (`log tamper: <ops joined by ,> by pid <pid> (<comm or ?>)`); ANSI mode prints `[TAMPER] pid <n> <comm>: <ops>` (control characters in `comm` replaced by `?`) and the daemon also writes `Warning: log tamper: ...` to stderr. Identical `(pid, ops, path)` within 1 s are reported once, and at most 20 reports per second are emitted; the rest are dropped and counted in a stderr line at shutdown.
 
 - `ops` are the operations that applied to one `fanotify` event (one event may carry several mask bits). `overflow` stands alone: the kernel event queue overflowed, `pid` is 0, `comm` is omitted, `/proc` is never read and events were lost.
 - `comm` comes from `/proc/<pid>/comm`; it is omitted when unreadable or the process already exited. It is process-controlled: capped at 64 bytes and decoded lossily, so a hostile name cannot break the frame.
@@ -512,17 +556,20 @@ The system installer (`scripts/install.sh`) installs and configures the followin
 | `/usr/local/share/man/man8/eyelidd.8` | `0644` | `root:root` | Daemon manual page; overwritten on reinstall, removed by `uninstall.sh` |
 | `/usr/local/share/man/man1/eyelid-log.1` | `0644` | `root:root` | Log reader manual page; overwritten on reinstall, removed by `uninstall.sh` |
 | `/usr/local/share/man/man1/eyelid-notify.1` | `0644` | `root:root` | Notifier manual page; overwritten on reinstall, removed by `uninstall.sh` |
+| `/usr/local/share/man/man1/eyelid-top.1` | `0644` | `root:root` | Dashboard manual page; overwritten on reinstall, removed by `uninstall.sh` |
 | `/etc/init.d/eyelid-notify` | `0755` | `root:root` | OpenRC only: notifier runscript (runs as `eyelid-notify:eyelid`) |
 | `/etc/conf.d/eyelid-notify` | `0644` | `root:root` | OpenRC only: notifier options (`EYELID_NOTIFY_USER`, `EYELID_NOTIFY_OPTS`); kept on reinstall |
 | `/usr/local/lib/systemd/system/eyelidd.service` | `0644` | `root:root` | systemd only: daemon unit; overwritten on reinstall, customized with drop-ins |
 | `/usr/local/lib/systemd/system/eyelid-notify.service` | `0644` | `root:root` | systemd only: notifier unit (runs as `eyelid-notify:eyelid`) |
 | `/usr/local/lib/systemd/user/eyelid-notify-desktop.service` | `0644` | `root:root` | systemd only: per-user desktop notifier unit; installed, never enabled by the installer; removed by `uninstall.sh --purge` |
-| `/usr/local/lib/tmpfiles.d/eyelid.conf` | `0644` | `root:root` | systemd only: creates `/var/log/eyelid` and `/var/lib/eyelid` with the modes below; removed by `uninstall.sh --purge` |
+| `/usr/local/lib/tmpfiles.d/eyelid.conf` | `0644` | `root:root` | systemd only: creates `/var/log/eyelid`, `/var/log/eyelid-notify` and `/var/lib/eyelid` with the modes below; removed by `uninstall.sh --purge` |
 | `/etc/eyelid/` | `0755` | `root:root` | Configuration directory (`install -d`); removed only by `uninstall.sh --purge` |
 | `/etc/eyelid/rules.toml` | `0644` | `root:root` | Detection ruleset; installed when absent, kept on uninstall, removed by `--purge` |
 | `/etc/eyelid/blocklist.txt` | `0644` | `root:root` | DNS blocklist for `dns_blocklist` (comments only); installed when absent, kept on uninstall, removed by `--purge` |
-| `/etc/eyelid/notify.toml` | `0640` | `root:eyelid` | Notification adapters for `eyelid-notify`; installed when absent (template lists none) |
+| `/etc/eyelid/notify.toml` | `0640` | `root:eyelid` | Notification adapters for `eyelid-notify`; installed when absent (template enables `notify-file`); an existing file is kept, with a hint when it lacks `[adapter.file]` |
 | `/usr/local/libexec/eyelid/` | `0755` | `root:root` | Directory for adapters and hooks; kept on uninstall when it holds other adapters |
+| `/usr/local/libexec/eyelid/notify-file` | `0755` | `root:root` | Shipped alert file adapter: appends each notification as one JSON line to `/var/log/eyelid-notify/alerts.jsonl` (created `0640`), rotates to `.1` at 16 MiB (`NOTIFY_FILE_PATH`, `NOTIFY_FILE_MAX_KB` through `pass_env`), refuses symlinks and non-JSON input |
+| `/var/log/eyelid-notify/` | `0750` | `eyelid-notify:eyelid` | Output directory of `notify-file`; created by tmpfiles (systemd, where the unit's only `ReadWritePaths`) or `start_pre` (OpenRC); kept on uninstall, removed by `--purge` |
 | `/usr/local/libexec/eyelid/notify-mako` | `0755` | `root:root` | Shipped desktop notification adapter (`notify-send` to mako); for a per-user `eyelid-notify` in the desktop session. The directory is kept on uninstall when it holds other adapters |
 | `/etc/eyelid/manifest.b3` | `0644` | `root:root` | Integrity manifest for `hash_mismatch`; generated by the installer from `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin`, `/usr/local/bin` when absent, never regenerated; later changed only by `eyelidd manifest` (root), which annotates each entry and keeps `manifest.b3.prev` |
 | `/etc/eyelid/hardware.toml` | `0644` | `root:root` | Hardware baseline for the device rules; generated by the installer with `eyelidd hardware accept --all --reason "initial baseline by install.sh" --no-reload` when absent (basis `install`), never regenerated; later changed only by `eyelidd hardware accept|remove` (root), which annotates each change and keeps `hardware.toml.prev`. Kept on uninstall, removed by `--purge` |
@@ -645,6 +692,7 @@ Shipping the stream off-host (syslog, a network sink) is not implemented; `eyeli
 - **Daemon in its own PID namespace.** The BPF taps report init-namespace pids, but the exe helper resolves `/proc/<pid>/exe` in the daemon's own namespace. A daemon run inside a container with a private PID namespace (for example under a containerized systemd) therefore cannot hash executables, and `hash_mismatch` never fires there. On a host, where the service runs in the init namespace, this does not apply.
 - **Watchdog scope.** The systemd watchdog proves that the main loop, the BPF tap thread and the DNS observer are making progress, not that events still arrive: a ring buffer the kernel stopped filling while `epoll_wait` keeps returning, or a quiet network, looks the same as a healthy idle host. The log tamper tap thread is not covered.
 - **A run killed before its first heartbeat** has no sealed trailer and is reported `sealed no` (a warning) although its `Boot` carried seal info; it is distinguishable from a stripped run only by the unclean stop that follows.
+- **`eyelid-top` history is bounded.** The backfill reads at most `--history-mb` (default 256 MiB) of the current run; a longer run is shown as truncated, and a merge that had to drop buffered live device frames is shown as approximate.
 - **`eyelid-top --replay-mb 0`** can count one spurious anomaly when it opens while a frame spanning a page boundary is half written (display only).
 - **rpm manifest annotations are not re-verified.** The unprivileged daemon cannot read the rpm database without running `rpm`, so an rpm-basis refresh is logged medium with `reverified=unavailable`; the package check never proves anything against root.
 - **Manifest baseline reads only the newest segment.** At start the fingerprint baseline comes from the newest segment's notice. With no segment, or no notice for that path (a first start, or a log wiped together with a manifest edit), there is no baseline and no alert.

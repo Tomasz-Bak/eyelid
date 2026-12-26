@@ -7,7 +7,7 @@ use crate::decoder::StreamDecoder;
 use crate::encoder::FrameEncoder;
 use crate::reader::FrameReader;
 use crate::seal::{SealKey, Seed};
-use crate::segment::{list_segments, parse_segment_name, segment_name};
+use crate::segment::{list_segments, segment_name};
 use std::path::PathBuf;
 
 const SEED_HEX: &str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
@@ -75,16 +75,6 @@ fn write_segment(
     std::fs::write(dir.join(segment_name(index)), out).unwrap();
 }
 
-/// Three rotated segments of one unsealed run; returns the final encoder state.
-fn three_segments(dir: &Path, middle_extra: &[Body]) {
-    let mut enc = FrameEncoder::new(None);
-    write_segment(&mut enc, dir, 1, None, &[boot(5, None)], Some(2));
-    let prev = enc.state();
-    write_segment(&mut enc, dir, 2, Some(prev), middle_extra, Some(3));
-    let prev = enc.state();
-    write_segment(&mut enc, dir, 3, Some(prev), &[], None);
-}
-
 fn verify_dir(dir: &Path, seed: Option<&Seed>) -> HistoryReport {
     verify_dir_noting(dir, seed, &[], &[])
 }
@@ -107,10 +97,6 @@ fn verify_dir_noting(
         dec = dec.with_seed(s);
     }
     for (index, path) in list_segments(dir).unwrap() {
-        assert_eq!(
-            parse_segment_name(path.file_name().unwrap().to_str().unwrap()),
-            Some(index)
-        );
         v.begin_file(&path, Some(index));
         let mut r = FrameReader::from_decoder(std::fs::File::open(&path).unwrap(), dec);
         for item in r.by_ref() {
@@ -143,7 +129,7 @@ fn notice(ts: u64) -> Body {
 #[test]
 fn three_segments_verify_clean() {
     let d = tmpdir("clean");
-    three_segments(&d, &[]);
+    three_with(&d, &[], &[]);
     let r = verify_dir(&d, None);
     assert_eq!(r.anomalies, vec![]);
     assert_eq!(r.runs.len(), 1);
@@ -157,7 +143,7 @@ fn three_segments_verify_clean() {
 #[test]
 fn deleted_middle_is_missing_even_with_a_retire() {
     let d = tmpdir("missing");
-    three_segments(&d, &[]);
+    three_with(&d, &[], &[]);
     std::fs::remove_file(d.join(segment_name(2))).unwrap();
     let r = verify_dir(&d, None);
     assert_eq!(
@@ -203,7 +189,7 @@ fn retired_oldest_segment_is_accounted_by_a_prologue_retire() {
 fn vanished_segments_count_as_retired() {
     // The oldest file was retired between the listing and the open.
     let d = tmpdir("vanished-oldest");
-    three_segments(&d, &[]);
+    three_with(&d, &[], &[]);
     std::fs::remove_file(d.join(segment_name(1))).unwrap();
     let r = verify_dir(&d, None);
     assert_eq!(
@@ -216,7 +202,7 @@ fn vanished_segments_count_as_retired() {
 
     // One in the middle is no missing segment either.
     let d = tmpdir("vanished-middle");
-    three_segments(&d, &[]);
+    three_with(&d, &[], &[]);
     std::fs::remove_file(d.join(segment_name(2))).unwrap();
     let r = verify_dir_noting(&d, None, &[2], &[]);
     assert_eq!(r.anomalies, vec![]);
@@ -315,7 +301,7 @@ fn retire_after_boot_in_the_prologue_counts() {
 #[test]
 fn deleted_newest_segments_are_missing() {
     let d = tmpdir("newest");
-    three_segments(&d, &[]);
+    three_with(&d, &[], &[]);
     std::fs::remove_file(d.join(segment_name(3))).unwrap();
     let r = verify_dir(&d, None);
     assert_eq!(
@@ -326,7 +312,7 @@ fn deleted_newest_segments_are_missing() {
 
     // The skipped index is the one the SegmentEnd named.
     let d = tmpdir("newest-two");
-    three_segments(&d, &[]);
+    three_with(&d, &[], &[]);
     std::fs::remove_file(d.join(segment_name(2))).unwrap();
     std::fs::remove_file(d.join(segment_name(3))).unwrap();
     let r = verify_dir(&d, None);
@@ -359,13 +345,39 @@ fn misplaced_boot_is_reported() {
 
 #[test]
 fn frames_after_shutdown_or_segment_end_are_reported_once() {
+    // Shutdown followed by the segment's heartbeat and one more frame: still one report.
     let d = tmpdir("after-end");
     let shutdown = Body::Shutdown(Shutdown {
         timestamp_ns: 9,
         boot_id: None,
     });
     let mut enc = FrameEncoder::new(None);
-    write_segment(&mut enc, &d, 1, None, &[boot(5, None), shutdown], None);
+    write_segment(
+        &mut enc,
+        &d,
+        1,
+        None,
+        &[boot(5, None), shutdown, notice(10)],
+        None,
+    );
+    let r = verify_dir(&d, None);
+    assert_eq!(
+        r.anomalies,
+        vec![HistoryAnomaly::FrameAfterEnd { segment: 1 }]
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+
+    // A frame after the SegmentEnd of a rotated segment.
+    let d = tmpdir("after-segment-end");
+    let mut enc = FrameEncoder::new(None);
+    write_segment(&mut enc, &d, 1, None, &[boot(5, None)], Some(2));
+    let mut tail = enc.encode(&notice(13)).to_vec();
+    tail.extend_from_slice(enc.encode(&notice(14)));
+    let mut seg = std::fs::read(d.join(segment_name(1))).unwrap();
+    seg.extend_from_slice(&tail);
+    std::fs::write(d.join(segment_name(1)), seg).unwrap();
+    let prev = enc.state();
+    write_segment(&mut enc, &d, 2, Some(prev), &[], None);
     let r = verify_dir(&d, None);
     assert_eq!(
         r.anomalies,
@@ -385,15 +397,13 @@ fn head_deletion_is_unaccounted() {
     out.extend_from_slice(enc.encode(&notice(11)));
     std::fs::write(d.join(segment_name(2)), &out[first..]).unwrap();
     let r = verify_dir(&d, None);
-    assert!(
-        r.anomalies
-            .contains(&HistoryAnomaly::UnaccountedStart { segment: 2 }),
-        "{:?}",
-        r.anomalies
+    assert_eq!(
+        r.anomalies,
+        vec![
+            HistoryAnomaly::UnaccountedStart { segment: 2 },
+            HistoryAnomaly::MisplacedBoot { segment: 2 }
+        ]
     );
-    assert!(r
-        .anomalies
-        .contains(&HistoryAnomaly::MisplacedBoot { segment: 2 }));
     std::fs::remove_dir_all(&d).unwrap();
 
     // A first file claiming index 2 but no predecessor, readable or not.
@@ -440,9 +450,13 @@ fn empty_segment_then_prev_unreadable_is_an_unclean_stop() {
     let prev = enc.state();
     write_segment(&mut enc, &d, 3, Some(prev), &[boot(50, None)], None);
     let r = verify_dir(&d, None);
-    assert!(r
-        .anomalies
-        .contains(&HistoryAnomaly::HistoryBreak { segment: 3 }));
+    assert_eq!(
+        r.anomalies,
+        vec![
+            HistoryAnomaly::HistoryBreak { segment: 3 },
+            HistoryAnomaly::UncleanStop { segment: 2 }
+        ]
+    );
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -494,7 +508,7 @@ fn frames_forged_after_a_seal_without_seals_show_as_stripped() {
     assert_eq!(r.runs[0].last_seal_ts, Some(11));
     std::fs::remove_dir_all(&d).unwrap();
     let d = tmpdir("never-sealed");
-    three_segments(&d, &[]);
+    three_with(&d, &[], &[]);
     let r = verify_dir(&d, None);
     assert_eq!(r.runs[0].stripped_seals, 0);
     assert_eq!(r.runs[0].fingerprint, None);
@@ -599,7 +613,10 @@ fn rotated_and_retired_history_of_three_runs_is_clean() {
     let r = verify_dir(&d, None);
     assert_eq!(r.anomalies, vec![]);
     // Runs 2 and 3 are intact; run 1 left with its retired segments.
-    assert_eq!(r.runs.iter().filter(|x| x.boot_ts != 0).count(), 2);
+    assert_eq!(
+        r.runs.iter().map(|x| x.boot_ts).collect::<Vec<_>>(),
+        [200, 300]
+    );
     std::fs::remove_dir_all(&d).unwrap();
 }
 

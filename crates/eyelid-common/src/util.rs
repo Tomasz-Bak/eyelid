@@ -218,12 +218,65 @@ mod tests {
     #[test]
     fn prefix_full_and_invalid() {
         let h = sample();
-        let full = hex_encode_32(&h);
+        let full = format!("abcd{}0f", "00".repeat(29));
+        assert_eq!(hex_encode_32(&h), full);
         assert!(hex_prefix_matches(&h, &full));
         assert!(hex_prefix_matches(&h, &full.to_uppercase()));
         assert!(!hex_prefix_matches(&h, &format!("{full}0")));
         assert!(!hex_prefix_matches(&h, "xyz"));
         assert!(!hex_prefix_matches(&h, "ab cd"));
         assert!(!hex_prefix_matches(&h, "é"));
+    }
+
+    #[test]
+    fn hex_decode_32_cases() {
+        let full = format!("abcd{}0f", "00".repeat(29));
+        assert_eq!(hex_decode_32(&full), Some(sample()));
+        assert_eq!(hex_decode_32(&full.to_uppercase()), Some(sample()));
+        assert_eq!(hex_decode_32(&"f".repeat(64)), Some([0xff; 32]));
+        assert_eq!(hex_decode_32(&"0".repeat(64)), Some([0; 32]));
+        assert_eq!(hex_decode_32(&full[..62]), None);
+        assert_eq!(hex_decode_32(&format!("{full}0")), None);
+        assert_eq!(hex_decode_32(""), None);
+        assert_eq!(hex_decode_32(&format!("g{}", "0".repeat(63))), None);
+        assert_eq!(hex_decode_32(&format!("{}g", "0".repeat(63))), None);
+        // 64 bytes long but only 63 characters.
+        assert_eq!(hex_decode_32(&format!("é{}", "0".repeat(62))), None);
+    }
+
+    #[test]
+    fn format_utc_literals() {
+        assert_eq!(format_utc(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(format_utc(1_234_567_891), "1970-01-01T00:00:01.234Z");
+        assert_eq!(
+            format_utc(86_399 * NANOS_PER_SEC),
+            "1970-01-01T23:59:59.000Z"
+        );
+        assert_eq!(
+            format_utc(86_400 * NANOS_PER_SEC),
+            "1970-01-02T00:00:00.000Z"
+        );
+        assert_eq!(
+            format_utc(951_782_400 * NANOS_PER_SEC),
+            "2000-02-29T00:00:00.000Z"
+        );
+        assert_eq!(
+            format_utc(1_000_000_000 * NANOS_PER_SEC),
+            "2001-09-09T01:46:40.000Z"
+        );
+        assert_eq!(
+            format_utc(1_700_000_000 * NANOS_PER_SEC + 999_999_999),
+            "2023-11-14T22:13:20.999Z"
+        );
+        assert_eq!(
+            format_utc(4_102_444_800 * NANOS_PER_SEC),
+            "2100-01-01T00:00:00.000Z"
+        );
+        // 2100 is not a leap year.
+        assert_eq!(
+            format_utc(4_107_542_400 * NANOS_PER_SEC),
+            "2100-03-01T00:00:00.000Z"
+        );
+        assert_eq!(format_utc(u64::MAX), "2554-07-21T23:34:33.709Z");
     }
 }

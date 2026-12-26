@@ -265,9 +265,16 @@ fn doc_remove_drops_entry_and_annotation_and_appends_tombstone() {
 
 #[test]
 fn doc_render_ends_with_one_newline_and_is_stable() {
-    for input in ["", "# c", "# c\n\n\n", &format!("{H1}  /a")] {
+    let h1 = format!("{H1}  /a");
+    let h1_nl = format!("{h1}\n");
+    for (input, want) in [
+        ("", ""),
+        ("# c", "# c\n"),
+        ("# c\n\n\n", "# c\n"),
+        (h1.as_str(), h1_nl.as_str()),
+    ] {
         let once = ManifestDoc::parse(input).render();
-        assert!(once.is_empty() || (once.ends_with('\n') && !once.ends_with("\n\n")));
+        assert_eq!(once, want, "{input:?}");
         assert_eq!(ManifestDoc::parse(&once).render(), once);
     }
     let mut doc = ManifestDoc::parse(&format!("{H1}  /a"));

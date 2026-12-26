@@ -1,7 +1,7 @@
 use super::*;
 use crate::manifest::Manifest;
 use crate::rules::Ruleset;
-use eyelid_common::Severity;
+use eyelid_common::{EncryptedDnsBasis, EncryptedDnsKind, Severity};
 use std::path::PathBuf;
 
 fn scratch(name: &str) -> PathBuf {
@@ -55,7 +55,7 @@ fn mismatch_alerts_with_the_contract_details() {
     let manifest = format!("{}  {path}\n", util::hex_encode_32(&[0xab; 32]));
     let mut p = processor(&manifest, true);
     assert!(p.process(&mut exec(&path, 5, false)));
-    let alerts = p.take_alerts();
+    let alerts = taken(&mut p);
     assert_eq!(alerts.len(), 1);
     let a = &alerts[0];
     assert_eq!(
@@ -82,7 +82,7 @@ fn mismatch_alerts_with_the_contract_details() {
         (a.detail("uid"), a.detail("ppid")),
         (Some("1000"), Some("7"))
     );
-    assert!(p.take_alerts().is_empty());
+    assert!(taken(&mut p).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -96,7 +96,7 @@ fn snapshot_alert_is_flagged_and_symlinked_exec_reports_the_filename() {
     let mut p = processor(&manifest, true);
     let link = link.to_str().unwrap().to_string();
     p.process(&mut exec(&link, 5, true));
-    let alerts = p.take_alerts();
+    let alerts = taken(&mut p);
     assert_eq!(alerts.len(), 1);
     let canonical = std::fs::canonicalize(&path).unwrap();
     // The canonical alias of the listed path matched; the literal argument is reported too.
@@ -113,7 +113,7 @@ fn matching_unlisted_unhashed_and_disabled_do_not_alert() {
     let good = format!("{}  {path}\n", util::hex_encode_32(&actual));
     let mut p = processor(&good, true);
     p.process(&mut exec(&path, 1, false));
-    assert!(p.take_alerts().is_empty(), "matching digest");
+    assert!(taken(&mut p).is_empty(), "matching digest");
 
     let other = format!(
         "{}  /usr/bin/something-else\n",
@@ -121,7 +121,7 @@ fn matching_unlisted_unhashed_and_disabled_do_not_alert() {
     );
     let mut p = processor(&other, true);
     p.process(&mut exec(&path, 1, false));
-    assert!(p.take_alerts().is_empty(), "unlisted path");
+    assert!(taken(&mut p).is_empty(), "unlisted path");
 
     let bad = format!(
         "{}  /nonexistent/eyelid-test-bin\n",
@@ -129,12 +129,12 @@ fn matching_unlisted_unhashed_and_disabled_do_not_alert() {
     );
     let mut p = processor(&bad, true);
     p.process(&mut exec("/nonexistent/eyelid-test-bin", 1, false));
-    assert!(p.take_alerts().is_empty(), "unhashable exec");
+    assert!(taken(&mut p).is_empty(), "unhashable exec");
 
     let bad = format!("{}  {path}\n", util::hex_encode_32(&[9; 32]));
     let mut p = processor(&bad, false);
     p.process(&mut exec(&path, 1, false));
-    assert!(p.take_alerts().is_empty(), "rule disabled");
+    assert!(taken(&mut p).is_empty(), "rule disabled");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -145,16 +145,19 @@ fn repeat_is_deduplicated_per_digest_and_expires() {
     let manifest = format!("{}  {path}\n", util::hex_encode_32(&[3; 32]));
     let mut p = processor(&manifest, true);
     p.process(&mut exec(&path, 1_000, false));
-    assert_eq!(p.take_alerts().len(), 1);
+    assert_eq!(taken(&mut p).len(), 1);
     p.process(&mut exec(&path, 1_000 + HASH_MISMATCH_DEDUP_NS - 1, false));
-    assert!(p.take_alerts().is_empty(), "repeat inside the window");
+    assert!(taken(&mut p).is_empty(), "repeat inside the window");
     // The binary changes again: a different digest is a new finding.
-    std::fs::write(&path, b"second, different").unwrap();
-    // The inode cache keys on mtime/size; the length differs, so it rehashes.
+    // The inode cache keys on (dev, ino, mtime); a rename gives a new inode, so it rehashes
+    // regardless of timestamp granularity.
+    let staged = dir.join("prog.new");
+    std::fs::write(&staged, b"second, different").unwrap();
+    std::fs::rename(&staged, &path).unwrap();
     p.process(&mut exec(&path, 2_000, false));
-    assert_eq!(p.take_alerts().len(), 1, "different digest");
+    assert_eq!(taken(&mut p).len(), 1, "different digest");
     p.process(&mut exec(&path, 2_000 + HASH_MISMATCH_DEDUP_NS, false));
-    assert_eq!(p.take_alerts().len(), 1, "after the window");
+    assert_eq!(taken(&mut p).len(), 1, "after the window");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -195,7 +198,22 @@ fn run(
 
 fn go(p: &mut TapProcessor, mut r: TelemetryRecord) -> Vec<Alert> {
     p.process(&mut r);
-    p.take_alerts()
+    taken(p)
+}
+
+/// The processor's pending alerts; fails the test when a rule emitted a repeated detail key.
+/// Every test takes alerts through here so none can bypass the check.
+fn taken(p: &mut TapProcessor) -> Vec<Alert> {
+    let alerts = p.take_alerts();
+    for a in &alerts {
+        assert_eq!(
+            a.duplicate_detail_key(),
+            None,
+            "rule '{}' emits a duplicate detail key",
+            a.rule
+        );
+    }
+    alerts
 }
 
 fn details(a: &Alert) -> Vec<(&str, &str)> {
@@ -248,11 +266,15 @@ fn fileless_exec_uses_the_resolved_path_and_flags_snapshots() {
     if let TelemetryRecord::ProcessExec(e) = &mut rec {
         e.exe_path = Some("/memfd:payload (deleted)".into());
     }
+    let before = util::now_epoch_ns();
     let alerts = go(&mut p, rec);
     assert_eq!(alerts.len(), 1);
     assert_eq!(alerts[0].detail("path"), Some("/memfd:payload (deleted)"));
     assert_eq!(alerts[0].detail("snapshot"), Some("true"));
-    assert_ne!(alerts[0].timestamp_ns, 5, "snapshot alerts are stamped now");
+    assert!(
+        alerts[0].timestamp_ns >= before,
+        "snapshot alerts are stamped now, not with the event's 5"
+    );
 }
 
 #[test]
@@ -398,7 +420,7 @@ fn an_exec_is_never_its_own_parent() {
     let mut p = tap(|r| r.service_shell.enabled = true);
     go(&mut p, run(2, 1, 33, "nginx", "/usr/sbin/nginx", 1, false));
     // pid 2 re-execs as sh with itself as ppid: its own earlier entry must not count.
-    assert!(go(&mut p, run(30, 30, 33, "sh", "/bin/sh", 2, false)).is_empty());
+    assert!(go(&mut p, run(2, 2, 33, "sh", "/bin/sh", 2, false)).is_empty());
 }
 
 #[test]
@@ -413,7 +435,7 @@ fn trusted_binaries_are_still_evaluated() {
         .load_from_str(&format!("{}  {path}\n", util::hex_encode_32(&digest)));
     let mut rec = run(10, 1, 0, "prog", &path, 5, false);
     assert!(!p.process(&mut rec), "suppressed from output");
-    assert_eq!(p.take_alerts().len(), 1);
+    assert_eq!(taken(&mut p).len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -678,5 +700,97 @@ fn dedup_table_resets_when_full() {
     assert!(
         dedup_allows(&mut table, "r", "0".into(), 2),
         "forgotten after the reset"
+    );
+}
+
+fn encrypted(p: &mut TapProcessor, r: TelemetryRecord) -> Vec<EncryptedDnsEvent> {
+    let mut r = r;
+    p.process(&mut r);
+    p.take_derived()
+        .into_iter()
+        .map(|d| match d {
+            TelemetryRecord::EncryptedDns(e) => e,
+            other => panic!("unexpected derived record {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn encrypted_dns_is_derived_for_dot_and_known_doh_with_literal_fields() {
+    let mut p = tap(|_| {});
+    go(&mut p, run(70, 1, 0, "stubby", "/usr/bin/stubby", 1, false));
+    let got = encrypted(&mut p, connect(70, "203.0.113.7", 853, 100));
+    assert_eq!(
+        got,
+        [EncryptedDnsEvent {
+            pid: 70,
+            comm: Some("stubby".into()),
+            kind: EncryptedDnsKind::Dot,
+            protocol: proto::IPPROTO_TCP,
+            daddr: "203.0.113.7".parse().unwrap(),
+            dport: 853,
+            basis: EncryptedDnsBasis::Port,
+            remote_domain: None,
+            timestamp_ns: 100,
+        }]
+    );
+
+    let got = encrypted(&mut p, connect(70, "1.1.1.1", 443, 101));
+    assert_eq!(
+        (got[0].kind, got[0].basis, got[0].dport),
+        (EncryptedDnsKind::Doh, EncryptedDnsBasis::KnownAddress, 443)
+    );
+    assert_eq!(got.len(), 1);
+
+    // Unlisted address on 443 resolved from a known DoH name: hostname evidence from the cache.
+    p.domain_cache
+        .record("dns.google", &["203.0.113.80".parse().unwrap()], 1);
+    let got = encrypted(&mut p, connect(70, "203.0.113.80", 443, 102));
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].basis, EncryptedDnsBasis::KnownHostname);
+    assert_eq!(got[0].remote_domain.as_deref(), Some("dns.google"));
+
+    // Plain HTTPS to an unknown host is not encrypted DNS.
+    assert!(encrypted(&mut p, connect(70, "203.0.113.81", 443, 103)).is_empty());
+}
+
+#[test]
+fn encrypted_dns_ignores_non_established_tcp_and_dedups_per_endpoint() {
+    let mut p = tap(|_| {});
+    go(&mut p, run(70, 1, 0, "stubby", "/usr/bin/stubby", 1, false));
+    let close = sock(
+        70,
+        proto::TCP_ESTABLISHED,
+        proto::TCP_CLOSE,
+        "203.0.113.7",
+        853,
+        100,
+    );
+    assert!(encrypted(&mut p, close).is_empty(), "not a connect");
+    assert_eq!(
+        encrypted(&mut p, connect(70, "203.0.113.7", 853, 200)).len(),
+        1
+    );
+    assert!(
+        encrypted(
+            &mut p,
+            connect(70, "203.0.113.7", 853, 200 + ENCRYPTED_DNS_DEDUP_NS - 1)
+        )
+        .is_empty(),
+        "inside the window"
+    );
+    assert_eq!(
+        encrypted(
+            &mut p,
+            connect(70, "203.0.113.7", 853, 200 + ENCRYPTED_DNS_DEDUP_NS)
+        )
+        .len(),
+        1,
+        "window expired"
+    );
+    assert_eq!(
+        encrypted(&mut p, connect(71, "203.0.113.7", 853, 201)).len(),
+        1,
+        "other process"
     );
 }

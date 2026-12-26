@@ -1,0 +1,21 @@
+[package]
+name = "eyelid-top"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Terminal dashboard for eyelidd telemetry"
+
+[dependencies]
+eyelid-common = { path = "../eyelid-common" }
+eyelid-logfmt = { path = "../eyelid-logfmt" }
+eyelid-hw = { path = "../eyelid-hw" }
+eyelid-tui = { path = "../eyelid-tui" }
+eyelid-log = { path = "../eyelid-log" }
+
+[[bin]]
+name = "eyelid-top"
+path = "src/main.rs"

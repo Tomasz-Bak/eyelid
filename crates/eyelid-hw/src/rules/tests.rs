@@ -65,6 +65,37 @@ fn drop_table(text: &str, header: &str) -> String {
         .join("\n\n")
 }
 
+/// Fails the test when a rule emitted an alert with a repeated detail key.
+fn unique_keys(alerts: Vec<Alert>) -> Vec<Alert> {
+    for a in &alerts {
+        assert_eq!(
+            a.duplicate_detail_key(),
+            None,
+            "rule '{}' emits a duplicate detail key",
+            a.rule
+        );
+    }
+    alerts
+}
+
+// Shadow the rule entry points so every alert a test produces is checked.
+fn usb_alerts(rules: &DeviceRules, baseline: &Baseline, item: &DeviceItem) -> Vec<Alert> {
+    unique_keys(super::usb_alerts(rules, baseline, item))
+}
+
+fn inventory_alerts(
+    rules: &DeviceRules,
+    baseline: &Baseline,
+    class: DeviceClass,
+    current: &[DeviceItem],
+) -> Vec<Alert> {
+    unique_keys(super::inventory_alerts(rules, baseline, class, current))
+}
+
+fn baseline_change_alerts(changes: &[BaselineChange]) -> Vec<Alert> {
+    unique_keys(super::baseline_change_alerts(changes))
+}
+
 fn names(alerts: &[Alert]) -> Vec<&str> {
     alerts.iter().map(|a| a.rule.as_str()).collect()
 }
@@ -172,7 +203,6 @@ fn unknown_device_fires_for_new_devices_only() {
     let a = &alerts[0];
     assert_eq!(a.severity, Severity::Medium);
     assert_eq!((a.pid, a.comm.as_deref()), (None, None));
-    assert!(a.details.len() <= 8);
     let keys: Vec<&str> = a.details.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(
         keys,
@@ -273,7 +303,7 @@ fn identity_mismatch_fires_for_known_key_with_new_interfaces() {
         ]
     );
     assert_eq!(alerts[0].severity, Severity::Critical);
-    assert!(alerts[0].summary.contains("03/01/01"));
+    assert!(alerts[0].summary.contains("than the baseline (03/01/01): "));
     // Interfaces attribute removed entirely also differs.
     let stripped = item(DeviceClass::Usb, &original.key, &[("vendor_id", "046d")]);
     assert_eq!(
@@ -317,7 +347,9 @@ fn suspicious_composite_needs_hid_plus_storage_or_network() {
     let alerts = usb_alerts(&rules, &known, &d);
     assert_eq!(names(&alerts), [RULE_USB_SUSPICIOUS_COMPOSITE]);
     assert_eq!(alerts[0].severity, Severity::High);
-    assert!(alerts[0].summary.contains("storage"));
+    assert!(alerts[0]
+        .summary
+        .starts_with("USB device combines input with storage interfaces: "));
     // Allow-list silences it.
     rules.usb_suspicious_composite.allow = vec!["1234:5678".parse().unwrap()];
     assert!(usb_alerts(&rules, &known, &d).is_empty());
@@ -356,13 +388,20 @@ fn summaries_escape_untrusted_strings() {
             ("interfaces", "03/01/01"),
         ],
     );
-    for a in usb_alerts(&rules, &Baseline::default(), &evil) {
+    let alerts = usb_alerts(&rules, &Baseline::default(), &evil);
+    assert_eq!(names(&alerts), [RULE_USB_UNKNOWN_DEVICE, RULE_USB_NEW_HID]);
+    for a in &alerts {
         assert!(!a.summary.chars().any(char::is_control), "{:?}", a.summary);
+        assert!(
+            a.summary.contains("Evil\\x0a[ALERT] fake") && a.summary.contains("serial \\x1b[2Jx"),
+            "{:?}",
+            a.summary
+        );
     }
 }
 
 #[test]
-fn rule_severity_and_allow_defaults_are_configurable() {
+fn usb_rule_severity_is_configurable() {
     let mut rules = all_enabled();
     rules.usb_unknown_device.severity = Severity::Critical;
     let alerts = usb_alerts(
@@ -391,9 +430,17 @@ fn hardware_change_alerts_per_diff_with_bounded_details() {
     assert!(alerts
         .iter()
         .all(|a| a.rule == RULE_HARDWARE_CHANGE && a.severity == Severity::High));
+    assert!(alerts.iter().all(|a| a.pid.is_none()));
     assert!(alerts
         .iter()
-        .all(|a| a.details.len() <= 8 && a.pid.is_none()));
+        .all(|a| a.details.iter().map(|(k, _)| k.as_str()).eq([
+            "class",
+            "key",
+            "change",
+            "changed_attrs",
+            "old",
+            "new"
+        ])));
     let changed = &alerts[0];
     assert_eq!(changed.detail("class"), Some("pci"));
     assert_eq!(changed.detail("key"), Some("0000:00:01.0"));
@@ -471,17 +518,24 @@ fn hardware_change_ignores_removal_of_removable_hardware() {
         &[("removable", "0"), ("transport", "sata")],
     );
     let alerts = inventory_alerts(&rules, &baseline_of(&[fixed]), DeviceClass::Block, &[]);
-    assert_eq!(alerts[0].detail("change"), Some("removed"));
-    // Adding one is reported.
     assert_eq!(
-        inventory_alerts(
-            &rules,
-            &b,
-            DeviceClass::Block,
-            &[stick, usb_disk, item(DeviceClass::Block, "wwn:9", &[])]
-        )
-        .len(),
-        1
+        (
+            alerts.len(),
+            alerts[0].detail("key"),
+            alerts[0].detail("change")
+        ),
+        (1, Some("wwn:3"), Some("removed"))
+    );
+    // Adding one is reported.
+    let a = inventory_alerts(
+        &rules,
+        &b,
+        DeviceClass::Block,
+        &[stick, usb_disk, item(DeviceClass::Block, "wwn:9", &[])],
+    );
+    assert_eq!(
+        (a.len(), a[0].detail("key"), a[0].detail("change")),
+        (1, Some("wwn:9"), Some("added"))
     );
 }
 
@@ -495,8 +549,11 @@ fn hardware_change_details_are_bounded_and_summary_escaped() {
     let new = DeviceItem::new(DeviceClass::Pci, "0000:00:09.0\x1b[2J", many);
     let alerts = inventory_alerts(&rules, &Baseline::default(), DeviceClass::Pci, &[new]);
     assert_eq!(alerts.len(), 1);
-    assert!(alerts[0].detail("new").unwrap().len() <= 512);
+    let new = alerts[0].detail("new").unwrap();
+    assert_eq!(new.len(), 512);
+    assert!(new.starts_with("a00=xxx"));
     assert!(!alerts[0].summary.chars().any(char::is_control));
+    assert!(alerts[0].summary.contains("0000:00:09.0\\x1b[2J"));
 }
 
 fn change_for(old: &Baseline, new: &Baseline) -> Vec<Alert> {
@@ -598,7 +655,15 @@ fn bidi_and_zero_width_in_device_strings_are_escaped_everywhere() {
         ],
     );
     let alerts = usb_alerts(&rules, &Baseline::default(), &evil);
-    assert!(alerts.len() >= 4);
+    assert_eq!(
+        names(&alerts),
+        [
+            RULE_USB_UNKNOWN_DEVICE,
+            RULE_USB_NEW_HID,
+            RULE_USB_SUSPICIOUS_COMPOSITE,
+            RULE_USB_MASS_STORAGE
+        ]
+    );
     for a in &alerts {
         let texts = std::iter::once(&a.summary).chain(a.details.iter().map(|(_, v)| v));
         for t in texts {
@@ -616,7 +681,9 @@ fn bidi_and_zero_width_in_device_strings_are_escaped_everywhere() {
         "0000:00:01.0\u{202e}",
         &[("vendor", "x\u{200b}")],
     );
-    for a in inventory_alerts(&rules, &Baseline::default(), DeviceClass::Pci, &[pci]) {
+    let inv = inventory_alerts(&rules, &Baseline::default(), DeviceClass::Pci, &[pci]);
+    assert_eq!(inv.len(), 1);
+    for a in inv {
         assert!(!a.summary.chars().any(is_deceptive_char));
         assert!(a
             .details
@@ -625,7 +692,9 @@ fn bidi_and_zero_width_in_device_strings_are_escaped_everywhere() {
     }
     let mut new = Baseline::default();
     new.accept(item(DeviceClass::Usb, "k\u{202e}", &[]), ann("operator"));
-    for a in change_for(&Baseline::default(), &new) {
+    let changes = change_for(&Baseline::default(), &new);
+    assert_eq!(changes.len(), 1);
+    for a in changes {
         assert!(!a.summary.chars().any(is_deceptive_char));
         assert!(a
             .details

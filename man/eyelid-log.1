@@ -57,7 +57,35 @@ eyelid\-log \- read, summarise and verify Eyelid sealed binary logs
 .IR C ]...
 .RI [ PATH ...]
 .br
+.B eyelid\-log alerts
+.RB [ \-\-format
+.BR jsonl | csv ]
+.RB [ \-\-min\-severity
+.IR SEV ]
+.RB [ \-\-rule
+.IR R ]...
+.RB [ \-\-kind
+.IR K ]...
+.RB [ \-\-since
+.IR T ]
+.RB [ \-\-until
+.IR T ]
+.RB [ \-\-host
+.IR NAME ]
+.RB [ \-o
+.I FILE
+.RB [ \-\-force ]]
+.RI [ PATH ...]
+.br
 .B eyelid\-log verify
+.RB [ \-\-key\-file
+.IR PATH | \- ]...
+.RB [ \-\-strict ]
+.RI [ PATH ...]
+.br
+.B eyelid\-log verify\-json
+.BR \-\-json
+.IR FILE | \-
 .RB [ \-\-key\-file
 .IR PATH | \- ]...
 .RB [ \-\-strict ]
@@ -77,7 +105,9 @@ eyelid\-log \- read, summarise and verify Eyelid sealed binary logs
 reads the hash\-chained, forward\-secure sealed binary log written by
 .BR eyelidd (8)
 and prints it as text.
-There is no JSON output.
+The only machine\-readable output is
+.BR alerts ,
+which exports JSON lines or CSV.
 .PP
 Every subcommand except
 .B setup\-keys
@@ -151,8 +181,17 @@ another point.
 See
 .BR HARDWARE .
 .TP
+.B alerts
+Export the alerts of the log, oldest first, as JSON lines or CSV.
+See
+.BR ALERTS .
+.TP
 .B verify
 Check the hash chain, the seals and the segment history, and print one line per run.
+.TP
+.B verify\-json
+Check notification JSON lines against the log; see
+.BR "VERIFY\-JSON" .
 See
 .BR VERIFY .
 .TP
@@ -294,6 +333,76 @@ and the other subcommand options are not valid for
 and
 .B \-\-class
 are not valid for any other subcommand.
+.SS alerts
+.TP
+.BR \-\-format " " jsonl | csv
+Output format.
+Default
+.BR jsonl .
+.TP
+.BI \-\-min\-severity " SEV"
+Keep alerts of severity
+.IR SEV ,
+.BR low ,
+.BR medium ,
+.B high
+or
+.BR critical ,
+and above.
+.TP
+.BI \-\-rule " R"
+Keep only the rule named exactly
+.IR R .
+Repeatable.
+.TP
+.BI \-\-kind " K"
+Which notifications to export:
+.B alert
+(a rule matched),
+.B log_tamper
+(the daemon saw the log directory touched),
+.B notice
+(an operator warning from the daemon) and
+.B anomaly
+(an integrity anomaly met while reading, such as a broken chain, stamped with the time of the run).
+Repeatable.
+Default
+.BR alert , log_tamper .
+.TP
+.BR \-\-since " " \fIT\fR ", " \-\-until " " \fIT
+Keep notifications whose event time lies in the range.
+See
+.BR "TIME FORMATS" .
+.TP
+.BI \-\-host " NAME"
+Host name to put in the output instead of this machine's
+.RI ( /proc/sys/kernel/hostname ,
+or
+.B \-
+when unreadable).
+.TP
+.BI \-o " FILE"
+Write to
+.I FILE
+instead of standard output.
+The file is created with mode 0600 and without following a symbolic link; an existing file is an error
+.RB ( \-\-force
+replaces it).
+A summary line goes to standard error.
+.TP
+.B \-\-force
+Replace an existing
+.IR FILE .
+Needs
+.BR \-o .
+.PP
+Of the filtering options only
+.B \-\-since
+and
+.B \-\-until
+are valid for
+.BR alerts ;
+the other options of the other subcommands are not.
 .SS verify
 .TP
 .BI \-\-key\-file " PATH"
@@ -309,6 +418,36 @@ as a log
 .B \-\-strict
 Also fail on unsealed runs, unclean stops, a torn tail in the newest segment and segments retired during the scan.
 Runs whose seals were not checked stay warnings.
+.SS verify\-json
+.TP
+.BI \-\-json " FILE"
+File of notification JSON lines, or
+.B \-
+for standard input.
+Required.
+Lines are at most 1 MiB; an empty line is invalid.
+.TP
+.BI \-\-key\-file " PATH"
+As for
+.BR verify :
+the seed used to check the seal that covers each frame.
+Repeatable.
+Standard input can serve only one of
+.BR \-\-json ,
+.B \-\-key\-file
+and a log
+.IR PATH .
+.TP
+.B \-\-strict
+Also fail on unverifiable lines and on
+.BR UNSEALED ,
+.B UNCHECKED
+and
+.B NOT YET COVERED
+seals.
+With any
+.BR \-\-key\-file ,
+an unchecked seal fails even without it.
 .SS setup\-keys
 .TP
 .BI \-\-path " PATH"
@@ -336,6 +475,84 @@ Print the usage text and exit.
 .TP
 .BR \-V ", " \-\-version
 Print the version and exit.
+.SH ALERTS
+.B alerts
+prints one notification per selected alert frame, oldest first, in log order.
+.PP
+.B jsonl
+writes one JSON object per line, the same object
+.BR eyelid\-notify (1)
+passes to its adapters:
+.BR v
+(the schema version, 1),
+.BR type ,
+.BR rule ,
+.BR severity ,
+.BR time ,
+.BR timestamp_ns ,
+.BR host ,
+.BR pid ,
+.BR comm ,
+.BR summary ,
+.B details
+and
+.BR src .
+.B details
+has unique keys: from the second occurrence on, a repeated key is renamed
+.BR key#2 ,
+.BR key#3 ,
+and so on.
+.B src
+is
+.B {"segment":N|null,"seq":N,"link":"HEX"}
+(the frame's segment index or null, its sequence number in the segment and its 16\-byte chain link as 32 lowercase hex digits), or
+.B null
+for
+.B anomaly
+notifications, which have no frame.
+Consumers must check
+.B v
+and ignore unknown keys.
+.BR verify\-json
+checks such lines against the log.
+.PP
+.B csv
+writes the header
+.B time,timestamp_ns,type,severity,rule,host,pid,comm,summary,details,segment,seq,link
+and one row per notification.
+The last three columns are
+.BR src ;
+they are empty when unknown or absent.
+Every field is double\-quoted, with a quote inside a field written as two.
+Untrusted text (comm, summary, details) has control, bidirectional and zero\-width characters escaped as
+.B \ex..
+or
+.BR \eu{...} .
+A field that begins with
+.BR = ,
+.BR + ,
+.BR \- ,
+.BR @ ,
+a tab or a carriage return gets a leading
+.B '
+so that a spreadsheet does not run it as a formula.
+.I details
+is
+.B key=value
+pairs joined by
+.BR "; " ,
+with repeated keys renamed as in the JSON.
+A missing pid or comm is an empty field.
+.PP
+On a terminal, JSON lines are additionally written with every character that could act on it (C1 controls, bidirectional and zero\-width characters) escaped as
+.BR \eu\fIXXXX .
+To a file or a pipe the JSON is exact.
+With
+.B \-o
+a line
+.B eyelid\-log: exported N notifications to FILE
+is printed to standard error.
+A log with no matching notification gives empty output (CSV: the header only) and status 0.
 .SH DEVICES
 The
 .B summary
@@ -485,6 +702,128 @@ and fail only with
 an unsealed run, an unclean stop (a segment that ends without a shutdown before the next run), a torn tail in the newest segment, a segment retired during the scan.
 A sealed run whose seals were not checked, and a long unsealed tail in the newest run, are warnings even with
 .BR \-\-strict .
+.SH VERIFY\-JSON
+.B verify\-json
+checks notification JSON lines (schema v1: the output of
+.BR alerts ,
+the file written by the
+.B notify\-file
+adapter of
+.BR eyelid\-notify (1)
+and the
+.BR eyelid\-top (1)
+exports) against the log they claim to come from.
+Each line is parsed strictly (one JSON value, no duplicate keys, no trailing data); it needs
+.B v
+1 and the schema fields.
+The frame named by
+.B src.link
+is looked up (one scan of the input for all lines; with a known
+.B src.segment
+that segment and
+.B src.seq
+must match as well), the notification is rebuilt from that frame and compared with the line.
+Key order is ignored and numbers are compared by value.
+.B host
+is not in the log; it is taken from the line.
+.PP
+One line is printed per input line:
+.TP
+.BI "line N: verified (seal " STATE )
+The line equals the notification of the frame.
+.I STATE
+is
+.B valid
+(the seal covering the frame verified with a given seed),
+.B unchecked
+(sealed, no seed given),
+.B unsealed
+(the run declared no sealing) or
+.BR "not yet covered" .
+.TP
+.BI "line N: MISMATCH " PATH
+The line differs from the frame at the field path
+.I PATH
+(for example
+.BR summary ,
+.B details.path
+or
+.BR src.seq ).
+.TP
+.B line N: not found
+No frame has that link in the given log, for example a forged link or a segment the keeper retired.
+.TP
+.BI "line N: invalid: " REASON
+Not valid JSON, duplicate keys, wrong version, a missing or mistyped field, or an over\-long line.
+.TP
+.B line N: unverifiable (src is null)
+An
+.B anomaly
+notification: decoder findings have no frame in the log.
+.TP
+.BI "line N: SEAL " STATE " (" WHY )
+The line matches the frame but the seal that should cover it failed.
+.I STATE
+is
+.B INVALID
+(forged or damaged seal),
+.BR LATE ,
+.B CHAIN BROKEN
+(the chain is broken at or after the frame, before its seal),
+.B NOT COVERED
+(no intact seal follows the frame, for example the tail of a crashed segment, or a next segment that does not continue the previous one),
+.B STRIPPED
+(an unsealed trailer in a run whose
+.B Boot
+declared sealing) or
+.B UNCHECKED
+(the seal does not verify with the given key files; only with
+.BR \-\-key\-file ).
+With
+.BR \-\-strict ,
+.BR UNSEALED ,
+.B UNCHECKED
+and
+.B NOT YET COVERED
+are failures as well.
+.PP
+Coverage: a notification frame has no seal of its own.
+It is covered by the next seal\-bearing frame (heartbeat,
+.B SegmentEnd
+or
+.BR Shutdown )
+only if every frame from it up to that seal is chain\-linked and the segment boundaries continue (the next file's
+.B SegmentStart
+names the previous segment, sequence number and link).
+.B not yet covered
+is only for frames after the last seal of the last scanned file, the live tail.
+.PP
+A summary line follows:
+.PP
+.RS
+.EX
+lines N verified V mismatch M not_found F invalid I unverifiable U seal_failed S result ok|failed (host is not covered by the log)
+.EE
+.RE
+.PP
+The exit status is 0 only when every line is verified (unverifiable lines too, without
+.BR \-\-strict );
+1 otherwise, also for an unreadable
+.B \-\-json
+file or a missing log; 2 on a usage error.
+Decoder anomalies met while scanning the log are counted in a warning on standard error that points to
+.BR verify ;
+.B verify\-json
+proves what a line says against the frames it finds, not that the log is intact.
+.B host
+is not covered.
+.PP
+Known limit: in a run whose
+.B Boot
+declared no sealing, a forger who rewrites or appends correctly linked frames cannot be told from the genuine run.
+Only sealed runs give authenticity; on unsealed logs
+.B verify\-json
+proves consistency with the log file as it is, not authenticity.
 .SH SETUP\-KEYS
 .B setup\-keys
 must run as root.
@@ -534,10 +873,20 @@ success, even if stream anomalies were seen; these are counted on standard error
 .BR verify .
 .TP
 .B 1
-Runtime failure: unreadable input, no instance of the pid for
+Runtime failure: unreadable input, an output file that cannot be created or that exists without
+.B \-\-force
+(for
+.BR "alerts \-o" ),
+no instance of the pid for
 .BR "timeline \-\-at" ,
 no inventory or an inventory warning for
 .BR hardware ,
+a line that is not verified (or, with
+.BR \-\-strict ,
+unverifiable), an unreadable
+.B \-\-json
+file or a missing log for
+.BR verify\-json ,
 .B setup\-keys
 failures (including a refusal to overwrite), or
 .B verify
@@ -545,7 +894,9 @@ found at least one failing anomaly.
 .TP
 .B 2
 Usage error (unknown subcommand or option, bad value, invalid option combination), an unreadable or malformed seed for
-.BR verify ,
+.BR verify
+and
+.BR verify\-json ,
 or standard input being a terminal.
 The usage text is printed to standard error.
 .SH EXAMPLES
@@ -616,6 +967,15 @@ eyelid\-log verify \-\-strict \-\-key\-file old\-seed.txt \e
     \-\-key\-file seed.txt /var/log/eyelid
 .EE
 .RE
+.PP
+High and critical alerts of the last day as a CSV file:
+.PP
+.RS
+.EX
+eyelid\-log alerts \-\-min\-severity high \-\-since 1d \e
+    \-\-format csv \-o alerts.csv
+.EE
+.RE
 .SH SECURITY
 The seal is symmetric: whoever holds the seed can verify seals and also forge them for any epoch.
 Sealing protects history only while the seed stays off the host.
@@ -637,6 +997,5 @@ See the Seal Key Security section of the Eyelid README.
 .BR systemctl (1),
 .BR rc\-service (8)
 .PP
-The
-.B eyelid\-top
-binary is a live dashboard over the same log.
+.BR eyelid\-top (1)
+is a live dashboard over the same log; it exports the same alerts.

@@ -7,13 +7,7 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Terminal dashboard for eyelidd telemetry"
+description = "Terminal UI framework for the eyelid dashboards"
 
 [dependencies]
-eyelid-common = { path = "../eyelid-common" }
-eyelid-logfmt = { path = "../eyelid-logfmt" }
 libc = "0.2"
-
-[[bin]]
-name = "eyelid-top"
-path = "src/main.rs"

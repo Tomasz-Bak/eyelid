@@ -626,8 +626,8 @@ fn detect_boots_needs_confirmation_and_a_large_drop() {
         detect_boots(&seq(&[1500, 500])).is_empty(),
         "drop of exactly 1000 is not enough"
     );
-    assert_eq!(detect_boots(&seq(&[1501, 500])).len(), 1);
-    assert_eq!(detect_boots(&seq(&[1510, 500, 501, 502, 503])).len(), 1);
+    assert_eq!(detect_boots(&seq(&[1501, 500])), [s(2)]);
+    assert_eq!(detect_boots(&seq(&[1510, 500, 501, 502, 503])), [s(2)]);
     assert!(
         detect_boots(&seq(&[1510, 500, 501, 502, 800])).is_empty(),
         "a confirming lifetime that is not far enough below the old maximum vetoes the boot"
@@ -635,7 +635,7 @@ fn detect_boots_needs_confirmation_and_a_large_drop() {
     assert!(detect_boots(&seq(&[10, 11, 12])).is_empty());
     assert!(detect_boots(&[]).is_empty());
     // A boot too close to the end of the log to confirm still counts (nothing contradicts it).
-    assert_eq!(detect_boots(&seq(&[5000, 5001, 10])).len(), 1);
+    assert_eq!(detect_boots(&seq(&[5000, 5001, 10])), [s(3)]);
     // Lifetimes without a known exec are ignored.
     let mut v = seq(&[5000, 5001]);
     v.push(Life {
@@ -647,8 +647,7 @@ fn detect_boots_needs_confirmation_and_a_large_drop() {
     let two = detect_boots(&seq(&[
         9000, 9001, 20, 21, 22, 23, 9000, 9001, 9002, 9003, 9004, 30, 31, 32, 33,
     ]));
-    assert_eq!(two.len(), 2);
-    assert!(two[0] < two[1]);
+    assert_eq!(two, [s(3), s(12)]);
 }
 
 // ---- sockets -----------------------------------------------------------------------------
@@ -1377,15 +1376,13 @@ fn render_event_lines_use_the_plain_record_format() {
     let r = build(100, 5, &evs);
     assert_eq!(r.events.len(), 2);
     let out = text(&r);
-    let mut at = 0;
-    for e in &r.events {
-        let line = format!("  {}\n", e.format_plain());
-        let i = out[at..]
-            .find(&line)
-            .unwrap_or_else(|| panic!("missing {line:?} in {out}"));
-        at += i + line.len();
-    }
-    assert!(out[..at].contains("x.example"), "{out}");
+    assert!(
+        out.contains(
+            "Events\n  [00:00:01.000] [EXEC]      PID: 100    PPID: 1     COMM: app          PATH: /bin/app\n\
+---- T = 1970-01-01T00:00:05.000Z ----\n  [00:00:05.000] [DNS-SEEN]  PID: 100    COMM: app   SRV: 10.0.0.53:53 Q: x.example (A) -> NOERROR (120µs)\n"
+        ),
+        "{out}"
+    );
 }
 
 // ---- device events near T ----------------------------------------------------------------
@@ -1446,8 +1443,16 @@ mod devices {
             .map(|e| e.timestamp_ns.abs_diff(s(100)))
             .max()
             .unwrap();
-        // Everything dropped is at least as far from T as everything kept.
-        assert!(worst <= s(9));
+        // Distances from T: 0 s x2, 1 s x4, 2..=9 s x3 each; the 20 nearest are all of 0..=5 s
+        // (18 events) plus two of the 6 s ones.
+        assert_eq!(worst, s(6));
+        assert_eq!(
+            r.devices
+                .iter()
+                .filter(|e| e.timestamp_ns.abs_diff(s(100)) <= s(5))
+                .count(),
+            18
+        );
         assert!(text(&r).contains("... and 10 more within the window"));
     }
 
@@ -1478,5 +1483,7 @@ mod devices {
         );
         let t = text(&report_with(vec![ev]));
         assert!(!t.contains('\x1b'), "{t:?}");
+        assert!(t.contains("Devices near T"), "{t:?}");
+        assert!(t.contains("k\\x1b[31m"), "{t:?}");
     }
 }

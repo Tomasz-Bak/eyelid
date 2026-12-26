@@ -463,18 +463,24 @@ fn concurrent_writers_keep_seq_contiguous() {
 #[test]
 fn forced_rotations_under_concurrent_writers_verify() {
     let rig = rig("rotate", vec![], u64::MAX);
+    let written = Arc::new(AtomicU64::new(0));
     let writers: Vec<_> = (0..4u64)
         .map(|t| {
             let stream = Arc::clone(&rig.stream);
+            let written = Arc::clone(&written);
             thread::spawn(move || {
                 for i in 0..4_000 {
                     stream.record(&exit_record(t * 10_000 + i));
+                    written.fetch_add(1, Ordering::Relaxed);
                 }
             })
         })
         .collect();
-    for _ in 0..3 {
-        thread::sleep(Duration::from_millis(3));
+    // Rotate once a fixed share of the records is written, so every rotation lands mid-stream.
+    for target in [2_000, 4_000, 6_000] {
+        while written.load(Ordering::Relaxed) < target {
+            thread::yield_now();
+        }
         rig.stream.rotate_now();
     }
     for w in writers {
@@ -501,6 +507,12 @@ fn forced_rotations_under_concurrent_writers_verify() {
         .filter(|f| matches!(f.body, Body::Record(_)))
         .count();
     assert_eq!(total, 16_000);
+    for (n, file) in files.iter().enumerate() {
+        assert!(
+            file.iter().any(|f| matches!(f.body, Body::Record(_))),
+            "segment {n} holds records written around its rotation"
+        );
+    }
 
     for n in 0..files.len() {
         let last = files[n].last().unwrap();
@@ -593,10 +605,18 @@ fn size_limit_rotates_from_the_write_path() {
     let (files, anomalies, report) = read_all(&rig);
     assert!(anomalies.is_empty(), "{anomalies:?}");
     assert!(report.anomalies.is_empty(), "{:?}", report.anomalies);
-    assert!(
-        files.len() > 2,
-        "a 300-byte limit must split 50 records across several segments"
-    );
+    // Golden layout, measured once from the contract "rotate after the first frame that makes the
+    // segment reach 300 bytes": the first segment also holds the Boot frame (4 records), each
+    // later one 5 records (415 bytes with SegmentStart and SegmentEnd), the open one the rest.
+    let per_file: Vec<usize> = files
+        .iter()
+        .map(|f| {
+            f.iter()
+                .filter(|x| matches!(x.body, Body::Record(_)))
+                .count()
+        })
+        .collect();
+    assert_eq!(per_file, [4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 1]);
     let total = files
         .iter()
         .flatten()
@@ -657,6 +677,13 @@ fn every_rotated_segment_starts_with_the_latest_manifest_notice() {
     assert!(report.anomalies.is_empty(), "{:?}", report.anomalies);
     assert_eq!(files.len(), 4);
     let count = |i: usize, needle: &str| notices(&files[i], needle);
+    // The carried notice sits right after SegmentStart (FakeSource adds no retired/notices).
+    assert!(
+        matches!(&files[2][1].body, Body::Notice(n) if n.message.ends_with("aaaaaaaaaaaaaaaa"))
+    );
+    assert!(
+        matches!(&files[3][1].body, Body::Notice(n) if n.message.ends_with("bbbbbbbbbbbbbbbb"))
+    );
     assert_eq!(count(0, "manifest /m"), 0);
     assert_eq!(count(1, "manifest /m"), 1, "written when it was recorded");
     assert_eq!(count(2, "aaaaaaaaaaaaaaaa"), 1, "carried into segment 3");

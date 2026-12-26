@@ -98,27 +98,59 @@ fn unrepresentable_paths_are_not_sent_and_do_not_disconnect() {
     assert_eq!(ta.join().unwrap().len(), 1, "only the valid read was sent");
 }
 
+/// Like `fake_channel`, but the helper end stays open until the daemon side closes, so a
+/// client that is merely cut off by a vanished peer is distinguishable from one that stops
+/// sending on purpose. Returns every request it saw.
+fn open_channel(replies: Vec<Vec<u8>>) -> (OwnedFd, JoinHandle<Seen>) {
+    let (daemon, helper) = socketpair().unwrap();
+    let t = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        let mut replies = replies.into_iter();
+        let mut buf = [0u8; MAX_MESSAGE_LEN + 1];
+        loop {
+            let n = recv_retry(helper.as_raw_fd(), &mut buf).unwrap();
+            if n == 0 {
+                return seen;
+            }
+            seen.push(Message::decode(&buf[..n]));
+            if let Some(reply) = replies.next() {
+                send_retry(helper.as_raw_fd(), &reply).unwrap();
+            }
+        }
+    });
+    (daemon, t)
+}
+
 #[test]
 fn malformed_attr_reply_disables_attr_reads_for_every_clone_but_not_resolve() {
-    let (attr, ta) = fake_channel(vec![resolve_ok()]); // a resolve reply is not an attr reply
+    // A resolve reply is not an attr reply; the second canned reply must never be consumed.
+    let (attr, ta) = open_channel(vec![resolve_ok(), ok(b"v")]);
     let (resolve, tr) = fake_channel(vec![resolve_ok()]);
     let c = client(resolve, attr, 2000);
     let other = c.clone();
     assert_eq!(c.read_sys_attr(Path::new("/sys/x")), None);
-    ta.join().unwrap();
+    // The helper end is still open here, so None can only come from the shared flag.
     assert_eq!(other.read_sys_attr(Path::new("/sys/x")), None);
     assert!(matches!(other.resolve(1, "x"), Resolution::Resolved(_)));
+    drop((c, other));
+    assert_eq!(
+        ta.join().unwrap().len(),
+        1,
+        "the disabled channel is never used again"
+    );
     tr.join().unwrap();
 }
 
 #[test]
 fn attr_timeout_leaves_resolve_working() {
-    let (attr, _helper_attr) = silent_channel();
+    let (attr, helper_attr) = silent_channel();
     let (resolve, tr) = fake_channel(vec![resolve_ok(), resolve_ok()]);
     let c = client(resolve, attr, 100);
     assert!(matches!(c.resolve(1, "x"), Resolution::Resolved(_)));
     assert_eq!(c.read_sys_attr(Path::new("/sys/x")), None);
-    // The attribute channel is now dead for good; hashing is not.
+    // The attribute channel is now dead for good: a late reply must not be picked up by a
+    // client that were still connected.
+    send_retry(helper_attr.as_raw_fd(), &ok(b"late")).unwrap();
     assert_eq!(c.read_sys_attr(Path::new("/sys/x")), None);
     assert!(matches!(c.resolve(2, "x"), Resolution::Resolved(_)));
     tr.join().unwrap();
@@ -126,18 +158,24 @@ fn attr_timeout_leaves_resolve_working() {
 
 #[test]
 fn slow_attr_reply_does_not_block_resolve() {
-    let (attr, _helper_attr) = silent_channel();
+    let (attr, helper_attr) = silent_channel();
     let (resolve, tr) = fake_channel(vec![resolve_ok()]);
-    let c = client(resolve, attr, 1500);
+    // Long attr timeout: a resolve stuck behind the attr lock would hang, not race.
+    let c = client(resolve, attr, 30_000);
     let reader = {
         let c = c.clone();
         std::thread::spawn(move || c.read_sys_attr(Path::new("/sys/x")))
     };
-    std::thread::sleep(Duration::from_millis(100)); // attr read is now waiting on its reply
-    let started = std::time::Instant::now();
+    // Once the attr request arrives, the reader is waiting for its reply.
+    let mut buf = [0u8; MAX_MESSAGE_LEN + 1];
+    let n = recv_retry(helper_attr.as_raw_fd(), &mut buf).unwrap();
+    assert!(matches!(
+        Message::decode(&buf[..n]),
+        Some(Message::ReadSysAttr(_))
+    ));
     assert!(matches!(c.resolve(1, "x"), Resolution::Resolved(_)));
-    assert!(started.elapsed() < Duration::from_millis(1000));
-    assert_eq!(reader.join().unwrap(), None);
+    send_retry(helper_attr.as_raw_fd(), &ok(b"v")).unwrap();
+    assert_eq!(reader.join().unwrap(), Some(b"v".to_vec()));
     tr.join().unwrap();
 }
 

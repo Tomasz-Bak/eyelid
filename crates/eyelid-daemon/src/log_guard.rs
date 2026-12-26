@@ -247,13 +247,22 @@ mod tests {
         let mut g = LogGuard::new();
         let p = Path::new("/log/seg");
         assert!(g.observe(None, Some(p)).is_none());
-        assert!(g
-            .observe(Some(Problem::Unlinked), Some(p))
-            .unwrap()
-            .contains("log segment"));
+        assert_eq!(
+            g.observe(Some(Problem::Unlinked), Some(p)),
+            Some(Problem::Unlinked.message())
+        );
         assert!(g.observe(Some(Problem::Unlinked), Some(p)).is_none());
-        assert!(g.observe(None, Some(p)).unwrap().contains("recovered"));
+        assert_eq!(
+            g.observe(None, Some(p)).as_deref(),
+            Some("log output recovered: log segment '/log/seg' is again the open log segment")
+        );
         assert!(g.observe(None, Some(p)).is_none());
+        // Without a known path the recovery text omits it.
+        assert!(g.observe(Some(Problem::Unlinked), None).is_some());
+        assert_eq!(
+            g.observe(None, None).as_deref(),
+            Some("log output recovered: the open log segment is the log again")
+        );
     }
 
     #[test]

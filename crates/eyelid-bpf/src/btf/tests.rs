@@ -138,15 +138,67 @@ fn real_object_btf_missing_names_are_not_found() {
     );
 }
 
+/// Cuts the real BTF inside its type section (shrinking `type_len` to the cut) so the
+/// walker really sees partial records. `no_such` forces a full walk; every cut is either
+/// an exact record boundary (clean `NotFound`) or a parse error.
 #[test]
-fn every_truncation_of_real_btf_errors_or_misses() {
+fn type_section_cut_inside_records_is_rejected_by_the_walker() {
     let btf = elf_section(PROCESS_BPF_ELF, ".BTF");
-    for len in (0..btf.len()).step_by(37) {
-        assert!(
-            member_byte_offset(&btf[..len], "task_offsets_t", "tgid").is_err(),
-            "len {len}"
-        );
+    let type_len = u32::from_le_bytes(btf[12..16].try_into().unwrap()) as usize;
+    let (mut invalid, mut not_found) = (0, 0);
+    for cut in 0..type_len {
+        let mut b = btf.to_vec();
+        b[12..16].copy_from_slice(&(cut as u32).to_le_bytes());
+        let (k, m) = err(member_byte_offset(&b, "no_such", "x"));
+        match k {
+            ErrorKind::InvalidData => {
+                invalid += 1;
+                assert!(
+                    m == "truncated BTF type header"
+                        || m == "BTF types section not aligned with type sizes",
+                    "cut {cut}: {m}"
+                );
+            }
+            ErrorKind::NotFound => not_found += 1,
+            other => panic!("cut {cut}: {other:?} {m}"),
+        }
     }
+    // A cut one byte into the first record can never be a boundary.
+    let mut b = btf.to_vec();
+    b[12..16].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        err(member_byte_offset(&b, "no_such", "x")),
+        (ErrorKind::InvalidData, "truncated BTF type header".into())
+    );
+    // Record boundaries are rare (records are >= 12 bytes) compared to mid-record cuts.
+    assert!(invalid > not_found * 4, "{invalid} vs {not_found}");
+    assert!(not_found >= 1, "cut 0 is a clean empty section");
+}
+
+/// Cuts the real BTF inside its string section (shrinking `str_len`). Once the cut is past
+/// the last struct name the lookup degrades to a clean `NotFound`; before that, reading a
+/// struct name must fail with `InvalidData`.
+#[test]
+fn string_section_cut_inside_names_is_rejected() {
+    let btf = elf_section(PROCESS_BPF_ELF, ".BTF");
+    let str_len = u32::from_le_bytes(btf[20..24].try_into().unwrap()) as usize;
+    let kind_at = |cut: usize| {
+        let mut b = btf.to_vec();
+        b[20..24].copy_from_slice(&(cut as u32).to_le_bytes());
+        err(member_byte_offset(&b, "no_such", "x")).0
+    };
+    assert_eq!(kind_at(0), ErrorKind::InvalidData);
+    assert_eq!(kind_at(str_len), ErrorKind::NotFound);
+    let first_ok = (0..=str_len)
+        .find(|&c| kind_at(c) == ErrorKind::NotFound)
+        .unwrap();
+    for cut in 0..first_ok {
+        assert_eq!(kind_at(cut), ErrorKind::InvalidData, "cut {cut}");
+    }
+    for cut in first_ok..=str_len {
+        assert_eq!(kind_at(cut), ErrorKind::NotFound, "cut {cut}");
+    }
+    assert!(first_ok > 0);
 }
 
 #[test]
@@ -174,12 +226,11 @@ fn skips_non_struct_types_and_unions_as_roots() {
     let mut b = Builder::new();
     let int = b.int("task"); // an INT named like the struct is not a match
     b.agg(BTF_KIND_UNION, "task", false, &[("x", int, 0)]);
+    b.agg(BTF_KIND_STRUCT, "task", false, &[("x", int, 64)]);
     let btf = b.build();
-    // Root lookup only accepts STRUCT kinds.
-    assert_eq!(
-        err(member_byte_offset(&btf, "task", "x")).0,
-        ErrorKind::NotFound
-    );
+    // Root lookup only accepts STRUCT kinds: the INT and the UNION are both skipped and
+    // the later STRUCT (x at bit 64) is the root.
+    assert_eq!(member_byte_offset(&btf, "task", "x").unwrap(), 8);
 }
 
 #[test]
@@ -412,12 +463,12 @@ fn rejects_malformed_headers() {
     ] {
         let mut bad = good.clone();
         bad[field..field + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        let (k, m) = err(member_byte_offset(&bad, "s", "m"));
-        assert_eq!(k, ErrorKind::InvalidData);
-        // On 64-bit these cannot wrap `usize`; they must land in the bounds check instead.
-        assert!(
-            m.contains("out of bounds") || m.contains(name),
-            "{field}: {m}"
+        // On 64-bit `hdr_len + u32::MAX` cannot wrap `usize`, so the `checked_add`
+        // overflow errors are unreachable here; the bounds check rejects the section.
+        assert_eq!(
+            err(member_byte_offset(&bad, "s", "m")),
+            (ErrorKind::InvalidData, "BTF sections out of bounds".into()),
+            "{name} at {field}"
         );
     }
 }

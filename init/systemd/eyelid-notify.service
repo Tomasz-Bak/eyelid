@@ -22,6 +22,9 @@ SyslogIdentifier=eyelid-notify
 #   [Service]
 #   ReadWritePaths=/var/spool/my-adapter
 #   # network adapters already work; for a local mail socket nothing else is needed
+# The shipped notify-file adapter writes to /var/log/eyelid-notify (created by tmpfiles; "-": a
+# missing directory does not stop the notifier, the adapter then reports its own failure).
+ReadWritePaths=-/var/log/eyelid-notify
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=

@@ -44,6 +44,12 @@ impl DeviceSink for Recorder {
             .push(Out::Inventory(p.class, p.items.len(), p.digest));
     }
     fn alert(&self, a: &Alert) {
+        assert_eq!(
+            a.duplicate_detail_key(),
+            None,
+            "rule '{}' emits a duplicate detail key",
+            a.rule
+        );
         self.0.lock().unwrap().push(Out::Alert(
             a.rule.clone(),
             a.severity,
@@ -255,8 +261,21 @@ fn announce_writes_one_inventory_per_class_then_the_alerts() {
         .position(|o| matches!(o, Out::Alert(..)))
         .unwrap();
     assert_eq!(first_alert, DeviceClass::ALL.len());
-    assert!(alert_rules(&out).contains(&"hardware_change"));
-    assert!(alert_rules(&out).contains(&"usb_unknown_device"));
+    assert_eq!(
+        out[DeviceClass::ALL.len()..],
+        [
+            Out::Alert(
+                "usb_unknown_device".to_owned(),
+                Severity::Medium,
+                "1d6b:0002:0000:00:14.0".to_owned()
+            ),
+            Out::Alert(
+                "hardware_change".to_owned(),
+                Severity::High,
+                "0000:00:1f.3".to_owned()
+            ),
+        ]
+    );
     let usb = out
         .iter()
         .find_map(|o| match o {
@@ -314,7 +333,20 @@ fn usb_bind_evaluates_the_usb_rules_and_remove_uses_the_cached_item() {
     // Plugging it in again is a fresh device for the state, not a leftover.
     plug_stick(&fx, &["03"]);
     feed(&mut m, &usb_bind(&stick()), &sink);
-    assert!(sink.take().iter().any(|o| matches!(o, Out::Event(..))));
+    let out = sink.take();
+    assert_eq!(
+        out[0],
+        Out::Event(
+            DeviceAction::Bind,
+            DeviceClass::Usb,
+            stick(),
+            Some(KEY.to_owned())
+        )
+    );
+    assert!(
+        alert_rules(&out).is_empty(),
+        "deduplicated within the window: {out:?}"
+    );
 }
 
 #[test]
@@ -355,7 +387,16 @@ fn alerts_are_deduplicated_per_rule_and_key_for_ten_minutes() {
         ["usb_unknown_device", "usb_new_hid"]
     );
     feed(&mut m, &usb_bind(&stick()), &sink);
-    assert!(alert_rules(&sink.take()).is_empty());
+    assert_eq!(
+        sink.take(),
+        [Out::Event(
+            DeviceAction::Bind,
+            DeviceClass::Usb,
+            stick(),
+            Some(KEY.to_owned())
+        )],
+        "the device is evaluated and recorded, but raises no alert"
+    );
 
     CLOCK.fetch_add(599 * 1_000_000_000, Ordering::Relaxed);
     feed(&mut m, &usb_bind(&stick()), &sink);
@@ -619,7 +660,12 @@ fn overflow_notices_then_rescans_through_the_loop() {
     assert!(out
         .iter()
         .any(|o| matches!(o, Out::Inventory(DeviceClass::Usb, 2, _))));
-    assert!(live.load(Ordering::Relaxed) >= 4);
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, Out::Event(_, DeviceClass::Net, ..))),
+        "{out:?}"
+    );
+    assert_eq!(live.load(Ordering::Relaxed), 4);
 }
 
 #[test]
@@ -743,20 +789,9 @@ fn reload_alerts_follow_the_baseline_diff_and_the_disabling() {
     assert!(reload_alerts(&Hardware::disabled(), &hw(new)).is_empty());
     let off = reload_alerts(&hw(old), &Hardware::disabled());
     assert_eq!(off.len(), 1);
+    assert_eq!(off[0].rule, "hardware_baseline_change");
+    assert_eq!(off[0].summary, "device rules disabled by reload");
     assert_eq!(off[0].severity, Severity::High);
-}
-
-#[test]
-fn shared_hardware_swaps_atomically() {
-    let shared = SharedHardware::new(Hardware::disabled());
-    let before = shared.get();
-    shared.replace(Hardware {
-        rules: rules(),
-        baseline: Baseline::default(),
-        source: None,
-    });
-    assert!(!before.rules.hardware_change.enabled);
-    assert!(shared.get().rules.hardware_change.enabled);
 }
 
 // ---- unreadable privileged attributes, shared keys, stale cache ---------------------------

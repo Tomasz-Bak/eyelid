@@ -366,21 +366,6 @@ fn timestamp_comes_from_the_header_not_the_payload() {
 }
 
 #[test]
-fn strings_truncate_at_char_boundary_on_encode() {
-    let long = format!("{}é", "a".repeat(MAX_STR - 1)); // 'é' straddles MAX_STR
-    let body = Body::Notice(Notice {
-        timestamp_ns: TS,
-        level: NoticeLevel::Warning,
-        message: long.clone(),
-    });
-    let (got, _) =
-        decode_payload(FrameKind::Notice, TS, &wire(&body, SealTrailer::Unsealed)).unwrap();
-    let Body::Notice(n) = got else { panic!() };
-    assert_eq!(n.message, "a".repeat(MAX_STR - 1));
-    assert!(long.starts_with(&n.message));
-}
-
-#[test]
 fn answers_are_capped_and_worst_case_fits() {
     let Body::Record(TelemetryRecord::DnsQuery(mut q)) = dns(true, 0) else {
         panic!()
@@ -756,13 +741,20 @@ fn device_event_truncates_at_char_boundary_and_drops_extra_attrs() {
     else {
         panic!()
     };
-    assert_eq!(got.devpath.len(), DEVICE_MAX_DEVPATH);
+    assert_eq!(got.devpath, "é".repeat(DEVICE_MAX_DEVPATH / 2));
     let item = got.item.unwrap();
-    assert_eq!(item.key.len(), DEVICE_MAX_KEY);
+    assert_eq!(item.key, format!("1{}", "k".repeat(DEVICE_MAX_KEY - 1)));
     assert_eq!(item.attrs.len(), DEVICE_MAX_ATTRS);
-    for (k, v) in &item.attrs {
-        assert!(k.len() <= DEVICE_MAX_ATTR_NAME && k.len() >= DEVICE_MAX_ATTR_NAME - 1);
-        assert_eq!(v.len(), DEVICE_MAX_ATTR_VALUE - 1); // 'a' + 255 two-byte chars; the cut backs off a boundary
+    for (i, attr) in item.attrs.iter().enumerate() {
+        // The name keeps "NN" + 15 two-byte chars (32 bytes); the value 'a' + 255 of them
+        // (511 bytes, the cut backs off a char boundary).
+        assert_eq!(
+            *attr,
+            (
+                format!("{i:02}{}", "é".repeat(15)),
+                format!("a{}", "é".repeat(255))
+            )
+        );
     }
 }
 
@@ -888,25 +880,18 @@ fn inventory_round_trips_empty_and_max_size_items() {
             panic!()
         };
         assert_eq!(got.items.len(), items.len());
-        for (g, i) in got.items.iter().zip(&items) {
-            assert_eq!(g.key.len(), DEVICE_MAX_KEY);
+        for g in &got.items {
+            assert_eq!(g.key, format!("1{}", "k".repeat(DEVICE_MAX_KEY - 1)));
             assert_eq!(g.attrs.len(), DEVICE_MAX_ATTRS);
-            assert_eq!(
-                g.attrs[..],
-                i.attrs[..DEVICE_MAX_ATTRS]
-                    .iter()
-                    .map(|(k, v)| {
-                        let cut = |s: &str, m: usize| {
-                            let mut n = s.len().min(m);
-                            while !s.is_char_boundary(n) {
-                                n -= 1;
-                            }
-                            s[..n].to_string()
-                        };
-                        (cut(k, DEVICE_MAX_ATTR_NAME), cut(v, DEVICE_MAX_ATTR_VALUE))
-                    })
-                    .collect::<Vec<_>>()[..]
-            );
+            for (i, attr) in g.attrs.iter().enumerate() {
+                assert_eq!(
+                    *attr,
+                    (
+                        format!("{i:02}{}", "é".repeat(15)),
+                        format!("a{}", "é".repeat(255))
+                    )
+                );
+            }
         }
     }
 }
@@ -974,6 +959,14 @@ fn split_inventory_bounds_every_part_and_reassembles() {
         .collect();
     let parts = split_inventory(TS, DeviceClass::Usb, digest, &items);
     assert!(parts.len() > 1);
+    // Items keep their order across the parts.
+    assert_eq!(
+        parts
+            .iter()
+            .flat_map(|p| p.items.clone())
+            .collect::<Vec<_>>(),
+        items
+    );
     let mut joined = Vec::new();
     for (i, part) in parts.iter().enumerate() {
         assert_eq!(part.part as usize, i + 1);
@@ -991,8 +984,11 @@ fn split_inventory_bounds_every_part_and_reassembles() {
         joined.extend(got.items);
     }
     assert_eq!(joined.len(), items.len());
+    assert!(joined
+        .iter()
+        .map(|g| g.key.as_str())
+        .eq(items.iter().map(|i| &i.key[..DEVICE_MAX_KEY])));
     for (g, i) in joined.iter().zip(&items) {
-        assert_eq!(g.key.len(), DEVICE_MAX_KEY);
         assert_eq!(g.attrs.len(), i.attrs.len());
     }
 

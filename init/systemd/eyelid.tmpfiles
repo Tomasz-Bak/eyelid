@@ -2,3 +2,4 @@
 # Type Path            Mode User   Group  Age
 d /var/log/eyelid 0750 eyelid eyelid -
 d /var/lib/eyelid 0700 root   root   -
+d /var/log/eyelid-notify 0750 eyelid-notify eyelid -

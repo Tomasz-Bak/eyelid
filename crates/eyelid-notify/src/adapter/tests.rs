@@ -11,6 +11,7 @@ fn note(severity: Severity) -> Notification {
         comm: None,
         summary: "s".into(),
         details: Vec::new(),
+        src: None,
     }
 }
 
@@ -165,15 +166,14 @@ fn receives_json_line_and_minimal_env() {
         "{\"x\":1}\nhash_mismatch critical alert web1 [] [] two\\nlines\\u{0}\nhome=unset\n"
     );
     // Listed in pass_env, it is copied from eyelid-notify's own environment.
-    if let Some(home) = std::env::var_os("HOME") {
-        a.pass_env = vec!["HOME".into()];
-        assert!(matches!(a.send(&n, "{}", "web1"), Outcome::Ok));
-        let got = std::fs::read_to_string(&out).unwrap();
-        assert!(
-            got.ends_with(&format!("home={}\n", home.to_string_lossy())),
-            "{got}"
-        );
-    }
+    let home = std::env::var_os("HOME").expect("this test needs HOME in the environment");
+    a.pass_env = vec!["HOME".into()];
+    assert!(matches!(a.send(&n, "{}", "web1"), Outcome::Ok));
+    let got = std::fs::read_to_string(&out).unwrap();
+    assert!(
+        got.ends_with(&format!("home={}\n", home.to_string_lossy())),
+        "{got}"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -231,6 +231,97 @@ fn mako_adapter_builds_the_notify_send_call() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The shipped `notify-file` adapter appends one JSON line per run, rotates at its size limit,
+/// creates the file 0640 and refuses bad input and symlinks.
+#[test]
+fn file_adapter_appends_rotates_and_refuses() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = tmp("file");
+    let out = d.join("alerts.jsonl");
+    let adapter = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../init/adapters/notify-file"
+    );
+    let run = |input: &str, path: &std::path::Path, max_kb: &str| {
+        let mut child = Command::new(adapter)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("NOTIFY_FILE_PATH", path)
+            .env("NOTIFY_FILE_MAX_KB", max_kb)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let o = child.wait_with_output().unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    let first = note(Severity::High).to_json("web1");
+    let second = note(Severity::Low).to_json("web1");
+
+    assert_eq!(
+        run(&format!("{first}\n"), &out, "16384"),
+        (true, String::new())
+    );
+    // A missing trailing newline still counts as the one line.
+    assert!(run(&second, &out, "16384").0);
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        format!("{first}\n{second}\n")
+    );
+    assert_eq!(
+        std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+
+    // Rotation: the full file becomes .1 and the new line starts a fresh file.
+    std::fs::write(&out, "x".repeat(1024)).unwrap();
+    assert!(run(&format!("{first}\n"), &out, "1").0);
+    assert_eq!(
+        std::fs::read_to_string(d.join("alerts.jsonl.1")).unwrap(),
+        "x".repeat(1024)
+    );
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), format!("{first}\n"));
+    // 0 never rotates.
+    std::fs::write(&out, "x".repeat(4096)).unwrap();
+    assert!(run(&format!("{first}\n"), &out, "0").0);
+    assert!(std::fs::read_to_string(&out).unwrap().starts_with("xxxx"));
+
+    // Refusals change nothing.
+    let before = std::fs::read(&out).unwrap();
+    for (input, max_kb, why) in [
+        ("not json\n", "16384", "not one JSON object"),
+        ("", "16384", "not one JSON object"),
+        ("{}\n", "16k", "must be a number"),
+    ] {
+        let (ok, err) = run(input, &out, max_kb);
+        assert!(!ok && err.contains(why), "{input:?} {max_kb}: {err}");
+    }
+    let (ok, err) = run("{}\n", std::path::Path::new("relative.jsonl"), "16384");
+    assert!(!ok && err.contains("absolute path"), "{err}");
+    assert_eq!(std::fs::read(&out).unwrap(), before);
+
+    let target = d.join("elsewhere");
+    let link = d.join("link.jsonl");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let (ok, err) = run("{}\n", &link, "16384");
+    assert!(!ok && err.contains("symlink"), "{err}");
+    assert!(!target.exists());
+
+    let (ok, err) = run("{}\n", &d.join("missing/alerts.jsonl"), "16384");
+    assert!(!ok && err.contains("does not exist"), "{err}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn past_timeout_is_killed() {
     let d = tmp("timeout");
@@ -242,7 +333,13 @@ fn past_timeout_is_killed() {
     let r = a.send(&note(Severity::Low), "{}", "h");
     assert!(matches!(r, Outcome::TimedOut), "{r:?}");
     assert!(t.elapsed() < Duration::from_secs(5));
-    assert!(r.describe(&a).unwrap().contains("adapter t"));
+    assert_eq!(
+        r.describe(&a).unwrap(),
+        format!(
+            "adapter t ({}) killed after 0.2s timeout",
+            a.command.display()
+        )
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -266,6 +363,6 @@ fn ignoring_large_stdin_does_not_hang() {
     let d = tmp("big");
     let a = adapter(script(&d, "h.sh", "exit 0"), Duration::from_secs(10));
     let r = a.send(&note(Severity::Low), &"x".repeat(1 << 20), "h");
-    assert!(matches!(r, Outcome::Ok | Outcome::Failed(_)), "{r:?}");
+    assert!(matches!(r, Outcome::Ok), "{r:?}");
     let _ = std::fs::remove_dir_all(&d);
 }

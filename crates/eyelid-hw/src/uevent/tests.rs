@@ -161,26 +161,9 @@ fn datagram_filter_keeps_only_untruncated_kernel_messages() {
 }
 
 #[test]
-fn socket_times_out_when_quiet() {
-    match UeventSocket::open() {
-        Ok(s) => {
-            // Real hosts may deliver events; only a clean outcome is required.
-            let r = s.recv(0).unwrap();
-            assert!(matches!(
-                r,
-                Recv::Timeout | Recv::Event(_) | Recv::Ignored | Recv::Overflow
-            ));
-        }
-        // Sandboxes without netlink support.
-        Err(e) => assert!(
-            matches!(
-                e.raw_os_error(),
-                Some(libc::EPERM)
-                    | Some(libc::EACCES)
-                    | Some(libc::EPROTONOSUPPORT)
-                    | Some(libc::EAFNOSUPPORT)
-            ),
-            "{e}"
-        ),
-    }
+#[ignore = "needs NETLINK_KOBJECT_UEVENT (run with --ignored on a host or in the docker unit stage)"]
+fn socket_open_and_zero_timeout_recv_do_not_fail() {
+    let s = UeventSocket::open().expect("netlink uevent socket");
+    // Real hosts may deliver events, so only a clean receive is required.
+    s.recv(0).unwrap();
 }

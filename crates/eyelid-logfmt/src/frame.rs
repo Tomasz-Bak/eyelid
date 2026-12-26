@@ -174,6 +174,8 @@ mod tests {
         assert_eq!(b.len(), HEADER_LEN);
         assert_eq!(&b[..4], &[0xE7, 0x1D, 1, 7]);
         assert_eq!(&b[4..8], &42u32.to_le_bytes());
+        assert_eq!(&b[8..16], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(&b[16..24], &9u64.to_le_bytes());
         assert_eq!(parse_header(&b), Ok(h));
         // Bytes after the header are ignored.
         let mut longer = b.clone();

@@ -39,13 +39,11 @@ mod tests {
     }
 
     #[test]
-    fn matches_reference_derive_key() {
-        let mut input = Vec::new();
-        input.extend_from_slice(&[7u8; 16]);
-        input.extend_from_slice(b"HEADER");
-        input.extend_from_slice(b"BODY");
-        let full = blake3::derive_key(CHAIN_CONTEXT, &input);
+    fn golden_link_vector() {
+        // Computed once from the v1 implementation (BLAKE3 derive_key over prev ‖ header ‖
+        // payload, first 16 bytes); a change here breaks verification of every existing log.
         let got = ChainState([7; 16]).next(b"HEADER", b"BODY");
-        assert_eq!(&got.0[..], &full[..16]);
+        let hex: String = got.0.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "149bc0db7a1f0ffe31d499c3cec7bd89");
     }
 }

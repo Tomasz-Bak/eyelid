@@ -73,22 +73,22 @@ fi
 
 # 3. Pre-flight checks (no system changes yet)
 if [ ! -f "$RELEASE/eyelidd" ]; then
-    echo "install.sh: missing $RELEASE/eyelidd; build first: cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log -p eyelid-notify" >&2
+    echo "install.sh: missing $RELEASE/eyelidd; build first: cargo build --release -p eyelid-daemon -p eyelid-top -p eyelid-log -p eyelid-notify" >&2
     exit 1
 fi
 
 if [ ! -f "$RELEASE/eyelid-top" ]; then
-    echo "install.sh: missing $RELEASE/eyelid-top; build first: cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log -p eyelid-notify" >&2
+    echo "install.sh: missing $RELEASE/eyelid-top; build first: cargo build --release -p eyelid-daemon -p eyelid-top -p eyelid-log -p eyelid-notify" >&2
     exit 1
 fi
 
 if [ ! -f "$RELEASE/eyelid-log" ]; then
-    echo "install.sh: missing $RELEASE/eyelid-log; build first: cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log -p eyelid-notify" >&2
+    echo "install.sh: missing $RELEASE/eyelid-log; build first: cargo build --release -p eyelid-daemon -p eyelid-top -p eyelid-log -p eyelid-notify" >&2
     exit 1
 fi
 
 if [ ! -f "$RELEASE/eyelid-notify" ]; then
-    echo "install.sh: missing $RELEASE/eyelid-notify; build first: cargo build --release -p eyelid-daemon -p eyelid-tui -p eyelid-log -p eyelid-notify" >&2
+    echo "install.sh: missing $RELEASE/eyelid-notify; build first: cargo build --release -p eyelid-daemon -p eyelid-top -p eyelid-log -p eyelid-notify" >&2
     exit 1
 fi
 
@@ -254,6 +254,9 @@ if [ ! -e /etc/eyelid/notify.toml ]; then
     install -D -m 0640 -o root -g eyelid "$REPO/init/notify.toml" /etc/eyelid/notify.toml
 else
     echo "install.sh: keeping existing /etc/eyelid/notify.toml"
+    if ! grep -q '^[[:space:]]*command[[:space:]]*=[[:space:]]*"/usr/local/libexec/eyelid/notify-file"' /etc/eyelid/notify.toml; then
+        echo "install.sh: hint: to also write alerts to /var/log/eyelid-notify/alerts.jsonl, add the [adapter.file] table from $REPO/init/notify.toml to /etc/eyelid/notify.toml"
+    fi
 fi
 
 if [ ! -e /etc/eyelid/eyelid.toml ]; then
@@ -366,12 +369,14 @@ if [ "$INSTALL_INIT" -eq 1 ]; then
 fi
 # Shipped notification adapters (code-owned; operators add their own next to them)
 install -D -m 0755 -o root -g root "$REPO/init/adapters/notify-mako" /usr/local/libexec/eyelid/notify-mako
+install -D -m 0755 -o root -g root "$REPO/init/adapters/notify-file" /usr/local/libexec/eyelid/notify-file
 # Package-manager hook that refreshes verified manifest digests after upgrades (code-owned)
 install -D -m 0755 -o root -g root "$REPO/init/hooks/manifest-refresh" /usr/local/libexec/eyelid/manifest-refresh
 # Manual pages (code-owned)
 install -D -m 0644 -o root -g root "$REPO/man/eyelidd.8" /usr/local/share/man/man8/eyelidd.8
 install -D -m 0644 -o root -g root "$REPO/man/eyelid-log.1" /usr/local/share/man/man1/eyelid-log.1
 install -D -m 0644 -o root -g root "$REPO/man/eyelid-notify.1" /usr/local/share/man/man1/eyelid-notify.1
+install -D -m 0644 -o root -g root "$REPO/man/eyelid-top.1" /usr/local/share/man/man1/eyelid-top.1
 if command -v mandb >/dev/null 2>&1; then
     mandb -q >/dev/null 2>&1 || true
 fi

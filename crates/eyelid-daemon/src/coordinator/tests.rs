@@ -109,13 +109,22 @@ fn frames_of(segment: &Path) -> Vec<Frame> {
 }
 
 fn alerts(frames: &[Frame]) -> Vec<&eyelid_common::Alert> {
-    frames
+    let found: Vec<&eyelid_common::Alert> = frames
         .iter()
         .filter_map(|f| match &f.body {
             Body::Alert(a) => Some(a),
             _ => None,
         })
-        .collect()
+        .collect();
+    for a in &found {
+        assert_eq!(
+            a.duplicate_detail_key(),
+            None,
+            "rule '{}' emits a duplicate detail key",
+            a.rule
+        );
+    }
+    found
 }
 
 fn notices(frames: &[Frame]) -> Vec<&str> {
@@ -215,16 +224,11 @@ fn hex(byte: &str) -> String {
     byte.repeat(32)
 }
 
-/// BLAKE3 digest of `path` as the processor computes it.
-fn digest_of(c: &Coordinator, path: &Path) -> String {
-    let mut probe = processor(c);
-    let mut rec = exec(1, path, SEC);
-    probe.process(&mut rec);
-    match rec {
-        TelemetryRecord::ProcessExec(e) => e.exe_hash_hex().expect("file is hashable"),
-        _ => unreachable!(),
-    }
-}
+// BLAKE3 digests of the fixture file contents, computed once with `rhash --blake3` over the
+// exact bytes (no trailing newline) of "payload-A", "listed-bin" and "payload-B".
+const PAYLOAD_A_B3: &str = "abc8d2be4d159a7281dac150d94abfe0d57899e783d664a0657167280784fd09";
+const LISTED_BIN_B3: &str = "3e35ff662f528beb7648282cfb67e93b4b40d13d052c9f962f0d1b0ac11b6cee";
+const PAYLOAD_B_B3: &str = "756d22868f31005e8b9b1c7e04c290715fbc485d3fd4fb287f50ede3b52d99e0";
 
 /// `rules.toml` pointing at `manifest`.
 fn rules_toml(scratch: &Scratch, manifest: &Path) -> PathBuf {
@@ -236,9 +240,8 @@ fn rules_toml(scratch: &Scratch, manifest: &Path) -> PathBuf {
 
 #[test]
 fn build_ruleset_needs_a_usable_manifest_only_when_enabled() {
-    let dir = std::env::temp_dir().join(format!("eyelid-coord-rules-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let manifest = dir.join("manifest.b3");
+    let dir = Scratch::new("rules");
+    let manifest = dir.path("manifest.b3");
     let cfg = RulesConfig::parse(&format!(
         "[hash_mismatch]\nseverity = \"high\"\nmanifest = \"{}\"\n",
         manifest.display()
@@ -263,21 +266,18 @@ fn build_ruleset_needs_a_usable_manifest_only_when_enabled() {
     let off = RulesConfig::parse("[hash_mismatch]\nenabled = false\nmanifest = \"/nonexistent\"\n")
         .unwrap();
     assert_eq!(build_ruleset(&off).unwrap().ruleset.enabled_count(), 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn seal_key_held_by_another_daemon_disables_sealing_with_a_fixed_notice() {
-    let dir = std::env::temp_dir().join(format!("eyelid-coord-lock-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("seal.key");
+    let dir = Scratch::new("lock");
+    let path = dir.path("seal.key");
     let seed = eyelid_logfmt::seal::Seed::from_hex(&"cd".repeat(32)).unwrap();
     let _held = SealStore::create_for_test(&path, &seed, 900, 0);
     let err = SealStore::open(&path).err().expect("the key is locked");
     let want = "log sealing disabled: seal key in use by another eyelidd";
     assert_eq!(seal_open_notice(&path, &err, true), want);
     assert_eq!(seal_open_notice(&path, &err, false), want);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -305,7 +305,7 @@ fn manifest_mismatch_alert_follows_the_exec_record() {
         &format!("{}  {}\n", hex("ab"), bin.display()),
     );
     let c = coordinator(Some(&rules_toml(&s, &manifest)), None);
-    let actual = digest_of(&c, &bin);
+    let actual = PAYLOAD_A_B3;
     let (stream, segment) = binary_stream(&s);
     let mut p = processor(&c);
 
@@ -340,7 +340,7 @@ fn manifest_mismatch_alert_follows_the_exec_record() {
         [
             ("path", &*path),
             ("expected", &*hex("ab")),
-            ("actual", actual.as_str()),
+            ("actual", actual),
             ("uid", "1000"),
             ("ppid", "1"),
         ]
@@ -353,9 +353,11 @@ fn matching_and_unlisted_binaries_raise_no_alert() {
     let listed = s.file("listed", "listed-bin");
     let unlisted = s.file("unlisted", "other-bin");
     let manifest_path = s.path("manifest.b3");
-    let c0 = coordinator(None, None);
-    let good = digest_of(&c0, &listed);
-    std::fs::write(&manifest_path, format!("{good}  {}\n", listed.display())).unwrap();
+    std::fs::write(
+        &manifest_path,
+        format!("{LISTED_BIN_B3}  {}\n", listed.display()),
+    )
+    .unwrap();
     let c = coordinator(Some(&rules_toml(&s, &manifest_path)), None);
     let (stream, segment) = binary_stream(&s);
     let mut p = processor(&c);
@@ -412,9 +414,7 @@ fn the_same_mismatch_is_alerted_once_per_window() {
 fn whitelisted_binary_is_hidden_but_a_mismatch_still_alerts() {
     let s = Scratch::new("whitelisted");
     let bin = s.file("tool", "payload-A");
-    let c0 = coordinator(None, None);
-    let actual = digest_of(&c0, &bin);
-    let whitelist = s.file("whitelist", &format!("{actual}  {}\n", bin.display()));
+    let whitelist = s.file("whitelist", &format!("{PAYLOAD_A_B3}  {}\n", bin.display()));
     let manifest = s.file(
         "manifest.b3",
         &format!("{}  {}\n", hex("ee"), bin.display()),
@@ -482,7 +482,7 @@ fn reload_swaps_the_rules_a_running_processor_uses() {
     );
     let rules = rules_toml(&s, &manifest);
     let c = coordinator(Some(&rules), None);
-    let actual = digest_of(&c, &bin);
+    let actual = PAYLOAD_A_B3;
     let (stream, segment) = binary_stream(&s);
     let mut p = processor(&c);
 
@@ -598,8 +598,7 @@ fn reload_rereads_the_whitelist_and_keeps_it_when_unreadable() {
     let s = Scratch::new("reload-wl");
     let bin = s.file("tool", "payload-A");
     let other = s.file("other", "payload-B");
-    let c0 = coordinator(None, None);
-    let (h_bin, h_other) = (digest_of(&c0, &bin), digest_of(&c0, &other));
+    let (h_bin, h_other) = (PAYLOAD_A_B3, PAYLOAD_B_B3);
     let whitelist = s.file("whitelist", &format!("{h_bin}  {}\n", bin.display()));
     let c = coordinator(None, Some(&whitelist));
     let (stream, segment) = binary_stream(&s);
@@ -610,8 +609,8 @@ fn reload_rereads_the_whitelist_and_keeps_it_when_unreadable() {
         }
         c.whitelist.is_trusted(&path.to_string_lossy(), &bytes)
     };
-    assert!(trusted(&c, &bin, &h_bin));
-    assert!(!trusted(&c, &other, &h_other));
+    assert!(trusted(&c, &bin, h_bin));
+    assert!(!trusted(&c, &other, h_other));
 
     std::fs::write(
         &whitelist,
@@ -623,12 +622,12 @@ fn reload_rereads_the_whitelist_and_keeps_it_when_unreadable() {
     )
     .unwrap();
     c.reload(&stream);
-    assert!(trusted(&c, &other, &h_other));
+    assert!(trusted(&c, &other, h_other));
 
     std::fs::remove_file(&whitelist).unwrap();
     c.reload(&stream);
     assert!(
-        trusted(&c, &bin, &h_bin),
+        trusted(&c, &bin, h_bin),
         "an unreadable file keeps the loaded whitelist"
     );
 
@@ -724,7 +723,11 @@ fn load_whitelist_tolerates_a_missing_or_useless_file() {
             hex("02")
         ),
     ));
-    assert_eq!(load_whitelist(&config).len(), 2);
+    let wl = load_whitelist(&config);
+    assert!(wl.is_trusted("/nonexistent/a", &[0x01; 32]));
+    assert!(wl.is_trusted("/nonexistent/b", &[0x02; 32]));
+    assert!(!wl.is_trusted("/nonexistent/a", &[0x02; 32]));
+    assert!(!wl.is_trusted("/nonexistent/b", &[0x01; 32]));
 }
 
 #[test]
@@ -784,10 +787,15 @@ fn keeper_errors_name_the_directory_and_the_cause() {
         msg(KeeperError::Lost),
         "cannot open a log segment in '/var/log/eyelid': log keeper lost"
     );
-    assert!(msg(KeeperError::Failed(io::Error::from_raw_os_error(
-        libc::ENOSPC
-    )))
-    .contains("No space left"));
+    assert_eq!(
+        msg(KeeperError::Failed(io::Error::from_raw_os_error(
+            libc::ENOSPC
+        ))),
+        format!(
+            "cannot open a log segment in '/var/log/eyelid': {}",
+            io::Error::from_raw_os_error(libc::ENOSPC)
+        )
+    );
 }
 
 #[test]
@@ -895,15 +903,17 @@ fn seal_store_states_become_notices_or_startup_errors() {
 
 #[test]
 fn taps_are_refused_without_root() {
-    if privileges::is_root() {
-        return;
-    }
     let mut notices = Vec::new();
-    let err = load_taps(&quiet_config(None, None), &mut notices)
+    let err = load_taps_as(&quiet_config(None, None), &mut notices, false)
         .err()
         .expect("not root");
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     assert!(err.to_string().contains("--no-bpf"), "{err}");
+}
+
+#[test]
+#[ignore = "requires running as non-root"]
+fn bpf_config_is_refused_by_new_without_root() {
     let mut config = quiet_config(None, None);
     config.bpf = true;
     let err = Coordinator::new(config).err().expect("bpf needs root");
@@ -937,7 +947,7 @@ fn build_ruleset_fills_every_rule_from_the_config() {
     assert_eq!(rs.writable_dir_exec.dirs, ["/srv/up"]);
     assert_eq!(rs.writable_dir_exec.allow_paths, ["/srv/up/ok"]);
     assert!(rs.writable_dir_exec.allow_parents.contains("make"));
-    assert_eq!(rs.service_shell.shells.len(), 1);
+    assert!(rs.service_shell.shells.contains("sh") && rs.service_shell.shells.len() == 1);
     assert!(rs.service_shell.services.contains("nginx") && rs.service_shell.services.len() == 1);
     assert!(
         rs.privilege_change.allow_parents.contains("sudo")
@@ -946,7 +956,8 @@ fn build_ruleset_fills_every_rule_from_the_config() {
     assert!(rs.shell_connect.comms.contains("bash") && rs.shell_connect.ports.contains(&4444));
     assert!(!rs.shell_connect.ignore_loopback);
     assert_eq!(rs.new_listener.severity, eyelid_common::Severity::Low);
-    assert_eq!(rs.new_listener.allow_ports.len(), 1);
+    assert!(rs.new_listener.allow_ports.contains(&22) && rs.new_listener.allow_ports.len() == 1);
+    assert!(rs.new_listener.allow_comms.contains("sshd") && rs.new_listener.allow_comms.len() == 1);
     assert_eq!(rs.dns_blocklist.severity, eyelid_common::Severity::Critical);
     assert_eq!(
         rs.dns_blocklist.blocklist.matches("a.evil.example"),
@@ -1267,7 +1278,6 @@ fn manifest_fingerprint_notice_at_startup_and_on_reload() {
         Manifest::fingerprint_hex(&first)
     );
     assert_eq!(c.startup_notices, std::slice::from_ref(&want_first));
-    assert_eq!(Manifest::fingerprint_hex(&first).len(), 16);
 
     let second = format!("{first}{}  /usr/bin/c\n", hex("33"));
     std::fs::write(&manifest, &second).unwrap();
@@ -1278,7 +1288,6 @@ fn manifest_fingerprint_notice_at_startup_and_on_reload() {
         manifest.display(),
         Manifest::fingerprint_hex(&second)
     );
-    assert_ne!(want_first, want_second);
     assert_eq!(notices(&frames_of(&segment)), [want_second.as_str()]);
 }
 
@@ -1319,7 +1328,9 @@ fn a_reused_or_stale_annotation_does_not_cover_a_new_digest() {
         hex("22")
     );
     let (frames, _s) = reload_manifest("mc-stale-ann", &old, &new);
-    assert_eq!(change_alerts(&frames)[0].severity, Severity::Critical);
+    let found = change_alerts(&frames);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].severity, Severity::Critical);
 
     // A later one is a refresh.
     let new = format!(
@@ -1329,6 +1340,7 @@ fn a_reused_or_stale_annotation_does_not_cover_a_new_digest() {
     );
     let (frames, _s) = reload_manifest("mc-new-ann", &old, &new);
     let found = change_alerts(&frames);
+    assert_eq!(found.len(), 1);
     assert_eq!(found[0].severity, Severity::Medium);
     assert_eq!(found[0].detail("note"), None);
 }
@@ -1489,11 +1501,10 @@ fn startup_compares_the_manifest_with_the_newest_segments_last_notice() {
     assert!(baseline_alerts(&logs, &loaded).is_empty());
 
     // A different fingerprint means the file changed while the daemon was down.
-    let edited = s.file("manifest.b3", &format!("{}  /usr/bin/ssh\n", hex("22")));
+    s.file("manifest.b3", &format!("{}  /usr/bin/ssh\n", hex("22")));
     let mut notices = Vec::new();
     let (_, now, _) = load_rules(&quiet_config(Some(&rules), None), &mut notices).unwrap();
     let now = now.unwrap();
-    assert_eq!(edited, manifest);
     let alerts = baseline_alerts(&logs, &now);
     assert_eq!(alerts.len(), 1);
     assert_eq!(alerts[0].rule, "manifest_change");
@@ -1686,8 +1697,15 @@ fn startup_compares_the_hardware_baseline_with_the_newest_segments_last_notice()
     );
     assert_eq!(alerts[0].detail("old"), Some(before.fingerprint.as_str()));
     assert_eq!(alerts[0].detail("new"), Some(after.fingerprint.as_str()));
-    // A manifest notice with the same shape is not mistaken for the hardware baseline.
-    assert!(parse_fingerprint_notice("manifest ", &before.notice()).is_none());
+
+    // A newer manifest notice for the same path and in the same shape is not mistaken for the
+    // hardware baseline's last notice.
+    stream.notice(&after.notice());
+    stream.notice(&format!(
+        "manifest {}: 1 entries, fingerprint 0123456789abcdef",
+        baseline.display()
+    ));
+    assert!(hardware_baseline_alerts(&logs, &after).is_empty());
 }
 
 #[test]
@@ -1772,10 +1790,21 @@ fn startup_writes_the_inventory_of_every_class_then_the_alerts() {
         ]))
     );
 
-    // Monitoring off: nothing to announce.
+    // A second call announces nothing again.
+    let announced = frames_of(&segment).len();
     assert!(c
         .announce_devices(Arc::new(NoPrivReader), &stream)
         .is_none());
+    assert_eq!(frames_of(&segment).len(), announced);
+
+    // Monitoring off: there is no boot state, so nothing is announced.
+    let mut off = coordinator(Some(&rules), None);
+    assert!(!off.config.devices.monitor);
+    assert!(off.device_boot.is_none());
+    assert!(off
+        .announce_devices(Arc::new(NoPrivReader), &stream)
+        .is_none());
+    assert_eq!(frames_of(&segment).len(), announced);
 }
 
 #[test]
@@ -1786,8 +1815,8 @@ fn reload_swaps_the_baseline_alerts_on_its_diff_and_keeps_the_old_one_on_failure
     write_baseline(&baseline, &[pci_item("0000:00:1f.3")], "alice");
     let mut c = coordinator(Some(&rules), None);
     c.config.devices.monitor = true;
-    let mut notices = Vec::new();
-    let (_, _, hw) = load_rules(&c.config, &mut notices).unwrap();
+    let mut startup = Vec::new();
+    let (_, _, hw) = load_rules(&c.config, &mut startup).unwrap();
     c.hardware.replace(hw);
     let (stream, segment) = binary_stream(&s);
 
@@ -1799,36 +1828,35 @@ fn reload_swaps_the_baseline_alerts_on_its_diff_and_keeps_the_old_one_on_failure
     let hw = c.hardware.get();
     assert_eq!(hw.source.as_ref().unwrap().entries, 2);
     let frames = frames_of(&segment);
-    assert!(
-        reloads(&frames)
-            .iter()
-            .any(|(target, n, path)| *target == "hardware"
-                && *n == 2
-                && *path == baseline.to_str().unwrap()),
-        "{:?}",
-        reloads(&frames)
+    assert_eq!(
+        reloads(&frames),
+        [
+            ("rules", 0, rules.to_str().unwrap()),
+            ("hardware", 2, baseline.to_str().unwrap()),
+        ]
     );
     let found = alerts(&frames);
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].rule, "hardware_baseline_change");
     assert_eq!(found[0].severity, Severity::Critical);
-    assert!(notices_of(&frames)
-        .iter()
-        .any(|n| n.starts_with("hardware baseline ") && n.contains("2 entries")));
+    assert_eq!(
+        notices(&frames),
+        [format!(
+            "hardware baseline {}: 2 entries, fingerprint {}",
+            baseline.display(),
+            Baseline::fingerprint_hex(&edited)
+        )]
+    );
 
     // A broken baseline: the reload fails as a whole and the previous baseline stays.
     std::fs::write(&baseline, "[[broken\n").unwrap();
     c.reload(&stream);
     assert_eq!(c.hardware.get().source.as_ref().unwrap().entries, 2);
     let frames = frames_of(&segment);
-    let failure = notices_of(&frames)
+    let failure = notices(&frames)
         .into_iter()
         .find(|n| n.starts_with("rules reload failed: invalid hardware baseline"))
         .expect("failure notice");
     assert!(failure.ends_with("previous rules retained"));
     assert_eq!(alerts(&frames).len(), 1);
-}
-
-fn notices_of(frames: &[Frame]) -> Vec<&str> {
-    notices(frames)
 }

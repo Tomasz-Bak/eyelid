@@ -233,8 +233,14 @@ the variables named in
 .RE
 .TP
 .B Standard input
-One JSON object on one line, followed by a newline:
+One JSON object on one line, followed by a newline.
+The keys come in the order given here, but an adapter should not depend on it or on the key set:
 .RS
+.TP
+.B v
+Schema version, the number
+.BR 1 .
+An adapter must check it and ignore keys it does not know; a change that removes or retypes a field raises it.
 .TP
 .B type
 .BR alert ,
@@ -281,15 +287,50 @@ One-line description.
 .TP
 .B details
 Object of string keys and string values; may be empty.
+The keys are unique: a key that a notification carries more than once is renamed from its second occurrence on,
+.BR key ,
+.BR key#2 ,
+.BR key#3 ,
+and so on.
+.TP
+.B src
+Where the notification came from, the last key:
+.B {"segment":N|null,"seq":N,"link":"HEX"}
+for
+.BR alert ,
+.B log_tamper
+and
+.B notice
+(made from a log frame), and
+.B null
+for
+.B anomaly
+(decoder findings have no frame).
+.I seq
+is the frame's sequence number in its segment,
+.I link
+the frame's 16\-byte chain link as 32 lowercase hex digits, and
+.I segment
+the index of the segment the frame was read from, or
+.B null
+when the notifier does not know it.
+.I link
+identifies the frame in the log;
+.BR eyelid\-log (1)
+.B verify\-json
+checks a line against it.
+.B host
+is not in the log and cannot be checked.
 .PP
 Example:
 .PP
 .EX
-{"type":"alert","rule":"hash_mismatch","severity":"critical",
+{"v":1,"type":"alert","rule":"hash_mismatch","severity":"critical",
  "time":"2026\-12\-19T10:04:05.123Z","timestamp_ns":1797674645123000000,
  "host":"web1","pid":4242,"comm":"ls",
  "summary":"binary /usr/bin/ls does not match the manifest",
- "details":{"path":"/usr/bin/ls","expected":"7f1e\&...","actual":"02a9\&..."}}
+ "details":{"path":"/usr/bin/ls","expected":"7f1e\&...","actual":"02a9\&..."},
+ "src":{"segment":3,"seq":1042,"link":"9c41d0e7a2b35f6819ae04c7d2b8f130"}}
 .EE
 .PP
 (shown wrapped; the real input is a single line).
@@ -320,6 +361,33 @@ untrusted.
 It is escaped for control characters, but an adapter must still quote it
 before using it in a mail header, a shell command or markup.
 Adapters keep their own settings (recipients, tokens) in their own files.
+.SH ALERT FILE
+.B /usr/local/libexec/eyelid/notify\-file
+is shipped as an adapter, enabled in the installed
+.IR notify.toml ,
+that appends every notification it receives as one JSON line to
+.IR /var/log/eyelid\-notify/alerts.jsonl ,
+created
+.I 0640
+(group
+.BR eyelid ,
+so log viewers can read it).
+When the file reaches 16 MiB it is renamed to
+.IR alerts.jsonl.1 ,
+replacing the previous one.
+.B NOTIFY_FILE_PATH
+(an absolute path whose directory exists) and
+.B NOTIFY_FILE_MAX_KB
+.RB ( 0
+never rotates), set in the notifier's environment and listed in the adapter's
+.BR pass_env ,
+change the file and the rotation size.
+The adapter refuses to write through a symlink and rejects input that is not
+one JSON object on one line.
+The file is a convenience copy that the notifier's account can rewrite; the
+sealed log stays the record
+.RB ( "eyelid\-log alerts"
+exports the same objects from it).
 .SH DESKTOP NOTIFICATIONS
 .B /usr/local/libexec/eyelid/notify\-mako
 is shipped as an adapter that shows each notification with
@@ -419,6 +487,16 @@ when absent).
 .I /var/log/eyelid/current.elog
 Default log followed.
 .TP
+.I /usr/local/libexec/eyelid/notify\-file
+Shipped alert file adapter.
+.TP
+.I /var/log/eyelid\-notify/alerts.jsonl
+Alert file written by
+.BR notify\-file
+(directory
+.I 0750 eyelid\-notify:eyelid
+created by the tmpfiles entry or the OpenRC script).
+.TP
 .I /usr/local/libexec/eyelid/notify\-mako
 Shipped desktop adapter.
 .TP
@@ -436,8 +514,11 @@ group
 .BR eyelid ,
 checks the configuration with
 .B \-\-check\-config
-before start and runs adapters inside its read-only sandbox; an adapter that
-has to write somewhere needs a drop-in with
+before start and runs adapters inside its read-only sandbox, writable only in
+.I /var/log/eyelid\-notify
+(for
+.BR notify\-file );
+an adapter that has to write somewhere else needs a drop-in with
 .BR ReadWritePaths= .
 .TP
 .I eyelid\-notify\-desktop.service

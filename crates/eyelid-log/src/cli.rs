@@ -2,19 +2,21 @@
 
 use std::path::PathBuf;
 
-use eyelid_common::{DeviceClass, EventType};
+use eyelid_common::{DeviceClass, EventType, Severity};
+use eyelid_log::export::Format;
 use eyelid_log::filter::Filter;
 use eyelid_log::hardware::Select;
 use eyelid_log::report::{DEFAULT_DEPTH, MAX_DEPTH};
 use eyelid_log::time::parse_time;
 use eyelid_log::timeline::Selector;
 use eyelid_logfmt::kind::{FrameKind, KindMask};
+use eyelid_logfmt::notification::Kind;
 use eyelid_logfmt::{DEFAULT_LOG_DIR, DEFAULT_SEAL_KEY_PATH};
 
 pub const USAGE: &str = "\
-Usage: eyelid-log <filter|summary|timeline|hardware|verify|setup-keys> [OPTIONS] [PATH...]
+Usage: eyelid-log <filter|summary|timeline|hardware|alerts|verify|verify-json|setup-keys> [OPTIONS] [PATH...]
   PATH                 eyelid log(s) or directories of segments, read in order (default /var/log/eyelid); - = stdin
-Filtering (all subcommands except hardware, verify and setup-keys):
+Filtering (all subcommands except hardware, verify, verify-json and setup-keys):
   --type T             process_exec|process_exit|socket_state|dns_query|encrypted_dns (repeatable)
                        device_event|hw_inventory|device (both) select the hardware frames; `filter`
                        prints those only when selected, then no process records unless also named
@@ -33,12 +35,33 @@ hardware: [--run N | --at T] [--class C]... [PATH...]
           warns (and exits 1) on a missing part, a digest mismatch or a class without inventory
 timeline: --exe SUBSTR (plus --pid/--comm/--exe-hash as selectors; at least one required)
           --pid N --at T [--window 5m] [--depth N]   point-in-time report: process, ancestry, children, siblings, sockets, events, device events near T
+alerts:   [--format jsonl|csv] [--min-severity low|medium|high|critical] [--rule R]... [--kind K]...
+          [--since T] [--until T] [--host NAME] [-o FILE [--force]] [PATH...]
+          export the alerts of the log, oldest first: JSON lines (the alert notification object)
+          or CSV, on stdout or in FILE (mode 0600; an existing FILE is an error without --force)
+          --kind alert|log_tamper|notice|anomaly (repeatable; default alert,log_tamper); anomaly
+          adds integrity anomalies met while reading, stamped with the time of the run
+          --rule R exact rule name (repeatable); --host NAME replaces the host name in the output
 verify:   [--key-file PATH|-]... [--strict] [PATH...]
           check chains, seals and segment history; one line per run; exit 1 on any anomaly
           the 64-hex seed is read from a file or stdin (never argv); without it seals are not checked
           --key-file may repeat for a log spanning re-keys: each run is checked with the seed matching
           its fingerprint, and a run none of them matches fails (stdin `-` only once, not with a `-` PATH)
           --strict also fails on unsealed runs and unclean stops
+verify-json: --json FILE|- [--key-file PATH|-]... [--strict] [PATH...]
+          check notification JSON lines (schema v1: `alerts` output, notify-file, eyelid-top exports)
+          against the log: each line is parsed strictly, the frame named by its src.link is looked up
+          (one scan of PATH), the notification rebuilt from that frame must equal the line (key order
+          ignored, numbers by value; host is not in the log and is taken from the line)
+          a frame is covered by the next seal only when every frame up to that seal links and segment
+          boundaries continue; not yet covered = after the last seal of the last file (live tail)
+          one line per input line: verified (seal valid|unchecked|unsealed|not yet covered),
+          MISMATCH <field path>, not found (e.g. retired), invalid: <reason>, unverifiable (src null:
+          anomaly notifications), SEAL INVALID|LATE|CHAIN BROKEN|NOT COVERED|STRIPPED|UNCHECKED (<why>);
+          then a summary; exit 1 unless every line is verified (or unverifiable without --strict)
+          --key-file as for verify; with a key file a seal that does not verify (unchecked) fails
+          --strict also fails unsealed, unchecked, not yet covered and unverifiable lines
+          stdin `-` can serve only one of --json, --key-file and PATH
 setup-keys: [--path P] [--epoch 15m] [--force]   (as root)
           create the seal state file (default /var/lib/eyelid/seal.key) and print the seed once; --epoch is 1m..1d
   -h, --help / -V, --version";
@@ -75,11 +98,29 @@ pub enum Command {
         key_files: Vec<String>,
         strict: bool,
     },
+    VerifyJson {
+        json: String,
+        key_files: Vec<String>,
+        strict: bool,
+    },
     SetupKeys {
         path: PathBuf,
         epoch_len_s: u32,
         force: bool,
     },
+    Alerts(AlertsOpts),
+}
+
+/// Options of `alerts`; `--since`/`--until` are in `Run::filter`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AlertsOpts {
+    pub format: Format,
+    pub min_severity: Option<Severity>,
+    pub rules: Vec<String>,
+    pub kinds: Vec<Kind>,
+    pub host: Option<String>,
+    pub output: Option<PathBuf>,
+    pub force: bool,
 }
 
 #[derive(Debug)]
@@ -110,7 +151,9 @@ enum Sub {
     Summary,
     Timeline,
     Hardware,
+    Alerts,
     Verify,
+    VerifyJson,
     SetupKeys,
 }
 
@@ -121,7 +164,9 @@ impl Sub {
             Sub::Summary => "summary",
             Sub::Timeline => "timeline",
             Sub::Hardware => "hardware",
+            Sub::Alerts => "alerts",
             Sub::Verify => "verify",
+            Sub::VerifyJson => "verify-json",
             Sub::SetupKeys => "setup-keys",
         }
     }
@@ -215,7 +260,7 @@ fn parse_depth(val: &str) -> Result<usize, UsageError> {
 }
 
 /// Options that take a value (`--name value` or `--name=value`).
-const VALUE_OPTS: [&str; 18] = [
+const VALUE_OPTS: [&str; 24] = [
     "--type",
     "--pid",
     "--comm",
@@ -234,6 +279,12 @@ const VALUE_OPTS: [&str; 18] = [
     "--epoch",
     "--run",
     "--class",
+    "--format",
+    "--min-severity",
+    "--rule",
+    "--kind",
+    "--host",
+    "--json",
 ];
 
 /// Everything the option loop collects, before subcommand-specific validation.
@@ -255,6 +306,36 @@ struct Opts {
     epoch_len_s: Option<u32>,
     run: Option<u32>,
     classes: Vec<DeviceClass>,
+    format: Option<Format>,
+    min_severity: Option<Severity>,
+    rules: Vec<String>,
+    kinds: Vec<Kind>,
+    host: Option<String>,
+    output: Option<String>,
+    json: Option<String>,
+}
+
+fn parse_kind(val: &str) -> Result<Kind, UsageError> {
+    [Kind::Alert, Kind::LogTamper, Kind::Notice, Kind::Anomaly]
+        .into_iter()
+        .find(|k| k.as_str() == val)
+        .ok_or_else(|| usage(format!("unknown --kind value '{val}'")))
+}
+
+impl Opts {
+    /// The first option that only `alerts` takes, if given.
+    fn alerts_option(&self) -> Option<&'static str> {
+        [
+            (self.format.is_some(), "--format"),
+            (self.min_severity.is_some(), "--min-severity"),
+            (!self.rules.is_empty(), "--rule"),
+            (!self.kinds.is_empty(), "--kind"),
+            (self.host.is_some(), "--host"),
+            (self.output.is_some(), "-o"),
+        ]
+        .into_iter()
+        .find_map(|(present, name)| present.then_some(name))
+    }
 }
 
 impl Opts {
@@ -287,6 +368,24 @@ impl Opts {
                 }
                 self.run = Some(n);
             }
+            "--format" => {
+                self.format =
+                    Some(Format::parse(&val).ok_or_else(|| {
+                        usage(format!("invalid --format '{val}' (use jsonl or csv)"))
+                    })?)
+            }
+            "--min-severity" => {
+                self.min_severity = Some(val.parse().map_err(|e: String| usage(e))?)
+            }
+            "--rule" => self.rules.push(val),
+            "--kind" => {
+                let kind = parse_kind(&val)?;
+                if !self.kinds.contains(&kind) {
+                    self.kinds.push(kind);
+                }
+            }
+            "--host" => self.host = Some(val),
+            "--json" => self.json = Some(val),
             "--class" => {
                 let class = DeviceClass::parse(&val)
                     .ok_or_else(|| usage(format!("unknown --class value '{val}'")))?;
@@ -330,6 +429,12 @@ fn parse_opts(
             "-h" | "--help" => return Ok(Err(Cli::Help)),
             "-V" | "--version" => return Ok(Err(Cli::Version)),
             "-" => o.paths.push(arg),
+            "-o" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| usage("-o needs a value".to_owned()))?;
+                o.output = Some(val);
+            }
             a if a.starts_with("--") => {
                 let (name, inline) = match a.split_once('=') {
                     Some((n, v)) => (n, Some(v)),
@@ -375,7 +480,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I, now_ns: u64) -> Resul
         "summary" => Sub::Summary,
         "timeline" => Sub::Timeline,
         "hardware" => Sub::Hardware,
+        "alerts" => Sub::Alerts,
         "verify" => Sub::Verify,
+        "verify-json" => Sub::VerifyJson,
         "setup-keys" => Sub::SetupKeys,
         other => return Err(usage(format!("unknown subcommand '{other}'"))),
     };
@@ -407,6 +514,14 @@ fn build_command(sub: Sub, o: &mut Opts) -> Result<Command, UsageError> {
             Ok(())
         }
     };
+    if sub != Sub::Alerts {
+        if let Some(opt) = o.alerts_option() {
+            reject(true, opt)?;
+        }
+    }
+    if sub != Sub::VerifyJson {
+        reject(o.json.is_some(), "--json")?;
+    }
     // Options that only make sense for `timeline --at`.
     let reject_report_opts = |o: &Opts| -> Result<(), UsageError> {
         reject(o.at_ns.is_some(), "--at")?;
@@ -539,6 +654,49 @@ fn build_command(sub: Sub, o: &mut Opts) -> Result<Command, UsageError> {
                 classes: std::mem::take(&mut o.classes),
             })
         }
+        Sub::Alerts => {
+            let f = &o.filter;
+            let others = [
+                (
+                    !f.types.is_empty() || f.devices != KindMask::empty(),
+                    "--type",
+                ),
+                (f.pid.is_some(), "--pid"),
+                (f.comm.is_some(), "--comm"),
+                (f.domain.is_some(), "--domain"),
+                (f.exe_hash.is_some(), "--exe-hash"),
+            ];
+            if let Some((_, opt)) = others.iter().find(|(present, _)| *present) {
+                reject(true, opt)?;
+            }
+            reject_report_opts(o)?;
+            reject(o.color, "--color")?;
+            reject(o.limit.is_some(), "--limit")?;
+            reject(o.top.is_some(), "--top")?;
+            reject(o.exe.is_some(), "--exe")?;
+            reject_hardware_opts(o)?;
+            reject(!o.key_files.is_empty(), "--key-file")?;
+            reject(o.strict, "--strict")?;
+            reject(o.path.is_some(), "--path")?;
+            reject(o.epoch_len_s.is_some(), "--epoch")?;
+            if o.force && o.output.is_none() {
+                return Err(usage("--force needs -o"));
+            }
+            let kinds = if o.kinds.is_empty() {
+                vec![Kind::Alert, Kind::LogTamper]
+            } else {
+                std::mem::take(&mut o.kinds)
+            };
+            Ok(Command::Alerts(AlertsOpts {
+                format: o.format.unwrap_or(Format::Jsonl),
+                min_severity: o.min_severity,
+                rules: std::mem::take(&mut o.rules),
+                kinds,
+                host: o.host.take(),
+                output: o.output.take().map(PathBuf::from),
+                force: o.force,
+            }))
+        }
         Sub::Verify => {
             reject_read_opts(o)?;
             reject(o.path.is_some(), "--path")?;
@@ -554,6 +712,28 @@ fn build_command(sub: Sub, o: &mut Opts) -> Result<Command, UsageError> {
                 ));
             }
             Ok(Command::Verify {
+                key_files: std::mem::take(&mut o.key_files),
+                strict: o.strict,
+            })
+        }
+        Sub::VerifyJson => {
+            reject_read_opts(o)?;
+            reject(o.path.is_some(), "--path")?;
+            reject(o.epoch_len_s.is_some(), "--epoch")?;
+            reject(o.force, "--force")?;
+            let Some(json) = o.json.take() else {
+                return Err(usage("verify-json needs --json FILE (- = stdin)"));
+            };
+            let stdin_users = usize::from(json == "-")
+                + o.key_files.iter().filter(|k| *k == "-").count()
+                + o.paths.iter().filter(|p| *p == "-").count();
+            if stdin_users > 1 {
+                return Err(usage(
+                    "stdin (-) can serve only one of --json, --key-file and PATH",
+                ));
+            }
+            Ok(Command::VerifyJson {
+                json,
                 key_files: std::mem::take(&mut o.key_files),
                 strict: o.strict,
             })
@@ -609,14 +789,66 @@ mod tests {
     }
 
     #[test]
-    fn removed_flags_are_rejected() {
-        assert!(err(&["filter", "--ndjson"]).contains("unknown option '--ndjson'"));
-        assert!(err(&["summary", "--json"]).contains("unknown option '--json'"));
-        assert!(err(&["timeline", "--pid", "1", "--json"]).contains("unknown option '--json'"));
+    fn verify_json_parsing() {
+        let r = run(&[
+            "verify-json",
+            "--json",
+            "in.jsonl",
+            "--strict",
+            "--key-file",
+            "k",
+            "d",
+        ]);
+        assert_eq!(r.paths, vec!["d"]);
+        let Command::VerifyJson {
+            json,
+            key_files,
+            strict,
+        } = r.command
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (json.as_str(), key_files, strict),
+            ("in.jsonl", vec!["k".to_owned()], true)
+        );
+        assert_eq!(
+            run(&["verify-json", "--json=-"]).paths,
+            vec![DEFAULT_LOG_DIR]
+        );
+        assert!(err(&["verify-json"]).contains("needs --json"));
+        assert!(err(&["verify-json", "--json", "-", "--key-file", "-"]).contains("only one of"));
+        assert!(err(&["verify-json", "--json", "-", "-"]).contains("only one of"));
+        assert!(err(&["verify-json", "--json", "x", "--pid", "1"]).contains("--pid is not valid"));
+        for sub in [
+            "filter",
+            "summary",
+            "timeline",
+            "verify",
+            "alerts",
+            "setup-keys",
+        ] {
+            assert!(
+                err(&[sub, "--json", "x"]).contains("--json is not valid for"),
+                "{sub}"
+            );
+        }
     }
 
     #[test]
-    fn key_on_argv_is_not_accepted() {
+    fn usage_documents_verify_json() {
+        for needle in [
+            "\nverify-json: --json FILE|-",
+            "MISMATCH <field path>",
+            "not found",
+        ] {
+            assert!(USAGE.contains(needle), "{needle}");
+        }
+    }
+
+    #[test]
+    fn unknown_and_removed_options_are_rejected() {
+        assert!(err(&["filter", "--ndjson"]).contains("unknown option '--ndjson'"));
         assert!(err(&["verify", "--key", "00"]).contains("unknown option '--key'"));
         assert!(err(&["verify", "--key=00"]).contains("unknown option '--key'"));
     }
@@ -729,7 +961,12 @@ mod tests {
     #[test]
     fn timeline_and_report_still_parse() {
         let r = run(&["timeline", "--exe", "curl"]);
-        assert!(matches!(r.command, Command::Timeline { .. }));
+        let Command::Timeline { selector } = r.command else {
+            panic!("expected timeline")
+        };
+        assert_eq!(selector.exe.as_deref(), Some("curl"));
+        let r = run(&["timeline", "--pid", "7", "--comm", "c", "--exe-hash", "ab"]);
+        assert!(r.filter.pid.is_none() && r.filter.comm.is_none() && r.filter.exe_hash.is_none());
         let r = run(&["timeline", "--pid", "7", "--at", "1h", "--window", "10m"]);
         assert!(matches!(
             r.command,
@@ -753,7 +990,10 @@ mod tests {
         assert!(r.filter.devices.contains(FrameKind::HwInventory));
         assert_eq!(r.filter.types, vec![EventType::DnsQuery]);
         assert!(err(&["filter", "--type", "devices"]).contains("unknown --type value"));
-        run(&["summary", "--type", "device"]);
+        assert!(run(&["summary", "--type", "device"])
+            .filter
+            .devices
+            .contains(FrameKind::HwInventory));
         assert!(
             err(&["timeline", "--pid", "1", "--type", "device"]).contains("not valid for timeline")
         );
@@ -819,11 +1059,115 @@ mod tests {
     #[test]
     fn usage_documents_the_hardware_surface() {
         for needle in [
-            "hardware",
+            "\nhardware: [--run N | --at T]",
             "device_event|hw_inventory|device",
             "--class usb|pci|dmi|block|net|cpu",
             "--run N",
             "Devices section",
+        ] {
+            assert!(USAGE.contains(needle), "{needle}");
+        }
+    }
+
+    #[test]
+    fn alerts_parsing() {
+        let r = run(&["alerts"]);
+        assert_eq!(r.paths, vec![DEFAULT_LOG_DIR.to_string()]);
+        let Command::Alerts(a) = r.command else {
+            panic!()
+        };
+        assert_eq!(a.format, Format::Jsonl);
+        assert_eq!(a.kinds, vec![Kind::Alert, Kind::LogTamper]);
+        assert_eq!(
+            (a.min_severity, a.host, a.output, a.force),
+            (None, None, None, false)
+        );
+        assert!(a.rules.is_empty());
+
+        let r = run(&[
+            "alerts",
+            "--format=csv",
+            "--min-severity",
+            "high",
+            "--rule",
+            "a",
+            "--rule=b",
+            "--kind",
+            "anomaly",
+            "--kind",
+            "notice",
+            "--kind",
+            "anomaly",
+            "--since",
+            "1h",
+            "--until",
+            "10m",
+            "--host",
+            "h",
+            "-o",
+            "out.csv",
+            "--force",
+            "dir",
+        ]);
+        assert_eq!(r.filter.since_ns, Some(NOW - 3_600_000_000_000));
+        assert_eq!(r.filter.until_ns, Some(NOW - 600_000_000_000));
+        assert_eq!(r.paths, vec!["dir"]);
+        let Command::Alerts(a) = r.command else {
+            panic!()
+        };
+        assert_eq!(a.format, Format::Csv);
+        assert_eq!(a.min_severity, Some(Severity::High));
+        assert_eq!(a.rules, vec!["a", "b"]);
+        assert_eq!(a.kinds, vec![Kind::Anomaly, Kind::Notice]);
+        assert_eq!(a.host.as_deref(), Some("h"));
+        assert_eq!(a.output, Some(PathBuf::from("out.csv")));
+        assert!(a.force);
+    }
+
+    #[test]
+    fn alerts_rejects_bad_combinations() {
+        assert!(err(&["alerts", "--format", "xml"]).contains("invalid --format"));
+        assert!(err(&["alerts", "--min-severity", "urgent"]).contains("unknown severity"));
+        assert!(err(&["alerts", "--kind", "record"]).contains("unknown --kind value"));
+        assert!(err(&["alerts", "-o"]).contains("-o needs a value"));
+        assert!(err(&["alerts", "--force"]).contains("--force needs -o"));
+        assert!(err(&["alerts", "--pid", "1"]).contains("--pid is not valid for alerts"));
+        assert!(err(&["alerts", "--type", "dns_query"]).contains("--type is not valid for alerts"));
+        assert!(err(&["alerts", "--limit", "1"]).contains("--limit is not valid for alerts"));
+        for sub in [
+            "filter",
+            "summary",
+            "timeline",
+            "hardware",
+            "verify",
+            "setup-keys",
+        ] {
+            for opt in [
+                &["--format", "csv"][..],
+                &["--min-severity", "low"],
+                &["--rule", "r"],
+                &["--kind", "alert"],
+                &["--host", "h"],
+                &["-o", "f"],
+            ] {
+                let mut args = vec![sub];
+                args.extend_from_slice(opt);
+                assert_eq!(
+                    err(&args),
+                    format!("{} is not valid for {sub}", opt[0]),
+                    "{args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn usage_documents_alerts() {
+        for needle in [
+            "\nalerts:   [--format jsonl|csv]",
+            "--min-severity",
+            "--kind alert|log_tamper|notice|anomaly",
+            "-o FILE",
         ] {
             assert!(USAGE.contains(needle), "{needle}");
         }

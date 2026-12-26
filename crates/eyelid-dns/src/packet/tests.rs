@@ -206,7 +206,8 @@ fn ipv6_payload_length_handling() {
         assert_eq!(decode_udp(&p).unwrap().payload, b"abc", "plen {plen}");
     }
     // Payload length exactly the UDP header: empty payload.
-    let p = ipv6(IPPROTO_UDP, Some(8), &udp_seg(1, 53, Some(8), b"abc"));
+    // (the UDP length field says 11, so only the IPv6 payload length can trim it)
+    let p = ipv6(IPPROTO_UDP, Some(8), &udp_seg(1, 53, None, b"abc"));
     assert_eq!(decode_udp(&p).unwrap().payload, b"");
 }
 
@@ -223,15 +224,17 @@ fn unknown_versions_and_empty_input() {
 #[test]
 fn every_truncation_of_valid_packets_is_safe() {
     let seg = udp_seg(1, 53, None, b"payload");
-    for pkt in [
-        ipv4(5, IPPROTO_UDP, 0, None, &seg),
-        ipv6(IPPROTO_UDP, None, &seg),
+    // IP header + 8-byte UDP header precede the payload.
+    for (pkt, hdr) in [
+        (ipv4(5, IPPROTO_UDP, 0, None, &seg), 28),
+        (ipv6(IPPROTO_UDP, None, &seg), 48),
     ] {
-        for cut in 0..pkt.len() {
-            if let Some(d) = decode_udp(&pkt[..cut]) {
-                assert!(b"payload".starts_with(d.payload), "cut {cut}");
-            }
+        for cut in 0..=pkt.len() {
+            assert_eq!(
+                decode_udp(&pkt[..cut]).map(|d| d.payload),
+                (cut >= hdr).then(|| &b"payload"[..cut - hdr]),
+                "cut {cut}"
+            );
         }
-        assert_eq!(decode_udp(&pkt).unwrap().payload, b"payload");
     }
 }

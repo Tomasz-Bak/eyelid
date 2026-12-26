@@ -49,10 +49,16 @@ fn cli_defaults_and_options() {
     assert_eq!((c.min_severity, c.from_start), (Severity::High, true));
     assert!(matches!(args(&["--check-config"]), Ok(Cli::CheckConfig(_))));
     assert_eq!(args(&["-V"]), Ok(Cli::Version));
-    assert!(args(&["--hook", "/h"]).is_err());
-    assert!(args(&["--min-severity", "bad"]).is_err());
-    assert!(args(&["--log"]).is_err());
-    assert!(args(&["--bogus"]).is_err());
+    assert_eq!(
+        args(&["--hook", "/h"]),
+        Err("unknown argument '--hook'".into())
+    );
+    assert_eq!(
+        args(&["--min-severity", "bad"]),
+        Err("unknown severity 'bad' (expected low, medium, high or critical)".into())
+    );
+    assert_eq!(args(&["--log"]), Err("--log needs a value".into()));
+    assert_eq!(args(&["--bogus"]), Err("unknown argument '--bogus'".into()));
 }
 
 #[test]
@@ -129,6 +135,7 @@ fn deliver_fans_out_by_severity_and_survives_a_failing_adapter() {
             link: [0; 16],
             seal: eyelid_logfmt::decoder::SealCheck::NotApplicable,
         }),
+        Some(1),
         "s",
         0,
         Severity::Low,
@@ -162,16 +169,16 @@ fn severity_filter_and_mapping() {
         timestamp_ns: 1,
         beat: 1,
     });
-    assert!(notification_for(item(hb), "s", 0, Severity::Low).is_none());
+    assert!(notification_for(item(hb), Some(1), "s", 0, Severity::Low).is_none());
     let low = alert(Severity::Low, "l");
-    assert!(notification_for(item(low.clone()), "s", 0, Severity::Medium).is_none());
-    let kept = notification_for(item(low), "s", 0, Severity::Low).unwrap();
+    assert!(notification_for(item(low.clone()), Some(1), "s", 0, Severity::Medium).is_none());
+    let kept = notification_for(item(low), Some(1), "s", 0, Severity::Low).unwrap();
     assert_eq!(
         (kept.kind, kept.severity, kept.summary.as_str()),
-        (crate::notification::Kind::Alert, Severity::Low, "l")
+        (eyelid_logfmt::notification::Kind::Alert, Severity::Low, "l")
     );
     let crit = alert(Severity::Critical, "c");
-    let kept = notification_for(item(crit), "s", 0, Severity::Critical).unwrap();
+    let kept = notification_for(item(crit), Some(1), "s", 0, Severity::Critical).unwrap();
     assert_eq!(
         (kept.severity, kept.summary.as_str()),
         (Severity::Critical, "c")
@@ -182,12 +189,16 @@ fn severity_filter_and_mapping() {
         level: NoticeLevel::Warning,
         message: "m".into(),
     });
-    let kept = notification_for(item(note.clone()), "s", 0, Severity::Medium).unwrap();
+    let kept = notification_for(item(note.clone()), Some(1), "s", 0, Severity::Medium).unwrap();
     assert_eq!(
         (kept.kind, kept.severity, kept.summary.as_str()),
-        (crate::notification::Kind::Notice, Severity::Medium, "m")
+        (
+            eyelid_logfmt::notification::Kind::Notice,
+            Severity::Medium,
+            "m"
+        )
     );
-    assert!(notification_for(item(note), "s", 0, Severity::High).is_none());
+    assert!(notification_for(item(note), Some(1), "s", 0, Severity::High).is_none());
 }
 
 #[test]
@@ -219,9 +230,16 @@ fn follows_log_and_emits_notifications() {
     pump(&mut src, Severity::Medium, &mut |n| got.push(n)).unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].summary, "loud \"quote\"");
-    assert!(got[0]
-        .to_json("h")
-        .contains("\"summary\":\"loud \\\"quote\\\"\""));
+    let json = got[0].to_json("h");
+    assert!(json.starts_with("{\"v\":1,"), "{json}");
+    assert!(json.contains("\"summary\":\"loud \\\"quote\\\"\""));
+    // The frame came after the `SegmentStart` of segment 1 (seq 3 in the segment).
+    let prov = got[0].src.unwrap();
+    assert_eq!((prov.segment, prov.seq), (Some(1), 3));
+    assert!(
+        json.contains("\"src\":{\"segment\":1,\"seq\":3,\"link\":\""),
+        "{json}"
+    );
 
     // Frames appended later are picked up by the next poll.
     let more = enc.encode(&alert(Severity::High, "later")).to_vec();
@@ -276,18 +294,10 @@ fn corrupt_data_raises_anomaly_notification() {
     let mut src = LogSource::open_file(&path, u64::MAX).unwrap();
     let mut got = Vec::new();
     pump(&mut src, Severity::Low, &mut |n| got.push(n)).unwrap();
-    assert!(
-        got.iter()
-            .any(|n| n.rule == "log_integrity" && n.severity == Severity::High),
-        "{got:?}"
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(
+        (got[0].rule.as_str(), got[0].severity),
+        ("log_integrity", Severity::High)
     );
     let _ = std::fs::remove_dir_all(&d);
-}
-
-#[test]
-fn severity_maps_to_journal_level() {
-    assert_eq!(level_for(Severity::Critical), Level::Critical);
-    assert_eq!(level_for(Severity::High), Level::Error);
-    assert_eq!(level_for(Severity::Medium), Level::Warning);
-    assert_eq!(level_for(Severity::Low), Level::Info);
 }

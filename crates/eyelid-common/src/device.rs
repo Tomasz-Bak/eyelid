@@ -258,15 +258,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wire_values_and_names_round_trip() {
-        for c in DeviceClass::ALL {
-            assert_eq!(DeviceClass::from_u8(c as u8), Some(c));
-            assert_eq!(DeviceClass::parse(c.as_str()), Some(c));
-        }
-        for a in DeviceAction::ALL {
-            assert_eq!(DeviceAction::from_u8(a as u8), Some(a));
-            assert_eq!(DeviceAction::parse(a.as_str()), Some(a));
-        }
+    fn wire_values_and_names_are_pinned() {
+        assert_eq!(
+            DeviceClass::ALL.map(|c| (c.as_str(), c as u8)),
+            [
+                ("usb", 0),
+                ("pci", 1),
+                ("dmi", 2),
+                ("block", 3),
+                ("net", 4),
+                ("cpu", 5)
+            ]
+        );
+        assert_eq!(
+            DeviceAction::ALL.map(|a| (a.as_str(), a as u8)),
+            [
+                ("add", 0),
+                ("remove", 1),
+                ("change", 2),
+                ("bind", 3),
+                ("unbind", 4),
+                ("move", 5),
+                ("rescan", 6)
+            ]
+        );
+        assert_eq!(DeviceClass::parse("net"), Some(DeviceClass::Net));
+        assert_eq!(DeviceClass::from_u8(4), Some(DeviceClass::Net));
+        assert_eq!(DeviceAction::parse("unbind"), Some(DeviceAction::Unbind));
+        assert_eq!(DeviceAction::from_u8(4), Some(DeviceAction::Unbind));
         assert_eq!(DeviceClass::from_u8(6), None);
         assert_eq!(DeviceAction::from_u8(7), None);
     }

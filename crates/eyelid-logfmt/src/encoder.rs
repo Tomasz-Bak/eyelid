@@ -35,6 +35,14 @@ impl FrameEncoder {
     /// and sets the chain state to its prev link (zeros without one); `Heartbeat`, `Shutdown`
     /// and `SegmentEnd` get a seal trailer, sealed with the current key epoch when a key is set.
     pub fn encode(&mut self, body: &Body) -> &[u8] {
+        if let Body::Alert(a) = body {
+            debug_assert!(
+                encoded_duplicate_key(a).is_none(),
+                "alert rule '{}' emits duplicate detail key '{}'",
+                a.rule,
+                encoded_duplicate_key(a).unwrap_or_default()
+            );
+        }
         let kind = body.kind();
         let seq = if let Body::SegmentStart(s) = body {
             self.started = true;
@@ -113,5 +121,90 @@ impl FrameEncoder {
     /// Last link and last seq written, for the next segment's `prev`.
     pub fn state(&self) -> ([u8; 16], u64) {
         (self.state.0, self.seq)
+    }
+}
+
+/// The first detail key that repeats once the encoder has kept only the first
+/// `ALERT_MAX_DETAILS` entries and cut each key to `ALERT_MAX_KEY` bytes.
+fn encoded_duplicate_key(a: &eyelid_common::Alert) -> Option<&str> {
+    let details = &a.details[..a.details.len().min(eyelid_common::alert::ALERT_MAX_DETAILS)];
+    let key = |k: &'_ str| {
+        let mut n = k.len().min(eyelid_common::alert::ALERT_MAX_KEY);
+        while !k.is_char_boundary(n) {
+            n -= 1;
+        }
+        n
+    };
+    details.iter().enumerate().find_map(|(i, (k, _))| {
+        let k = &k[..key(k)];
+        details[..i]
+            .iter()
+            .any(|(p, _)| &p[..key(p)] == k)
+            .then_some(k)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eyelid_common::alert::ALERT_MAX_KEY;
+    use eyelid_common::{Alert, Severity};
+
+    fn alert_of(keys: &[String]) -> Alert {
+        Alert {
+            timestamp_ns: 1,
+            rule: "r".into(),
+            severity: Severity::Low,
+            pid: None,
+            comm: None,
+            summary: "s".into(),
+            details: keys.iter().map(|k| (k.clone(), "v".into())).collect(),
+        }
+    }
+
+    fn alert(keys: &[String]) -> Body {
+        Body::Alert(alert_of(keys))
+    }
+
+    fn start() -> Body {
+        Body::SegmentStart(crate::body::SegmentStart {
+            timestamp_ns: 0,
+            segment: 0,
+            prev: None,
+            prev_unreadable: false,
+        })
+    }
+
+    #[test]
+    fn distinct_keys_have_no_duplicate() {
+        let long = "k".repeat(ALERT_MAX_KEY);
+        let a = alert_of(&["a".into(), "a#2".into(), long]);
+        assert_eq!(encoded_duplicate_key(&a), None);
+    }
+
+    #[test]
+    fn duplicate_is_found_after_truncation() {
+        let base = "k".repeat(ALERT_MAX_KEY);
+        let a = alert_of(&[format!("{base}1"), format!("{base}2")]);
+        assert_eq!(encoded_duplicate_key(&a), Some(base.as_str()));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "duplicate detail key 'dup'")]
+    fn repeated_key_panics() {
+        let mut e = FrameEncoder::new(None);
+        e.encode(&start());
+        e.encode(&alert(&["dup".into(), "x".into(), "dup".into()]));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "duplicate detail key")]
+    fn keys_equal_after_truncation_panic() {
+        let base = "k".repeat(ALERT_MAX_KEY);
+        let mut e = FrameEncoder::new(None);
+        e.encode(&start());
+        e.encode(&alert(&[format!("{base}1"), format!("{base}2")]));
     }
 }

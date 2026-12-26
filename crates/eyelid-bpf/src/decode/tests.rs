@@ -207,7 +207,8 @@ fn socket_with_unknown_family_or_short_buffer_is_dropped() {
 fn unknown_or_tiny_samples_are_dropped() {
     assert!(decode_event(&[], 0).is_none());
     assert!(decode_event(&[1, 0, 0], 0).is_none());
-    for kind in [0u32, 4, 0x0100_0000, u32::MAX] {
+    // 0x0100_0000 / 0x0200_0000 are big-endian EXEC / EXIT: the type word is little-endian.
+    for kind in [0u32, 4, 0x0100_0000, 0x0200_0000, u32::MAX] {
         let mut s = exec_sample();
         put_u32(&mut s, 0, kind);
         assert!(decode_event(&s, 0).is_none(), "kind {kind}");
@@ -222,9 +223,92 @@ fn unknown_or_tiny_samples_are_dropped() {
     }
 }
 
+/// Byte offsets and total size of the members of a `__attribute__((packed))` struct in
+/// `bpf/vmlinux_defs.h`, computed from the C declaration text (no padding when packed).
+fn c_packed_layout(name: &str) -> (Vec<(String, usize)>, usize) {
+    const HDR: &str = include_str!("../bpf/vmlinux_defs.h");
+    let head = format!("struct {name} {{");
+    let body = &HDR[HDR.find(&head).expect("struct in header") + head.len()..];
+    let body = &body[..body.find("}").unwrap()];
+    let (mut members, mut at) = (Vec::new(), 0usize);
+    for line in body.lines() {
+        let decl = line
+            .split("/*")
+            .next()
+            .unwrap()
+            .trim()
+            .trim_end_matches(';');
+        if decl.is_empty() {
+            continue;
+        }
+        let (ty, rest) = decl.split_once(char::is_whitespace).unwrap();
+        let rest = rest.trim();
+        let (field, count) = match rest.split_once('[') {
+            Some((f, n)) => {
+                let n = n.trim_end_matches(']');
+                let n = match n {
+                    "TASK_COMM_LEN" => 16,
+                    "MAX_FILENAME_LEN" => 256,
+                    n => n.parse().unwrap(),
+                };
+                (f, n)
+            }
+            None => (rest, 1),
+        };
+        let size = match ty {
+            "__u8" | "char" => 1,
+            "__u16" => 2,
+            "__u32" | "__s32" => 4,
+            "__u64" => 8,
+            other => panic!("unhandled C type {other}"),
+        };
+        members.push((field.to_string(), at));
+        at += size * count;
+    }
+    (members, at)
+}
+
+/// The fixtures above hard-code byte offsets; the real contract is the packed C structs in
+/// `bpf/vmlinux_defs.h`. Their layout is derived here from the declarations themselves.
 #[test]
-fn event_type_dispatch_is_little_endian() {
-    let mut s = exit_sample(0);
-    s[0..4].copy_from_slice(&EVENT_TYPE_PROCESS_EXIT.to_be_bytes());
-    assert!(decode_event(&s, 0).is_none());
+fn fixture_offsets_match_the_c_struct_layout() {
+    let at = |l: &[(String, usize)], m: &str| l.iter().find(|(n, _)| n == m).unwrap().1;
+
+    let (l, size) = c_packed_layout("process_event_t");
+    assert_eq!(size, PROCESS_EXEC_EVENT_LEN);
+    for (m, o) in [
+        ("type", 0),
+        ("pid", 4),
+        ("ppid", 8),
+        ("uid", 12),
+        ("gid", 16),
+        ("timestamp_ns", 24),
+        ("comm", 32),
+        ("filename", 48),
+    ] {
+        assert_eq!(at(&l, m), o, "process_event_t.{m}");
+    }
+
+    let (l, size) = c_packed_layout("process_exit_event_t");
+    assert_eq!(size, PROCESS_EXIT_EVENT_LEN);
+    for (m, o) in [("pid", 4), ("exit_code", 8), ("timestamp_ns", 16)] {
+        assert_eq!(at(&l, m), o, "process_exit_event_t.{m}");
+    }
+
+    let (l, size) = c_packed_layout("socket_event_t");
+    assert_eq!(size, SOCKET_EVENT_LEN);
+    for (m, o) in [
+        ("pid", 4),
+        ("protocol", 8),
+        ("family", 9),
+        ("old_state", 10),
+        ("new_state", 11),
+        ("sport", 12),
+        ("dport", 14),
+        ("saddr", 16),
+        ("daddr", 32),
+        ("timestamp_ns", 48),
+    ] {
+        assert_eq!(at(&l, m), o, "socket_event_t.{m}");
+    }
 }

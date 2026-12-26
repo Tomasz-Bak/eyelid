@@ -314,9 +314,12 @@ fn printable_replaces_every_control_character() {
 #[test]
 fn open_either_works_or_fails_as_unavailable() {
     use std::os::fd::AsFd;
-    let dir = std::env::temp_dir();
+    // A private directory: the shared temp dir sees entries from every parallel test.
+    let dir = std::env::temp_dir().join(format!("eyelid-logtap-{}-open", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
     let handle = std::fs::File::open(&dir).unwrap();
-    match LogTap::open(&dir, handle.as_fd()) {
+    let opened = LogTap::open(&dir, handle.as_fd());
+    match opened {
         Ok(tap) => {
             // Privileged: nothing happened in the directory yet, so a poll times out empty.
             assert!(tap.poll(0).unwrap().is_empty());
@@ -332,4 +335,5 @@ fn open_either_works_or_fails_as_unavailable() {
             );
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }

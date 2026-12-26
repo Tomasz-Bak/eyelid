@@ -1,5 +1,9 @@
 use super::*;
 
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 fn seed(n: u8) -> Seed {
     Seed([n; 32])
 }
@@ -27,8 +31,6 @@ fn file_of(a: &SealState, b: &SealState) -> Vec<u8> {
 #[test]
 fn slots_live_in_separate_blocks_and_wrong_length_is_rejected() {
     let f = file_of(&state(1), &state(2));
-    assert!(f[SLOT_LEN..SLOT_STRIDE].iter().all(|b| *b == 0));
-    assert!(f[SLOT_STRIDE + SLOT_LEN..].iter().all(|b| *b == 0));
     assert_eq!(select_active(&f).unwrap().1.generation, 2);
     // The old packed layout (slot 1 right after slot 0) is not a state file.
     let mut packed = vec![0u8; 2 * SLOT_LEN];
@@ -131,18 +133,23 @@ fn mac_with_next_epoch_key_labelled_e_is_invalid() {
 fn wrong_seed_detected_by_fingerprint() {
     let a = seed(1);
     let b = seed(2);
+    // Computed once from the current implementation (SEAL_FINGERPRINT_CONTEXT over [1; 32]).
+    assert_eq!(hex(&a.fingerprint()), "8821b7ae4e2ff1ef47e9f6d362b2a560");
     assert!(a.fingerprint_matches(&a.fingerprint()));
     assert!(!a.fingerprint_matches(&b.fingerprint()));
-    assert_eq!(SeedKeys::new(&a).fingerprint(), a.fingerprint());
 }
 
 #[test]
 fn seed_hex_round_trip_and_rejects() {
-    let s = Seed::generate().unwrap();
-    let hex = s.to_hex();
-    assert_eq!(hex.len(), 64);
+    let hex = "00112233445566778899aabbccddeeffffeeddccbbaa99887766554433221100".to_string();
+    let s = Seed::from_hex(&hex.to_uppercase().replacen("FFFF", "ffFF", 1)).unwrap();
+    assert_eq!(s.to_hex(), hex);
+    assert_eq!(s.0[..3], [0x00, 0x11, 0x22]);
+    assert_eq!(s.0[15..17], [0xff, 0xff]);
+    assert_eq!(s.0[29..], [0x22, 0x11, 0x00]);
     let back = Seed::from_hex(&format!("  {hex}\n")).unwrap();
     assert_eq!(back.0, s.0);
+    assert_ne!(Seed::generate().unwrap().0, Seed::generate().unwrap().0);
     assert!(Seed::from_hex(&hex[..63]).is_none());
     assert!(Seed::from_hex(&format!("{hex}00")).is_none());
     assert!(Seed::from_hex(&format!("zz{}", &hex[2..])).is_none());
@@ -150,7 +157,7 @@ fn seed_hex_round_trip_and_rejects() {
 }
 
 #[test]
-fn ratchet_never_moves_backwards_and_wipes() {
+fn ratchet_never_moves_backwards() {
     let s = seed(4);
     let mut k = epoch_key(&s, 3);
     let at3 = *k.key_bytes();
@@ -162,16 +169,26 @@ fn ratchet_never_moves_backwards_and_wipes() {
     assert_eq!(k.epoch(), 4);
     assert_ne!(*k.key_bytes(), at3);
     assert_eq!(*k.key_bytes(), *epoch_key(&s, 4).key_bytes());
-
-    let mut buf = [0xAAu8; 32];
-    wipe(&mut buf);
-    assert_eq!(buf, [0u8; 32]);
 }
 
 #[test]
-fn slot_round_trip() {
+fn slot_layout_is_pinned_and_round_trips() {
     let st = state(7);
     let slot = encode_slot(&st);
+    assert_eq!(slot[0..5], *b"EYSK\x01");
+    assert_eq!(slot[5..8], [0; 3]);
+    assert_eq!(slot[8..16], 7u64.to_le_bytes());
+    assert_eq!(slot[16..20], 900u32.to_le_bytes());
+    assert_eq!(slot[20..24], [0; 4]);
+    assert_eq!(slot[24..32], 123u64.to_le_bytes());
+    assert_eq!(slot[32..40], 4u64.to_le_bytes());
+    assert_eq!(slot[40..48], 5u64.to_le_bytes());
+    assert_eq!(slot[48..56], 6u64.to_le_bytes());
+    assert_eq!(slot[56..88], [9; 32]);
+    assert_eq!(slot[88..104], [8; 16]);
+    // Check value over bytes 0..104, computed once from the current implementation.
+    assert_eq!(hex(&slot[104..120]), "aa2cb4bff04e97b3b6dc30ca42bbea9f");
+    assert_eq!(slot[120..], [0; 8]);
     assert_eq!(decode_slot(&slot).unwrap(), st);
 }
 
@@ -228,7 +245,11 @@ fn initial_file_holds_k0_in_slot_zero() {
         (1, 0, 0, 0, 42, 900)
     );
     assert_eq!(st.fingerprint, s.fingerprint());
-    assert_eq!(st.key, *epoch_key(&s, 0).key_bytes());
+    // K_0 of seed(6), computed once from the current implementation (SEAL_KEY_CONTEXT).
+    assert_eq!(
+        hex(&st.key),
+        "73bac9b31662f79be9fd2da6ae95c9788be9cc7c6f36c9c766c3e6d58c6749aa"
+    );
     assert_eq!(st.key().epoch(), 0);
 }
 

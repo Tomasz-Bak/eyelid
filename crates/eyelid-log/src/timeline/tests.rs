@@ -267,7 +267,7 @@ fn exit_without_exec_is_an_implicit_closed_instance() {
 fn implicit_instances_need_a_pid_selector_with_agreeing_comm() {
     let sock_rec = sock(42, 1, 2, 0, proto::TCP_ESTABLISHED, T0);
     let dns_rec = dns(Some(42), Some("curl"), "a.b", T0);
-    // comm alone, exe alone, hash alone: an exec is required.
+    // comm alone, pid+exe, pid+hash: an exec is required.
     assert!(run(
         by_comm("curl"),
         Filter::default(),
@@ -280,6 +280,12 @@ fn implicit_instances_need_a_pid_selector_with_agreeing_comm() {
         ..Selector::default()
     };
     assert!(run(exe_only, Filter::default(), std::slice::from_ref(&dns_rec)).is_empty());
+    let hash_only = Selector {
+        pid: Some(42),
+        exe_hash: Some("ab".into()),
+        ..Selector::default()
+    };
+    assert!(run(hash_only, Filter::default(), std::slice::from_ref(&dns_rec)).is_empty());
     // pid+comm: the record's own comm must agree; a socket carries none.
     let both = |c: &str| Selector {
         pid: Some(42),

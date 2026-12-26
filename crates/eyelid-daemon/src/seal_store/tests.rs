@@ -140,12 +140,16 @@ fn persist_with_lower_epoch_keeps_higher_one() {
         .err()
         .expect("key is still held by the live store");
     assert_eq!(busy.kind(), io::ErrorKind::WouldBlock);
-    let state_key = store.state.key;
     drop(store);
     let reloaded = SealStore::open_with(&path, false).unwrap().unwrap();
     assert_eq!(reloaded.state.epoch, 5);
     assert_eq!(reloaded.state.last_segment, 2);
-    assert_eq!(reloaded.state.key, state_key);
+    let probe = |k: &SealKey| k.mac(&ChainState::ZERO, b"h", b"p");
+    assert_eq!(
+        probe(&reloaded.state.key()),
+        probe(&epoch_key(&seed(), 5)),
+        "the epoch-5 key stays, not the epoch-2 one"
+    );
 }
 
 #[test]

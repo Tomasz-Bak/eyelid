@@ -158,8 +158,13 @@ fn flipped_payload_byte_fails() {
     std::fs::write(&path, bytes).unwrap();
     let (code, out) = verify(&d, &[SEED_HEX], false);
     assert_eq!(code, 1, "{out}");
+    let seg = d.join(segment_name(2)).display().to_string();
     assert!(
-        out.contains("segment 2") || out.contains(&segment_name(2)),
+        out.contains(&format!("\n{seg}:189 chain break at 189 (seq 2)\n")),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("\n{seg}:189 seal invalid (epoch 65536)\n")),
         "{out}"
     );
     std::fs::remove_dir_all(&d).unwrap();
@@ -453,14 +458,8 @@ fn two_key_files_verify_a_log_across_a_rekey() {
 }
 
 #[test]
-fn run_counter_restarts_after_a_rekey_but_not_otherwise() {
-    let d = tmpdir("rekey-counter");
-    rekeyed(&d);
-    let (_, out) = verify(&d, &[SEED_HEX, OTHER_HEX], false);
-    assert!(!out.contains("run counter gap"), "{out}");
-    std::fs::remove_dir_all(&d).unwrap();
-
-    // Same seed, counter going back: still a gap.
+fn run_counter_going_back_with_the_same_key_is_a_gap() {
+    // (After a re-key the counter restarts without a gap: see the re-key test above.)
     let d = tmpdir("same-key-counter");
     let p1 = write_run(&d, 1, None, 2, true, None);
     write_run(&d, 2, Some(p1), 1, true, None);
@@ -582,7 +581,11 @@ fn torn_tail_of_the_newest_file_is_a_live_write_warning() {
     std::fs::write(&path, bytes).unwrap();
     let (code, out) = verify(&d, &[SEED_HEX], false);
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("(warning)"), "{out}");
+    let torn = format!(
+        "{}:335 truncated frame at 335: 62 bytes present",
+        path.display()
+    );
+    assert!(out.contains(&format!("\n{torn} (warning)\n")), "{out}");
     let (code, _) = verify(&d, &[SEED_HEX], true);
     assert_eq!(code, 1);
 
@@ -608,6 +611,8 @@ fn torn_tail_of_the_newest_file_is_a_live_write_warning() {
     std::fs::write(d.join(segment_name(2)), next).unwrap();
     let (code, out) = verify(&d, &[SEED_HEX], false);
     assert_eq!(code, 1, "{out}");
+    assert!(out.contains(&format!("\n{torn}\n")), "{out}");
+    assert!(!out.contains("(warning)"), "{out}");
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -628,7 +633,13 @@ fn torn_tail_before_new_run_is_only_a_warning() {
     write_run(&d, 2, Some((tail.link, tail.seq)), 2, true, None);
     let (code, out) = verify(&d, &[SEED_HEX], false);
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("(warning)"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "\n{}:335 truncated frame at 335: 62 bytes present (warning)\n",
+            path.display()
+        )),
+        "{out}"
+    );
     let (code, _) = verify(&d, &[SEED_HEX], true);
     assert_eq!(code, 1);
     std::fs::remove_dir_all(&d).unwrap();
@@ -647,6 +658,10 @@ fn key_file_is_parsed_trimmed() {
     assert!(read_seed(good.to_str().unwrap())
         .unwrap_err()
         .contains("64 hex"));
-    assert!(read_seed(d.join("absent").to_str().unwrap()).is_err());
+    let absent = d.join("absent");
+    let absent = absent.to_str().unwrap();
+    assert!(read_seed(absent)
+        .unwrap_err()
+        .starts_with(&format!("cannot read key file {absent}:")));
     std::fs::remove_dir_all(&d).unwrap();
 }

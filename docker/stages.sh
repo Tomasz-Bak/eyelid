@@ -40,7 +40,8 @@ stage_unit() {
     echo "==> stage: unit"
     need_nonroot
     RUSTFLAGS="-D warnings" cargo build --workspace --all-targets --locked
-    RUSTFLAGS="-D warnings" cargo test --workspace --locked
+    # Non-root with netlink: the conditions the #[ignore]d tests need (non-root user, uevent socket).
+    RUSTFLAGS="-D warnings" cargo test --workspace --locked -- --include-ignored
     echo "PASS: unit"
 }
 
@@ -70,8 +71,11 @@ e2e_reject() {
 # start_daemon NAME [ARGS...]: starts eyelidd with $work/eyelid.toml (and ARGS), sets DAEMON, HELPER
 # and KEEPER once it has dropped privileges, forked both helpers and written the boot snapshot.
 start_daemon() {
-    local name="$1" c caps
+    local name="$1" c caps t
     shift
+    # The log keeps every earlier run: only records written after this moment prove the snapshot.
+    sleep 1
+    t=$(date +%s)
     "$BIN/eyelidd" --config "$work/eyelid.toml" --format binary --user tester --group tester "$@" \
         >"$work/$name.out" 2>"$work/$name.err" &
     DAEMON=$!
@@ -85,7 +89,7 @@ start_daemon() {
                 [ "$caps" = "$KEEPER_CAPS" ] && KEEPER=$c
             done
             if [ -n "$HELPER" ] && [ -n "$KEEPER" ] && \
-               [ -n "$("$BIN/eyelid-log" filter --type process_exec --limit 1 "$LOG" 2>/dev/null)" ]; then
+               [ -n "$("$BIN/eyelid-log" filter --type process_exec --since "$t" --limit 1 "$LOG" 2>/dev/null)" ]; then
                 return 0
             fi
         fi
@@ -314,6 +318,90 @@ hw_gadget_find() { # prints the sysfs name of the gadget's device on the dummy h
     return 1
 }
 
+# top_json_ok FILE LOG: every line of FILE is a notification JSON v1 object: it decodes (perl's JSON::PP,
+# required) to an object with "v" 1, the schema fields, details an object and src null or an object with
+# segment (null or number), seq and a 32-hex link; and eyelid-log verify-json, whose parser also rejects
+# duplicate keys (JSON::PP accepts them), finds no invalid line when reading FILE against LOG.
+top_json_ok() {
+    local f="$1" log="$2" vj
+    perl -MJSON::PP -e1 2>/dev/null || fail "perl JSON::PP is required to check the notification JSON (install perl-modules/perl-core)"
+    perl -MJSON::PP -ne '
+        my $o = decode_json($_);
+        ref $o eq "HASH" or die "line $.: not an object\n";
+        my $v = $o->{v};
+        defined $v && !ref $v && $v =~ /^1$/ or die "line $.: v is not 1\n";
+        exists $o->{$_} or die "line $.: no $_\n" for qw(type rule severity time timestamp_ns host pid comm summary details src);
+        ref $o->{details} eq "HASH" or die "line $.: details is not an object\n";
+        my $src = $o->{src};
+        if (defined $src) {
+            ref $src eq "HASH" or die "line $.: src is neither null nor an object\n";
+            exists $src->{$_} or die "line $.: src has no $_\n" for qw(segment seq link);
+            defined $src->{seq} && !ref $src->{seq} or die "line $.: src.seq\n";
+            !defined $src->{segment} || !ref $src->{segment} or die "line $.: src.segment\n";
+            defined $src->{link} && !ref $src->{link} && $src->{link} =~ /^[0-9a-f]{32}$/ or die "line $.: src.link\n";
+        }
+        END { $. > 0 or die "no lines\n" }
+    ' "$f" || return 1
+    vj="$("$BIN/eyelid-log" verify-json --json "$f" "$log" 2>&1 || true)"
+    if grep -q ': invalid: ' <<<"$vj" || ! grep -q ' result ' <<<"$vj"; then
+        printf '%s\n' "$vj" >&2
+        return 1
+    fi
+}
+# top_checks_gadget KEY: the present, unbaselined gadget shows as NEW in eyelid-top's Hardware tab and its
+# usb_new_hid alert in the Alerts tab and in the exports of eyelid-top and eyelid-log (root reads the log).
+top_checks_gadget() {
+    local key="$1" top="$BIN/eyelid-top" cur="$LOG/current.elog" L="$BIN/eyelid-log" f rc
+    timeout 60 "$top" --snapshot 200x50:hardware "$cur" >"$work/top-hw.txt" 2>"$work/top-hw.err" \
+        || { cat "$work/top-hw.err" >&2; fail "eyelid-top --snapshot hardware failed"; }
+    grep -qE "NEW.{0,24}$key" "$work/top-hw.txt" || { cat "$work/top-hw.txt" >&2; fail "eyelid-top hardware tab does not list $key as NEW"; }
+    timeout 60 "$top" --snapshot 200x50:alerts "$cur" >"$work/top-alerts.txt" 2>&1 \
+        || { cat "$work/top-alerts.txt" >&2; fail "eyelid-top --snapshot alerts failed"; }
+    grep -q 'usb_new_hid' "$work/top-alerts.txt" || { cat "$work/top-alerts.txt" >&2; fail "eyelid-top alerts tab does not list usb_new_hid"; }
+
+    f="$work/top-export.jsonl"
+    rm -f "$f"
+    timeout 60 "$top" --export-alerts "$f" "$cur" 2>"$work/top-exp.err" || { cat "$work/top-exp.err" >&2; fail "eyelid-top --export-alerts (jsonl) failed"; }
+    [ "$(stat -c %a "$f")" = 600 ] || fail "$f is mode $(stat -c %a "$f"), want 600"
+    [ -s "$f" ] && top_json_ok "$f" "$cur" || { cat "$f" >&2; fail "eyelid-top export lines are not notification JSON v1 objects"; }
+    grep -q '"rule":"usb_new_hid"' "$f" || { cat "$f" >&2; fail "eyelid-top export has no usb_new_hid alert"; }
+    cp "$f" "$work/top-export.keep"
+    rc=0
+    timeout 60 "$top" --export-alerts "$f" "$cur" 2>"$work/top-exp.err" || rc=$?
+    [ "$rc" -eq 1 ] || { cat "$work/top-exp.err" >&2; fail "eyelid-top export over an existing file exited $rc, want 1"; }
+    cmp -s "$f" "$work/top-export.keep" || fail "a refused eyelid-top export changed the file"
+    timeout 60 "$top" --export-alerts "$f" --force "$cur" 2>"$work/top-exp.err" || { cat "$work/top-exp.err" >&2; fail "eyelid-top --export-alerts --force failed"; }
+    [ "$(stat -c %a "$f")" = 600 ] && grep -q '"rule":"usb_new_hid"' "$f" || fail "forced eyelid-top export lost its mode or content"
+
+    f="$work/top-export.csv"
+    rm -f "$f"
+    timeout 60 "$top" --export-alerts "$f" "$cur" 2>"$work/top-exp.err" || { cat "$work/top-exp.err" >&2; fail "eyelid-top --export-alerts (csv) failed"; }
+    [ "$(stat -c %a "$f")" = 600 ] || fail "$f is mode $(stat -c %a "$f"), want 600"
+    [ "$(sed -n 1p "$f")" = "time,timestamp_ns,type,severity,rule,host,pid,comm,summary,details,segment,seq,link" ] \
+        || { head -n3 "$f" >&2; fail "eyelid-top CSV export has no header row"; }
+    grep -q '"usb_new_hid"' "$f" || { cat "$f" >&2; fail "eyelid-top CSV export has no usb_new_hid alert"; }
+
+    "$L" alerts --kind alert --min-severity high "$cur" >"$work/log-alerts.jsonl" 2>"$work/log-alerts.err" \
+        || { cat "$work/log-alerts.err" >&2; fail "eyelid-log alerts failed"; }
+    grep -q '"rule":"usb_new_hid"' "$work/log-alerts.jsonl" || { cat "$work/log-alerts.jsonl" >&2; fail "eyelid-log alerts --min-severity high misses usb_new_hid"; }
+    [ -s "$work/log-alerts.jsonl" ] && top_json_ok "$work/log-alerts.jsonl" "$cur" \
+        || { cat "$work/log-alerts.jsonl" >&2; fail "eyelid-log alerts lines are not notification JSON v1 objects"; }
+    # Every exported line is checked against the log it came from (the seals are not checked without the seed).
+    for f in "$work/log-alerts.jsonl" "$work/top-export.jsonl"; do
+        rc=0
+        "$L" verify-json --json "$f" "$cur" >"$work/verify-json.out" 2>&1 || rc=$?
+        [ "$rc" -eq 0 ] && grep -q ' result ok ' "$work/verify-json.out" && ! grep -qE '^line [0-9]+: (MISMATCH|not found|invalid|SEAL|unverifiable)' "$work/verify-json.out" \
+            && grep -q '^line 1: verified' "$work/verify-json.out" \
+            || { cat "$work/verify-json.out" >&2; fail "eyelid-log verify-json on $(basename "$f") exited $rc, or a line is not verified"; }
+    done
+    f="$work/log-alerts.csv"
+    rm -f "$f"
+    "$L" alerts --format csv -o "$f" "$cur" 2>"$work/log-alerts.err" || { cat "$work/log-alerts.err" >&2; fail "eyelid-log alerts --format csv -o failed"; }
+    [ "$(stat -c %a "$f")" = 600 ] && [ "$(sed -n 1p "$f")" = "time,timestamp_ns,type,severity,rule,host,pid,comm,summary,details,segment,seq,link" ] \
+        || { head -n3 "$f" >&2; fail "eyelid-log alerts csv file: want mode 600 and a header row"; }
+    ok "eyelid-top: hardware tab lists the gadget as NEW, alerts tab and exports (jsonl, csv; 0600; refuse then --force) carry usb_new_hid; eyelid-log alerts selects it and writes a 0600 CSV; both JSON exports pass the strict v1 check and eyelid-log verify-json"
+}
+
 hotplug_gadget() {
     local udc="" key=1209:0e2e:E2E0001 n
     hw_load_modules dummy_hcd libcomposite usb_f_hid usb_f_mass_storage || { skip "usb gadget" "$HW_WHY"; return 0; }
@@ -331,6 +419,7 @@ hotplug_gadget() {
     hw_assert_alert "gadget" usb_new_hid "1209:0e2e"
     hw_assert_alert "gadget" usb_suspicious_composite "1209:0e2e"
     hw_assert_alert "gadget" usb_mass_storage "1209:0e2e"
+    top_checks_gadget "$key"
     echo "" >"$HW_GADGET/UDC"
     hw_assert_event "gadget" remove usb "$key"
     hw_gadget_destroy
@@ -367,13 +456,29 @@ hotplug_scsi_debug() {
     ok "scsi_debug hotplug: block add and remove frames ($disk), hardware_change for the added disk"
 }
 
+# Virtual devices (dummy, veth) are never reported: no e2edummy0 line in this run's events.
+hw_assert_no_virtual_netdev() {
+    if hw_events | grep -q 'e2edummy0'; then hw_events >&2; fail "a virtual network device was reported"; fi
+    ok "virtual network devices raise no device event"
+}
+
 hotplug_netdevsim() {
-    hw_load_modules netdevsim || { skip netdevsim "$HW_WHY"; return 0; }
-    [ -e /sys/bus/netdevsim/new_device ] || { skip netdevsim "no /sys/bus/netdevsim/new_device"; return 0; }
-    echo "77 1" >/sys/bus/netdevsim/new_device 2>"$work/netdevsim.err" \
-        || { skip netdevsim "new_device refused: $(head -n1 "$work/netdevsim.err")"; return 0; }
+    # The dummy device is created before the netdevsim one: uevents are handled in order, so
+    # once the netdevsim add frame is logged the dummy's uevents have been handled too.
+    ip link add e2edummy0 type dummy
+    ip link del e2edummy0
+    if ! hw_load_modules netdevsim; then
+        skip netdevsim "$HW_WHY"; sleep 1; hw_assert_no_virtual_netdev; return 0
+    fi
+    if [ ! -e /sys/bus/netdevsim/new_device ]; then
+        skip netdevsim "no /sys/bus/netdevsim/new_device"; sleep 1; hw_assert_no_virtual_netdev; return 0
+    fi
+    if ! echo "77 1" >/sys/bus/netdevsim/new_device 2>"$work/netdevsim.err"; then
+        skip netdevsim "new_device refused: $(head -n1 "$work/netdevsim.err")"; sleep 1; hw_assert_no_virtual_netdev; return 0
+    fi
     local key
     hw_assert_device "netdevsim" add net "/netdevsim77/"
+    hw_assert_no_virtual_netdev
     key="$(hw_event_key add net "/netdevsim77/")"
     [ -n "$key" ] || fail "netdevsim: the add frame carries no item key"
     hw_assert_alert "netdevsim" hardware_change "added: net $key"
@@ -396,7 +501,7 @@ hw_forge_uevent() { # DEVPATH
 # check_hardware: runs 5 (inventory, hotplug, alerts) and 6 (--no-devices).
 check_hardware() {
     local id class first="" ports=() ids=() ifss=() line dev_id dev_port dev_ifs devpath vp
-    local expect_hid=0 expect_comp=0 expect_mass=0 forge_port forge_path
+    local expect_hid=0 expect_comp=0 expect_mass=0 forge_port forge_path forged=0
 
     # Baseline: everything the machine has now, then without one fixed device so the start-up
     # scan raises hardware_change for it.
@@ -473,10 +578,9 @@ EOF
         forge_path="$(readlink -f "/sys/bus/usb/devices/$forge_port")"
         forge_path="${forge_path#/sys}"
         if hw_forge_uevent "$forge_path" >"$work/forge.out" 2>&1; then
-            sleep 2
-            kill -0 "$DAEMON" 2>/dev/null || fail "daemon died after a forged uevent"
-            if hw_events | grep -qF "$forge_path"; then hw_events >&2; fail "a forged uevent (sender nl_pid != 0) was acted on"; fi
-            ok "a uevent forged from userspace is ignored"
+            # Checked after the real replay of the same device below: uevents are handled in
+            # order, so the real bind frame is the barrier proving the forged one was seen.
+            forged=1
         else
             skip "forged uevent" "cannot send to the kernel group: $(head -n1 "$work/forge.out")"
         fi
@@ -511,19 +615,20 @@ EOF
             fi
             if [[ " ${ifss[$i]} " == *" 08/"* ]]; then hw_assert_alert "uevent replay" usb_mass_storage "$vp"; expect_mass=1; fi
         done
+        kill -0 "$DAEMON" 2>/dev/null || fail "daemon died after a forged uevent"
+        if [ "$forged" -eq 1 ]; then
+            # The real replay produced exactly one bind frame for the forged device's path;
+            # a forged bind that was acted on would be a second one.
+            [ "$(hw_events | grep -F "($forge_path)" | grep -c '\] *bind usb ')" -eq 1 ] \
+                || { hw_events >&2; fail "expected exactly one bind frame for $forge_path: a forged uevent (sender nl_pid != 0) was acted on"; }
+            ok "a uevent forged from userspace is ignored (only the real bind of $forge_path was logged)"
+        fi
         ok "kernel uevents of real USB devices (written to sysfs uevent): add and bind frames, usb_unknown_device"
         [ "$expect_hid" -eq 1 ] && ok "usb_new_hid on a physical HID device" || skip "usb_new_hid (uevent replay)" "no physical HID device on this host"
         [ "$expect_comp" -eq 1 ] && ok "usb_suspicious_composite on a physical device" || skip "usb_suspicious_composite (uevent replay)" "no physical composite device on this host"
         [ "$expect_mass" -eq 1 ] && ok "usb_mass_storage on a physical device" || skip "usb_mass_storage (uevent replay)" "no physical mass storage device on this host"
         skip "synthetic remove uevent" "a synthetic remove makes udev on the host delete the real device's nodes"
     fi
-
-    # Virtual devices (dummy, veth) are never reported.
-    ip link add e2edummy0 type dummy
-    ip link del e2edummy0
-    sleep 1
-    if hw_events | grep -q 'e2edummy0'; then hw_events >&2; fail "a virtual network device was reported"; fi
-    ok "virtual network devices raise no device event"
 
     hotplug_gadget
     hotplug_scsi_debug
@@ -571,10 +676,18 @@ stage_e2e() {
     [ "$(wc -c <"$work/seed1.hex")" -eq 65 ] || { cat "$work/seed1.out" >&2; fail "setup-keys printed no seed"; }
     [ "$(stat -c '%U %a %s' "$KEY")" = "root 600 8192" ] || fail "seal key is not root 0600 8192 bytes: $(stat -c '%U %a %s' "$KEY")"
     [ "$(stat -c '%U %a' "$(dirname "$KEY")")" = "root 700" ] || fail "seal key directory is not root 0700"
-    grep -qF "$(cat "$work/seed1.hex")" "$KEY" && fail "seed written to disk"
+    grep -qF "$(cat "$work/seed1.hex")" "$KEY" && fail "seed written to disk (hex)"
+    # The key file is binary: also look for the raw seed bytes.
+    perl -e 'local $/; open F, "<", $ARGV[0] or die; binmode F; exit(index(<F>, pack("H*", $ARGV[1])) >= 0 ? 0 : 1)' \
+        "$KEY" "$(cat "$work/seed1.hex")" && fail "seed written to disk (raw bytes)"
     ok "setup-keys: root 0600 8192-byte state, seed only printed"
-    if "$BIN/eyelid-log" setup-keys --epoch 1m >/dev/null 2>&1; then fail "setup-keys overwrote a key without --force"; fi
-    ok "setup-keys refuses to overwrite without --force"
+    key_md5=$(md5sum <"$KEY")
+    rc=0
+    "$BIN/eyelid-log" setup-keys --epoch 1m >/dev/null 2>"$work/setup-again.err" || rc=$?
+    [ "$rc" -ne 0 ] || fail "setup-keys overwrote a key without --force"
+    [ "$(md5sum <"$KEY")" = "$key_md5" ] || fail "a refused setup-keys changed the key file"
+    grep -qF "use --force to replace it" "$work/setup-again.err" || { cat "$work/setup-again.err" >&2; fail "setup-keys refusal did not name --force"; }
+    ok "setup-keys refuses to overwrite without --force (rc=$rc, key untouched, --force hint)"
 
     printf '[daemon]\nheartbeat_secs = 0\n[log]\ndir = "%s"\n' "$LOG" >"$work/hb0.toml"
     e2e_reject "sealing needs heartbeats" "must be non-zero while log sealing is enabled" \
@@ -715,8 +828,8 @@ EOF
     [ -n "$("$L" filter --type dns_query --domain ok.example "$LOG")" ] || fail "DNS exchange not logged"
     "$L" filter --type socket_state "$LOG" | grep -q ':18080' || fail "TCP connection not logged"
     "$L" summary "$LOG" >"$work/summary.txt"
-    grep -E 'pid [0-9]+ perl +[a-z_,]*create' "$work/summary.txt" >/dev/null || { sed -n '/Log tamper/,/^$/p' "$work/summary.txt" >&2; fail "tamper tap did not name the creating process"; }
-    grep -E 'pid [0-9]+ perl +[a-z_,]*delete' "$work/summary.txt" >/dev/null || { sed -n '/Log tamper/,/^$/p' "$work/summary.txt" >&2; fail "tamper tap did not name the deleting process"; }
+    sed -n '/^Log tamper/,/^$/p' "$work/summary.txt" | grep -qE 'pid [0-9]+ perl +[a-z_,]*create' || { sed -n '/Log tamper/,/^$/p' "$work/summary.txt" >&2; fail "tamper tap did not name the creating process"; }
+    sed -n '/^Log tamper/,/^$/p' "$work/summary.txt" | grep -qE 'pid [0-9]+ perl +[a-z_,]*delete' || { sed -n '/Log tamper/,/^$/p' "$work/summary.txt" >&2; fail "tamper tap did not name the deleting process"; }
     # Only the tamper section: alerts use the same "pid N comm" form for any process.
     if sed -n '/^Log tamper/,/^$/p' "$work/summary.txt" | grep -qE 'pid [0-9]+ eyelid'; then fail "daemon or keeper reported as tamperer"; fi
     ok "records, DNS, sockets and named tamper events in the log"
@@ -729,7 +842,11 @@ EOF
     }
     alert_has fileless_exec "runs from a fileless or deleted binary /memfd:evil"
     alert_has writable_dir_exec "binary executed from writable directory: $work/wdx/wd-bad"
-    [ "$shm_exec" -eq 0 ] || alert_has writable_dir_exec "binary executed from writable directory: /dev/shm/wd-shm"
+    if [ "$shm_exec" -eq 1 ]; then
+        alert_has writable_dir_exec "binary executed from writable directory: /dev/shm/wd-shm"
+    else
+        skip "writable_dir_exec /dev/shm" "/dev/shm is noexec: that path was not exercised"
+    fi
     alert_has service_shell "nginx (pid "
     alert_has service_shell "started sh"
     alert_has privilege_change "true runs as root, started by perl running as uid 1000"
@@ -772,7 +889,12 @@ EOF
             fail "unexpected error or degraded mode in $(basename "$f")"
         fi
     done
-    ok "no errors, sealing, append-only flag and tamper tap active in every run"
+    ok "no error or degraded-mode message in the stderr of runs 1-4"
+    # Positive evidence: every segment the runs created carries the append-only flag.
+    for f in "$LOG"/eyelidd-*.elog; do
+        lsattr "$f" | awk '{print $1}' | grep -q a || { lsattr "$f" >&2; fail "$(basename "$f") is not append-only"; }
+    done
+    ok "every segment of runs 1-4 is append-only"
 
     # --- Verify ----------------------------------------------------------------------------
     verify_expect "verify with both seeds" 0 "result ok" --key-file "$work/seed1.hex" --key-file "$work/seed2.hex" "$LOG"
@@ -833,7 +955,7 @@ svc_up() { svc_is_up eyelidd; }
 svc_down() { ! svc_up && ! pgrep -x eyelidd >/dev/null; }
 md5() { md5sum <"$1"; }
 assert_file() { [ "$(stat -c '%U:%G %a' "$1" 2>/dev/null)" = "$2" ] || fail "$1 is '$(stat -c '%U:%G %a' "$1" 2>&1)', want '$2'"; }
-MAN_PAGES="man8/eyelidd.8 man1/eyelid-log.1 man1/eyelid-notify.1"
+MAN_PAGES="man8/eyelidd.8 man1/eyelid-log.1 man1/eyelid-notify.1 man1/eyelid-top.1"
 # assert_man_pages: each page is installed root:root 644 and equals its source in /src/man.
 assert_man_pages() {
     local m
@@ -903,7 +1025,8 @@ check_hash_mismatch_hook() {
     printf '#!/bin/sh\ncat >> %s/out\n' "$hookdir" >"$hook"
     printf '#!/bin/sh\ncat >> %s/pager\n' "$hookdir" >"$hook-pager"
     chmod 0755 "$hook" "$hook-pager"
-    adapters=2
+    # The shipped template already lists the notify-file adapter.
+    adapters=3
     if [ "$STAGE" = systemd ]; then
         # The tap pids are host pids and the exe helper resolves them in /proc of its own pid
         # namespace, so no exec can be hashed in the booted container (systemd must be PID 1, which
@@ -911,7 +1034,7 @@ check_hash_mismatch_hook() {
         printf '#!/bin/sh\ncat >> %s/high\n' "$hookdir" >"$hook-high"
         chmod 0755 "$hook-high"
         printf '\n[adapter.high]\ncommand = "%s"\nmin_severity = "high"\n' "$hook-high" >>/etc/eyelid/notify.toml
-        adapters=3
+        adapters=4
     fi
     printf '\n[adapter.test]\ncommand = "%s"\n\n[adapter.pager]\ncommand = "%s"\nmin_severity = "critical"\ntimeout_secs = 5\n' \
         "$hook" "$hook-pager" >>/etc/eyelid/notify.toml
@@ -967,6 +1090,41 @@ check_hash_mismatch_hook() {
             fail "the critical-only adapter received a lower-severity notification"
         fi
     fi
+
+    # The shipped notify-file adapter wrote the same object to the alert file viewers can read.
+    for _ in $(seq 1 50); do grep -qxF "$(cat "$work/alert.json")" /var/log/eyelid-notify/alerts.jsonl 2>/dev/null && break; sleep 0.1; done
+    grep -qxF "$(cat "$work/alert.json")" /var/log/eyelid-notify/alerts.jsonl \
+        || { tail -n 5 /var/log/eyelid-notify/alerts.jsonl >&2 2>/dev/null || true; fail "notify-file did not write the notification to /var/log/eyelid-notify/alerts.jsonl"; }
+    assert_file /var/log/eyelid-notify/alerts.jsonl "eyelid-notify:eyelid 640"
+    runuser -u tester -- grep -qF '"type":' /var/log/eyelid-notify/alerts.jsonl || fail "a viewer in group eyelid cannot read alerts.jsonl"
+
+    # Everything the adapters received and the alert file holds is notification JSON v1 and traces back to the log.
+    local f
+    for f in "$hookdir/out" "$hookdir/pager" "$hookdir/high" /var/log/eyelid-notify/alerts.jsonl; do
+        [ -s "$f" ] || continue
+        top_json_ok "$f" "$LOG" || fail "$f holds lines that are not notification JSON v1 objects"
+    done
+    local vj="$BIN/eyelid-log" rc=0 hv="$work/hook-vj" line
+    "$vj" verify-json --json /var/log/eyelid-notify/alerts.jsonl --key-file "$work/seed.hex" "$LOG" >"$hv.out" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ] || ! grep -q ' result ok ' "$hv.out" || ! grep -qE '^line [0-9]+: verified \(seal (valid|not yet covered)\)' "$hv.out"; then
+        cat "$hv.out" >&2; fail "verify-json did not verify alerts.jsonl against the log (exit $rc)"
+    fi
+    line="$(cat "$work/alert.json")"
+    printf '%s\n' "$line" >"$hv.good"
+    "$vj" verify-json --json "$hv.good" --key-file "$work/seed.hex" "$LOG" >"$hv.out" 2>&1 || rc=$?
+    [ "$rc" -eq 0 ] && grep -q '^line 1: verified' "$hv.out" || { cat "$hv.out" >&2; fail "verify-json did not verify the hook notification line"; }
+    # An edited summary is a mismatch, a forged link names no frame.
+    perl -pe 's/"summary":"/"summary":"edited: /' "$hv.good" >"$hv.edited"
+    cmp -s "$hv.good" "$hv.edited" && fail "the test did not alter the summary"
+    rc=0
+    "$vj" verify-json --json "$hv.edited" --key-file "$work/seed.hex" "$LOG" >"$hv.out" 2>&1 || rc=$?
+    [ "$rc" -eq 1 ] && grep -q '^line 1: MISMATCH summary' "$hv.out" || { cat "$hv.out" >&2; fail "verify-json exited $rc on an edited summary, want 1 with MISMATCH summary"; }
+    perl -pe 's/"link":"[0-9a-f]{32}"/"link":"'"$(printf 'ab%.0s' $(seq 1 16))"'"/' "$hv.good" >"$hv.forged"
+    cmp -s "$hv.good" "$hv.forged" && fail "the test did not alter the link"
+    rc=0
+    "$vj" verify-json --json "$hv.forged" --key-file "$work/seed.hex" "$LOG" >"$hv.out" 2>&1 || rc=$?
+    [ "$rc" -eq 1 ] && grep -q '^line 1: not found' "$hv.out" || { cat "$hv.out" >&2; fail "verify-json exited $rc on a forged link, want 1 with not found"; }
+    ok "notification JSON v1: adapter outputs and alerts.jsonl are strict v1 objects; verify-json verifies them against the log, rejects an edited summary (MISMATCH summary) and a forged link (not found)"
 
     # A broken adapter list stops the service from starting instead of silently dropping alerts.
     printf '[adapter.bad]\ncommand = "relative"\n' >/etc/eyelid/notify.toml
@@ -1177,6 +1335,8 @@ check_manifest_refresh() {
     cmp -s "$work/other.b3" "$work/other.b3.pre" || fail "a write command changed a manifest other than the configured one"
     cmp -s "$MF" "$work/manifest.pre-elsewhere" || fail "a refused write command changed the configured manifest"
     run_script mf-bidi 2 "$EYELIDD" manifest refresh --reason "$(printf 'e2e \342\200\256gnp.exe')" /usr/bin/true
+    grep -qF -- "--reason must not contain control, bidirectional or zero-width characters" "$work/mf-bidi.log" \
+        || { cat "$work/mf-bidi.log" >&2; fail "mf-bidi: exit 2 without the reason-rejection message (a generic usage error?)"; }
     cmp -s "$MF" "$work/manifest.pre-elsewhere" || fail "a refused bidi reason changed the manifest"
     cp -p "$work/manifest.mf-good" "$MF"
     ok "manifest write commands refuse --manifest other than the configured file (exit 1, untouched) and a reason with U+202E (exit 2)"
@@ -1276,7 +1436,7 @@ hw_check_fresh() {
 # written to a physical USB device's sysfs uevent file) and logs it: the thread could open its
 # uevent socket under the unit's sandbox and the privilege drop.
 hw_check_uevent() {
-    local L="$BIN/eyelid-log" port devpath n
+    local L="$BIN/eyelid-log" port devpath n t0
     port=""
     for devpath in /sys/bus/usb/devices/*; do
         case "$(basename "$devpath")" in *:*|usb*) continue ;; esac
@@ -1288,9 +1448,12 @@ hw_check_uevent() {
         return 0
     fi
     devpath="$(readlink -f "/sys/bus/usb/devices/$port")"
+    # Only a bind frame for this very device, written after this moment, counts.
+    sleep 1
+    t0=$(date +%s)
     echo bind >"$devpath/uevent" || { skip "service uevent delivery" "cannot write $devpath/uevent"; return 0; }
     for n in $(seq 1 40); do
-        if [ "$("$L" filter --type device_event --since 1m "$LOG" 2>/dev/null | grep -c 'bind usb ')" -gt 0 ]; then
+        if "$L" filter --type device_event --since "$t0" "$LOG" 2>/dev/null | grep -F "(${devpath#/sys})" | grep -q 'bind usb '; then
             ok "the service logged a kernel uevent (DeviceEvent bind): its device thread opened the uevent socket"
             return 0
         fi
@@ -1418,7 +1581,7 @@ stage_install() {
     [ -e /sys/kernel/tracing/events ] || mount -t tracefs tracefs /sys/kernel/tracing || fail "cannot mount tracefs (run with --privileged)"
     # install.sh takes its binaries from $CARGO_TARGET_DIR/release.
     runuser -u tester -- env CARGO_TARGET_DIR=/target RUSTFLAGS="-D warnings" \
-        cargo build --release --locked -q -p eyelid-daemon -p eyelid-init -p eyelid-tui -p eyelid-log -p eyelid-notify
+        cargo build --release --locked -q -p eyelid-daemon -p eyelid-init -p eyelid-top -p eyelid-log -p eyelid-notify
     BIN=/target/release
     local L="$BIN/eyelid-log"
 
@@ -1449,6 +1612,10 @@ stage_install() {
     if grep -q 'early boot' "$work/install-fresh.log"; then fail "install without --early-boot mentioned the loader"; fi
     assert_file /usr/local/libexec/eyelid/notify-mako "root:root 755"
     cmp -s /usr/local/libexec/eyelid/notify-mako /src/init/adapters/notify-mako || fail "notify-mako differs from the shipped adapter"
+    assert_file /usr/local/libexec/eyelid/notify-file "root:root 755"
+    cmp -s /usr/local/libexec/eyelid/notify-file /src/init/adapters/notify-file || fail "notify-file differs from the shipped adapter"
+    cmp -s /etc/eyelid/notify.toml /src/init/notify.toml || fail "fresh notify.toml differs from the template"
+    assert_file /var/log/eyelid-notify "eyelid-notify:eyelid 750"
     assert_man_pages
     assert_file /etc/init.d/eyelidd "root:root 755"
     assert_file /etc/init.d/eyelid-notify "root:root 755"
@@ -1477,6 +1644,10 @@ stage_install() {
     lsattr "$seg" | awk '{print $1}' | grep -q a || fail "service segment is not append-only"
     [ -z "$(pgrep -u root -x eyelidd || true)" ] || fail "an eyelidd process still runs as root"
     runuser -u tester -- "$L" summary "$LOG" >"$work/viewer.txt" 2>&1 || { cat "$work/viewer.txt" >&2; fail "viewer cannot read the log"; }
+    runuser -u tester -- /usr/local/bin/eyelid-top --snapshot 120x30 >"$work/viewer-top.txt" 2>&1 \
+        || { cat "$work/viewer-top.txt" >&2; fail "viewer cannot render eyelid-top --snapshot"; }
+    grep -q '1 Alerts' "$work/viewer-top.txt" && grep -q '6 Events' "$work/viewer-top.txt" \
+        || { cat "$work/viewer-top.txt" >&2; fail "viewer's eyelid-top snapshot has no tab bar"; }
     grep -q "log sealing disabled: no seal key" "$work/viewer.txt" || fail "unsealed start not announced in the log"
     ok "fresh install: account, viewer group, files, runlevel, service as eyelid, append-only segment"
     hw_check_fresh
@@ -1489,16 +1660,16 @@ stage_install() {
     rc-service eyelidd restart >/dev/null
     wait_service restart
     sleep 7
+    m0=$(reload_markers)
     rc-service eyelidd reload >/dev/null || fail "rc-service eyelidd reload failed"
-    sleep 1
-    "$L" summary "$LOG" | awk '/reload markers/{n=$1} END{exit !(n>=1)}' || fail "reload not recorded"
+    mf_wait_reload "$m0" reload
     verify_expect "service log verifies with the seed" 0 "sealed yes" --key-file "$work/seed.hex" "$LOG"
     ok "setup-keys, restart, reload: the service seals and the log verifies"
 
     # --- Detection: hash_mismatch alert reaches the notifier hook ----------------------------
     check_hash_mismatch_hook
     verify_expect "log with alert frames still verifies" 0 "sealed yes" --key-file "$work/seed.hex" "$LOG"
-    ok "hash_mismatch: exec of a binary with a wrong manifest digest raised an alert, delivered as JSON to the notify.toml adapters by severity; an invalid notify.toml blocks start"
+    ok "hash_mismatch: exec of a binary with a wrong manifest digest raised an alert, delivered as JSON to the notify.toml adapters by severity and into alerts.jsonl by notify-file; an invalid notify.toml blocks start"
 
     check_manifest_refresh
     verify_expect "log with manifest_change alerts still verifies" 0 "sealed yes" --key-file "$work/seed.hex" "$LOG"
@@ -1553,11 +1724,11 @@ stage_install() {
     notify_down || fail "uninstall left eyelid-notify running"
     if rc-update show default 2>/dev/null | grep -qw eyelid-notify; then fail "uninstall left eyelid-notify in the runlevel"; fi
     assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-top /usr/local/bin/eyelid-log /etc/init.d/eyelidd "$INIT_BIN"
-    assert_gone /usr/local/bin/eyelid-notify /etc/init.d/eyelid-notify /usr/local/libexec/eyelid/notify-mako
+    assert_gone /usr/local/bin/eyelid-notify /etc/init.d/eyelid-notify /usr/local/libexec/eyelid/notify-mako /usr/local/libexec/eyelid/notify-file
     assert_gone /usr/local/libexec/eyelid/manifest-refresh /etc/apt/apt.conf.d/80eyelid-manifest
     if grep -q 'eyelid manifest refresh' /etc/portage/bashrc; then cat /etc/portage/bashrc >&2; fail "uninstall left the portage bashrc block"; fi
     assert_man_pages_gone
-    for p in /etc/eyelid/eyelid.toml /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml "$HWB" /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify /var/lib/eyelid/seal.key "$LOG/current.elog"; do
+    for p in /etc/eyelid/eyelid.toml /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml "$HWB" /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify /var/lib/eyelid/seal.key "$LOG/current.elog" /var/log/eyelid-notify/alerts.jsonl; do
         [ -e "$p" ] || fail "uninstall without --purge removed $p"
     done
     getent passwd eyelid >/dev/null || fail "uninstall without --purge removed user eyelid"
@@ -1596,7 +1767,7 @@ stage_install() {
     assert_gone /usr/local/libexec/eyelid/manifest-refresh /etc/apt/apt.conf.d/80eyelid-manifest
     svc_down || fail "purge left eyelidd running"
     notify_down || fail "purge left eyelid-notify running"
-    assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-notify "$INIT_BIN" /etc/init.d/eyelidd /etc/init.d/eyelid-notify /etc/eyelid /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml "$HWB" "$HWB.prev" /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify "$LOG" /var/lib/eyelid /run/eyelidd
+    assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-notify "$INIT_BIN" /etc/init.d/eyelidd /etc/init.d/eyelid-notify /etc/eyelid /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml "$HWB" "$HWB.prev" /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify "$LOG" /var/log/eyelid-notify /var/lib/eyelid /run/eyelidd
     if getent passwd eyelid >/dev/null || getent group eyelid >/dev/null; then fail "purge left user or group eyelid"; fi
     if getent passwd eyelid-notify >/dev/null; then fail "purge left user eyelid-notify"; fi
     ok "uninstall --purge --force removes everything, append-only segments and the loader in use included"
@@ -1648,7 +1819,7 @@ stage_systemd() {
     [ -r /sys/kernel/btf/vmlinux ] || fail "/sys/kernel/btf/vmlinux not readable"
     [ -e /sys/kernel/tracing/events ] || mount -t tracefs tracefs /sys/kernel/tracing || fail "cannot mount tracefs (run with --privileged)"
     runuser -u tester -- env CARGO_TARGET_DIR=/target RUSTFLAGS="-D warnings" \
-        cargo build --release --locked -q -p eyelid-daemon -p eyelid-tui -p eyelid-log -p eyelid-notify
+        cargo build --release --locked -q -p eyelid-daemon -p eyelid-top -p eyelid-log -p eyelid-notify
     BIN=/target/release
     local L="$BIN/eyelid-log"
 
@@ -1678,6 +1849,10 @@ stage_systemd() {
     for b in eyelidd eyelid-top eyelid-log eyelid-notify; do assert_file "/usr/local/bin/$b" "root:root 755"; done
     assert_file /usr/local/libexec/eyelid/notify-mako "root:root 755"
     cmp -s /usr/local/libexec/eyelid/notify-mako /src/init/adapters/notify-mako || fail "notify-mako differs from the shipped adapter"
+    assert_file /usr/local/libexec/eyelid/notify-file "root:root 755"
+    cmp -s /usr/local/libexec/eyelid/notify-file /src/init/adapters/notify-file || fail "notify-file differs from the shipped adapter"
+    cmp -s /etc/eyelid/notify.toml /src/init/notify.toml || fail "fresh notify.toml differs from the template"
+    assert_file /var/log/eyelid-notify "eyelid-notify:eyelid 750"
     assert_man_pages
     for u in eyelidd eyelid-notify; do
         assert_file "$SD_SYSTEM/$u.service" "root:root 644"
@@ -1712,6 +1887,10 @@ stage_systemd() {
     [ -z "$(pgrep -u root -x eyelidd || true)" ] || fail "an eyelidd process still runs as root"
     [ "$(stat -c %U "/proc/$(main_pid)")" = eyelid ] || fail "the main process is not owned by eyelid"
     runuser -u tester -- "$L" summary "$LOG" >"$work/viewer.txt" 2>&1 || { cat "$work/viewer.txt" >&2; fail "viewer cannot read the log"; }
+    runuser -u tester -- /usr/local/bin/eyelid-top --snapshot 120x30 >"$work/viewer-top.txt" 2>&1 \
+        || { cat "$work/viewer-top.txt" >&2; fail "viewer cannot render eyelid-top --snapshot"; }
+    grep -q '1 Alerts' "$work/viewer-top.txt" && grep -q '6 Events' "$work/viewer-top.txt" \
+        || { cat "$work/viewer-top.txt" >&2; fail "viewer's eyelid-top snapshot has no tab bar"; }
     grep -q "log sealing disabled: no seal key" "$work/viewer.txt" || fail "unsealed start not announced in the log"
     ok "fresh install: account, viewer group, files, units, tmpfiles, enabled, service as eyelid, append-only segment"
     hw_check_fresh
@@ -1737,7 +1916,7 @@ stage_systemd() {
     ok "systemd-analyze verify: eyelidd, eyelid-notify and the desktop user unit are clean"
     systemd-analyze security --no-pager eyelidd.service eyelid-notify.service >"$work/analyze-security.log" 2>&1 || true
     grep -E '^(→|NAME|\S+\.service)|Overall exposure' "$work/analyze-security.log" | sed 's/^/systemd-analyze security: /' || true
-    ok "systemd-analyze security printed (informational)"
+    echo "info: systemd-analyze security output above is informational, not a check"
 
     # --- Sandbox: capabilities of the daemon and both helpers --------------------------------
     daemon="$(main_pid)"
@@ -1791,13 +1970,21 @@ stage_systemd() {
     dig @127.0.0.1 ok.example +tries=1 +time=2 >/dev/null || fail "mock resolver did not answer"
     perl -e 'open(my $f, ">", $ARGV[0]) or die; close($f); unlink($ARGV[0]) or die; sleep 2' "$LOG/intruder"
     kill "$nc_pid" 2>/dev/null || true
-    sleep 3
+    # Wait (up to 20 s) until the live service has flushed all four kinds of frame.
+    for _ in $(seq 1 40); do
+        [ -n "$("$L" filter --type process_exec --comm eyelidprobe "$LOG")" ] \
+            && [ -n "$("$L" filter --type dns_query --domain ok.example "$LOG")" ] \
+            && "$L" filter --type socket_state "$LOG" | grep -q ':18080' \
+            && "$L" summary "$LOG" | sed -n '/^Log tamper/,/^$/p' | grep -qE 'pid [0-9]+ perl +[a-z_,]*delete' \
+            && break
+        sleep 0.5
+    done
     [ -n "$("$L" filter --type process_exec --comm eyelidprobe "$LOG")" ] || fail "exec of a probe binary not logged under the sandbox"
     [ -n "$("$L" filter --type dns_query --domain ok.example "$LOG")" ] || fail "DNS exchange not logged under the sandbox"
     "$L" filter --type socket_state "$LOG" | grep -q ':18080' || fail "TCP connection not logged under the sandbox"
     "$L" summary "$LOG" >"$work/summary.txt"
-    grep -E 'pid [0-9]+ perl +[a-z_,]*create' "$work/summary.txt" >/dev/null || { sed -n '/Log tamper/,/^$/p' "$work/summary.txt" >&2; fail "tamper tap did not name the creating process under the sandbox"; }
-    grep -E 'pid [0-9]+ perl +[a-z_,]*delete' "$work/summary.txt" >/dev/null || { sed -n '/Log tamper/,/^$/p' "$work/summary.txt" >&2; fail "tamper tap did not name the deleting process under the sandbox"; }
+    sed -n '/^Log tamper/,/^$/p' "$work/summary.txt" | grep -qE 'pid [0-9]+ perl +[a-z_,]*create' || { sed -n '/Log tamper/,/^$/p' "$work/summary.txt" >&2; fail "tamper tap did not name the creating process under the sandbox"; }
+    sed -n '/^Log tamper/,/^$/p' "$work/summary.txt" | grep -qE 'pid [0-9]+ perl +[a-z_,]*delete' || { sed -n '/Log tamper/,/^$/p' "$work/summary.txt" >&2; fail "tamper tap did not name the deleting process under the sandbox"; }
     # Only the tamper section: alerts use the same "pid N comm" form for any process.
     if sed -n '/^Log tamper/,/^$/p' "$work/summary.txt" | grep -qE 'pid [0-9]+ eyelid'; then fail "daemon or keeper reported as tamperer"; fi
     if journal_of -u eyelidd --since "$restart_mark" | grep -E '^(Error|Daemon runtime error)|without the append-only flag|log sealing disabled|log tap disabled'; then
@@ -1808,7 +1995,7 @@ stage_systemd() {
     # --- Detection: hash_mismatch alert reaches the notifier hook ----------------------------
     check_hash_mismatch_hook
     verify_expect "log with alert frames still verifies" 0 "sealed yes" --key-file "$work/seed.hex" "$LOG"
-    ok "alert delivered as JSON to the notify.toml adapters by severity; an invalid notify.toml blocks start"
+    ok "alert delivered as JSON to the notify.toml adapters by severity and into alerts.jsonl by notify-file; an invalid notify.toml blocks start"
 
     assert_manifest_packaging
     check_manifest_refresh
@@ -1899,12 +2086,12 @@ stage_systemd() {
     for _ in $(seq 1 50); do notify_down && break; sleep 0.1; done
     notify_down || fail "uninstall left eyelid-notify running"
     [ "$(systemctl is-enabled eyelid-notify 2>&1 || true)" != enabled ] || fail "uninstall left eyelid-notify enabled"
-    assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-top /usr/local/bin/eyelid-log /usr/local/bin/eyelid-notify /usr/local/libexec/eyelid/notify-mako
+    assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-top /usr/local/bin/eyelid-log /usr/local/bin/eyelid-notify /usr/local/libexec/eyelid/notify-mako /usr/local/libexec/eyelid/notify-file
     assert_gone /usr/local/libexec/eyelid/manifest-refresh /etc/apt/apt.conf.d/80eyelid-manifest
     assert_man_pages_gone
     assert_gone "$SD_SYSTEM/eyelidd.service" "$SD_SYSTEM/eyelid-notify.service" /etc/systemd/system/multi-user.target.wants/eyelidd.service /etc/systemd/system/multi-user.target.wants/eyelid-notify.service
     systemctl cat eyelidd >/dev/null 2>&1 && fail "systemd still knows eyelidd.service after uninstall"
-    for p in /etc/eyelid/eyelid.toml /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml "$HWB" /var/lib/eyelid/seal.key "$LOG/current.elog" "$SD_TMPFILES" "$SD_USER/eyelid-notify-desktop.service"; do
+    for p in /etc/eyelid/eyelid.toml /etc/eyelid/rules.toml /etc/eyelid/manifest.b3 /etc/eyelid/notify.toml "$HWB" /var/lib/eyelid/seal.key "$LOG/current.elog" /var/log/eyelid-notify/alerts.jsonl "$SD_TMPFILES" "$SD_USER/eyelid-notify-desktop.service"; do
         [ -e "$p" ] || fail "uninstall without --purge removed $p"
     done
     getent passwd eyelid >/dev/null || fail "uninstall without --purge removed user eyelid"
@@ -1922,7 +2109,7 @@ stage_systemd() {
     svc_down || fail "purge left eyelidd running"
     notify_down || fail "purge left eyelid-notify running"
     assert_gone /usr/local/bin/eyelidd /usr/local/bin/eyelid-notify "$SD_SYSTEM/eyelidd.service" "$SD_SYSTEM/eyelid-notify.service" \
-        "$SD_USER/eyelid-notify-desktop.service" "$SD_TMPFILES" "$HWB" "$HWB.prev" /etc/eyelid "$LOG" /var/lib/eyelid /run/eyelidd
+        "$SD_USER/eyelid-notify-desktop.service" "$SD_TMPFILES" "$HWB" "$HWB.prev" /etc/eyelid "$LOG" /var/log/eyelid-notify /var/lib/eyelid /run/eyelidd
     if systemctl list-unit-files --no-legend 'eyelid*' | grep -q .; then fail "purge left unit files known to systemd"; fi
     if getent passwd eyelid >/dev/null || getent group eyelid >/dev/null; then fail "purge left user or group eyelid"; fi
     if getent passwd eyelid-notify >/dev/null; then fail "purge left user eyelid-notify"; fi

@@ -152,18 +152,42 @@ mod tests {
 
     #[test]
     fn records_are_exactly_the_first_five() {
-        for k in FrameKind::ALL {
-            assert_eq!(k.is_record(), (k as u8) < 5, "{k}");
-            assert_eq!(KindMask::RECORDS.contains(k), k.is_record());
+        use FrameKind::*;
+        assert_eq!(
+            FrameKind::ALL
+                .into_iter()
+                .filter(|k| k.is_record())
+                .collect::<Vec<_>>(),
+            [
+                ProcessExec,
+                ProcessExit,
+                SocketState,
+                DnsQuery,
+                EncryptedDns
+            ]
+        );
+        assert_eq!(
+            FrameKind::ALL
+                .into_iter()
+                .filter(|k| KindMask::RECORDS.contains(*k))
+                .collect::<Vec<_>>(),
+            [
+                ProcessExec,
+                ProcessExit,
+                SocketState,
+                DnsQuery,
+                EncryptedDns
+            ]
+        );
+        for (ev, want) in [
+            (EventType::ProcessExec, ProcessExec),
+            (EventType::ProcessExit, ProcessExit),
+            (EventType::SocketState, SocketState),
+            (EventType::DnsQuery, DnsQuery),
+            (EventType::EncryptedDns, EncryptedDns),
+        ] {
+            assert_eq!(FrameKind::from_event_type(ev), want);
         }
-        assert_eq!(
-            FrameKind::from_event_type(EventType::EncryptedDns),
-            FrameKind::EncryptedDns
-        );
-        assert_eq!(
-            FrameKind::from_event_type(EventType::ProcessExec),
-            FrameKind::ProcessExec
-        );
     }
 
     #[test]
@@ -180,12 +204,28 @@ mod tests {
     }
 
     #[test]
-    fn names_are_unique_snake_case() {
-        let mut seen = std::collections::HashSet::new();
-        for k in FrameKind::ALL {
-            let s = k.as_str();
-            assert!(s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
-            assert!(seen.insert(s));
-        }
+    fn names_are_the_cli_and_json_contract() {
+        assert_eq!(
+            FrameKind::ALL.map(|k| k.as_str()),
+            [
+                "process_exec",
+                "process_exit",
+                "socket_state",
+                "dns_query",
+                "encrypted_dns",
+                "boot",
+                "shutdown",
+                "heartbeat",
+                "notice",
+                "reload",
+                "log_tamper",
+                "segment_start",
+                "segment_end",
+                "retire",
+                "alert",
+                "device_event",
+                "hw_inventory"
+            ]
+        );
     }
 }
