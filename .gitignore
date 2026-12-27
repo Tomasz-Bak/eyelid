@@ -16,6 +16,20 @@
 *.swo
 *~
 
+# Local coding-agent instructions and state
+/AGENTS.md
+/CLAUDE.md
+/GEMINI.md
+.agent/
+.agents/
+.claude/
+.omp/
+.cursor/
+.cursorrules
+.windsurfrules
+.aider*
+.github/copilot-instructions.md
+
 # Operating system artifacts
 .DS_Store
 Thumbs.db

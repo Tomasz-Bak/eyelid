@@ -1,4 +1,4 @@
-//! An address or address range (`192.0.2.1`, `10.64.0.0/10`, `fd00::/8`) for allowlists.
+//! An address or address range (`192.0.2.1`, `198.51.100.0/24`, `fd00::/8`) for allowlists.
 
 use std::fmt;
 use std::net::IpAddr;
@@ -102,8 +102,8 @@ mod tests {
 
     #[test]
     fn hosts_and_ranges_match_their_members_only() {
-        assert!(net("100.64.0.23").contains(ip("100.64.0.23")));
-        assert!(!net("100.64.0.23").contains(ip("100.64.0.24")));
+        assert!(net("192.0.2.53").contains(ip("192.0.2.53")));
+        assert!(!net("192.0.2.53").contains(ip("192.0.2.54")));
         assert!(net("100.64.0.0/10").contains(ip("100.127.255.255")));
         assert!(!net("100.64.0.0/10").contains(ip("100.128.0.0")));
         assert!(net("0.0.0.0/0").contains(ip("8.8.8.8")));

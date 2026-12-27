@@ -406,9 +406,9 @@ mod notices {
             "hardware baseline /etc/eyelid/hardware.toml: 3 entries, fingerprint 0123456789abcdef",
         ));
         // A VPN reconnecting changes the resolvers: routine, not an operator notice.
-        m.ingest(notice("DNS resolvers: 100.64.0.23 (from /etc/resolv.conf)"));
+        m.ingest(notice("DNS resolvers: 192.0.2.53 (from /etc/resolv.conf)"));
         m.ingest(notice(
-            "DNS resolvers changed: 192.168.1.1 -> 100.64.0.23 (from /etc/resolv.conf)",
+            "DNS resolvers changed: 192.168.1.1 -> 192.0.2.53 (from /etc/resolv.conf)",
         ));
         assert_eq!(m.notice, None);
         assert_eq!(m.daemon_baseline.as_ref().unwrap().entries, 3);

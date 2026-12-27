@@ -1391,7 +1391,7 @@ fn parse_usb_allow(key: &str, val: &str) -> Result<Vec<UsbMatch>, ConfigError> {
     Ok(allow)
 }
 
-/// A space-separated list of addresses and networks (`100.64.0.23 10.64.0.0/10 fd00::/8`).
+/// A space-separated list of addresses and networks (`192.0.2.53 198.51.100.0/24 fd00::/8`).
 fn parse_networks(key: &str, val: &str) -> Result<Vec<IpNet>, ConfigError> {
     let nets = list_items(val)
         .map(|s| s.parse::<IpNet>().map_err(|e| invalid(key, e)))

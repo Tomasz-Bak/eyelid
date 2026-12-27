@@ -923,7 +923,7 @@ fn new_rule_bad_values_name_their_key() {
             "dns_blocklist.blocklist",
         ),
         (
-            "[dns_unlisted_resolver]\nallow = \"100.64.0.23 resolver\"\n",
+            "[dns_unlisted_resolver]\nallow = \"192.0.2.53 resolver\"\n",
             "dns_unlisted_resolver.allow",
         ),
         (

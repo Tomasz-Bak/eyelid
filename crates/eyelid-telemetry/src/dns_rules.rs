@@ -642,9 +642,9 @@ mod resolver_tests {
     #[test]
     fn nameservers_parse_with_comments_scopes_and_junk() {
         let got = parse_nameservers(
-            "# generated\nnameserver 100.64.0.23\n  nameserver   fe80::1%eth0 \n; nameserver 9.9.9.9\nnameserver bogus\nsearch home\nnameserver\n",
+            "# generated\nnameserver 192.0.2.53\n  nameserver   fe80::1%eth0 \n; nameserver 9.9.9.9\nnameserver bogus\nsearch home\nnameserver\n",
         );
-        let want: BTreeSet<IpAddr> = ["100.64.0.23", "fe80::1"]
+        let want: BTreeSet<IpAddr> = ["192.0.2.53", "fe80::1"]
             .iter()
             .map(|s| s.parse().unwrap())
             .collect();
@@ -654,19 +654,19 @@ mod resolver_tests {
     #[test]
     fn queries_to_listed_allowed_or_loopback_servers_pass_and_others_alert() {
         let dir = Dir::new("unlisted");
-        dir.write("nameserver 100.64.0.23\n");
+        dir.write("nameserver 192.0.2.53\n");
         let mut c = DnsRuleChecker::new(rules(&dir, &["192.168.1.0/24"]));
         let out = tick(&mut c, SEC);
         assert_eq!(
             notices(&out),
             [format!(
-                "DNS resolvers: 100.64.0.23 (from {} {})",
+                "DNS resolvers: 192.0.2.53 (from {} {})",
                 dir.file().display(),
                 dir.0.join("absent.conf").display()
             )
             .as_str()]
         );
-        assert!(check(&mut c, &query_to("100.64.0.23", 1, SEC), SEC).is_empty());
+        assert!(check(&mut c, &query_to("192.0.2.53", 1, SEC), SEC).is_empty());
         assert!(check(&mut c, &query_to("192.168.1.1", 1, SEC), SEC).is_empty());
         assert!(check(&mut c, &query_to("127.0.0.1", 1, SEC), SEC).is_empty());
 
@@ -677,7 +677,7 @@ mod resolver_tests {
         assert_eq!(a[0].severity, Severity::High);
         assert_eq!((a[0].pid, a[0].comm.as_deref()), (Some(7), Some("curl")));
         assert_eq!(a[0].detail("server"), Some("8.8.8.8:53"));
-        assert_eq!(a[0].detail("resolvers"), Some("100.64.0.23"));
+        assert_eq!(a[0].detail("resolvers"), Some("192.0.2.53"));
         // Once per process and server within the dedup window.
         assert!(check(&mut c, &query_to("8.8.8.8", 7, 3 * SEC), 3 * SEC).is_empty());
         assert_eq!(
@@ -703,16 +703,16 @@ mod resolver_tests {
     fn a_change_is_recorded_alerted_when_not_allowed_and_old_servers_get_a_grace() {
         let dir = Dir::new("change");
         dir.write("nameserver 192.168.1.1\n");
-        let mut c = DnsRuleChecker::new(rules(&dir, &["100.64.0.0/10"]));
+        let mut c = DnsRuleChecker::new(rules(&dir, &["192.0.2.0/24"]));
         tick(&mut c, SEC);
 
         // The VPN connects: an allowed resolver replaces the router. A notice, no alert.
-        dir.write("nameserver 100.64.0.23\n");
+        dir.write("nameserver 192.0.2.53\n");
         let out = tick(&mut c, 10 * SEC);
         assert_eq!(
             notices(&out),
             [format!(
-                "DNS resolvers changed: 192.168.1.1 -> 100.64.0.23 (from {} {})",
+                "DNS resolvers changed: 192.168.1.1 -> 192.0.2.53 (from {} {})",
                 dir.file().display(),
                 dir.0.join("absent.conf").display()
             )
@@ -726,15 +726,15 @@ mod resolver_tests {
         assert_eq!(alerts(&check(&mut c, &late, 80 * SEC)).len(), 1);
 
         // Something points the system at a resolver nobody allowed.
-        dir.write("nameserver 100.64.0.23\nnameserver 203.0.113.53\n");
+        dir.write("nameserver 192.0.2.53\nnameserver 203.0.113.53\n");
         let out = tick(&mut c, 100 * SEC);
         let a = alerts(&out);
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].rule, RULE_DNS_RESOLVER_CHANGE);
         assert_eq!(a[0].severity, Severity::Medium);
         assert_eq!(a[0].detail("added"), Some("203.0.113.53"));
-        assert_eq!(a[0].detail("old"), Some("100.64.0.23"));
-        assert_eq!(a[0].detail("new"), Some("100.64.0.23 203.0.113.53"));
+        assert_eq!(a[0].detail("old"), Some("192.0.2.53"));
+        assert_eq!(a[0].detail("new"), Some("192.0.2.53 203.0.113.53"));
         // Nothing changed: nothing reported.
         assert!(tick(&mut c, 101 * SEC).is_empty());
     }
@@ -746,8 +746,8 @@ mod resolver_tests {
         let mut c = DnsRuleChecker::new(rules(&dir, &[]));
         tick(&mut c, SEC);
         // The VPN rewrites the file and queries its resolver at once, before the next tick.
-        dir.write("nameserver 100.64.0.23\n");
-        let out = check(&mut c, &query_to("100.64.0.23", 1, 2 * SEC), 2 * SEC);
+        dir.write("nameserver 192.0.2.53\n");
+        let out = check(&mut c, &query_to("192.0.2.53", 1, 2 * SEC), 2 * SEC);
         assert!(
             !alerts(&out)
                 .iter()
@@ -765,7 +765,7 @@ mod resolver_tests {
         let mut c = DnsRuleChecker::new(rules(&dir, &[]));
         let conflict = Conflict {
             client: "10.0.0.2:40000".parse().unwrap(),
-            server: "100.64.0.23:53".parse().unwrap(),
+            server: "192.0.2.53:53".parse().unwrap(),
             client_pid: Some(4),
             client_comm: Some("firefox".into()),
             domain: "Bank.Test".into(),
