@@ -2,6 +2,7 @@ use crate::domain_cache::DomainCache;
 use crate::encrypted_dns::{classify, ENCRYPTED_DNS_PORT};
 use crate::hasher::Blake3Hasher;
 use crate::helper::{HelperClient, Resolution};
+use crate::lineage::{Lineage, ProcInfo};
 use crate::rules::{
     Rules, RULE_FILELESS_EXEC, RULE_HASH_MISMATCH, RULE_NEW_LISTENER, RULE_PRIVILEGE_CHANGE,
     RULE_SERVICE_SHELL, RULE_SHELL_CONNECT, RULE_WRITABLE_DIR_EXEC,
@@ -97,6 +98,8 @@ pub struct TapProcessor {
     recent_mismatches: HashMap<(String, [u8; 32]), u64>,
     /// Last alert time per (rule, key) for the exec and socket rules.
     recent_alerts: HashMap<(&'static str, String), u64>,
+    /// Execs and exits recorded for process attribution outside the processor.
+    lineage: Option<Arc<Lineage>>,
 }
 
 impl TapProcessor {
@@ -120,7 +123,14 @@ impl TapProcessor {
             alerts: Vec::new(),
             recent_mismatches: HashMap::new(),
             recent_alerts: HashMap::new(),
+            lineage: None,
         }
+    }
+
+    /// Records every exec (with its parent and resolved executable) and exit in `lineage`.
+    pub fn with_lineage(mut self, lineage: Arc<Lineage>) -> Self {
+        self.lineage = Some(lineage);
+        self
     }
 
     /// Evaluates the detection rules in `rules` (shared, so the coordinator can swap the
@@ -587,6 +597,19 @@ impl TapProcessor {
         }
         // Trusted binaries are still evaluated: an attacker may abuse one.
         self.check_exec_rules(e);
+        if let Some(lineage) = &self.lineage {
+            let exe = e.exe_path.as_deref().unwrap_or(&e.filename);
+            lineage.record_exec(
+                e.pid,
+                ProcInfo {
+                    comm: e.comm.clone(),
+                    ppid: e.ppid,
+                    exe: is_hashable_path(exe).then(|| exe.to_owned()),
+                    started_ns: None,
+                },
+                util::now_epoch_ns(),
+            );
+        }
         if self.live.len() >= MAX_LIVE_PROCESSES {
             evict_oldest(&mut self.live);
         }
@@ -604,6 +627,9 @@ impl TapProcessor {
 
     /// Stops tracking the process, filling in its lifetime when the exec was observed.
     fn on_exit(&mut self, e: &mut ProcessExitEvent) -> bool {
+        if let Some(lineage) = &self.lineage {
+            lineage.record_exit(e.pid, util::now_epoch_ns());
+        }
         let mut was_trusted = false;
         if let Some(p) = self.live.remove(&e.pid) {
             was_trusted = p.trusted;

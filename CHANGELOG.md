@@ -22,10 +22,16 @@ under **Changed** with the migration path.
 - DNS security rules in `rules.toml`: `dns_conflicting_response` (critical: two different
   responses to one query, the trace of a spoofing race), `dns_unlisted_resolver` (high: a query
   to a server that is neither a configured resolver nor in `allow`) and `dns_resolver_change`
-  (medium: the resolvers changed to one outside `allow`). The configured resolvers are read from
+  (every change; medium when it adds a resolver outside `allow`, low otherwise, high when a
+  process outside `writers` wrote the files). The configured resolvers are read from
   `/etc/resolv.conf` and systemd-resolved's upstream list (`resolv_conf`) and re-read when the
   files change, so a VPN reconnecting is followed; the previous resolvers stay acceptable for
-  60 s. Every change is logged as a `DNS resolvers changed: OLD -> NEW (from FILES)` notice. A kept
+  60 s. The writer of a change (pid, `comm`, executable, ancestors) comes from a second `fanotify`
+  watch on the directories of the resolver files and their symlink targets (needs root at start;
+  otherwise the notice `resolver writer watch disabled: REASON`; `writers` is also not checked
+  without the exe helper, or for 60 s after a kernel event-queue overflow, which is a `rules` notice). `[dns_resolver_change]` takes
+  `allowed_severity` (default `low`), `writers` (absolute executable paths allowed to write the
+  files, default empty: not checked) and `writer_severity` (default `high`). A kept
   `rules.toml` does not have these sections: copy them from `init/rules.toml` (install.sh says
   so) and list your VPN and home resolvers in `[dns_unlisted_resolver] allow`.
 - `[dns] late_window_ms` (default 30000): a response arriving after `response_timeout_ms` but

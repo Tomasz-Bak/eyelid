@@ -448,6 +448,46 @@ fn daemon_and_dns_keys_are_applied() {
 }
 
 #[test]
+fn dns_resolver_change_parses_severities_and_writers() {
+    let rules = RulesConfig::parse("[dns_resolver_change]\n").unwrap();
+    assert_eq!(
+        rules.dns_resolver_change,
+        Some(DnsResolverChangeConfig::default())
+    );
+    let c = rules.dns_resolver_change.unwrap();
+    assert_eq!(
+        (c.severity, c.allowed_severity, c.writer_severity),
+        (Severity::Medium, Severity::Low, Severity::High)
+    );
+    assert!(c.writers.is_empty());
+
+    let c = RulesConfig::parse(
+        "[dns_resolver_change]\nseverity = \"critical\"\nallowed_severity = \"medium\"\n\
+         writer_severity = \"critical\"\nwriters = \"/usr/bin/perl  /usr/sbin/dhclient\"\n",
+    )
+    .unwrap()
+    .dns_resolver_change
+    .unwrap();
+    assert_eq!(
+        (c.severity, c.allowed_severity, c.writer_severity),
+        (Severity::Critical, Severity::Medium, Severity::Critical)
+    );
+    assert_eq!(c.writers, ["/usr/bin/perl", "/usr/sbin/dhclient"]);
+
+    let many = (0..257)
+        .map(|i| format!("/srv/w{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    match RulesConfig::parse(&format!("[dns_resolver_change]\nwriters = \"{many}\"\n")) {
+        Err(ConfigError::InvalidValue { key, message }) => {
+            assert_eq!(key, "dns_resolver_change.writers");
+            assert!(message.contains("256"), "{message}");
+        }
+        other => panic!("expected InvalidValue, got {other:?}"),
+    }
+}
+
+#[test]
 fn dns_security_rules_parse_their_settings() {
     let rules = RulesConfig::parse(
         "[dns_conflicting_response]\nseverity = \"high\"\n\
@@ -938,6 +978,22 @@ fn new_rule_bad_values_name_their_key() {
             "[dns_conflicting_response]\nseverity = \"loud\"\n",
             "dns_conflicting_response.severity",
         ),
+        (
+            "[dns_resolver_change]\nallowed_severity = \"loud\"\n",
+            "dns_resolver_change.allowed_severity",
+        ),
+        (
+            "[dns_resolver_change]\nwriter_severity = \"\"\n",
+            "dns_resolver_change.writer_severity",
+        ),
+        (
+            "[dns_resolver_change]\nwriters = \"/usr/bin/perl perl\"\n",
+            "dns_resolver_change.writers",
+        ),
+        (
+            "[dns_resolver_change]\nwriters = \"/\"\n",
+            "dns_resolver_change.writers",
+        ),
     ] {
         match RulesConfig::parse(body) {
             Err(ConfigError::InvalidValue { key: got, .. }) => assert_eq!(got, key, "{body}"),
@@ -1022,7 +1078,7 @@ fn shipped_rules_template_parses_with_the_intended_defaults() {
     let unlisted = cfg.dns_unlisted_resolver.as_ref().expect("section");
     assert_eq!(unlisted, &DnsUnlistedResolverConfig::default());
     let change = cfg.dns_resolver_change.as_ref().expect("section");
-    assert_eq!((change.enabled, change.severity), (true, Severity::Medium));
+    assert_eq!(change, &DnsResolverChangeConfig::default());
     assert!(!state(cfg.new_listener.as_ref().map(|r| r.enabled)));
     assert!(!state(cfg.privilege_change.as_ref().map(|r| r.enabled)));
     // Hardware and USB: everything on but the noisy mass-storage rule.

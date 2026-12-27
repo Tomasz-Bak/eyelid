@@ -100,37 +100,96 @@ pub struct RawEvent {
     pub pid: i32,
     /// Name of the affected directory entry from a `DFID_NAME` info record.
     pub name: Option<String>,
+    /// Identity of the directory the entry is in, from the same record: the `fsid`, then the
+    /// file handle's type and bytes (see [`dir_key`] for the marked directory's).
+    pub dir: Option<Vec<u8>>,
 }
 
-/// Extracts the entry name from the info records after the metadata (`info` is the rest of the
-/// event record). Every length is validated against the record; any inconsistency ends the walk
-/// and yields what was found so far. Never panics.
-fn parse_info_name(mut info: &[u8]) -> Option<String> {
+/// Extracts the directory identity and the entry name from the info records after the metadata
+/// (`info` is the rest of the event record). Every length is validated against the record; any
+/// inconsistency ends the walk and yields what was found so far. Never panics.
+fn parse_info(mut info: &[u8]) -> (Option<Vec<u8>>, Option<String>) {
     while info.len() >= INFO_HEADER_LEN {
         let info_type = info[0];
         let len = u16::from_ne_bytes([info[2], info[3]]) as usize;
         if len < INFO_HEADER_LEN || len > info.len() {
-            return None;
+            return (None, None);
         }
         if info_type == INFO_TYPE_DFID_NAME {
             let body = &info[INFO_HEADER_LEN..len];
-            // fsid, then `struct file_handle { u32 handle_bytes; i32 handle_type; u8 f_handle[] }`.
-            let handle = body.get(FSID_LEN..)?;
-            let handle_bytes = u32::from_ne_bytes(handle.get(0..4)?.try_into().ok()?) as usize;
-            let name_at = 8usize.checked_add(handle_bytes)?;
-            let raw = handle.get(name_at..)?;
-            let end = raw
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(raw.len())
-                .min(NAME_CAP);
-            let name = String::from_utf8_lossy(&raw[..end]).into_owned();
-            // A directory's own events carry "." (or nothing): the subject is the directory.
-            return (!name.is_empty() && name != ".").then_some(name);
+            return parse_dfid_name(body).unwrap_or((None, None));
         }
         info = &info[len..];
     }
-    None
+    (None, None)
+}
+
+/// The body of a `DFID_NAME` record: fsid, then
+/// `struct file_handle { u32 handle_bytes; i32 handle_type; u8 f_handle[] }`, then the name.
+fn parse_dfid_name(body: &[u8]) -> Option<(Option<Vec<u8>>, Option<String>)> {
+    let handle = body.get(FSID_LEN..)?;
+    let handle_bytes = u32::from_ne_bytes(handle.get(0..4)?.try_into().ok()?) as usize;
+    let name_at = 8usize.checked_add(handle_bytes)?;
+    let raw = handle.get(name_at..)?;
+    let mut key = body[..FSID_LEN].to_vec();
+    key.extend_from_slice(handle.get(4..name_at)?);
+    let end = raw
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(raw.len())
+        .min(NAME_CAP);
+    let name = String::from_utf8_lossy(&raw[..end]).into_owned();
+    // A directory's own events carry "." (or nothing): the subject is the directory.
+    Some((Some(key), (!name.is_empty() && name != ".").then_some(name)))
+}
+
+/// Identity of the directory `dirfd` refers to in the layout of [`RawEvent::dir`]: the
+/// filesystem id, then the file handle type and bytes.
+pub(crate) fn dir_key(dirfd: BorrowedFd<'_>) -> io::Result<Vec<u8>> {
+    // SAFETY: `st` is writable for one `statfs`; the descriptor is borrowed.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(dirfd.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut key = Vec::new();
+    // SAFETY: `fsid_t` is two plain `i32`s; the kernel reports it in the same bytes.
+    key.extend_from_slice(unsafe {
+        std::slice::from_raw_parts((&st.f_fsid as *const libc::fsid_t).cast::<u8>(), FSID_LEN)
+    });
+    // `struct file_handle` with room for the largest handle the kernel produces (128 bytes).
+    let mut buf = [0u8; 8 + 128];
+    buf[..4].copy_from_slice(&128u32.to_ne_bytes());
+    let mut mount_id: libc::c_int = 0;
+    let handle = |flags: libc::c_int, buf: &mut [u8; 8 + 128], mount_id: &mut libc::c_int| {
+        // SAFETY: `buf` holds a `file_handle` header followed by 128 writable bytes; an empty
+        // path with AT_EMPTY_PATH names `dirfd` itself.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_name_to_handle_at,
+                dirfd.as_raw_fd(),
+                c"".as_ptr(),
+                buf.as_mut_ptr(),
+                mount_id as *mut libc::c_int,
+                libc::AT_EMPTY_PATH | flags,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
+    // fanotify reports identifying (not necessarily decodable) handles: ask for the same kind
+    // (overlayfs only gives those); kernels before 6.5 reject the flag, and there both agree.
+    match handle(libc::AT_HANDLE_FID, &mut buf, &mut mount_id) {
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+            handle(0, &mut buf, &mut mount_id)?;
+        }
+        r => r?,
+    }
+    let n = u32::from_ne_bytes(buf[..4].try_into().expect("4 bytes")) as usize;
+    key.extend_from_slice(&buf[4..8 + n.min(128)]);
+    Ok(key)
 }
 
 /// Parses the events in one `read(2)` buffer. Stops at the first record that fails validation
@@ -152,11 +211,13 @@ pub fn parse_events(buf: &[u8]) -> Vec<RawEvent> {
         {
             break;
         }
+        let (dir, name) = parse_info(&rest[metadata_len..event_len]);
         events.push(RawEvent {
             mask: u64::from_ne_bytes(rest[8..16].try_into().expect("8 bytes")),
             fd: i32::from_ne_bytes(rest[16..20].try_into().expect("4 bytes")),
             pid: i32::from_ne_bytes(rest[20..24].try_into().expect("4 bytes")),
-            name: parse_info_name(&rest[metadata_len..event_len]),
+            name,
+            dir,
         });
         rest = &rest[event_len..];
     }
@@ -374,19 +435,16 @@ pub fn unavailable_reason(err: &io::Error, dir: &Path) -> Option<String> {
     })
 }
 
-/// An open `fanotify` group with the log directory marked.
+/// An open `fanotify` group (class `NOTIF`, report mode `DFID_NAME`) that directory marks can be
+/// added to; shared by the log tap and the resolver tap.
 #[derive(Debug)]
-pub struct LogTap {
+pub(crate) struct Group {
     fd: OwnedFd,
-    dir: PathBuf,
 }
 
-impl LogTap {
-    /// `fanotify_init` plus the directory mark, with raw errors (see [`unavailable_reason`]).
-    /// The mark goes on the inode `dirfd` refers to, so the tap watches exactly the directory
-    /// the keeper works in even if the path is swapped meanwhile; `dir` only names it in
-    /// reports. Needs `CAP_SYS_ADMIN`.
-    pub fn open(dir: &Path, dirfd: BorrowedFd<'_>) -> io::Result<LogTap> {
+impl Group {
+    /// `fanotify_init`, with raw errors (see [`unavailable_reason`]). Needs `CAP_SYS_ADMIN`.
+    pub(crate) fn init() -> io::Result<Group> {
         // SAFETY: plain syscall wrapper; the returned descriptor is owned right below.
         let raw = unsafe {
             libc::fanotify_init(
@@ -401,14 +459,21 @@ impl LogTap {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: `raw` is a fresh descriptor nothing else owns.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        // SAFETY: with a NULL pathname `dirfd` itself is the object to mark: the directory inode
-        // (no FAN_MARK_MOUNT / FAN_MARK_FILESYSTEM). The descriptor is borrowed for the call.
+        Ok(Group {
+            fd: unsafe { OwnedFd::from_raw_fd(raw) },
+        })
+    }
+
+    /// Marks the directory inode `dirfd` refers to (no mount or filesystem mark), so the group
+    /// watches exactly that inode even if its path is swapped meanwhile.
+    pub(crate) fn mark_dir(&self, dirfd: BorrowedFd<'_>, mask: u64) -> io::Result<()> {
+        // SAFETY: with a NULL pathname `dirfd` itself is the object to mark. The descriptor is
+        // borrowed for the call.
         let rc = unsafe {
             libc::fanotify_mark(
-                fd.as_raw_fd(),
+                self.fd.as_raw_fd(),
                 libc::FAN_MARK_ADD,
-                MARK_MASK,
+                mask,
                 dirfd.as_raw_fd(),
                 std::ptr::null(),
             )
@@ -416,15 +481,12 @@ impl LogTap {
         if rc < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(LogTap {
-            fd,
-            dir: dir.to_owned(),
-        })
+        Ok(())
     }
 
     /// Waits up to `timeout_ms` for events and returns the parsed batch (empty on timeout, a
     /// signal or a spurious wakeup). Any event descriptor the kernel passed is closed.
-    pub fn poll(&self, timeout_ms: i32) -> io::Result<Vec<RawEvent>> {
+    pub(crate) fn poll(&self, timeout_ms: i32) -> io::Result<Vec<RawEvent>> {
         let mut pfd = libc::pollfd {
             fd: self.fd.as_raw_fd(),
             events: libc::POLLIN,
@@ -465,6 +527,33 @@ impl LogTap {
             }
         }
         Ok(events)
+    }
+}
+
+/// An open `fanotify` group with the log directory marked.
+#[derive(Debug)]
+pub struct LogTap {
+    group: Group,
+    dir: PathBuf,
+}
+
+impl LogTap {
+    /// `fanotify_init` plus the directory mark, with raw errors (see [`unavailable_reason`]).
+    /// The mark goes on the inode `dirfd` refers to, so the tap watches exactly the directory
+    /// the keeper works in even if the path is swapped meanwhile; `dir` only names it in
+    /// reports. Needs `CAP_SYS_ADMIN`.
+    pub fn open(dir: &Path, dirfd: BorrowedFd<'_>) -> io::Result<LogTap> {
+        let group = Group::init()?;
+        group.mark_dir(dirfd, MARK_MASK)?;
+        Ok(LogTap {
+            group,
+            dir: dir.to_owned(),
+        })
+    }
+
+    /// See [`Group::poll`].
+    pub fn poll(&self, timeout_ms: i32) -> io::Result<Vec<RawEvent>> {
+        self.group.poll(timeout_ms)
     }
 
     /// Reads events until `shutdown` is set, handing each report to `emit` (with its

@@ -25,6 +25,8 @@ use eyelid_logfmt::notice::NoticeCategory;
 use eyelid_logfmt::reader::{FrameReader, Item};
 use eyelid_logfmt::segment::list_segments;
 use eyelid_telemetry::helper::HelperClient;
+use eyelid_telemetry::lineage::{self, Lineage, ProcFs};
+use eyelid_telemetry::resolver_writers::WriterQueue;
 use eyelid_telemetry::rules::{RULE_DNS_BLOCKLIST, RULE_HASH_MISMATCH, RULE_MANIFEST_CHANGE};
 use eyelid_telemetry::{
     Blocklist, DnsFinding, DnsRuleChecker, DomainCache, Manifest, ManifestChange, Rules, Ruleset,
@@ -39,6 +41,7 @@ use crate::log_keeper::{self, KeeperClient, KeeperError, KeeperProcess, OpenReas
 use crate::log_tap::{self, LogTap};
 use crate::pkgdb::{PkgDb, Verification};
 use crate::privileges;
+use crate::resolver_tap::{self, ResolverTap};
 use crate::sd_notify::{self, Notifier, Watchdog};
 use crate::seal_store::SealStore;
 use crate::signals;
@@ -78,6 +81,12 @@ pub struct Coordinator {
     pub exe_helper: Option<(HelperClient, HelperProcess)>,
     /// Tamper tap on the log directory (opened while root; moved into its thread by `run`).
     pub log_tap: Option<LogTap>,
+    /// Resolver writer tap (opened while root; moved into its thread by `run`).
+    pub resolver_tap: Option<ResolverTap>,
+    /// Writers the resolver tap found, read by the DNS rule checker; inactive without the tap.
+    pub resolver_writers: Arc<WriterQueue>,
+    /// Execs and exits seen by the tap processor, for the resolver tap's writer lineage.
+    lineage: Option<Arc<Lineage>>,
     /// Log keeper (forked while root; rotates and retires segments for `run`).
     pub keeper: Option<(KeeperClient, KeeperProcess)>,
     /// Forward-secure seal state (opened while root; moved into the stream by `run`).
@@ -152,6 +161,17 @@ impl Coordinator {
             (None, None)
         };
         let (keeper, log_tap, seal_store) = open_log_services(&config, &mut startup_notices)?;
+        let resolver_tap = open_resolver_tap(capture.is_some(), &rules, &mut startup_notices);
+        let lineage = resolver_tap
+            .is_some()
+            .then(|| Arc::new(Lineage::new(lineage::DEFAULT_CAPACITY)));
+        // Executables resolve through the exe helper only: without it (`--no-bpf`) a lineage
+        // has no paths and `writers` cannot be checked.
+        let resolver_writers = Arc::new(WriterQueue::new(
+            resolver_tap.is_some(),
+            exe_helper.is_some(),
+            lineage.clone(),
+        ));
 
         Ok(Self {
             config,
@@ -163,6 +183,9 @@ impl Coordinator {
             taps,
             exe_helper,
             log_tap,
+            resolver_tap,
+            resolver_writers,
+            lineage,
             keeper,
             seal_store,
             startup_notices,
@@ -240,6 +263,8 @@ impl Coordinator {
         let (snapshot_done_tx, snapshot_done_rx) = mpsc::channel::<()>();
         let snapshot_gate = self.taps.is_some().then_some(snapshot_done_rx);
 
+        let resolver_helper = self.exe_helper.as_ref().map(|(c, _)| c.clone());
+        let resolver_tap_handle = self.spawn_resolver_tap(&shutdown, &stream, resolver_helper);
         let observer_live = Arc::new(AtomicU64::new(0));
         let tap_live = Arc::new(AtomicU64::new(0));
         let observer_handle = self.capture.take().map(|socket| {
@@ -324,6 +349,10 @@ impl Coordinator {
         }
         // Joined before the tap result is inspected, so every exit path stops it first.
         if let Some(handle) = log_tap_handle {
+            let _ = handle.join();
+        }
+        // It holds an exe helper client: joined before the tap thread's helper reaping.
+        if let Some(handle) = resolver_tap_handle {
             let _ = handle.join();
         }
         if let Some(handle) = tap_handle {
@@ -434,7 +463,8 @@ impl Coordinator {
         .with_late_window(Duration::from_millis(self.config.late_window_ms));
         let mut sink = DnsStreamSink {
             stream: Arc::clone(&stream),
-            rules: eyelid_telemetry::DnsRuleChecker::new(Arc::clone(&self.rules)),
+            rules: eyelid_telemetry::DnsRuleChecker::new(Arc::clone(&self.rules))
+                .with_writers(Arc::clone(&self.resolver_writers)),
             domain_cache: record_domains.then(|| Arc::clone(&self.domain_cache)),
             findings: Vec::new(),
         };
@@ -484,6 +514,9 @@ impl Coordinator {
             self.config.hash_cache_capacity,
         )
         .with_rules(Arc::clone(&self.rules));
+        if let Some(lineage) = &self.lineage {
+            processor = processor.with_lineage(Arc::clone(lineage));
+        }
         if let Some(client) = helper_client {
             processor = processor.with_exe_helper(client);
         }
@@ -623,6 +656,43 @@ impl Coordinator {
             })
             .map_err(|err| {
                 eyelid_common::warn!("eyelidd: log tap disabled: cannot start thread: {err}")
+            })
+            .ok()
+    }
+
+    /// Starts the resolver writer tap after the privilege drop with the descriptor opened while
+    /// still root; stopped by the same shutdown flag. Failing to spawn only loses the tap.
+    fn spawn_resolver_tap(
+        &mut self,
+        shutdown: &Arc<AtomicBool>,
+        stream: &Arc<Stream>,
+        helper: Option<HelperClient>,
+    ) -> Option<JoinHandle<()>> {
+        let tap = self.resolver_tap.take()?;
+        let lineage = self.lineage.clone()?;
+        let queue = Arc::clone(&self.resolver_writers);
+        let shutdown = Arc::clone(shutdown);
+        let thread_queue = Arc::clone(&queue);
+        let stream = Arc::clone(stream);
+        thread::Builder::new()
+            .name("resolver-tap".into())
+            .spawn(move || {
+                let procs = ProcFs::new(helper);
+                tap.run(
+                    &shutdown,
+                    &resolver_tap::Sink {
+                        queue: &thread_queue,
+                        lineage: &lineage,
+                        procs: &procs,
+                        notice: &|message| stream.notice(NoticeCategory::Rules, message),
+                    },
+                );
+            })
+            .map_err(|err| {
+                queue.set_active(false);
+                eyelid_common::warn!(
+                    "eyelidd: resolver writer watch disabled: cannot start thread: {err}"
+                )
             })
             .ok()
     }
@@ -814,6 +884,38 @@ fn open_log_services(
     // Only now does the seal key enter this process.
     let store = open_seal_store(config, notices)?;
     Ok((Some(keeper), tap, store))
+}
+
+/// The resolver writer tap, opened while still root. Only with the DNS observer and an enabled
+/// `dns_resolver_change`; best-effort like the log tap: a failure is a notice and the writer is
+/// unknown.
+fn open_resolver_tap(
+    observe: bool,
+    rules: &Rules,
+    notices: &mut Vec<(NoticeCategory, String)>,
+) -> Option<ResolverTap> {
+    let (enabled, files) = {
+        let rs = rules.read();
+        (
+            rs.dns_resolver_change.enabled,
+            rs.dns_resolvers.resolv_conf.clone(),
+        )
+    };
+    if !observe || !enabled {
+        return None;
+    }
+    match ResolverTap::open(&files) {
+        Ok(tap) => Some(tap),
+        Err(err) => {
+            let reason = resolver_tap::disabled_reason(&err);
+            eyelid_common::warn!("eyelidd: resolver writer watch disabled: {reason}");
+            notices.push((
+                NoticeCategory::Rules,
+                format!("resolver writer watch disabled: {reason}"),
+            ));
+            None
+        }
+    }
 }
 
 /// Opens the seal state. A missing or unusable file only turns sealing off (a notice); a seal
@@ -1333,6 +1435,9 @@ fn build_ruleset_lenient(cfg: &RulesConfig) -> (BuiltRules, Vec<(&'static str, S
     if let Some(rule) = &cfg.dns_resolver_change {
         rs.dns_resolver_change.enabled = rule.enabled;
         rs.dns_resolver_change.severity = rule.severity;
+        rs.dns_resolver_change.allowed_severity = rule.allowed_severity;
+        rs.dns_resolver_change.writers = rule.writers.clone();
+        rs.dns_resolver_change.writer_severity = rule.writer_severity;
     }
     if let Some(rule) = &cfg.dns_blocklist {
         rs.dns_blocklist.severity = rule.severity;

@@ -16,6 +16,7 @@ pub mod manifest_admin;
 pub mod pidfile;
 pub mod pkgdb;
 pub mod privileges;
+pub mod resolver_tap;
 pub mod sd_notify;
 pub mod seal_store;
 pub mod signals;

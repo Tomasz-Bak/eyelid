@@ -14,6 +14,7 @@ use eyelid_common::events::{dns_qtype_name, dns_rcode_name};
 use eyelid_common::{Alert, DnsAction, DnsEvent};
 use eyelid_dns::Conflict;
 
+use crate::resolver_writers::{WriterQueue, WriterRecord};
 use crate::rules::{
     Rules, RULE_DNS_BLOCKLIST, RULE_DNS_CONFLICTING_RESPONSE, RULE_DNS_RESOLVER_CHANGE,
     RULE_DNS_UNLISTED_RESOLVER,
@@ -26,6 +27,8 @@ const MAX_RECENT_ALERTS: usize = 4096;
 /// After the resolvers change, queries sent this long after the change may still go to the
 /// previous ones (in flight while a VPN reconnects, cached by a long-running client).
 pub const RESOLVER_CHANGE_GRACE_NS: u64 = 60_000_000_000;
+/// A writer record older than this when its change is reported is not attributed to it.
+const WRITER_WINDOW_NS: u64 = 10_000_000_000;
 /// Most bytes read from one resolver file.
 const MAX_RESOLV_CONF: u64 = 64 * 1024;
 
@@ -153,6 +156,10 @@ pub struct DnsRuleChecker {
     /// (rule, first key part, second key part) -> timestamp of the last alert.
     recent: HashMap<(&'static str, String, String), u64>,
     watch: ResolverWatch,
+    /// Who wrote the resolver files, when a resolver tap runs.
+    writers: Option<Arc<WriterQueue>>,
+    /// The resolvers before a change waiting for its writer record.
+    held: Option<BTreeSet<IpAddr>>,
 }
 
 impl DnsRuleChecker {
@@ -161,7 +168,15 @@ impl DnsRuleChecker {
             rules,
             recent: HashMap::new(),
             watch: ResolverWatch::default(),
+            writers: None,
+            held: None,
         }
+    }
+
+    /// Attributes resolver changes to the writers `writers` delivers.
+    pub fn with_writers(mut self, writers: Arc<WriterQueue>) -> Self {
+        self.writers = Some(writers);
+        self
     }
 
     /// Whether an alert of `rule` for `key` at `ts` is not a repeat; records it if so.
@@ -192,8 +207,12 @@ impl DnsRuleChecker {
         self.unlisted(e, now_ns, out);
     }
 
-    /// Re-reads the resolver files when one changed (about once a second).
+    /// Re-reads the resolver files when one changed (about once a second). A change seen
+    /// before any writer record arrived is reported here, one tick later.
     pub fn tick(&mut self, now_ns: u64, out: &mut Vec<DnsFinding>) {
+        if let Some(old) = self.held.take() {
+            self.report_change(old, now_ns, out);
+        }
         self.refresh_resolvers(now_ns, out);
     }
 
@@ -331,68 +350,182 @@ impl DnsRuleChecker {
         }));
     }
 
-    /// Re-reads the resolver files if one changed; records the first read and every change
-    /// as a notice, and a change that adds a server outside `allow` as `dns_resolver_change`.
+    /// Re-reads the resolver files if one changed; records the first read as a notice and
+    /// every change as a `dns_resolver_change` alert (held one tick for the writer, see
+    /// [`Self::tick`]).
     fn refresh_resolvers(&mut self, now_ns: u64, out: &mut Vec<DnsFinding>) {
-        let (files, change) = {
+        let (files, change_enabled) = {
             let rs = self.rules.read();
             if !rs.dns_unlisted_resolver.enabled && !rs.dns_resolver_change.enabled {
                 return;
             }
             (
                 rs.dns_resolvers.resolv_conf.clone(),
-                rs.dns_resolver_change
-                    .enabled
-                    .then_some(rs.dns_resolver_change.severity),
+                rs.dns_resolver_change.enabled,
             )
         };
-        match self.watch.refresh(&files, now_ns) {
-            Refresh::Unchanged => {}
-            Refresh::Loaded => out.push(DnsFinding::Notice(format!(
-                "DNS resolvers: {} (from {})",
-                join_addrs(&self.watch.current),
-                join_paths(&files)
-            ))),
-            Refresh::Changed { old } => {
-                let new = &self.watch.current;
-                out.push(DnsFinding::Notice(format!(
-                    "DNS resolvers changed: {} -> {} (from {})",
-                    join_addrs(&old),
-                    join_addrs(new),
-                    join_paths(&files)
-                )));
-                let Some(severity) = change else {
-                    return;
-                };
-                let added: Vec<IpAddr> = {
-                    let rs = self.rules.read();
-                    new.difference(&old)
-                        .copied()
-                        .filter(|ip| !rs.dns_resolvers.allowed(*ip))
-                        .collect()
-                };
-                if added.is_empty() {
-                    return;
-                }
-                out.push(DnsFinding::Alert(Alert {
-                    timestamp_ns: now_ns,
-                    rule: RULE_DNS_RESOLVER_CHANGE.to_string(),
-                    severity,
-                    pid: None,
-                    comm: None,
-                    summary: format!(
-                        "DNS resolvers changed to include {}, which is not an allowed resolver",
-                        join_addrs(&added)
-                    ),
-                    details: vec![
-                        ("old".to_string(), join_addrs(&old)),
-                        ("new".to_string(), join_addrs(new)),
-                        ("added".to_string(), join_addrs(&added)),
-                        ("files".to_string(), join_paths(&files)),
-                    ],
-                }));
+        if self.watch.files != files {
+            // Reconfigured: the held change belongs to the files being replaced.
+            if let Some(old) = self.held.take() {
+                self.report_change(old, now_ns, out);
             }
         }
+        match self.watch.refresh(&files, now_ns) {
+            Refresh::Unchanged => self.drop_stale_writers(),
+            Refresh::Loaded => {
+                self.drop_stale_writers();
+                out.push(DnsFinding::Notice(format!(
+                    "DNS resolvers: {} (from {})",
+                    join_addrs(&self.watch.current),
+                    join_paths(&files)
+                )));
+            }
+            Refresh::Changed { old } => {
+                if !change_enabled || self.held.is_some() {
+                    // A second change while one is held is reported with it, from the first
+                    // `old`.
+                    return;
+                }
+                // The write can be reported after the stat change, and the exec record of a
+                // short-lived writer after the write: wait one tick for both.
+                if self
+                    .writers
+                    .as_ref()
+                    .is_some_and(|w| w.active_at(now_ns) && !w.settled())
+                {
+                    self.held = Some(old);
+                    return;
+                }
+                self.report_change(old, now_ns, out);
+            }
+        }
+    }
+
+    /// Discards writer records nothing is waiting for.
+    fn drop_stale_writers(&self) {
+        if self.held.is_none() {
+            if let Some(w) = &self.writers {
+                w.take();
+            }
+        }
+    }
+
+    /// The `dns_resolver_change` alert for the resolvers going from `old` to the current ones,
+    /// attributed to the writer records since the last refresh.
+    fn report_change(&mut self, old: BTreeSet<IpAddr>, now_ns: u64, out: &mut Vec<DnsFinding>) {
+        let mut records: Vec<WriterRecord> = self
+            .writers
+            .as_ref()
+            .map(|w| w.take())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| now_ns.saturating_sub(r.timestamp_ns) <= WRITER_WINDOW_NS)
+            .collect();
+        if let Some(w) = &self.writers {
+            w.complete(&mut records, now_ns);
+        }
+        let new = &self.watch.current;
+        let (rule, added) = {
+            let rs = self.rules.read();
+            if !rs.dns_resolver_change.enabled {
+                return;
+            }
+            let added: Vec<IpAddr> = new
+                .difference(&old)
+                .copied()
+                .filter(|ip| !rs.dns_resolvers.allowed(*ip))
+                .collect();
+            (rs.dns_resolver_change.clone(), added)
+        };
+        // Judged only when the tap is trusted and executables can be resolved: otherwise a
+        // missing writer or a missing executable says nothing.
+        let checked = !rule.writers.is_empty()
+            && self
+                .writers
+                .as_ref()
+                .is_some_and(|w| w.active_at(now_ns) && w.exes_resolvable());
+        let allowed = |r: &WriterRecord| {
+            r.lineage.iter().any(|s| {
+                s.exe
+                    .as_deref()
+                    .is_some_and(|exe| rule.writers.iter().any(|w| w == exe))
+            })
+        };
+        // Every writer of the change must be allowed: one that is not is the finding.
+        let writer_ok = checked.then(|| !records.is_empty() && records.iter().all(allowed));
+        let mut severity = rule.allowed_severity;
+        if !added.is_empty() {
+            severity = severity.max(rule.severity);
+        }
+        if writer_ok == Some(false) {
+            severity = severity.max(rule.writer_severity);
+        }
+        let writer = records
+            .iter()
+            .find(|r| checked && !allowed(r))
+            .or(records.last());
+        let describe = |r: &WriterRecord| {
+            let exe = r.lineage.first().and_then(|s| s.exe.as_deref());
+            format!(
+                "{} (pid {}){}",
+                r.comm.as_deref().unwrap_or("?"),
+                r.pid,
+                exe.map(|e| format!(" {e}")).unwrap_or_default()
+            )
+        };
+        let mut details = vec![
+            ("old".to_string(), join_addrs(&old)),
+            ("new".to_string(), join_addrs(new)),
+        ];
+        if !added.is_empty() {
+            details.push(("added".to_string(), join_addrs(&added)));
+        }
+        details.push(("files".to_string(), join_paths(&self.watch.files)));
+        details.push((
+            "writer".to_string(),
+            writer.map_or_else(|| "unknown".to_string(), describe),
+        ));
+        if let Some(w) = writer {
+            let chain: Vec<String> = w
+                .lineage
+                .iter()
+                .map(|s| {
+                    let name = s.exe.as_deref().or(s.comm.as_deref()).unwrap_or("?");
+                    format!("{name}({})", s.pid)
+                })
+                .collect();
+            details.push(("lineage".to_string(), chain.join(" <- ")));
+        }
+        details.push((
+            "writer_allowed".to_string(),
+            match writer_ok {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "unchecked",
+            }
+            .to_string(),
+        ));
+        out.push(DnsFinding::Alert(Alert {
+            timestamp_ns: now_ns,
+            rule: RULE_DNS_RESOLVER_CHANGE.to_string(),
+            severity,
+            pid: writer.map(|w| w.pid),
+            comm: writer.and_then(|w| w.comm.clone()),
+            summary: format!(
+                "DNS resolvers changed: {} -> {} ({})",
+                join_addrs(&old),
+                join_addrs(new),
+                writer.map_or_else(
+                    || "writer unknown".to_string(),
+                    |w| format!(
+                        "written by {} (pid {})",
+                        w.comm.as_deref().unwrap_or("?"),
+                        w.pid
+                    )
+                )
+            ),
+            details,
+        }));
     }
 }
 
@@ -700,25 +833,27 @@ mod resolver_tests {
     }
 
     #[test]
-    fn a_change_is_recorded_alerted_when_not_allowed_and_old_servers_get_a_grace() {
+    fn a_change_is_alerted_with_a_severity_by_what_it_adds_and_old_servers_get_a_grace() {
         let dir = Dir::new("change");
         dir.write("nameserver 192.168.1.1\n");
         let mut c = DnsRuleChecker::new(rules(&dir, &["192.0.2.0/24"]));
         tick(&mut c, SEC);
 
-        // The VPN connects: an allowed resolver replaces the router. A notice, no alert.
+        // The VPN connects: an allowed resolver replaces the router. Every change is an alert,
+        // low when nothing outside `allow` was added.
         dir.write("nameserver 192.0.2.53\n");
         let out = tick(&mut c, 10 * SEC);
+        assert!(notices(&out).is_empty());
+        let a = alerts(&out);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].rule, RULE_DNS_RESOLVER_CHANGE);
+        assert_eq!(a[0].severity, Severity::Low);
         assert_eq!(
-            notices(&out),
-            [format!(
-                "DNS resolvers changed: 192.168.1.1 -> 192.0.2.53 (from {} {})",
-                dir.file().display(),
-                dir.0.join("absent.conf").display()
-            )
-            .as_str()]
+            a[0].summary,
+            "DNS resolvers changed: 192.168.1.1 -> 192.0.2.53 (writer unknown)"
         );
-        assert!(alerts(&out).is_empty());
+        assert_eq!((a[0].pid, a[0].detail("added")), (None, None));
+        assert_eq!(a[0].detail("writer_allowed"), Some("unchecked"));
         // A query to the router sent within the grace period is fine; one sent after is not.
         let soon = query_to("192.168.1.1", 1, 10 * SEC + RESOLVER_CHANGE_GRACE_NS - 1);
         assert!(check(&mut c, &soon, 80 * SEC).is_empty());
@@ -754,9 +889,372 @@ mod resolver_tests {
                 .any(|a| a.rule == RULE_DNS_UNLISTED_RESOLVER),
             "{out:?}"
         );
-        // The change itself is still recorded (and, not allowed, alerted).
-        assert_eq!(notices(&out).len(), 1);
+        // The change itself is still alerted.
+        assert!(notices(&out).is_empty());
         assert_eq!(alerts(&out)[0].rule, RULE_DNS_RESOLVER_CHANGE);
+    }
+
+    fn step(pid: u32, comm: &str, exe: &str) -> crate::lineage::Step {
+        crate::lineage::Step {
+            pid,
+            comm: Some(comm.into()),
+            exe: Some(exe.into()),
+        }
+    }
+
+    fn record(ts: u64, lineage: Vec<crate::lineage::Step>) -> WriterRecord {
+        WriterRecord {
+            timestamp_ns: ts,
+            pid: lineage[0].pid,
+            comm: lineage[0].comm.clone(),
+            lineage,
+            path: "/tmp/resolv.conf".into(),
+        }
+    }
+
+    /// A checker whose resolver tap (`active`) delivers through the returned queue, with the
+    /// resolvers already read.
+    fn with_tap(dir: &Dir, writers: &[&str], active: bool) -> (DnsRuleChecker, Arc<WriterQueue>) {
+        let (c, q, _) = with_tap_full(dir, writers, active, true, None);
+        (c, q)
+    }
+
+    fn with_tap_full(
+        dir: &Dir,
+        writers: &[&str],
+        active: bool,
+        exes: bool,
+        lineage: Option<Arc<crate::lineage::Lineage>>,
+    ) -> (DnsRuleChecker, Arc<WriterQueue>, Arc<Rules>) {
+        dir.write("nameserver 192.168.1.1\n");
+        let mut rs = Ruleset::default();
+        rs.dns_resolver_change.enabled = true;
+        rs.dns_resolver_change.writers = writers.iter().map(|w| w.to_string()).collect();
+        rs.dns_resolvers.resolv_conf = vec![dir.file()];
+        rs.dns_resolvers.allow = vec!["192.0.2.0/24".parse().unwrap()];
+        let rules = Arc::new(Rules::new(rs));
+        let queue = Arc::new(WriterQueue::new(active, exes, lineage));
+        let mut c = DnsRuleChecker::new(Arc::clone(&rules)).with_writers(Arc::clone(&queue));
+        tick(&mut c, SEC);
+        (c, queue, rules)
+    }
+
+    #[test]
+    fn a_change_waits_one_tick_for_its_writer_and_is_then_attributed() {
+        let dir = Dir::new("held");
+        let (mut c, queue) = with_tap(&dir, &["/usr/bin/perl"], true);
+        dir.write("nameserver 192.0.2.53\n");
+        // Seen by stat before the tap reported the write: nothing yet.
+        assert!(tick(&mut c, 2 * SEC).is_empty());
+        queue.push(record(2 * SEC + 1, vec![step(7, "perl", "/usr/bin/perl")]));
+        let out = tick(&mut c, 3 * SEC);
+        let a = alerts(&out);
+        assert_eq!(a.len(), 1, "{out:?}");
+        assert_eq!((a[0].pid, a[0].comm.as_deref()), (Some(7), Some("perl")));
+        assert_eq!(a[0].severity, Severity::Low);
+        assert_eq!(a[0].detail("writer"), Some("perl (pid 7) /usr/bin/perl"));
+        assert_eq!(a[0].detail("lineage"), Some("/usr/bin/perl(7)"));
+        assert_eq!(a[0].detail("writer_allowed"), Some("yes"));
+        assert_eq!(
+            a[0].summary,
+            "DNS resolvers changed: 192.168.1.1 -> 192.0.2.53 (written by perl (pid 7))"
+        );
+        // Reported once.
+        assert!(tick(&mut c, 4 * SEC).is_empty());
+    }
+
+    #[test]
+    fn a_writer_record_that_beat_the_stat_change_is_used_at_once() {
+        let dir = Dir::new("early");
+        let (mut c, queue) = with_tap(&dir, &["/usr/bin/perl"], true);
+        queue.push(record(2 * SEC, vec![step(7, "perl", "/usr/bin/perl")]));
+        dir.write("nameserver 192.0.2.53\n");
+        assert_eq!(alerts(&tick(&mut c, 2 * SEC + 1)).len(), 1);
+    }
+
+    #[test]
+    fn a_shell_started_by_an_allowed_writer_is_allowed() {
+        let dir = Dir::new("ancestor");
+        let (mut c, queue) = with_tap(&dir, &["/usr/bin/perl"], true);
+        dir.write("nameserver 192.0.2.53\n");
+        queue.push(record(
+            2 * SEC,
+            vec![
+                step(21, "sh", "/bin/sh"),
+                step(20, "perl", "/usr/bin/perl"),
+                step(2, "tmux", "/usr/bin/tmux"),
+            ],
+        ));
+        let a = alerts(&tick(&mut c, 2 * SEC))
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].severity, Severity::Low);
+        assert_eq!(a[0].pid, Some(21));
+        assert_eq!(a[0].detail("writer_allowed"), Some("yes"));
+        assert_eq!(
+            a[0].detail("lineage"),
+            Some("/bin/sh(21) <- /usr/bin/perl(20) <- /usr/bin/tmux(2)")
+        );
+
+        // The same shell under another parent is not.
+        dir.write("nameserver 192.168.1.1\n");
+        queue.push(record(
+            3 * SEC,
+            vec![step(31, "sh", "/bin/sh"), step(30, "bash", "/bin/bash")],
+        ));
+        let a = alerts(&tick(&mut c, 3 * SEC))
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(a[0].severity, Severity::High);
+        assert_eq!(a[0].detail("writer_allowed"), Some("no"));
+    }
+
+    #[test]
+    fn one_disallowed_writer_among_allowed_ones_is_the_finding() {
+        let dir = Dir::new("mixed");
+        let (mut c, queue) = with_tap(&dir, &["/usr/bin/perl"], true);
+        dir.write("nameserver 192.0.2.53\n");
+        queue.push(record(2 * SEC, vec![step(7, "perl", "/usr/bin/perl")]));
+        queue.push(record(2 * SEC + 1, vec![step(8, "sh", "/bin/sh")]));
+        queue.push(record(2 * SEC + 2, vec![step(9, "perl", "/usr/bin/perl")]));
+        let a = alerts(&tick(&mut c, 2 * SEC + 3))
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].severity, Severity::High);
+        assert_eq!((a[0].pid, a[0].comm.as_deref()), (Some(8), Some("sh")));
+        assert_eq!(a[0].detail("writer"), Some("sh (pid 8) /bin/sh"));
+        assert_eq!(a[0].detail("writer_allowed"), Some("no"));
+        assert!(
+            a[0].summary.ends_with("(written by sh (pid 8))"),
+            "{}",
+            a[0].summary
+        );
+    }
+
+    #[test]
+    fn without_resolvable_executables_or_after_lost_events_the_writer_is_not_judged() {
+        // No exe helper: lineages carry no executables, so nothing can match `writers`.
+        let dir = Dir::new("noexe");
+        let (mut c, q, _) = with_tap_full(&dir, &["/usr/bin/perl"], true, false, None);
+        dir.write("nameserver 192.0.2.53\n");
+        q.push(record(
+            2 * SEC,
+            vec![crate::lineage::Step {
+                pid: 7,
+                comm: Some("perl".into()),
+                exe: None,
+            }],
+        ));
+        let a = alerts(&tick(&mut c, 2 * SEC))
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!((a[0].severity, a[0].pid), (Severity::Low, Some(7)));
+        assert_eq!(a[0].detail("writer_allowed"), Some("unchecked"));
+
+        // The helper is lost later: the flag turns off at run time.
+        let dir = Dir::new("lostexe");
+        let (mut c, q) = with_tap(&dir, &["/usr/bin/perl"], true);
+        q.set_exes_resolvable(false);
+        dir.write("nameserver 192.0.2.53\n");
+        assert!(tick(&mut c, 2 * SEC).is_empty());
+        let a = alerts(&tick(&mut c, 3 * SEC))
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(a[0].severity, Severity::Low);
+        assert_eq!(a[0].detail("writer_allowed"), Some("unchecked"));
+
+        // The kernel queue overflowed: no record proves nothing until the distrust ends.
+        let dir = Dir::new("overflow");
+        let (mut c, q) = with_tap(&dir, &["/usr/bin/perl"], true);
+        q.distrust_until(30 * SEC);
+        dir.write("nameserver 192.0.2.53\n");
+        let a = alerts(&tick(&mut c, 2 * SEC))
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(a[0].severity, Severity::Low);
+        assert_eq!(a[0].detail("writer_allowed"), Some("unchecked"));
+        dir.write("nameserver 192.168.1.1\n");
+        assert!(tick(&mut c, 40 * SEC).is_empty());
+        let a = alerts(&tick(&mut c, 41 * SEC))
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(a[0].detail("writer_allowed"), Some("no"));
+    }
+
+    #[test]
+    fn an_unknown_lineage_step_is_completed_from_the_exec_table_one_tick_later() {
+        let dir = Dir::new("complete");
+        let table = Arc::new(crate::lineage::Lineage::new(16));
+        let (mut c, q, _) = with_tap_full(
+            &dir,
+            &["/usr/bin/perl"],
+            true,
+            true,
+            Some(Arc::clone(&table)),
+        );
+        dir.write("nameserver 192.0.2.53\n");
+        // The write is reported before the exec record of its (exited) writer arrives.
+        q.push(WriterRecord {
+            timestamp_ns: 2 * SEC,
+            pid: 31,
+            comm: None,
+            lineage: vec![crate::lineage::Step {
+                pid: 31,
+                comm: None,
+                exe: None,
+            }],
+            path: "/tmp/resolv.conf".into(),
+        });
+        assert!(tick(&mut c, 2 * SEC).is_empty(), "held for the exec record");
+        table.record_exec(
+            31,
+            crate::lineage::ProcInfo {
+                comm: "sh".into(),
+                ppid: 30,
+                exe: Some("/bin/sh".into()),
+                started_ns: None,
+            },
+            2 * SEC,
+        );
+        table.record_exec(
+            30,
+            crate::lineage::ProcInfo {
+                comm: "perl".into(),
+                ppid: 1,
+                exe: Some("/usr/bin/perl".into()),
+                started_ns: None,
+            },
+            2 * SEC,
+        );
+        let a = alerts(&tick(&mut c, 3 * SEC))
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(a.len(), 1);
+        assert_eq!(
+            (a[0].severity, a[0].comm.as_deref()),
+            (Severity::Low, Some("sh"))
+        );
+        assert_eq!(
+            a[0].detail("lineage"),
+            Some("/bin/sh(31) <- /usr/bin/perl(30)")
+        );
+        assert_eq!(a[0].detail("writer_allowed"), Some("yes"));
+    }
+
+    #[test]
+    fn reconfiguring_the_files_reports_the_change_that_was_held() {
+        let dir = Dir::new("reconf");
+        let (mut c, _q, rules) = with_tap_full(&dir, &[], true, true, None);
+        dir.write("nameserver 192.0.2.53\n");
+        assert!(tick(&mut c, 2 * SEC).is_empty());
+        let mut rs = rules.read().clone();
+        rs.dns_resolvers.resolv_conf = vec![dir.0.join("other.conf")];
+        rs.dns_unlisted_resolver.enabled = true;
+        rules.replace(rs);
+        // A query judged before the next tick re-reads the (now different) files: the held
+        // change is reported first, from the files it was seen in.
+        let out = check(&mut c, &query_to("203.0.113.9", 3, 3 * SEC), 3 * SEC);
+        let a: Vec<_> = alerts(&out)
+            .into_iter()
+            .filter(|a| a.rule == RULE_DNS_RESOLVER_CHANGE)
+            .collect();
+        assert_eq!(a.len(), 1, "{out:?}");
+        assert_eq!(a[0].detail("new"), Some("192.0.2.53"));
+        assert_eq!(a[0].detail("files"), Some(dir.file().to_str().unwrap()));
+        assert_eq!(notices(&out).len(), 1, "{out:?}");
+        // Nothing is left held for the next tick.
+        assert!(alerts(&tick(&mut c, 4 * SEC)).is_empty());
+    }
+
+    #[test]
+    fn no_writer_record_with_writers_set_is_the_writer_severity() {
+        let dir = Dir::new("unknown");
+        let (mut c, _queue) = with_tap(&dir, &["/usr/bin/perl"], true);
+        dir.write("nameserver 192.0.2.53\n");
+        assert!(tick(&mut c, 2 * SEC).is_empty());
+        let out = tick(&mut c, 3 * SEC);
+        let a = alerts(&out);
+        assert_eq!(a.len(), 1);
+        assert_eq!((a[0].severity, a[0].pid), (Severity::High, None));
+        assert_eq!(a[0].detail("writer"), Some("unknown"));
+        assert_eq!(a[0].detail("lineage"), None);
+        assert_eq!(a[0].detail("writer_allowed"), Some("no"));
+    }
+
+    #[test]
+    fn without_a_tap_or_writers_the_writer_is_not_judged() {
+        let dir = Dir::new("noscore");
+        // Tap not running: no hold, no writer severity.
+        let (mut c, _q) = with_tap(&dir, &["/usr/bin/perl"], false);
+        dir.write("nameserver 192.0.2.53\n");
+        let a = alerts(&tick(&mut c, 2 * SEC))
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].severity, Severity::Low);
+        assert_eq!(a[0].detail("writer_allowed"), Some("unchecked"));
+
+        // Tap running, `writers` empty: a disallowed-looking writer is only attribution.
+        let dir = Dir::new("nowriters");
+        let (mut c, q) = with_tap(&dir, &[], true);
+        dir.write("nameserver 192.0.2.53\n");
+        q.push(record(2 * SEC, vec![step(5, "sh", "/bin/sh")]));
+        let a = alerts(&tick(&mut c, 2 * SEC))
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!((a[0].severity, a[0].pid), (Severity::Low, Some(5)));
+        assert_eq!(a[0].detail("writer_allowed"), Some("unchecked"));
+    }
+
+    #[test]
+    fn severity_is_the_highest_of_added_server_and_writer() {
+        let dir = Dir::new("max");
+        let (mut c, q) = with_tap(&dir, &["/usr/bin/perl"], true);
+        // An unallowed server written by an allowed writer: the server's severity.
+        dir.write("nameserver 203.0.113.53\n");
+        q.push(record(2 * SEC, vec![step(7, "perl", "/usr/bin/perl")]));
+        let a = alerts(&tick(&mut c, 2 * SEC))
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(a[0].severity, Severity::Medium);
+        assert_eq!(a[0].detail("added"), Some("203.0.113.53"));
+        // By another writer: the writer's.
+        dir.write("nameserver 203.0.113.54\n");
+        q.push(record(3 * SEC, vec![step(8, "sh", "/bin/sh")]));
+        let a = alerts(&tick(&mut c, 3 * SEC))
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(a[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn a_stale_writer_record_is_not_blamed_for_a_later_change() {
+        let dir = Dir::new("stale");
+        let (mut c, q) = with_tap(&dir, &["/usr/bin/perl"], true);
+        // Written (and unchanged in content) long before the change.
+        q.push(record(2 * SEC, vec![step(7, "perl", "/usr/bin/perl")]));
+        tick(&mut c, 3 * SEC);
+        dir.write("nameserver 192.0.2.53\n");
+        assert!(tick(&mut c, 60 * SEC).is_empty());
+        let a = alerts(&tick(&mut c, 61 * SEC))
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!((a[0].pid, a[0].severity), (None, Severity::High));
     }
 
     #[test]

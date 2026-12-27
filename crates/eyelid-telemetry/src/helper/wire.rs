@@ -9,6 +9,8 @@
 //! - `2` read a privileged sysfs attribute (3 + n bytes): tag, `path_len: u16 LE` (1..=4096),
 //!   `path: [u8; n]` (no NUL). Answered with an [`AttrResponse`] (3 + m bytes): `status: u8`,
 //!   `data_len: u16 LE` (0 unless the status is ok), `data: [u8; m]` (at most 4096).
+//! - `3` the executable path of a process, no hashing (21 bytes, the same body as tag `1`), sent
+//!   on the attribute channel. Answered with an [`AttrResponse`] whose data is the path.
 
 /// Kernel `TASK_COMM_LEN`.
 pub const COMM_LEN: usize = 16;
@@ -20,6 +22,8 @@ pub const MAX_PATH_LEN: usize = 4096;
 pub const TAG_RESOLVE: u8 = 1;
 /// Tag of a sysfs attribute read request.
 pub const TAG_READ_SYS_ATTR: u8 = 2;
+/// Tag of an executable path request (no hashing).
+pub const TAG_EXE_PATH: u8 = 3;
 /// Longest attribute path accepted (Linux `PATH_MAX`).
 pub const MAX_ATTR_PATH_LEN: usize = 4096;
 /// Most attribute bytes the helper returns.
@@ -71,6 +75,8 @@ impl Request {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     Resolve(Request),
+    /// The path of the executable only; answered with an [`AttrResponse`].
+    ExePath(Request),
     /// Raw path bytes; the helper validates them, the decoder only bounds them.
     ReadSysAttr(Vec<u8>),
 }
@@ -83,6 +89,12 @@ impl Message {
             Self::Resolve(req) => {
                 let mut out = Vec::with_capacity(1 + REQUEST_LEN);
                 out.push(TAG_RESOLVE);
+                out.extend_from_slice(&req.encode());
+                Some(out)
+            }
+            Self::ExePath(req) => {
+                let mut out = Vec::with_capacity(1 + REQUEST_LEN);
+                out.push(TAG_EXE_PATH);
                 out.extend_from_slice(&req.encode());
                 Some(out)
             }
@@ -103,6 +115,7 @@ impl Message {
         let (&tag, body) = buf.split_first()?;
         match tag {
             TAG_RESOLVE => Request::decode(body).map(Self::Resolve),
+            TAG_EXE_PATH => Request::decode(body).map(Self::ExePath),
             TAG_READ_SYS_ATTR => {
                 if body.len() < 2 {
                     return None;
@@ -274,6 +287,19 @@ mod tests {
             hash: [0xAA; 32],
             path: path.to_string(),
         }
+    }
+
+    #[test]
+    fn exe_path_is_its_own_tag_with_the_resolve_body() {
+        let req = Request::new(7, "sh");
+        let wire = Message::ExePath(req).encode().unwrap();
+        assert_eq!(wire[0], TAG_EXE_PATH);
+        assert_eq!(&wire[1..], &req.encode());
+        assert_eq!(Message::decode(&wire), Some(Message::ExePath(req)));
+        let mut as_resolve = wire.clone();
+        as_resolve[0] = TAG_RESOLVE;
+        assert_eq!(Message::decode(&as_resolve), Some(Message::Resolve(req)));
+        assert_eq!(Message::decode(&wire[..wire.len() - 1]), None);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use super::*;
 use crate::helper::socketpair;
-use crate::helper::wire::{Message, MAX_MESSAGE_LEN};
+use crate::helper::wire::{self, Message, MAX_MESSAGE_LEN};
 use std::os::fd::AsRawFd;
 use std::thread::JoinHandle;
 
@@ -233,4 +233,53 @@ fn resolve_and_attr_reads_interleave_from_two_threads() {
     for s in servers {
         s.join().unwrap();
     }
+}
+
+#[test]
+fn exe_path_rides_the_attr_channel_and_never_touches_hashing() {
+    let (attr, t) = fake_channel(vec![ok(b"/usr/bin/perl"), ok(b"\xff\xfe")]);
+    let (resolve, _keep) = silent_channel();
+    let c = client(resolve, attr, 2000);
+    assert_eq!(c.exe_path(7, "perl").as_deref(), Some("/usr/bin/perl"));
+    // Not UTF-8: no path.
+    assert_eq!(c.exe_path(7, "perl"), None);
+    let seen = t.join().unwrap();
+    assert_eq!(
+        seen[0],
+        Some(Message::ExePath(wire::Request::new(7, "perl")))
+    );
+    assert!(c.is_connected());
+}
+
+#[test]
+fn a_failed_exe_path_lookup_does_not_disconnect_hashing() {
+    let (attr, t) = fake_channel(vec![AttrResponse::failed(AttrStatus::Error).encode()]);
+    let (resolve, _keep) = silent_channel();
+    let c = client(resolve, attr, 2000);
+    assert_eq!(c.exe_path(7, "gone"), None);
+    t.join().unwrap();
+    assert!(c.is_connected());
+    // A timeout of the path lookup disables only the attribute channel.
+    let (attr, _keep_a) = silent_channel();
+    let (resolve, _keep_r) = silent_channel();
+    let c = client(resolve, attr, 50);
+    assert_eq!(c.exe_path(7, "slow"), None);
+    assert!(c.is_connected());
+}
+
+#[test]
+fn is_connected_does_not_wait_for_a_resolve_in_progress_and_sees_a_lost_helper() {
+    let (r_daemon, r_helper) = socketpair().unwrap();
+    let (a_daemon, _a_helper) = socketpair().unwrap();
+    let c = client(r_daemon, a_daemon, 2000);
+    // A resolve the helper never answers holds the lock for the whole reply timeout.
+    let busy = c.clone();
+    let t = std::thread::spawn(move || busy.resolve(1, "x"));
+    std::thread::sleep(Duration::from_millis(100));
+    let start = std::time::Instant::now();
+    assert!(c.is_connected());
+    assert!(start.elapsed() < Duration::from_millis(500));
+    drop(r_helper);
+    assert_eq!(t.join().unwrap(), Resolution::Disconnected);
+    assert!(!c.is_connected());
 }

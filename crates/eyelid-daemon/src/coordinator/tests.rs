@@ -945,7 +945,8 @@ fn build_ruleset_fills_every_rule_from_the_config() {
          [dns_blocklist]\nblocklist = \"{}\"\nseverity = \"critical\"\n\
          [dns_conflicting_response]\nseverity = \"high\"\n\
          [dns_unlisted_resolver]\nallow = \"100.64.0.0/10\"\nresolv_conf = \"/srv/resolv.conf\"\nignore_loopback = false\n\
-         [dns_resolver_change]\nenabled = false\nseverity = \"low\"\n",
+         [dns_resolver_change]\nenabled = false\nseverity = \"low\"\n\
+         allowed_severity = \"medium\"\nwriters = \"/usr/bin/perl\"\nwriter_severity = \"critical\"\n",
         blocklist.display()
     ))
     .unwrap();
@@ -971,6 +972,15 @@ fn build_ruleset_fills_every_rule_from_the_config() {
     assert_eq!(
         rs.dns_resolver_change.severity,
         eyelid_common::Severity::Low
+    );
+    assert_eq!(
+        rs.dns_resolver_change.allowed_severity,
+        eyelid_common::Severity::Medium
+    );
+    assert_eq!(rs.dns_resolver_change.writers, ["/usr/bin/perl"]);
+    assert_eq!(
+        rs.dns_resolver_change.writer_severity,
+        eyelid_common::Severity::Critical
     );
     assert!(!rs.hash_mismatch.enabled && !rs.new_listener.enabled);
     assert!(rs.fileless_exec.enabled);

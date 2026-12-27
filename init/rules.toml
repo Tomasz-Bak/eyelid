@@ -145,14 +145,25 @@ resolv_conf = "/etc/resolv.conf /run/systemd/resolve/resolv.conf"
 allow = ""
 ignore_loopback = true
 
-# dns_resolver_change: the resolv_conf files (see dns_unlisted_resolver) now list a resolver that
-# is not in [dns_unlisted_resolver] allow. Every change of the resolvers is also logged as a
-# "DNS resolvers changed: old -> new (from files)" notice, allowed or not. Something rewriting resolv.conf to
-# its own server is how DNS gets hijacked on a host; a VPN connecting does the same, so list the
-# VPN's and the home network's resolvers in allow to keep their changes quiet.
+# dns_resolver_change: the resolvers of the resolv_conf files (see dns_unlisted_resolver) changed.
+# Something rewriting resolv.conf to its own server is how DNS gets hijacked on a host; a VPN or
+# DHCP client reconnecting does the same, so every change is an alert and the severity tells them
+# apart (the highest applies):
+#   severity          the change adds a resolver outside [dns_unlisted_resolver] allow
+#   allowed_severity  any other change
+#   writer_severity   writers is set and a process that wrote the files, with none of its
+#                     ancestors, runs one of the executables in writers (or no writer was seen)
+# The writer comes from a fanotify watch on the directories of the resolv_conf files and of their
+# symlink targets (needs root at start; without it the writer is unknown and writers is not
+# checked; also unchecked without the exe helper (--no-bpf) and for 60 s after the kernel queue
+# overflowed). writers: space-separated absolute executable paths, empty = not checked. Allowed
+# resolvers: list the VPN's and the home network's in [dns_unlisted_resolver] allow.
 [dns_resolver_change]
 enabled = true
 severity = "medium"
+allowed_severity = "low"
+writer_severity = "high"
+# writers = "/usr/sbin/NetworkManager /usr/lib/systemd/systemd-resolved /usr/sbin/dhclient"
 
 # ---- hardware and USB ----------------------------------------------------------------------
 # These rules compare the machine's hardware with the audited baseline /etc/eyelid/hardware.toml

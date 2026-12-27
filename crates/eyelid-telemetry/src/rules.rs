@@ -35,7 +35,7 @@ pub const RULE_DNS_BLOCKLIST: &str = "dns_blocklist";
 pub const RULE_DNS_CONFLICTING_RESPONSE: &str = "dns_conflicting_response";
 /// DNS query to a server that is neither a configured resolver nor allowed.
 pub const RULE_DNS_UNLISTED_RESOLVER: &str = "dns_unlisted_resolver";
-/// The configured resolvers changed to include one that is not allowed.
+/// The resolvers of the resolver files changed (severity by what was added and who wrote them).
 pub const RULE_DNS_RESOLVER_CHANGE: &str = "dns_resolver_change";
 
 /// Default resolver configuration files: the system one, and systemd-resolved's list of
@@ -250,12 +250,18 @@ impl Default for DnsUnlistedResolverRule {
     }
 }
 
-/// `dns_resolver_change`: the resolver files changed and now list a server outside `allow`.
-/// Every change is also recorded as a notice.
+/// `dns_resolver_change`: the resolver files changed. Every change is an alert: `severity` when
+/// it adds a server outside `allow`, `allowed_severity` otherwise, `writer_severity` when
+/// `writers` is set and a process that wrote the files has no ancestor (or itself) running one of them;
+/// the highest applies.
 #[derive(Debug, Clone)]
 pub struct DnsResolverChangeRule {
     pub enabled: bool,
     pub severity: Severity,
+    pub allowed_severity: Severity,
+    /// Absolute executable paths allowed to write the resolver files; empty: not checked.
+    pub writers: Vec<String>,
+    pub writer_severity: Severity,
 }
 
 impl Default for DnsResolverChangeRule {
@@ -263,6 +269,9 @@ impl Default for DnsResolverChangeRule {
         Self {
             enabled: false,
             severity: Severity::Medium,
+            allowed_severity: Severity::Low,
+            writers: Vec::new(),
+            writer_severity: Severity::High,
         }
     }
 }

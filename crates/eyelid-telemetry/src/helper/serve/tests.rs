@@ -281,3 +281,42 @@ fn serve_answers_each_channel_and_ignores_requests_on_the_wrong_one() {
     drop(resolve);
     thread.join().unwrap().unwrap();
 }
+
+#[test]
+fn exe_path_names_the_executable_without_hashing_and_checks_the_comm() {
+    let pid = std::process::id();
+    let comm = String::from_utf8(fs::read("/proc/self/comm").unwrap()).unwrap();
+    let comm = comm.trim_end();
+    let want = fs::read_link("/proc/self/exe").unwrap();
+
+    let ok = Resolver::exe_path(&Request::new(pid, comm));
+    assert_eq!(ok.status, AttrStatus::Ok);
+    assert_eq!(ok.data, want.as_os_str().as_bytes());
+    // A reused pid (another comm) and a process that is gone are refused.
+    assert_eq!(
+        Resolver::exe_path(&Request::new(pid, "not-this")).status,
+        AttrStatus::Error
+    );
+    assert_eq!(
+        Resolver::exe_path(&Request::new(u32::MAX, comm)).status,
+        AttrStatus::Error
+    );
+
+    // Over the sockets: served on the attribute channel only.
+    let (resolve, helper_r) = socketpair().unwrap();
+    let (attr_c, helper_a) = socketpair().unwrap();
+    let thread = std::thread::spawn(move || serve_with(helper_r, helper_a, 4, test_allowed));
+    let msg = Message::ExePath(Request::new(pid, comm)).encode().unwrap();
+    let mut buf = [0u8; 8192];
+    send_retry(attr_c.as_raw_fd(), &msg).unwrap();
+    let n = recv_retry(attr_c.as_raw_fd(), &mut buf).unwrap();
+    assert_eq!(AttrResponse::decode(&buf[..n]), Some(ok));
+    send_retry(resolve.as_raw_fd(), &msg).unwrap();
+    let n = recv_retry(resolve.as_raw_fd(), &mut buf).unwrap();
+    assert_eq!(
+        Response::decode(&buf[..n]),
+        Some(Response::failed(Status::Unreadable))
+    );
+    drop(resolve);
+    thread.join().unwrap().unwrap();
+}

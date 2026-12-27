@@ -718,6 +718,7 @@ EOF
     # Detection rules, all seven new ones with test-friendly settings. Run 1 is the only run that
     # triggers them; the later runs only start with the same files.
     mkdir "$work/wdx" "$work/allowed"
+    perl_exe="$(readlink -f "$(command -v perl)")"
     printf '# test blocklist\nok.example\n' >"$work/blocklist.txt"
     cat >"$work/rules.toml" <<EOF
 [fileless_exec]
@@ -741,6 +742,7 @@ resolv_conf = "$work/resolv.conf"
 allow = "127.0.0.4"
 ignore_loopback = false
 [dns_resolver_change]
+writers = "$perl_exe"
 EOF
     # The configured resolver is the mock on 127.0.0.1; 127.0.0.2 is a second, unlisted one and
     # 127.0.0.4 an allowed test responder that answers conflict.example twice (differently) and
@@ -830,8 +832,15 @@ EOF
     dig @127.0.0.2 ok.example +tries=1 +time=2 >/dev/null || fail "second mock resolver did not answer"
     # Late window: answered after the 5 s timeout, still paired with its query.
     dig @127.0.0.4 late.example +noedns +tries=1 +time=10 >/dev/null || fail "test responder did not answer late.example"
-    # dns_resolver_change, and the resolver file re-read before a query is judged: the file now
-    # names 127.0.0.2 and the next query goes there at once (no second unlisted alert).
+    # dns_resolver_change with its writer (`writers` lists perl): perl adds the allowed 127.0.0.4
+    # (low, writer allowed); the tick plus the one-tick hold for the writer record pass before the
+    # next rewrite.
+    perl -e 'open(my $f, ">", "$ARGV[0].new") or die; print $f "nameserver 127.0.0.1\nnameserver 127.0.0.4\n"; close($f);
+        chmod(0644, "$ARGV[0].new"); rename("$ARGV[0].new", $ARGV[0]) or die' "$work/resolv.conf"
+    sleep 4
+    # mv, not a listed writer, names 127.0.0.2 (not allowed: high), and the resolver file is
+    # re-read before a query is judged: the next query goes there at once (no second unlisted
+    # alert).
     printf 'nameserver 127.0.0.1\nnameserver 127.0.0.2\n' >"$work/resolv.conf.new"
     chmod 0644 "$work/resolv.conf.new"
     mv -f "$work/resolv.conf.new" "$work/resolv.conf"
@@ -924,21 +933,25 @@ EOF
     alert_has dns_blocklist "DNS query for blocklisted domain ok.example"
     alert_has dns_conflicting_response "two different DNS responses for conflict.example (A) from 127.0.0.4:53"
     alert_has dns_unlisted_resolver "DNS query for ok.example to 127.0.0.2:53, which is not a configured resolver"
-    alert_has dns_resolver_change "DNS resolvers changed to include 127.0.0.2, which is not an allowed resolver"
+    grep -F "  LOW  dns_resolver_change  " "$work/alerts.txt" \
+        | grep -qF "DNS resolvers changed: 127.0.0.1 -> 127.0.0.1 127.0.0.4 (written by perl (pid " \
+        || { cat "$work/alerts.txt" >&2; fail "dns_resolver_change: want a low alert for the rewrite by perl (an allowed writer)"; }
+    grep -F "  HIGH  dns_resolver_change  " "$work/alerts.txt" \
+        | grep -qF "DNS resolvers changed: 127.0.0.1 127.0.0.4 -> 127.0.0.1 127.0.0.2 (written by mv (pid " \
+        || { cat "$work/alerts.txt" >&2; fail "dns_resolver_change: want a high alert for the rewrite by mv (not in writers)"; }
     [ "$(grep -cF "  dns_unlisted_resolver  " "$work/alerts.txt")" -eq 1 ] || {
         cat "$work/alerts.txt" >&2
         fail "dns_unlisted_resolver: want exactly one alert (127.0.0.2 before it was listed; 127.0.0.4 is allowed)"
     }
     grep -qF "DNS resolvers: 127.0.0.1 (from $work/resolv.conf)" "$work/summary.txt" \
-        && grep -qF "DNS resolvers changed: 127.0.0.1 -> 127.0.0.1 127.0.0.2 (from $work/resolv.conf)" "$work/summary.txt" \
-        || { sed -n '/^Notices$/,/^$/p' "$work/summary.txt" >&2; fail "resolver notices missing"; }
+        || { sed -n '/^Notices$/,/^$/p' "$work/summary.txt" >&2; fail "resolver notice missing"; }
     # The late answer is a second event of its query: no response at the timeout, then NOERROR
     # with the real latency (over 5 s), never unsolicited.
     "$L" filter --type dns_query --domain late.example "$LOG" >"$work/late.txt"
     grep -q -- '-> NO-RESPONSE' "$work/late.txt" && ! grep -qF '[unsolicited]' "$work/late.txt" \
         && grep -- '-> NOERROR' "$work/late.txt" | grep -qE '\(([5-9][0-9]{6}|[0-9]{8,})µs\)' \
         || { cat "$work/late.txt" >&2; fail "late.example: want a NO-RESPONSE event and a late NOERROR one (latency > 5 s), none unsolicited"; }
-    ok "DNS security: conflicting responses, an unlisted resolver (once), a resolver change with its notices, a late answer paired with its query"
+    ok "DNS security: conflicting responses, an unlisted resolver (once), resolver changes attributed to their writers (allowed: low, not allowed: high), a late answer paired with its query"
     "$L" filter --type process_exec --comm wd-ok "$LOG" | grep -q . || fail "allowlisted exec was not logged"
     if grep -qF "$work/allowed" "$work/alerts.txt"; then cat "$work/alerts.txt" >&2; fail "writable_dir_exec alerted on an allow_paths binary"; fi
     ok "all seven detection rules alert; allow_paths exec stays silent"

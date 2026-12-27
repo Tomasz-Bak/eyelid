@@ -899,12 +899,41 @@ impl Default for DnsBlocklistConfig {
 }
 
 /// Settings of a rule section that has only `enabled` and `severity`
-/// (`[dns_conflicting_response]`, `[dns_resolver_change]`).
+/// (`[dns_conflicting_response]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlainRuleConfig {
     pub enabled: bool,
     pub severity: Severity,
 }
+
+/// Settings of the `[dns_resolver_change]` section of `rules.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsResolverChangeConfig {
+    pub enabled: bool,
+    /// Severity of a change that adds a server outside `[dns_unlisted_resolver] allow`.
+    pub severity: Severity,
+    /// Severity of every other change.
+    pub allowed_severity: Severity,
+    /// Absolute executable paths allowed to write the resolver files; empty: not checked.
+    pub writers: Vec<String>,
+    /// Severity of a change a process outside `writers` (with all its ancestors) made.
+    pub writer_severity: Severity,
+}
+
+impl Default for DnsResolverChangeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            severity: Severity::Medium,
+            allowed_severity: Severity::Low,
+            writers: Vec::new(),
+            writer_severity: Severity::High,
+        }
+    }
+}
+
+/// Most entries `[dns_resolver_change] writers` may hold.
+const MAX_RESOLVER_WRITERS: usize = 256;
 
 /// Settings of the `[dns_unlisted_resolver]` section of `rules.toml`; `resolv_conf` and
 /// `allow` are also used by `[dns_resolver_change]` (defaults when this section is absent).
@@ -1015,7 +1044,7 @@ pub struct RulesConfig {
     /// The `[dns_unlisted_resolver]` section, if present.
     pub dns_unlisted_resolver: Option<DnsUnlistedResolverConfig>,
     /// The `[dns_resolver_change]` section, if present.
-    pub dns_resolver_change: Option<PlainRuleConfig>,
+    pub dns_resolver_change: Option<DnsResolverChangeConfig>,
     /// The `[hardware_change]` section, if present.
     pub hardware_change: Option<HardwareChangeConfig>,
     /// The `[usb_unknown_device]` section, if present.
@@ -1135,10 +1164,9 @@ impl RulesConfig {
                             .get_or_insert_with(Default::default);
                     }
                     "dns_resolver_change" => {
-                        rules.dns_resolver_change.get_or_insert(PlainRuleConfig {
-                            enabled: true,
-                            severity: Severity::Medium,
-                        });
+                        rules
+                            .dns_resolver_change
+                            .get_or_insert_with(Default::default);
                     }
                     "hardware_change" => {
                         rules.hardware_change.get_or_insert_with(Default::default);
@@ -1254,15 +1282,40 @@ impl RulesConfig {
                         rule.blocklist = non_empty_path(&qualified, val)?;
                     }
                 }
-                "dns_conflicting_response" | "dns_resolver_change" => {
-                    let rule = if name == "dns_conflicting_response" {
-                        rules.dns_conflicting_response.as_mut()
-                    } else {
-                        rules.dns_resolver_change.as_mut()
-                    }
-                    .expect("created at the section header");
+                "dns_conflicting_response" => {
+                    let rule = rules
+                        .dns_conflicting_response
+                        .as_mut()
+                        .expect("created at the section header");
                     if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
                         return Err(unknown());
+                    }
+                }
+                "dns_resolver_change" => {
+                    let rule = rules
+                        .dns_resolver_change
+                        .as_mut()
+                        .expect("created at the section header");
+                    if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
+                        match key {
+                            "allowed_severity" => {
+                                rule.allowed_severity = parse_severity(&qualified, val)?
+                            }
+                            "writer_severity" => {
+                                rule.writer_severity = parse_severity(&qualified, val)?
+                            }
+                            "writers" => {
+                                let writers = parse_abs_paths(&qualified, val)?;
+                                if writers.len() > MAX_RESOLVER_WRITERS {
+                                    return Err(invalid(
+                                        &qualified,
+                                        format!("at most {MAX_RESOLVER_WRITERS} entries"),
+                                    ));
+                                }
+                                rule.writers = writers;
+                            }
+                            _ => return Err(unknown()),
+                        }
                     }
                 }
                 "dns_unlisted_resolver" => {
@@ -1331,17 +1384,19 @@ fn common_key(
 ) -> Result<bool, ConfigError> {
     match key {
         "enabled" => *enabled = parse_bool(qualified, val)?,
-        "severity" => {
-            *severity = val.parse().map_err(|_| {
-                invalid(
-                    qualified,
-                    format!("unknown severity '{val}', expected low, medium, high or critical"),
-                )
-            })?;
-        }
+        "severity" => *severity = parse_severity(qualified, val)?,
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+fn parse_severity(qualified: &str, val: &str) -> Result<Severity, ConfigError> {
+    val.parse().map_err(|_| {
+        invalid(
+            qualified,
+            format!("unknown severity '{val}', expected low, medium, high or critical"),
+        )
+    })
 }
 
 fn non_empty_path(key: &str, val: &str) -> Result<PathBuf, ConfigError> {

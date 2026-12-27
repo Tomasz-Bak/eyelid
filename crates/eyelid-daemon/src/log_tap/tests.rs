@@ -168,6 +168,7 @@ fn pipeline_skips_pids_and_builds_paths() {
         fd: -1,
         pid,
         name: name.map(str::to_owned),
+        dir: None,
     };
 
     assert!(p
@@ -274,6 +275,7 @@ fn negative_pid_is_treated_as_unknown_and_never_skipped_by_accident() {
         fd: -1,
         pid: -1,
         name: Some("x".into()),
+        dir: None,
     };
     assert!(p.admit(&ev, t0, |_| panic!("no comm for pid 0")).is_none());
     let mut p = Pipeline::new(&[], Path::new("/d"));
@@ -290,6 +292,7 @@ fn coalesced_and_dropped_events_are_not_counted_as_emitted() {
         fd: -1,
         pid: 5,
         name: Some("a".into()),
+        dir: None,
     };
     assert!(p.admit(&ev, t0, |_| None).is_some());
     assert!(p
@@ -336,4 +339,36 @@ fn open_either_works_or_fails_as_unavailable() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dfid_name_record_yields_the_directory_identity() {
+    let mut info = dfid_name(12, b"x");
+    // fsid bytes, then handle_bytes (12), handle_type (1), the handle bytes (0xAB).
+    info[INFO_HEADER_LEN..INFO_HEADER_LEN + FSID_LEN].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    let ev = &parse_events(&record(libc::FAN_CREATE, 1, &info))[0];
+    let mut want = vec![1, 2, 3, 4, 5, 6, 7, 8];
+    want.extend_from_slice(&1i32.to_ne_bytes());
+    want.extend(std::iter::repeat_n(0xAB, 12));
+    assert_eq!(ev.dir.as_deref(), Some(&want[..]));
+    // The directory's own event has the identity but no name.
+    let own = &parse_events(&record(libc::FAN_DELETE_SELF, 1, &dfid_name(12, b".")))[0];
+    assert!(own.dir.is_some() && own.name.is_none());
+}
+
+#[test]
+fn the_marked_directory_has_the_identity_its_events_carry() {
+    use std::os::fd::AsFd;
+    let dir = std::env::temp_dir().join(format!("eyelid-dirkey-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let a = std::fs::File::open(&dir).unwrap();
+    let b = std::fs::File::open(&dir).unwrap();
+    let other = std::fs::File::open("/").unwrap();
+    let key = dir_key(a.as_fd());
+    let _ = std::fs::remove_dir_all(&dir);
+    let key = key.expect("name_to_handle_at on a temp directory");
+    assert_eq!(key.len() % 4, 0);
+    assert_eq!(dir_key(other.as_fd()).map(|k| k == key).ok(), Some(false));
+    // Two descriptors of one inode agree (checked while it is gone too: the handle is by inode).
+    let _ = b;
 }

@@ -641,22 +641,65 @@ One alert per client process and server every 10 minutes; details
 .TP
 .B dns_resolver_change
 (on, medium)
-The
+The resolvers of the
 .B resolv_conf
 files of
 .B [dns_unlisted_resolver]
-(its defaults when that section is absent) now list a resolver that is not in
-its
-.BR allow .
-Every change of the resolvers, allowed or not, is logged as a
-.B "DNS resolvers changed: OLD -> NEW (from FILES)"
-notice.
+(its defaults when that section is absent) changed.
+Every change is an alert; the highest applicable severity is used:
+.B severity
+(default medium) when it adds a resolver that is not in
+.BR allow ,
+.B allowed_severity
+(default low) otherwise, and
+.B writer_severity
+(default high) when
+.B writers
+is set and a process that wrote the files, together with all its ancestors, runs none of those
+executables (including no writer seen at all).
+Key
+.BR writers :
+space\-separated absolute executable paths, at most 256, default empty: not checked.
+The writer comes from a
+.BR fanotify (7)
+watch on the directories of the
+.B resolv_conf
+files and of every symlink target along their chains, opened at start while root
+and only when the rule is enabled; without it (reason in the notice
+.BR "resolver writer watch disabled: REASON" )
+the writer is unknown and
+.B writers
+is not checked.
+.B writers
+is also not checked (details:
+.BR "writer_allowed unchecked" )
+while executables cannot be resolved (the exe helper is absent, as with
+.BR \-\-no\-bpf ,
+or was lost) and for 60 seconds after the kernel event queue overflowed (a notice in the
+.B rules
+category).
+When it is checked, every process that wrote the files during the change must be allowed;
+the first one that is not is reported as the writer.
+A resolver tap that stops on a read error does the same, with a notice.
+The process is followed up to eight ancestors (not pid 1), from the exec records
+the daemon keeps for 30 seconds after an exit, else from
+.IR /proc .
+The alert's pid and comm are the writer's.
 Details:
 .BR old ,
 .BR new ,
 .B added
 (the resolvers that are not allowed),
-.BR files .
+.BR files ,
+.B writer
+.RI ( "comm (pid N) exe" ),
+.B lineage
+.RI ( "exe(pid) <- exe(pid) ..." ),
+.B writer_allowed
+.RI ( yes ,
+.IR no ,
+or
+.IR unchecked ).
 The resolver files are watched by the DNS capture thread, so
 .B dns_unlisted_resolver
 and

@@ -155,6 +155,38 @@ impl HelperClient {
         }
     }
 
+    /// Whether executables can still be resolved: the resolve channel has not failed.
+    /// Never waits: a resolve in progress (a slow hash) counts as connected.
+    pub fn is_connected(&self) -> bool {
+        match self.resolve.try_lock() {
+            Ok(link) => !link.disconnected,
+            Err(std::sync::TryLockError::Poisoned(p)) => !p.into_inner().disconnected,
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        }
+    }
+
+    /// The path of the executable of `pid` (which runs with command name `comm`), without
+    /// hashing it. Rides the attribute channel, so it never delays or disconnects hashing;
+    /// `None` when the process is gone, was replaced, or the helper is unavailable.
+    pub fn exe_path(&self, pid: u32, comm: &str) -> Option<String> {
+        let wire = Message::ExePath(Request::new(pid, comm)).encode()?;
+        let mut link = lock(&self.attr);
+        if link.disconnected {
+            return None;
+        }
+        match round_trip_raw(&link, &wire, MAX_ATTR_RESPONSE_LEN, AttrResponse::decode) {
+            Ok(AttrResponse {
+                status: AttrStatus::Ok,
+                data,
+            }) => String::from_utf8(data).ok(),
+            Ok(_) => None,
+            Err(_) => {
+                link.disconnected = true;
+                None
+            }
+        }
+    }
+
     /// Reads a root-only sysfs attribute (at most 4096 bytes) through the helper. `None` when
     /// the helper denied the path (not on its allowlist), could not read it, or is gone. A
     /// denial or read error leaves the channel usable; a timeout or malformed reply disables

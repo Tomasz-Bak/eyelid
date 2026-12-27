@@ -267,7 +267,7 @@ eyelidd --check-caps   # exit 0 with CAP_NET_RAW or as root, else 1 with remedia
 Passive: an `AF_PACKET` socket on all interfaces with a locked (`SO_LOCK_FILTER`) UDP/53 filter. Not in the resolution path; `/etc/resolv.conf` untouched; a stopped or crashed daemon cannot break DNS. One `dns_query` record per exchange: client, `server_addr`, name, type, `rcode`, latency, answers, and the sending process (with taps).
 
 - Sees queries to any server, including ones bypassing the configured resolver. No response within `response_timeout_ms`: logged without `rcode`. A response that still arrives within `late_window_ms` (default 30 s) after that is logged as the late answer to its query (a second event with the real latency), not as unsolicited.
-- Spoofing and hijacking: a second, different response to one query raises `dns_conflicting_response` (critical); a query to a server that is not a configured resolver raises `dns_unlisted_resolver` (high). The configured resolvers are the `nameserver` lines of `/etc/resolv.conf` (and systemd-resolved's upstream list), re-read when the file changes: every change is logged as a `DNS resolvers changed: old -> new (from <files>)` notice, and a change to a resolver outside `allow` raises `dns_resolver_change`. List your VPN and home resolvers in `[dns_unlisted_resolver] allow` so a VPN reconnecting stays quiet.
+- Spoofing and hijacking: a second, different response to one query raises `dns_conflicting_response` (critical); a query to a server that is not a configured resolver raises `dns_unlisted_resolver` (high). The configured resolvers are the `nameserver` lines of `/etc/resolv.conf` (and systemd-resolved's upstream list), re-read when the file changes: every change raises `dns_resolver_change` (low, medium when it adds a resolver outside `allow`) naming the process that wrote the file and its ancestors, found by a `fanotify` watch; with `writers` set, a change made by a process none of whose ancestry runs one of those executables is high. List your VPN and home resolvers in `[dns_unlisted_resolver] allow` so a VPN reconnecting is only a low alert, and set `min_severity = "medium"` on the notifier adapters to keep low ones out of your notifications.
 - Blind to DNS over TCP, fragmented datagrams, IPv6 with extension headers.
 - Kernel packet drops are reported as a `notice`.
 - The daemon keeps only the socket descriptor: a compromised daemon reads DNS datagrams, nothing else on the wire.
@@ -392,7 +392,7 @@ flowchart LR
 | `dns_blocklist` | on | high | query for a listed domain or subdomain | `blocklist` | `domain`, `listed`, `qtype`, `server` |
 | `dns_conflicting_response` | on | critical | two different responses (addresses or rcode) to one query, same client, server, id and question: one is forged | | `domain`, `qtype`, `server`, `client`, `first_rcode`, `first_answers`, `second_rcode`, `second_answers` |
 | `dns_unlisted_resolver` | on | high | query to a server not listed in the `resolv_conf` files (the previous ones stay valid 60 s after a change) nor in `allow`; loopback skipped; quiet when no file lists a resolver | `resolv_conf`, `allow`, `ignore_loopback` | `domain`, `qtype`, `server`, `client`, `resolvers` |
-| `dns_resolver_change` | on | medium | the `resolv_conf` files now list a resolver outside `[dns_unlisted_resolver] allow` | | `old`, `new`, `added`, `files` |
+| `dns_resolver_change` | on | medium | the resolvers of the `resolv_conf` files changed; medium when one outside `[dns_unlisted_resolver] allow` was added, `allowed_severity` (low) otherwise, `writer_severity` (high) when a process that wrote them, with all its ancestors, runs none of `writers` | `allowed_severity`, `writers`, `writer_severity` | `old`, `new`, `added`, `files`, `writer`, `lineage`, `writer_allowed` |
 
 Device rules (`hardware_change`, `usb_*`): see "Hardware Inventory & USB Monitoring". Manifest handling: see "Integrity Manifest Management".
 
@@ -408,7 +408,7 @@ Common false positives:
 | `new_listener` | new daemons, dev servers | `allow_ports`, `allow_comms` |
 | `dns_blocklist` | listed domain used legitimately | remove from file |
 | `dns_unlisted_resolver` | `dig @server`, a local stub's upstreams (dnsmasq, unbound), VMs or containers routed through the host | add the server to `allow` |
-| `dns_resolver_change` | VPN connecting, another network's DHCP resolver | add its resolvers to `[dns_unlisted_resolver] allow` |
+| `dns_resolver_change` | VPN connecting, another network's DHCP resolver (low unless a new resolver is outside `allow`) | add its resolvers to `[dns_unlisted_resolver] allow`; list the connecting program in `writers` |
 
 **Blocklist** (`/etc/eyelid/blocklist.txt`): one domain per line, `#` comments, invalid lines skipped, case-insensitive, matches subdomains. Empty = matches nothing. Missing at startup: rule disabled with a notice; missing at reload: reload fails, previous rules kept.
 

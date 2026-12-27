@@ -67,6 +67,27 @@ impl Resolver {
     }
 }
 
+impl Resolver {
+    /// The path `/proc/<pid>/exe` points at, for a process still running with the requested
+    /// comm. Nothing is opened or hashed.
+    pub fn exe_path(req: &Request) -> AttrResponse {
+        let Ok(path) = fs::read_link(format!("/proc/{}/exe", req.pid)) else {
+            return AttrResponse::failed(AttrStatus::Error);
+        };
+        let Ok(comm) = fs::read(format!("/proc/{}/comm", req.pid)) else {
+            return AttrResponse::failed(AttrStatus::Error);
+        };
+        let data = path.as_os_str().as_bytes();
+        if !comm_matches(&req.comm, &comm) || data.len() > MAX_ATTR_DATA_LEN {
+            return AttrResponse::failed(AttrStatus::Error);
+        }
+        AttrResponse {
+            status: AttrStatus::Ok,
+            data: data.to_vec(),
+        }
+    }
+}
+
 /// Compares the requested comm with the contents of `/proc/<pid>/comm` (name plus newline).
 fn comm_matches(requested: &[u8; COMM_LEN], proc_comm: &[u8]) -> bool {
     let want = requested.split(|&b| b == 0).next().unwrap_or(&[]);
@@ -205,6 +226,7 @@ pub(crate) fn serve_with(
             let out = match Message::decode(&buf[..n]) {
                 Some(Message::Resolve(req)) if i == 0 => resolver.resolve(&req).encode(),
                 Some(Message::ReadSysAttr(path)) if i == 1 => read_attr(&path, allowed).encode(),
+                Some(Message::ExePath(req)) if i == 1 => Resolver::exe_path(&req).encode(),
                 // Unknown, malformed or sent on the wrong channel: a failure the client
                 // rejects as malformed (attribute channel) or treats as unavailable (resolve).
                 _ => Response::failed(Status::Unreadable).encode(),
