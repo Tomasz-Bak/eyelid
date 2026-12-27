@@ -178,6 +178,10 @@ cleanup() {
         [ -z "$p" ] || kill -9 "$p" 2>/dev/null || true
     done
     hw_cleanup
+    if [ -n "${BPF_MOUNTED:-}" ]; then
+        "$BIN/eyelid-init" --unload 2>/dev/null || true
+        umount /sys/fs/bpf 2>/dev/null || true
+    fi
     sleep 0.2
     chattr -R -a "$LOG" 2>/dev/null || true
     umount "$LOG" 2>/dev/null || true
@@ -1009,6 +1013,41 @@ EOF
         fi
     done
     verify_expect "verify after the hardware runs" 0 "result ok" --key-file "$work/seed1.hex" --key-file "$work/seed2.hex" "$LOG"
+
+    # --- Adopted taps: events recorded while no daemon runs, fork-only processes in the snapshot.
+    # A private BPF filesystem instance: these pins never reach the host's /sys/fs/bpf.
+    mount -t bpf bpf /sys/fs/bpf || fail "cannot mount a BPF filesystem on /sys/fs/bpf"
+    BPF_MOUNTED=1
+    start_daemon run7
+    grep -qF "pinned the eBPF taps in /sys/fs/bpf/eyelid" "$work/run7.err" || { cat "$work/run7.err" >&2; fail "run7 did not pin its taps"; }
+    stop_daemon run7
+    # While no daemon runs: sleep execs (its exec waits in the pinned ring buffer); perl forks a
+    # child that never execs (only the next run's /proc snapshot can show it).
+    sleep 300 &
+    down_exec=$!
+    perl -e 'my $c = fork() // die "fork: $!"; if ($c) { print "$c\n"; exit 0 } close STDOUT; sleep 300' >"$work/forkonly.pid"
+    fork_child="$(cat "$work/forkonly.pid")"
+    kill -0 "$fork_child" 2>/dev/null || fail "fork-only child $fork_child is not running"
+    start_daemon run8
+    grep -qF "adopted the eBPF taps pinned in /sys/fs/bpf/eyelid" "$work/run8.err" || { cat "$work/run8.err" >&2; fail "run8 did not adopt the pinned taps"; }
+    stop_daemon run8
+    "$L" filter --type process_exec --pid "$down_exec" "$LOG" >"$work/down_exec.txt"
+    [ "$(grep -c . "$work/down_exec.txt")" -eq 1 ] && ! grep -qF '[snapshot]' "$work/down_exec.txt" || {
+        cat "$work/down_exec.txt" >&2; fail "exec while stopped: want exactly one exec record, from the pinned backlog"; }
+    "$L" filter --type process_exec --pid "$fork_child" "$LOG" | grep -qF '[snapshot]' || {
+        "$L" filter --type process_exec --pid "$fork_child" "$LOG" >&2; fail "fork-only process $fork_child missing from the adopting run's snapshot"; }
+    ok "adopted taps: an exec while stopped is logged once from the backlog; a fork-only process is in the snapshot"
+    kill "$down_exec" "$fork_child" 2>/dev/null || true
+    "$BIN/eyelid-init" --unload || fail "eyelid-init --unload failed"
+    [ ! -e /sys/fs/bpf/eyelid ] || fail "pinned taps left after --unload"
+    umount /sys/fs/bpf && BPF_MOUNTED=""
+    for f in "$work"/run7.err "$work"/run8.err; do
+        if grep -qE '^(Error|Daemon runtime error)|without the append-only flag|log sealing disabled|log tap disabled' "$f"; then
+            cat "$f" >&2
+            fail "unexpected error or degraded mode in $(basename "$f")"
+        fi
+    done
+    verify_expect "verify after the adopted-taps runs" 0 "result ok" --key-file "$work/seed1.hex" --key-file "$work/seed2.hex" "$LOG"
 
     echo "PASS: e2e"
 }

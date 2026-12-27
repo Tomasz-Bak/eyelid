@@ -1,16 +1,18 @@
-//! Boot-time snapshot of the running processes that predate the eBPF taps.
+//! Boot-time snapshot of the running processes the ring buffer will not announce.
 //!
 //! The taps only see execs that happen after they attach, so every consumer of the stream
 //! would otherwise lack the process identity of long-lived processes (sshd, the shell, ...).
 //! At start the daemon scans `/proc` once and turns each live process started before the taps
 //! attached into a `process_exec` record flagged `"snapshot":true`, which then goes through the
 //! same `TapProcessor` path as a live exec (hash enrichment, whitelist suppression). When the
-//! taps were attached earlier (by `eyelid-init` at boot, or before a daemon restart), later
-//! processes are left out: their execs are in the ring buffer backlog.
+//! taps were attached earlier (by `eyelid-init` at boot, or before a daemon restart), the exec
+//! of a later process is in the ring buffer backlog; only a later process without an exec
+//! there (it forked and never exec'd) is snapshotted too.
 //!
 //! Everything read from `/proc` is untrusted text: parsing never panics, and a process that
 //! vanishes or has unparseable files mid-scan is skipped, not an error.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use eyelid_common::events::{ProcessEvent, TelemetryRecord};
@@ -134,13 +136,18 @@ fn unresolved_filename(comm: &str) -> String {
 
 /// Builds the snapshot `process_exec` record for `pid` from the `/proc`-like tree at
 /// `proc_root`, or `None` when it should be skipped (vanished, unparseable, kernel thread,
-/// zombie).
+/// zombie, or announced by an exec record in the backlog).
 ///
 /// The daemon has dropped privileges, so `/proc/<pid>/exe` of other users' processes is
 /// usually unreadable: `filename` then becomes a bracketed, non-path placeholder built from
 /// `comm` (see `unresolved_filename`), and the exe helper later fills in
 /// `exe_hash`/`exe_path` while the record goes through the tap processor.
-fn read_process(proc_root: &Path, pid: u32, clock: &ScanClock) -> Option<ProcessEvent> {
+fn read_process(
+    proc_root: &Path,
+    pid: u32,
+    clock: &ScanClock,
+    backlog_execs: Option<&HashSet<u32>>,
+) -> Option<ProcessEvent> {
     let dir = proc_root.join(pid.to_string());
     let stat = parse_stat(&String::from_utf8_lossy(
         &std::fs::read(dir.join("stat")).ok()?,
@@ -154,7 +161,11 @@ fn read_process(proc_root: &Path, pid: u32, clock: &ScanClock) -> Option<Process
     {
         return None;
     }
-    if !clock.predates_taps(stat.starttime_ticks) {
+    // A process started after the attach is announced by its exec in the backlog, unless it
+    // never exec'd.
+    let announced = !clock.predates_taps(stat.starttime_ticks)
+        && backlog_execs.is_none_or(|execs| execs.contains(&pid));
+    if announced {
         return None;
     }
     let (uid, gid) = parse_status_ids(&String::from_utf8_lossy(
@@ -179,8 +190,16 @@ fn read_process(proc_root: &Path, pid: u32, clock: &ScanClock) -> Option<Process
 }
 
 /// Scans the `/proc`-like tree at `proc_root` and returns one `process_exec` snapshot record
-/// per live user-space process, sorted by pid ascending.
-pub fn scan(proc_root: &Path, clock: &ScanClock) -> Vec<TelemetryRecord> {
+/// per live user-space process that predates the taps, sorted by pid ascending.
+///
+/// `backlog_execs` is `Some` when the taps were adopted: the pids with an exec record in the
+/// drained ring-buffer backlog. A process that started after the attach and is not among them
+/// is included as well. `None` (freshly loaded taps) keeps only processes that predate the taps.
+pub fn scan(
+    proc_root: &Path,
+    clock: &ScanClock,
+    backlog_execs: Option<&HashSet<u32>>,
+) -> Vec<TelemetryRecord> {
     let Ok(entries) = std::fs::read_dir(proc_root) else {
         return Vec::new();
     };
@@ -192,7 +211,28 @@ pub fn scan(proc_root: &Path, clock: &ScanClock) -> Vec<TelemetryRecord> {
     pids.sort_unstable();
     pids.dedup();
     pids.into_iter()
-        .filter_map(|pid| read_process(proc_root, pid, clock))
+        .filter_map(|pid| read_process(proc_root, pid, clock, backlog_execs))
         .map(TelemetryRecord::ProcessExec)
         .collect()
 }
+
+/// Pids whose process is announced by the drained backlog: an exec not followed by that pid's
+/// exit. A pid that exited in the backlog may since belong to a fork-only process.
+pub fn exec_pids(backlog: &[TelemetryRecord]) -> HashSet<u32> {
+    let mut pids = HashSet::new();
+    for rec in backlog {
+        match rec {
+            TelemetryRecord::ProcessExec(ev) => {
+                pids.insert(ev.pid);
+            }
+            TelemetryRecord::ProcessExit(ev) => {
+                pids.remove(&ev.pid);
+            }
+            _ => {}
+        }
+    }
+    pids
+}
+
+#[cfg(test)]
+mod tests;

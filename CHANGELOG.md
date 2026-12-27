@@ -29,6 +29,10 @@ under **Changed** with the migration path.
 
 ### Changed
 
+- A daemon adopting pinned taps (after `eyelid-init` or a restart) now also snapshots processes
+  that started after the taps attached but have no exec in the ring-buffer backlog (forked
+  without exec: zygotes, `dhcpcd`, `supervise-daemon`). They were unknown to `eyelid-top` and
+  `eyelid-log` before.
 - Hardware items record more of their identity: `pci` gains `driver` (the bound driver) and
   `net` gains `parent` (`pci:<slot>`, `usb:<vid>:<pid>`, else `<subsystem>:<name>`). A PCI
   bind or unbind now rescans the class, so rebinding a device to another driver (`vfio-pci`)

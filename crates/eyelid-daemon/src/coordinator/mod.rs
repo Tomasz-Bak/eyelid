@@ -490,17 +490,34 @@ impl Coordinator {
         let liveness = Arc::clone(liveness);
         let handle = thread::spawn(move || {
             // Processes that predate the taps (their exec is not in the ring buffer): same path
-            // as live execs. With adopted taps the backlog that follows covers the rest.
+            // as live execs. With adopted taps the backlog is drained first (decoded, not yet
+            // processed): a later process whose exec is not in it forked without exec and is
+            // snapshotted too. The backlog is processed after the snapshot, so no live event
+            // precedes it. One poll takes only what is in the ring now; later events stay there.
+            let mut backlog = Vec::new();
+            let mut backlog_execs = None;
+            if matches!(taps.origin(), eyelid_bpf::Origin::Adopted) {
+                if let Err(e) = taps.poll(0, |rec| backlog.push(rec)) {
+                    eyelid_common::error!("Error: eBPF tap poller failed: {e}");
+                    signals::set_shutdown_requested(true);
+                    return Err(e);
+                }
+                backlog_execs = Some(snapshot::exec_pids(&backlog));
+            }
             let clock = snapshot::ScanClock::system(
                 snapshot_clock.0,
                 snapshot_clock.1,
                 taps.attached_at_boot_ns(),
             );
-            for rec in snapshot::scan(Path::new("/proc"), &clock) {
+            for rec in snapshot::scan(Path::new("/proc"), &clock, backlog_execs.as_ref()) {
                 liveness.fetch_add(1, Ordering::Relaxed);
                 handle_tap_record(&mut processor, &stream, rec);
             }
             drop(snapshot_done);
+            for rec in backlog {
+                liveness.fetch_add(1, Ordering::Relaxed);
+                handle_tap_record(&mut processor, &stream, rec);
+            }
             let mut last_drop_check: Option<Instant> = None;
             let mut drops_readable = true;
             while !shutdown.load(Ordering::Relaxed) {
