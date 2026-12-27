@@ -2,7 +2,7 @@
 
 ## 1. Overview
 
-Eyelid is a lightweight, high-performance Linux system telemetry and DNS observation suite composed of `eyelidd` and `eyelid-top`, the offline analysis tool `eyelid-log`, the alert notifier `eyelid-notify` and the optional early-boot loader `eyelid-init`. `eyelidd` evaluates detection rules (hash mismatch against an integrity manifest, fileless or writable-directory exec, service shells, privilege changes, shell connects, new listeners, DNS blocklist) and writes a hash-chained, forward-secure sealed binary log. It also inventories the hardware (USB, PCI, DMI, disks, network interfaces, CPU), watches kernel device events, compares both with an audited baseline and alerts on new, changed or suspicious devices (BadUSB-style keyboards, spoofed USB identities, implant PCI devices, swapped firmware). Hardware blocking (USBGuard-style) is planned for a future release; eyelid currently only logs and alerts. The daemon `eyelidd` combines kernel-level process and socket tracing via eBPF with a passive DNS observer that reads plaintext DNS off the wire and detects encrypted DNS from connection metadata. It never sits in the DNS path: nothing is forwarded, answered, blocked or reconfigured. Socket lifecycle events and DNS exchanges are correlated in real time to attribute network traffic to specific process identities and cryptographic binary hashes. The companion tool `eyelid-top` provides an interactive terminal dashboard that ingests the streaming telemetry for live process, connection, and DNS inspection. `eyelid-log` reads the sealed binary log after the fact, verifies its integrity to filter records, summarize them and reconstruct per-process history.
+Eyelid is a lightweight, high-performance Linux system telemetry and DNS observation suite composed of `eyelidd` and `eyelid-top`, the offline analysis tool `eyelid-log`, the alert notifier `eyelid-notify` and the optional early-boot loader `eyelid-init`. `eyelidd` evaluates detection rules (hash mismatch against an integrity manifest, fileless or writable-directory exec, service shells, privilege changes, shell connects, new listeners, DNS blocklist) and writes a hash-chained, forward-secure sealed binary log. It also inventories the hardware (USB, PCI, DMI, disks, network interfaces, CPU), watches kernel device events, compares both with an audited baseline and alerts on new, changed or suspicious devices (BadUSB-style keyboards, spoofed USB identities, implant PCI devices, swapped firmware). Hardware blocking (USBGuard-style) is planned for a future release; eyelid currently only logs and alerts. The daemon `eyelidd` combines kernel-level process and socket tracing via eBPF with a passive DNS observer that reads plaintext DNS off the wire and detects encrypted DNS from connection metadata. It never sits in the DNS path: nothing is forwarded, answered, blocked or reconfigured. Socket lifecycle events and DNS exchanges are correlated in real time to attribute network traffic to specific process identities and cryptographic binary hashes. The companion tool `eyelid-top` provides an interactive terminal dashboard (six tabs: Alerts, Hardware, Processes, Connections, DNS, Events) that follows the sealed log for live alert, device, process, connection and DNS inspection, reads back the current daemon run for alerts and hardware that precede its replay window, and exports alerts. `eyelid-log` reads the sealed binary log after the fact, verifies its integrity to filter records, summarize them and reconstruct per-process history.
 
 ## 2. Crate Map
 
@@ -226,7 +226,7 @@ The whitelist suppresses only exec and exit records; the detection rules are sti
 
 `eyelid-tui` holds everything the dashboard needs from the terminal, so that `eyelid-top` itself is `#![forbid(unsafe_code)]` and has no direct `libc` dependency.
 
-- **Unsafe boundary.** All `unsafe` code of the UI is in the `term` module (termios raw mode, `TIOCGWINSZ`, signal handlers for `SIGWINCH`, `SIGINT`, `SIGTERM` and `SIGHUP`, `poll`, `isatty`). Every other module begins with `#![forbid(unsafe_code)]`. The terminal is restored on every exit path, including panics (a panic hook, since release builds abort).
+- **Unsafe boundary.** All `unsafe` code of the UI is in the `term` module (termios raw mode, `TIOCGWINSZ`, signal handlers for `SIGWINCH`, `SIGINT`, `SIGTERM`, `SIGHUP` and `SIGQUIT`, `poll`, `isatty`). Every other module begins with `#![forbid(unsafe_code)]`. The terminal is restored on every exit path, including panics (a panic hook, since release builds abort).
 - **Sanitizing write path.** Text from the log (comm, paths, domains, device strings) reaches the screen only through `Buffer`. Writing text always passes `text::sanitize`: control, C1, bidirectional and zero-width characters are replaced and every character takes one column, so untrusted text cannot move the cursor, change styles or spoof the layout. Only the framework's own glyphs (borders, arrows, bars) use an internal unsanitized path. The diff flush then emits only changed cells.
 - **Event loop.** `app::run` polls the terminal and the file descriptors the `App` names (the log tail, job wake pipes) with the tick timeout; `render_once` renders into a `Buffer` without a terminal, which is how `--snapshot` and the view tests work.
 
@@ -297,7 +297,7 @@ The overhead is 40 bytes per frame. `timestamp_ns` lives only in the header; pay
 | 15 | `DeviceEvent` | A kernel device event or a rescan difference (see "Device Frames") |
 | 16 | `HwInventory` | One part of a class inventory, written at startup and when a class changed (see "Device Frames") |
 
-Kinds 0-4 are the telemetry records; the others are out-of-band. Kinds 15 and 16 are new in 0.2.0: the log format stays version 1, but a 0.1.x reader rejects a log that contains them (an unknown kind byte makes the header invalid). `eyelid-top` ignores `Boot`, `Shutdown`, `Heartbeat` and the segment frames (it counts `Reload` frames; kinds 15 and 16 feed its Devices tab).
+Kinds 0-4 are the telemetry records; the others are out-of-band. Kinds 15 and 16 were added after 0.1.1 (unreleased): the log format stays version 1, but a 0.1.x reader rejects a log that contains them (an unknown kind byte makes the header invalid). `eyelid-top` ignores `Boot`, `Shutdown`, `Heartbeat` and the segment frames (it counts `Reload` frames; kinds 15 and 16 feed its Hardware tab; `Alert` and `LogTamper` frames feed its Alerts tab).
 
 ### Primitives
 
@@ -395,7 +395,7 @@ A detection rule matched. The rules live in `/etc/eyelid/rules.toml` (`[telemetr
 
 ### Notice Frame
 
-Operator-visible warnings from the daemon (the exe helper was lost, events lost to a full eBPF ring buffer, pinned taps discarded, sealing disabled, keeper messages) are `Notice` frames. `eyelid-top` turns the header red and shows the message until restart. In ANSI mode this prints as `[WARN]     <message>`, and the daemon also writes `Warning: <message>` to stderr.
+Operator-visible warnings from the daemon (the exe helper was lost, events lost to a full eBPF ring buffer, pinned taps discarded, sealing disabled, keeper messages) are `Notice` frames. `eyelid-top` turns the header red and shows the message until restart, except for the informational `hardware baseline <path>: ...` and `manifest <path>: ...` announcements, which never raise the header notice. In ANSI mode this prints as `[WARN]     <message>`, and the daemon also writes `Warning: <message>` to stderr.
 
 ### Notification JSON v1
 
@@ -617,7 +617,8 @@ Under OpenRC the daemon's stderr goes to syslog (`logger -t eyelidd -p daemon.er
    - Live process tracker: bounded at 65,536 entries.
    - Detection rule dedup tables: 4,096 entries each.
    - Device thread: cached device paths 4,096 entries, alert dedup table 4,096 entries (cleared when full); the baseline file at most 8 MiB and 65,536 items; `allow` lists at most 1,024 entries.
-   - TUI frame buffer: bounded by `MAX_FRAME` (the decoder rejects any frame longer than 65,576 bytes at its header), with table rows bounded per view.
+   - Log decoder: rejects any frame longer than `MAX_FRAME` (65,576 bytes) at its header.
+   - `eyelid-top` model: 32,768 processes, 16,384 connections, 1,000 recent DNS exchanges, 4,096 domains, 5,000 events, 10,000 alerts, 256 device events, 4,096 items per hardware class and 8,192 buffered live hardware frames while history loads; at capacity the oldest entry is dropped first (hardware items: absent ones first).
 
 5. **Offline Tools Are Not Bounded:**
    The bounds above describe the daemon. `eyelid-log` is an offline, single-pass reader: it streams the log frame by frame, but `report` keeps a compact index entry per process lifetime (tens of MB for a log with hundreds of thousands of processes), and `summary` keeps counters whose size follows the number of distinct keys. Memory grows with the log, not with a configured cap.

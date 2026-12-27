@@ -101,13 +101,10 @@ fn setup(
     if force {
         if let Ok(meta) = &existing {
             if meta.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "{} is a symbolic link; refusing to replace it",
-                        path.display()
-                    ),
-                ));
+                return Err(io::Error::other(format!(
+                    "{} is a symbolic link; refusing to replace it",
+                    path.display()
+                )));
             }
             eprintln!(
                 "eyelid-log: replacing {}; logs sealed with the old seed need the old seed to verify",
@@ -255,7 +252,9 @@ mod tests {
         let link = d.join("seal.key");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let err = setup(&link, 900, true, &mut Vec::new(), false).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // Not InvalidInput: main maps that to exit 2 (usage), but this is a
+        // refusal at run time, which setup-keys reports with exit 1.
+        assert_eq!(err.kind(), io::ErrorKind::Other);
         assert!(err.to_string().contains("symbolic link"), "{err}");
         assert_eq!(std::fs::read(&target).unwrap(), b"keep");
         assert!(std::fs::symlink_metadata(&link)

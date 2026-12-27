@@ -55,7 +55,7 @@ under **Changed** with the migration path.
   `4` Connections, `5` DNS, `6` Events). Selections follow their row while rows arrive, `/`
   filters, Enter opens details, `S` summarizes the current run, `?` shows the keys.
   - Alerts: every alert and log tamper event of the run, with a severity floor (`s`), unseen
-    markers (`a`) and drill-downs to the process report and timeline of an alert (`r`, `t`) and
+    markers (`a` marks all seen) and drill-downs to the process report and timeline of an alert (`r`, `t`) and
     to its device (`h`).
   - Hardware: all six device classes with each item compared to the hardware baseline file
     (`known`, `NEW`, `CHANGED`, `tombstoned`, `MISSING`), the inventory digest check, recent device
@@ -90,7 +90,13 @@ under **Changed** with the migration path.
   `alerts.jsonl.1` at 16 MiB. `NOTIFY_FILE_PATH` and `NOTIFY_FILE_MAX_KB` (through `pass_env`)
   change the file and the size. An existing `notify.toml` is kept; `install.sh` prints a hint
   when it lacks the `[adapter.file]` table. `uninstall.sh --purge` removes
-  `/var/log/eyelid-notify`.
+  `/var/log/eyelid-notify`. The directory is created by tmpfiles (systemd) or the notifier's
+  `start_pre` (OpenRC), and `eyelid-notify.service` may write to it.
+- Docker test stages (`scripts/docker-test.sh`) cover the new features: the `daemon` stage checks the
+  hardware inventory, USB hotplug monitoring (it loads kernel modules of the host kernel; a check
+  whose module is missing prints `SKIP`), `eyelid-top` snapshots and alert export and
+  `eyelid-log alerts`; the `install` stage covers the hardware baseline, `--early-boot`, the man
+  pages and the viewer setup.
 
 Eyelid only logs and alerts about hardware. Blocking devices (USBGuard-style) is planned for a
 future release; nothing in this version authorizes or deauthorizes a device.

@@ -1,5 +1,6 @@
 # Eyelid notification adapters (/etc/eyelid/notify.toml), read by eyelid-notify at start
-# (rc-service eyelid-notify restart after editing; check with: eyelid-notify --check-config).
+# (restart the service after editing: systemctl restart eyelid-notify or rc-service eyelid-notify restart;
+# check with: eyelid-notify --check-config).
 #
 # eyelid-notify writes every notification to syslog (tag eyelid-notify). Each adapter below is an
 # external program (email, chat, pager, ticketing, ...) that additionally receives every
@@ -27,7 +28,7 @@
 # command = "/absolute/path"    required
 # min_severity = "low"          optional: low (default), medium, high, critical
 # timeout_secs = 10             optional: 1..3600, default 10
-# pass_env = "NAME OTHER"       optional: upper-case variable names (not PATH or EYELID_*)
+# pass_env = "NAME OTHER"       optional: upper-case variable names, not starting with a digit (not PATH or EYELID_*)
 #
 # Shipped adapters:
 #   - /usr/local/libexec/eyelid/notify-file appends every notification as one JSON line to

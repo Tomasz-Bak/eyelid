@@ -248,10 +248,13 @@ Filter the list: case\-insensitive substring over the cells.
 .B Enter
 keeps the filter,
 .B Esc
-clears it.
+clears it; outside the prompt
+.B Esc
+clears the filter too.
 .TP
 .B Enter
-Details of the selected row in a popup.
+Details of the selected row in a popup (Alerts, Hardware items), or the process report (Processes, Connections).
+Does nothing in DNS and Events.
 .TP
 .B S
 Summary of the current daemon run (as
@@ -270,14 +273,20 @@ Quit.
 .SS Popups
 .TP
 .B Esc
-Close.
+Leaves the search prompt; else clears the search; else closes.
 Cancels a scan in progress.
 .TP
-.BR Up / Down ", " j / k ", " PgUp / PgDn ", " Home / End
-Scroll.
+.BR Up / Down ", " j / k ", " Enter
+Scroll by a line.
+.TP
+.BR PgUp / PgDn ", " Space
+Scroll by a page.
+.TP
+.BR Home / End ", " g / G
+Top and bottom.
 .TP
 .B /
-Search; then
+Search (case\-insensitive); then
 .B n
 and
 .B N
@@ -317,7 +326,8 @@ Jump to that item in the Hardware tab.
 Move between the class list and the item list.
 .TP
 .B Enter
-Item details: attributes, baseline attributes with the changed ones marked, the baseline annotation (who and why) and the alerts that name the item.
+In the class list, move to the item list.
+In the item list, item details: attributes, baseline attributes with the changed ones marked, the baseline annotation (who and why) and the alerts that name the item.
 .TP
 .B a
 Show the command an administrator runs to accept the device into the baseline.
@@ -330,6 +340,8 @@ Report for the process at the current time.
 .TP
 .B t
 Timeline of the process.
+.PP
+A connection with no known process only shows a message.
 .SS DNS
 .TP
 .BR Left / Right
@@ -356,6 +368,9 @@ while the scan runs and nothing when it is complete, otherwise:
 .TP
 .B history truncated
 The run is larger than the budget; the oldest segments were left out.
+.TP
+.B history truncated, approximate
+Both of the following.
 .TP
 .B history approximate
 Live device frames that arrived during the scan could not all be kept, or hardware frames were seen before the scan began; the hardware state is the history overlaid with what was live and may be slightly off.
@@ -477,11 +492,16 @@ If the file exists, the prompt asks
 .B "overwrite? y/N"
 and replaces it only on
 .BR y .
+Esc cancels, and any key but
+.B y
+cancels the overwrite question.
 The result or the error is shown in the footer.
 .PP
 The headless export writes all alerts and log tamper events of the run, oldest first, and prints
 .B eyelid\-top: exported N alerts to FILE
-on standard error.
+on standard error, followed by a parenthesized note when the history was truncated by
+.B \-\-history\-mb
+or the alert list was capped at 10000.
 .SH HEADLESS MODES
 .B \-\-snapshot
 and

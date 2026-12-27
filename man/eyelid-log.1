@@ -188,12 +188,12 @@ See
 .TP
 .B verify
 Check the hash chain, the seals and the segment history, and print one line per run.
+See
+.BR VERIFY .
 .TP
 .B verify\-json
 Check notification JSON lines against the log; see
 .BR "VERIFY\-JSON" .
-See
-.BR VERIFY .
 .TP
 .B setup\-keys
 Create the seal state file and print the seed once.
@@ -588,7 +588,10 @@ collects the
 .B hw_inventory
 parts of each selected class, checks that every part is present and recomputes
 the class digest.
-For each class it prints
+It first prints
+.B "Daemon run started <time>"
+(when the run's start is known).
+For each class it then prints
 .PP
 .RS
 .EX
@@ -602,7 +605,8 @@ preceded by
 lines for a missing part
 .RB ( "digest not verified" ),
 a digest mismatch, duplicate parts, parts that disagree about the digest or part count,
-and a requested class with no inventory.
+and (without the indent) a requested class with no inventory
+.RB ( "warning: no CLASS inventory in the selected run" ).
 Any warning also prints
 .B "eyelid\-log: N hardware inventory warning(s)"
 to standard error and exits 1; no inventory at all is an error and exits 1.
@@ -748,7 +752,9 @@ The line differs from the frame at the field path
 .BR summary ,
 .B details.path
 or
-.BR src.seq ).
+.BR src.seq ),
+followed by a reason in parentheses when the path alone does not say
+.RB ( "the frame is not an alert, log_tamper or notice" ).
 .TP
 .B line N: not found
 No frame has that link in the given log, for example a forged link or a segment the keeper retired.
@@ -849,8 +855,11 @@ ends the run silently with status 0.
 .SH FILES
 .TP
 .I /var/log/eyelid
-Default log directory; segments such as
-.IR current.elog .
+Default log directory; segments are named
+.IR eyelidd\-NNNNNNNNNN.elog ,
+and
+.I current.elog
+is a symbolic link to the newest one, which is not read as a segment.
 .TP
 .I /var/lib/eyelid/seal.key
 Default seal state file written by
@@ -866,9 +875,11 @@ For
 no failing finding.
 For
 .BR filter ,
-.B summary
+.BR summary ,
+.BR timeline ,
+.B hardware
 and
-.BR timeline :
+.BR alerts :
 success, even if stream anomalies were seen; these are counted on standard error with a hint to run
 .BR verify .
 .TP

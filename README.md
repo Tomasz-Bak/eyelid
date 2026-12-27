@@ -19,7 +19,7 @@ cargo build --release -p eyelid-daemon -p eyelid-init -p eyelid-top -p eyelid-lo
 sudo ./scripts/install.sh --viewer "$USER"
 ```
 
-The installer also installs the manual pages: `man eyelidd`, `man eyelid-log`, `man eyelid-notify`.
+The installer also installs the manual pages: `man eyelidd`, `man eyelid-log`, `man eyelid-notify`, `man eyelid-top`.
 
 **3. Seal the log.** Without a seal key the log is hash-chained but not sealed. Create the key, store the printed seed **off this host** (see "Seal Key Security"), then restart the daemon (see "Log Integrity"):
 

@@ -42,9 +42,8 @@ the daemon writes a framed, hash\-chained binary log into a segment directory
 optionally sealed with a forward\-secure key.
 Read it with
 .BR eyelid\-log (1).
-The
-.B eyelid\-top
-binary is a live dashboard of the same log.
+.BR eyelid\-top (1)
+is a live dashboard of the same log.
 With
 .B \-\-format ansi
 it prints coloured, columnar records to standard output.
@@ -136,7 +135,7 @@ its inode.
 Print the process capability status and exit.
 Exit status 0 if the required capability
 .RB ( CAP_NET_RAW )
-is present, else 1 after printing remediation steps.
+is present or the process runs as root, else 1 after printing remediation steps.
 The configuration file is read first, so an invalid file also exits 1.
 .TP
 .BI \-\-hash " PATH"
@@ -546,13 +545,20 @@ and are picked up on reload.
 .TP
 .BI "diff [\-\-manifest " PATH "] [" PATH ...]
 For each listed path (every entry when none is given) print
-.RB \(lq "changed|missing|unreadable|ok <path> <old16>\(->" "<new16>" \(rq
-with the first 16 hex digits of the manifest and the current digest.
+.RB \(lq "changed|missing|unreadable|ok <path> <old16>\&...\(->" "<new16>\&..." \(rq
+with the first 16 hex digits of the manifest and the current digest
+(\(lq\-\(rq when the file cannot be hashed).
+A path that is not listed in the manifest is reported on standard error.
 Exit 0 when everything is ok, 1 when anything differs.
 Any user who can read the files may run it.
 .TP
 .B refresh
 Replace the digest of listed entries with the current digest of the file.
+Needs
+.BR PATH ,
+.B \-\-package
+or
+.BR \-\-all .
 Select entries by
 .IR PATH ,
 by
@@ -577,7 +583,11 @@ require root, and a
 .BI \-\-reason " TEXT"
 (at most 200 characters; control, bidirectional and other invisible
 characters are refused).
-Paths must be absolute and contain no whitespace or control characters.
+Paths must be absolute, normalized (no empty,
+.I .
+or
+.I ..
+components) and contain no whitespace or control characters.
 Nothing to change exits 0 without writing or reloading.
 .PP
 The write commands act only on the manifest configured through
@@ -591,16 +601,41 @@ processes with a cleared environment.
 .SS Options
 .TP
 .BI \-\-manifest " PATH"
-Manifest file (default
+Manifest file for
+.B diff
+(default: the manifest configured through
+.IR rules.toml ,
+else
 .IR /etc/eyelid/manifest.b3 ).
+.BR refresh ,
+.B add
+and
+.B remove
+refuse any path other than the configured manifest.
+.TP
+.BI \-\-reason " TEXT"
+Why; see above.
 .TP
 .B \-\-force
+.BR refresh " and " add
+only.
 Skip package verification.
 The entry gets the basis
 .BR forced ,
 a warning is printed and the change raises a critical alert.
 .TP
+.B \-\-all
+.B refresh
+only; see above.
+.TP
+.BI \-\-package " PKG"
+.B refresh
+only; see above.
+May be repeated.
+.TP
 .B \-\-verified\-only
+.BR refresh " and " add
+only.
 Skip, with a note, any path that cannot be verified instead of failing
 (used by the hooks).
 Incompatible with
@@ -686,12 +721,16 @@ Details:
 .B changed
 (from the annotation or tombstone,
 .B \-
-when absent) and, for dpkg and portage bases,
+when absent) and, for dpkg, rpm and portage bases,
 .B reverified
 .RB ( ok ,
 .B failed
 or
-.BR unavailable ).
+.BR unavailable ,
+the last two followed by a colon and the reason;
+always
+.B unavailable
+for rpm, which the daemon does not re\-verify).
 The daemon re\-checks the annotation against the package database at reload.
 Severity is
 .B medium
@@ -929,7 +968,7 @@ With
 print the baseline file instead, with each item's annotation.
 As non\-root the live inventory omits root\-only attributes and a warning says so.
 .TP
-.BR diff " [" \-\-class " \fICLASS\fR]..."
+.BR diff " [" \-\-class " \fICLASS\fR]... [" ID ...]
 Compare the live inventory with the baseline and print
 .RB \(lq "added|removed|changed <class:key>" \(rq ,
 with
@@ -1186,11 +1225,11 @@ and it is dropped as soon as the capture socket is open.
 .TP
 .BR SIGHUP
 Reload without restarting; observation continues.
-Re\-reads the whitelist, the detection rules, the hash manifest and the
-blocklist.
+Re\-reads the whitelist, the detection rules, the hash manifest, the
+blocklist and the hardware baseline.
 If the whitelist cannot be read, the previous entries are kept and a warning
 goes to standard error.
-If the rules, manifest or blocklist cannot be read or are invalid, the
+If the rules, manifest, blocklist or hardware baseline cannot be read or are invalid, the
 previous ruleset is kept and a notice is logged.
 Other configuration is not reloaded; restart the service after changing it.
 .TP
@@ -1486,12 +1525,9 @@ Process\-controlled text in alerts (names, paths) is untrusted.
 .SH SEE ALSO
 .BR eyelid\-log (1),
 .BR eyelid\-notify (1),
+.BR eyelid\-top (1),
 .BR systemctl (1),
 .BR rc\-service (8),
 .BR supervise\-daemon (8),
 .BR capabilities (7),
 .BR chattr (1)
-.PP
-The
-.B eyelid\-top
-binary (terminal dashboard) is not documented separately.
