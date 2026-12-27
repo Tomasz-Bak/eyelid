@@ -174,7 +174,9 @@ mount_log_dir() {
 
 cleanup() {
     local p
-    for p in "${DAEMON:-}" "${nc_pid:-}" "${dnsmasq_pid:-}"; do [ -z "$p" ] || kill -9 "$p" 2>/dev/null || true; done
+    for p in "${DAEMON:-}" "${nc_pid:-}" "${dnsmasq_pid:-}" "${dnsmasq2_pid:-}" "${responder_pid:-}"; do
+        [ -z "$p" ] || kill -9 "$p" 2>/dev/null || true
+    done
     hw_cleanup
     sleep 0.2
     chattr -R -a "$LOG" 2>/dev/null || true
@@ -729,15 +731,64 @@ allow_comms = "dnsmasq"
 ignore_loopback = false
 [dns_blocklist]
 blocklist = "$work/blocklist.txt"
+[dns_conflicting_response]
+[dns_unlisted_resolver]
+resolv_conf = "$work/resolv.conf"
+allow = "127.0.0.4"
+ignore_loopback = false
+[dns_resolver_change]
 EOF
-    chmod 0644 "$work/rules.toml" "$work/blocklist.txt"
+    # The configured resolver is the mock on 127.0.0.1; 127.0.0.2 is a second, unlisted one and
+    # 127.0.0.4 an allowed test responder that answers conflict.example twice (differently) and
+    # late.example after 7 s (past the 5 s response timeout, inside the 30 s late window).
+    printf 'nameserver 127.0.0.1\n' >"$work/resolv.conf"
+    chmod 0644 "$work/rules.toml" "$work/blocklist.txt" "$work/resolv.conf"
     dnsmasq -C /dev/null --keep-in-foreground --port=53 --listen-address=127.0.0.1 --bind-interfaces \
         --no-resolv --no-hosts --no-poll --address=/ok.example/10.9.8.7 >"$work/dnsmasq.log" 2>&1 &
     dnsmasq_pid=$!
+    dnsmasq -C /dev/null --keep-in-foreground --port=53 --listen-address=127.0.0.2 --bind-interfaces \
+        --pid-file= --no-resolv --no-hosts --no-poll --address=/ok.example/10.9.8.7 >"$work/dnsmasq2.log" 2>&1 &
+    dnsmasq2_pid=$!
+    cat >"$work/responder.pl" <<'EOF'
+use strict;
+use warnings;
+use IO::Socket::INET;
+my $s = IO::Socket::INET->new(LocalAddr => '127.0.0.4', LocalPort => 53, Proto => 'udp') or die "bind: $!";
+while (1) {
+    my $peer = $s->recv(my $q, 512) or next;
+    next if length($q) < 12;
+    my $off = 12;    # end of the question name, then type and class
+    while ($off < length $q) { my $l = ord substr($q, $off++, 1); last if $l == 0; $off += $l; }
+    my $question = substr($q, 12, $off + 4 - 12);
+    my $reply = sub {
+        substr($q, 0, 2) . pack('n5', 0x8180, 1, 1, 0, 0) . $question
+            . pack('n3Nn', 0xc00c, 1, 1, 60, 4) . pack('C4', split /\./, $_[0]);
+    };
+    if (index($q, "\x08conflict") >= 0) {
+        $s->send($reply->('10.1.1.1'), 0, $peer);
+        $s->send($reply->('10.6.6.6'), 0, $peer);
+    } elsif (index($q, "\x04late") >= 0) {
+        sleep 7;
+        $s->send($reply->('10.7.7.7'), 0, $peer);
+    } else {
+        $s->send($reply->('10.9.9.9'), 0, $peer);
+    }
+}
+EOF
+    perl "$work/responder.pl" >"$work/responder.log" 2>&1 &
+    responder_pid=$!
+    dns_ready=0
     for _ in $(seq 1 50); do
-        [ "$(dig @127.0.0.1 ok.example +short +tries=1 +time=1 2>/dev/null)" = "10.9.8.7" ] && break
+        [ "$(dig @127.0.0.1 ok.example +short +tries=1 +time=1 2>/dev/null)" = "10.9.8.7" ] \
+            && [ "$(dig @127.0.0.2 ok.example +short +tries=1 +time=1 2>/dev/null)" = "10.9.8.7" ] \
+            && [ "$(dig @127.0.0.4 up.example +noedns +short +tries=1 +time=1 2>/dev/null)" = "10.9.9.9" ] \
+            && { dns_ready=1; break; }
         sleep 0.1
     done
+    [ "$dns_ready" -eq 1 ] || {
+        cat "$work/dnsmasq.log" "$work/dnsmasq2.log" "$work/responder.log" >&2
+        fail "mock DNS servers (127.0.0.1, 127.0.0.2, 127.0.0.4) did not come up"
+    }
 
     run1_start=$SECONDS
     start_daemon run1
@@ -768,6 +819,19 @@ EOF
     for _ in $(seq 1 100); do grep -qi ':46a0 .* 0a' /proc/net/tcp 2>/dev/null && break; sleep 0.02; done
     nc -z -w 2 127.0.0.1 18080 || fail "nc probe failed"
     dig @127.0.0.1 ok.example +tries=1 +time=2 >/dev/null || fail "mock resolver did not answer"
+    # DNS security rules (asserted after the daemon stops):
+    # dns_conflicting_response: two different answers to one query.
+    dig @127.0.0.4 conflict.example +noedns +tries=1 +time=2 >/dev/null || fail "test responder did not answer conflict.example"
+    # dns_unlisted_resolver: a query to a resolver the resolver file does not name.
+    dig @127.0.0.2 ok.example +tries=1 +time=2 >/dev/null || fail "second mock resolver did not answer"
+    # Late window: answered after the 5 s timeout, still paired with its query.
+    dig @127.0.0.4 late.example +noedns +tries=1 +time=10 >/dev/null || fail "test responder did not answer late.example"
+    # dns_resolver_change, and the resolver file re-read before a query is judged: the file now
+    # names 127.0.0.2 and the next query goes there at once (no second unlisted alert).
+    printf 'nameserver 127.0.0.1\nnameserver 127.0.0.2\n' >"$work/resolv.conf.new"
+    chmod 0644 "$work/resolv.conf.new"
+    mv -f "$work/resolv.conf.new" "$work/resolv.conf"
+    dig @127.0.0.2 ok.example +tries=1 +time=2 >/dev/null || fail "second mock resolver did not answer"
     # The tap reads the actor's comm when the event arrives, so the actor must outlive it.
     perl -e 'open(my $f, ">", $ARGV[0]) or die; close($f); unlink($ARGV[0]) or die; sleep 2' "$LOG/intruder"
 
@@ -854,6 +918,23 @@ EOF
     alert_has shell_connect "nc connected to 127.0.0.1:18081"
     alert_has new_listener "nc listens on 127.0.0.1:18080"
     alert_has dns_blocklist "DNS query for blocklisted domain ok.example"
+    alert_has dns_conflicting_response "two different DNS responses for conflict.example (A) from 127.0.0.4:53"
+    alert_has dns_unlisted_resolver "DNS query for ok.example to 127.0.0.2:53, which is not a configured resolver"
+    alert_has dns_resolver_change "DNS resolvers changed to include 127.0.0.2, which is not an allowed resolver"
+    [ "$(grep -cF "  dns_unlisted_resolver  " "$work/alerts.txt")" -eq 1 ] || {
+        cat "$work/alerts.txt" >&2
+        fail "dns_unlisted_resolver: want exactly one alert (127.0.0.2 before it was listed; 127.0.0.4 is allowed)"
+    }
+    grep -qF "DNS resolvers: 127.0.0.1 (from $work/resolv.conf)" "$work/summary.txt" \
+        && grep -qF "DNS resolvers changed: 127.0.0.1 -> 127.0.0.1 127.0.0.2 (from $work/resolv.conf)" "$work/summary.txt" \
+        || { sed -n '/^Notices$/,/^$/p' "$work/summary.txt" >&2; fail "resolver notices missing"; }
+    # The late answer is a second event of its query: no response at the timeout, then NOERROR
+    # with the real latency (over 5 s), never unsolicited.
+    "$L" filter --type dns_query --domain late.example "$LOG" >"$work/late.txt"
+    grep -q -- '-> NO-RESPONSE' "$work/late.txt" && ! grep -qF '[unsolicited]' "$work/late.txt" \
+        && grep -- '-> NOERROR' "$work/late.txt" | grep -qE '\(([5-9][0-9]{6}|[0-9]{8,})µs\)' \
+        || { cat "$work/late.txt" >&2; fail "late.example: want a NO-RESPONSE event and a late NOERROR one (latency > 5 s), none unsolicited"; }
+    ok "DNS security: conflicting responses, an unlisted resolver (once), a resolver change with its notices, a late answer paired with its query"
     "$L" filter --type process_exec --comm wd-ok "$LOG" | grep -q . || fail "allowlisted exec was not logged"
     if grep -qF "$work/allowed" "$work/alerts.txt"; then cat "$work/alerts.txt" >&2; fail "writable_dir_exec alerted on an allow_paths binary"; fi
     ok "all seven detection rules alert; allow_paths exec stays silent"
@@ -882,7 +963,7 @@ EOF
     start_daemon run4
     sleep 6
     stop_daemon run4
-    kill "$dnsmasq_pid" 2>/dev/null || true
+    kill "$dnsmasq_pid" "$dnsmasq2_pid" "$responder_pid" 2>/dev/null || true
 
     for f in "$work"/run*.err; do
         if grep -qE '^(Error|Daemon runtime error)|without the append-only flag|log sealing disabled|log tap disabled' "$f"; then

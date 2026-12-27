@@ -93,7 +93,7 @@ eBPF taps trace exec, exit and TCP state; a passive `AF_PACKET` observer pairs p
 | Clang 16+ with BPF target | probe build; `CLANG=/path/to/clang` selects one |
 | Rust 1.88+ | `rust-version` in `Cargo.toml` |
 
-Test-only: the `daemon` Docker stage's hotplug checks load modules from `/lib/modules/$(uname -r)`. A missing module makes its check `SKIP`; `scripts/docker-test.sh` lists them before starting. Eyelid itself needs none. Modules the stage loaded are unloaded at the end.
+Test-only: the `daemon` Docker stage's hotplug checks load modules from `/lib/modules/$(uname -r)`. A missing module makes its check `SKIP`; `scripts/docker-test.sh` lists them before starting. Eyelid itself needs none. Modules the stage loaded are unloaded at the end. The stage runs privileged on the host kernel, so the eyelidd installed on the host sees its devices too: the gadget (`1209:0e2e`), `dummy_hcd`, `scsi_debug` and `netdevsim` show up in the host's log, alerts and eyelid-top Hardware tab (as removed once the stage ends).
 
 | Check | Modules | Kernel options |
 |---|---|---|
