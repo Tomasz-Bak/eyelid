@@ -266,7 +266,8 @@ eyelidd --check-caps   # exit 0 with CAP_NET_RAW or as root, else 1 with remedia
 
 Passive: an `AF_PACKET` socket on all interfaces with a locked (`SO_LOCK_FILTER`) UDP/53 filter. Not in the resolution path; `/etc/resolv.conf` untouched; a stopped or crashed daemon cannot break DNS. One `dns_query` record per exchange: client, `server_addr`, name, type, `rcode`, latency, answers, and the sending process (with taps).
 
-- Sees queries to any server, including ones bypassing the configured resolver. No response within `response_timeout_ms`: logged without `rcode`.
+- Sees queries to any server, including ones bypassing the configured resolver. No response within `response_timeout_ms`: logged without `rcode`. A response that still arrives within `late_window_ms` (default 30 s) after that is logged as the late answer to its query (a second event with the real latency), not as unsolicited.
+- Spoofing and hijacking: a second, different response to one query raises `dns_conflicting_response` (critical); a query to a server that is not a configured resolver raises `dns_unlisted_resolver` (high). The configured resolvers are the `nameserver` lines of `/etc/resolv.conf` (and systemd-resolved's upstream list), re-read when the file changes: every change is logged as a `DNS resolvers changed: old -> new` notice, and a change to a resolver outside `allow` raises `dns_resolver_change`. List your VPN and home resolvers in `[dns_unlisted_resolver] allow` so a VPN reconnecting stays quiet.
 - Blind to DNS over TCP, fragmented datagrams, IPv6 with extension headers.
 - Kernel packet drops are reported as a `notice`.
 - The daemon keeps only the socket descriptor: a compromised daemon reads DNS datagrams, nothing else on the wire.
@@ -389,6 +390,9 @@ flowchart LR
 | `shell_connect` | on | high | a `comms` program opens outbound TCP | `comms`, `ports`, `ignore_loopback` | `remote`, `remote_domain`, `local_port` |
 | `new_listener` | off | medium | TCP listen on a port not in `allow_ports` by a program not in `allow_comms` | `allow_ports`, `allow_comms`, `ignore_loopback` | `address`, `port` |
 | `dns_blocklist` | on | high | query for a listed domain or subdomain | `blocklist` | `domain`, `listed`, `qtype`, `server` |
+| `dns_conflicting_response` | on | critical | two different responses (addresses or rcode) to one query, same client, server, id and question: one is forged | | `domain`, `qtype`, `server`, `client`, `first_rcode`, `first_answers`, `second_rcode`, `second_answers` |
+| `dns_unlisted_resolver` | on | high | query to a server not listed in the `resolv_conf` files (the previous ones stay valid 60 s after a change) nor in `allow`; loopback skipped; quiet when no file lists a resolver | `resolv_conf`, `allow`, `ignore_loopback` | `domain`, `qtype`, `server`, `client`, `resolvers` |
+| `dns_resolver_change` | on | medium | the `resolv_conf` files now list a resolver outside `[dns_unlisted_resolver] allow` | | `old`, `new`, `added`, `files` |
 
 Device rules (`hardware_change`, `usb_*`): see "Hardware Inventory & USB Monitoring". Manifest handling: see "Integrity Manifest Management".
 
@@ -403,6 +407,8 @@ Common false positives:
 | `shell_connect` | admin `nc`/`telnet`, `/dev/tcp` scripts | narrow `comms`, `ports` |
 | `new_listener` | new daemons, dev servers | `allow_ports`, `allow_comms` |
 | `dns_blocklist` | listed domain used legitimately | remove from file |
+| `dns_unlisted_resolver` | `dig @server`, a local stub's upstreams (dnsmasq, unbound), VMs or containers routed through the host | add the server to `allow` |
+| `dns_resolver_change` | VPN connecting, another network's DHCP resolver | add its resolvers to `[dns_unlisted_resolver] allow` |
 
 **Blocklist** (`/etc/eyelid/blocklist.txt`): one domain per line, `#` comments, invalid lines skipped, case-insensitive, matches subdomains. Empty = matches nothing. Missing at startup: rule disabled with a notice; missing at reload: reload fails, previous rules kept.
 
@@ -710,7 +716,7 @@ Usage: eyelid-top [--replay-mb N] [--history-mb N] [--no-history] [--baseline PA
                   [--export-alerts FILE [--format jsonl|csv] [--force]] [PATH|-]
 ```
 
-Replays the last 16 MiB (`--replay-mb`), then follows. A background pass reads the rest of the current daemon run (≤ `--history-mb`, default 256) and merges it, so Alerts and Hardware start populated. Header: `history N%`, `history truncated`, `history approximate`. `--no-history` disables; stdin has none.
+Replays the last 16 MiB (`--replay-mb`), then follows. A background pass reads the rest of the current system boot, across daemon restarts with the same kernel boot id (≤ `--history-mb`, default 256) and merges it, so every tab starts populated (processes and connections still running from before a daemon restart included). Header: `history N%`, `history truncated`, `history approximate`. `--no-history` disables; stdin has none.
 
 | Tab | Content |
 |---|---|

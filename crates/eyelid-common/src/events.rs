@@ -174,35 +174,45 @@ pub struct DnsEvent {
     pub unsolicited: bool,
 }
 
+/// Human-readable DNS query type name (e.g. "A", "AAAA", "CNAME").
+pub fn dns_qtype_name(qtype: u16) -> &'static str {
+    match qtype {
+        proto::QTYPE_A => "A",
+        proto::QTYPE_NS => "NS",
+        proto::QTYPE_CNAME => "CNAME",
+        proto::QTYPE_SOA => "SOA",
+        proto::QTYPE_PTR => "PTR",
+        proto::QTYPE_MX => "MX",
+        proto::QTYPE_TXT => "TXT",
+        proto::QTYPE_AAAA => "AAAA",
+        proto::QTYPE_ANY => "ANY",
+        _ => "UNKNOWN",
+    }
+}
+
+/// DNS response code name, or `NO-RESPONSE` if none was seen.
+pub fn dns_rcode_name(rcode: Option<u8>) -> &'static str {
+    match rcode {
+        None => "NO-RESPONSE",
+        Some(0) => "NOERROR",
+        Some(1) => "FORMERR",
+        Some(2) => "SERVFAIL",
+        Some(3) => "NXDOMAIN",
+        Some(4) => "NOTIMP",
+        Some(5) => "REFUSED",
+        Some(_) => "OTHER",
+    }
+}
+
 impl DnsEvent {
     /// Returns human-readable DNS query type name (e.g. "A", "AAAA", "CNAME").
     pub fn qtype_name(&self) -> &'static str {
-        match self.qtype {
-            proto::QTYPE_A => "A",
-            proto::QTYPE_NS => "NS",
-            proto::QTYPE_CNAME => "CNAME",
-            proto::QTYPE_SOA => "SOA",
-            proto::QTYPE_PTR => "PTR",
-            proto::QTYPE_MX => "MX",
-            proto::QTYPE_TXT => "TXT",
-            proto::QTYPE_AAAA => "AAAA",
-            proto::QTYPE_ANY => "ANY",
-            _ => "UNKNOWN",
-        }
+        dns_qtype_name(self.qtype)
     }
 
     /// Returns the response code name, or `NO-RESPONSE` if none was seen.
     pub fn rcode_name(&self) -> &'static str {
-        match self.rcode {
-            None => "NO-RESPONSE",
-            Some(0) => "NOERROR",
-            Some(1) => "FORMERR",
-            Some(2) => "SERVFAIL",
-            Some(3) => "NXDOMAIN",
-            Some(4) => "NOTIMP",
-            Some(5) => "REFUSED",
-            Some(_) => "OTHER",
-        }
+        dns_rcode_name(self.rcode)
     }
 }
 

@@ -47,14 +47,19 @@ fn seg(n: u64, t: u64) -> Body {
     })
 }
 
-fn boot(t: u64) -> Body {
+/// Kernel boot ids of two system boots.
+const BOOT_A: &str = "5d1e8a3c-0000-4000-8000-00000000000a";
+const BOOT_B: &str = "5d1e8a3c-0000-4000-8000-00000000000b";
+
+/// A daemon start at `t` during the system boot `boot_id`.
+fn boot(t: u64, boot_id: &str) -> Body {
     Body::Boot(Boot {
         timestamp_ns: (T0 + t) * SEC,
         daemon_pid: 1,
         version: "t".into(),
         bpf: false,
         observe: false,
-        boot_id: None,
+        boot_id: Some(boot_id.into()),
         boot_time_ns: None,
         seal: None,
     })
@@ -71,15 +76,15 @@ fn write(dir: &Path, n: u64, bodies: &[Body]) -> PathBuf {
     path
 }
 
-/// Segment 1: an older run. Segment 2: the current run with alerts, a USB inventory and an
-/// added PCI device, then a process.
+/// Segment 1: a run of an earlier system boot. Segment 2: the current run with alerts, a USB
+/// inventory and an added PCI device, then a process.
 fn fixture(dir: &Path) -> PathBuf {
     write(
         dir,
         1,
         &[
             seg(1, 0),
-            boot(0),
+            boot(0, BOOT_A),
             alert(1, "old_run_rule", Severity::Low, None),
         ],
     );
@@ -89,7 +94,7 @@ fn fixture(dir: &Path) -> PathBuf {
         2,
         &[
             seg(2, 100),
-            boot(100),
+            boot(100, BOOT_B),
             alert(101, "early_rule", Severity::Medium, None),
             Body::HwInventory(HwInventory {
                 timestamp_ns: (T0 + 102) * SEC,
@@ -202,7 +207,7 @@ fn snapshot_of_each_tab_fills_the_requested_size() {
 }
 
 #[test]
-fn snapshot_backfills_the_current_run_only() {
+fn snapshot_backfills_the_current_boot_only() {
     let dir = tmp_dir("hist");
     let log = fixture(&dir);
     let log = log.to_str().unwrap();
@@ -213,7 +218,7 @@ fn snapshot_backfills_the_current_run_only() {
     }
     assert!(
         !with.contains("old_run_rule"),
-        "previous daemon run: {with}"
+        "run of an earlier system boot: {with}"
     );
     let without = ok(&top(&[
         "--replay-mb",
@@ -353,6 +358,90 @@ fn usage_errors_exit_2_and_help_prints_the_options() {
     );
 }
 
+fn inventory(t: u64, items: Vec<DeviceItem>) -> Body {
+    Body::HwInventory(HwInventory {
+        timestamp_ns: (T0 + t) * SEC,
+        class: DeviceClass::Usb,
+        part: 1,
+        parts: 1,
+        digest: eyelid_hw::digest::class_digest(&items),
+        items,
+    })
+}
+
+#[test]
+fn daemon_restarts_within_a_boot_keep_the_earlier_runs() {
+    let dir = tmp_dir("restart");
+    write(
+        &dir,
+        1,
+        &[
+            seg(1, 0),
+            boot(0, BOOT_A),
+            alert(1, "other_boot_rule", Severity::Low, None),
+        ],
+    );
+    write(
+        &dir,
+        2,
+        &[
+            seg(2, 100),
+            boot(100, BOOT_B),
+            inventory(101, vec![usb("a:b:c", "Receiver"), usb("d:e:f", "Dongle")]),
+            alert(102, "before_restart_rule", Severity::Medium, None),
+        ],
+    );
+    // The daemon restarts (rules update, development): same kernel boot, new run, and its
+    // start-up inventory no longer lists the dongle.
+    let log = write(
+        &dir,
+        3,
+        &[
+            seg(3, 200),
+            boot(200, BOOT_B),
+            inventory(201, vec![usb("a:b:c", "Receiver")]),
+            alert(202, "after_restart_rule", Severity::Medium, None),
+        ],
+    );
+    let log = log.to_str().unwrap();
+    let alerts = ok(&top(&["--replay-mb", "0", "--snapshot", "100x30", log]));
+    for rule in ["before_restart_rule", "after_restart_rule"] {
+        assert!(alerts.contains(rule), "{rule}: {alerts}");
+    }
+    assert!(!alerts.contains("other_boot_rule"), "{alerts}");
+    assert!(!alerts.contains("history truncated"), "{alerts}");
+
+    let none = dir.join("no-baseline.toml");
+    let hw = ok(&top(&[
+        "--baseline",
+        none.to_str().unwrap(),
+        "--replay-mb",
+        "0",
+        "--snapshot",
+        "140x35:hardware",
+        log,
+    ]));
+    let lines: Vec<&str> = hw.lines().collect();
+    let events = lines
+        .iter()
+        .position(|l| l.contains("TIME UTC") && l.contains("ACTION"))
+        .unwrap_or_else(|| panic!("{hw}"));
+    // The device seen before the restart is listed as gone, not forgotten.
+    assert!(
+        lines[..events]
+            .iter()
+            .any(|l| l.contains("d:e:f") && l.contains("Dongle") && l.contains("REMOVED")),
+        "{hw}"
+    );
+    let usb = lines.iter().find(|l| l.starts_with("usb")).unwrap();
+    assert_eq!(
+        usb.split_whitespace().take(6).collect::<Vec<_>>(),
+        ["usb", "1", "-", "-", "-", "1"],
+        "1 present, 1 gone: {usb}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn export_says_when_the_history_was_truncated() {
     let dir = tmp_dir("trunc");
@@ -362,7 +451,7 @@ fn export_says_when_the_history_was_truncated() {
         1,
         &[
             seg(1, 0),
-            boot(0),
+            boot(0, BOOT_A),
             alert(1, "first_rule", Severity::Low, None),
         ],
     );

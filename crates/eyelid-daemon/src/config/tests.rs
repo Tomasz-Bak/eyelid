@@ -448,6 +448,59 @@ fn daemon_and_dns_keys_are_applied() {
 }
 
 #[test]
+fn dns_security_rules_parse_their_settings() {
+    let rules = RulesConfig::parse(
+        "[dns_conflicting_response]\nseverity = \"high\"\n\
+         [dns_unlisted_resolver]\nallow = \"100.64.0.0/10  192.168.1.1 fd00::/8\"\n\
+         resolv_conf = \"/etc/resolv.conf\"\nignore_loopback = false\nseverity = \"medium\"\n\
+         [dns_resolver_change]\nenabled = false\n",
+    )
+    .unwrap();
+    let c = rules.dns_conflicting_response.unwrap();
+    assert_eq!((c.enabled, c.severity), (true, Severity::High));
+    let u = rules.dns_unlisted_resolver.unwrap();
+    assert_eq!(
+        u.allow.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        ["100.64.0.0/10", "192.168.1.1", "fd00::/8"]
+    );
+    assert_eq!(u.resolv_conf, [PathBuf::from("/etc/resolv.conf")]);
+    assert!(!u.ignore_loopback);
+    assert_eq!(u.severity, Severity::Medium);
+    assert!(!rules.dns_resolver_change.unwrap().enabled);
+    // Absent sections stay unconfigured.
+    let none = RulesConfig::parse("[dns_blocklist]\n").unwrap();
+    assert!(none.dns_conflicting_response.is_none() && none.dns_unlisted_resolver.is_none());
+}
+
+#[test]
+fn late_window_is_configurable_and_bounded() {
+    assert_eq!(
+        DaemonConfig::default().late_window_ms,
+        eyelid_dns::DEFAULT_LATE_WINDOW_MS
+    );
+    assert_eq!(
+        toml("[dns]\nlate_window_ms = 0\n").unwrap().late_window_ms,
+        0
+    );
+    assert_eq!(
+        toml("[dns]\nlate_window_ms = 600000\n")
+            .unwrap()
+            .late_window_ms,
+        MAX_LATE_WINDOW_MS
+    );
+    assert_eq!(
+        invalid_key(toml("[dns]\nlate_window_ms = 600001\n")),
+        "dns.late_window_ms"
+    );
+    assert_eq!(
+        invalid_key(toml("[dns]\nlate_window_ms = soon\n")),
+        "dns.late_window_ms"
+    );
+    let shipped = toml(include_str!("../../../../init/eyelid.toml")).unwrap();
+    assert_eq!(shipped.late_window_ms, eyelid_dns::DEFAULT_LATE_WINDOW_MS);
+}
+
+#[test]
 fn daemon_and_dns_values_are_validated() {
     assert_eq!(
         invalid_key(toml("[daemon]\nheartbeat_secs = 86401\n")),
@@ -869,6 +922,22 @@ fn new_rule_bad_values_name_their_key() {
             "[dns_blocklist]\nblocklist = \"\"\n",
             "dns_blocklist.blocklist",
         ),
+        (
+            "[dns_unlisted_resolver]\nallow = \"100.64.0.23 resolver\"\n",
+            "dns_unlisted_resolver.allow",
+        ),
+        (
+            "[dns_unlisted_resolver]\nallow = \"10.0.0.1/8\"\n",
+            "dns_unlisted_resolver.allow",
+        ),
+        (
+            "[dns_unlisted_resolver]\nresolv_conf = \"etc/resolv.conf\"\n",
+            "dns_unlisted_resolver.resolv_conf",
+        ),
+        (
+            "[dns_conflicting_response]\nseverity = \"loud\"\n",
+            "dns_conflicting_response.severity",
+        ),
     ] {
         match RulesConfig::parse(body) {
             Err(ConfigError::InvalidValue { key: got, .. }) => assert_eq!(got, key, "{body}"),
@@ -912,6 +981,18 @@ fn new_rule_unknown_keys_are_rejected_per_section() {
             "[hash_mismatch]\nblocklist = \"/b\"\n",
             "unknown key 'blocklist' in [hash_mismatch]",
         ),
+        (
+            "[dns_conflicting_response]\nallow = \"1.1.1.1\"\n",
+            "unknown key 'allow' in [dns_conflicting_response]",
+        ),
+        (
+            "[dns_resolver_change]\nallow = \"1.1.1.1\"\n",
+            "unknown key 'allow' in [dns_resolver_change]",
+        ),
+        (
+            "[dns_unlisted_resolver]\nservers = \"1.1.1.1\"\n",
+            "unknown key 'servers' in [dns_unlisted_resolver]",
+        ),
     ] {
         match RulesConfig::parse(body) {
             Err(ConfigError::Parse(msg)) => assert!(msg.contains(want), "{msg}"),
@@ -932,6 +1013,16 @@ fn shipped_rules_template_parses_with_the_intended_defaults() {
     assert!(state(cfg.service_shell.as_ref().map(|r| r.enabled)));
     assert!(state(cfg.shell_connect.as_ref().map(|r| r.enabled)));
     assert!(state(cfg.dns_blocklist.as_ref().map(|r| r.enabled)));
+    // DNS security: on, with an empty allow list and the default resolver files.
+    let conflicting = cfg.dns_conflicting_response.as_ref().expect("section");
+    assert_eq!(
+        (conflicting.enabled, conflicting.severity),
+        (true, Severity::Critical)
+    );
+    let unlisted = cfg.dns_unlisted_resolver.as_ref().expect("section");
+    assert_eq!(unlisted, &DnsUnlistedResolverConfig::default());
+    let change = cfg.dns_resolver_change.as_ref().expect("section");
+    assert_eq!((change.enabled, change.severity), (true, Severity::Medium));
     assert!(!state(cfg.new_listener.as_ref().map(|r| r.enabled)));
     assert!(!state(cfg.privilege_change.as_ref().map(|r| r.enabled)));
     // Hardware and USB: everything on but the noisy mass-storage rule.

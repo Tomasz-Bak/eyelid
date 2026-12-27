@@ -11,9 +11,10 @@ use eyelid_common::{DeviceClass, Severity};
 use eyelid_hw::rules::UsbMatch;
 use eyelid_telemetry::rules::{
     list_items, DEFAULT_BLOCKLIST_PATH, DEFAULT_CONNECT_COMMS, DEFAULT_LISTENER_COMMS,
-    DEFAULT_LISTENER_PORTS, DEFAULT_PRIVILEGE_PARENTS, DEFAULT_SERVICES, DEFAULT_SHELLS,
-    DEFAULT_WRITABLE_DIRS,
+    DEFAULT_LISTENER_PORTS, DEFAULT_PRIVILEGE_PARENTS, DEFAULT_RESOLV_CONF, DEFAULT_SERVICES,
+    DEFAULT_SHELLS, DEFAULT_WRITABLE_DIRS,
 };
+use eyelid_telemetry::IpNet;
 
 /// Telemetry and log output formatting style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +123,9 @@ pub struct DaemonConfig {
     pub observe: bool,
     /// How long a query waits for its response before it is reported unanswered (default: 5000).
     pub response_timeout_ms: u64,
+    /// How long after its timeout an unanswered query still pairs with a late response
+    /// (default: 30000; 0: never, a late response is unsolicited).
+    pub late_window_ms: u64,
     /// Inode cache capacity for BLAKE3 hash cache (default: 4096).
     pub hash_cache_capacity: usize,
     /// Stale socket eviction timeout in seconds (default: 120).
@@ -327,6 +331,9 @@ fn scaled(key: &str, val: &str, digits: &str, mult: u64) -> Result<u64, ConfigEr
         })
 }
 
+/// Largest accepted `[dns] late_window_ms` (ten minutes): no resolver answers later.
+pub const MAX_LATE_WINDOW_MS: u64 = 600_000;
+
 /// Default timeout in seconds before unrefreshed sockets are purged from tracking.
 pub const DEFAULT_STALE_SOCKET_TIMEOUT_SECS: u64 = 120;
 
@@ -347,6 +354,7 @@ impl Default for DaemonConfig {
             group: None,
             pidfile: None,
             response_timeout_ms: eyelid_dns::DEFAULT_RESPONSE_TIMEOUT_MS,
+            late_window_ms: eyelid_dns::DEFAULT_LATE_WINDOW_MS,
             observe: true,
             hash_cache_capacity: eyelid_telemetry::DEFAULT_HASH_CACHE_CAPACITY,
             stale_socket_timeout_secs: DEFAULT_STALE_SOCKET_TIMEOUT_SECS,
@@ -599,6 +607,16 @@ impl DaemonConfig {
                             });
                         }
                         self.response_timeout_ms = timeout;
+                    }
+                    ("dns", "late_window_ms") => {
+                        let window: u64 = parse_num("dns.late_window_ms", val)?;
+                        if window > MAX_LATE_WINDOW_MS {
+                            return Err(ConfigError::InvalidValue {
+                                key: "dns.late_window_ms".to_string(),
+                                message: format!("must be at most {MAX_LATE_WINDOW_MS}"),
+                            });
+                        }
+                        self.late_window_ms = window;
                     }
                     ("telemetry", "hash_cache_capacity") => {
                         self.hash_cache_capacity = parse_num("telemetry.hash_cache_capacity", val)?;
@@ -858,6 +876,45 @@ impl Default for DnsBlocklistConfig {
     }
 }
 
+/// Settings of a rule section that has only `enabled` and `severity`
+/// (`[dns_conflicting_response]`, `[dns_resolver_change]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlainRuleConfig {
+    pub enabled: bool,
+    pub severity: Severity,
+}
+
+/// Settings of the `[dns_unlisted_resolver]` section of `rules.toml`; `resolv_conf` and
+/// `allow` are also used by `[dns_resolver_change]` (defaults when this section is absent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsUnlistedResolverConfig {
+    pub enabled: bool,
+    pub severity: Severity,
+    /// Files whose `nameserver` lines are the configured resolvers.
+    pub resolv_conf: Vec<PathBuf>,
+    /// Servers always acceptable, addresses or networks.
+    pub allow: Vec<IpNet>,
+    pub ignore_loopback: bool,
+}
+
+impl Default for DnsUnlistedResolverConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            severity: Severity::High,
+            resolv_conf: DEFAULT_RESOLV_CONF
+                .split_whitespace()
+                .map(PathBuf::from)
+                .collect(),
+            allow: Vec::new(),
+            ignore_loopback: true,
+        }
+    }
+}
+
+/// Most entries `[dns_unlisted_resolver] allow` may hold.
+const MAX_RESOLVER_ALLOW: usize = 1024;
+
 /// Default hardware baseline location for `hardware_change` and the `usb_*` rules.
 pub const DEFAULT_HARDWARE_BASELINE_PATH: &str = "/etc/eyelid/hardware.toml";
 
@@ -931,6 +988,12 @@ pub struct RulesConfig {
     pub new_listener: Option<NewListenerConfig>,
     /// The `[dns_blocklist]` section, if present.
     pub dns_blocklist: Option<DnsBlocklistConfig>,
+    /// The `[dns_conflicting_response]` section, if present.
+    pub dns_conflicting_response: Option<PlainRuleConfig>,
+    /// The `[dns_unlisted_resolver]` section, if present.
+    pub dns_unlisted_resolver: Option<DnsUnlistedResolverConfig>,
+    /// The `[dns_resolver_change]` section, if present.
+    pub dns_resolver_change: Option<PlainRuleConfig>,
     /// The `[hardware_change]` section, if present.
     pub hardware_change: Option<HardwareChangeConfig>,
     /// The `[usb_unknown_device]` section, if present.
@@ -1035,6 +1098,25 @@ impl RulesConfig {
                     }
                     "dns_blocklist" => {
                         rules.dns_blocklist.get_or_insert_with(Default::default);
+                    }
+                    "dns_conflicting_response" => {
+                        rules
+                            .dns_conflicting_response
+                            .get_or_insert(PlainRuleConfig {
+                                enabled: true,
+                                severity: Severity::Critical,
+                            });
+                    }
+                    "dns_unlisted_resolver" => {
+                        rules
+                            .dns_unlisted_resolver
+                            .get_or_insert_with(Default::default);
+                    }
+                    "dns_resolver_change" => {
+                        rules.dns_resolver_change.get_or_insert(PlainRuleConfig {
+                            enabled: true,
+                            severity: Severity::Medium,
+                        });
                     }
                     "hardware_change" => {
                         rules.hardware_change.get_or_insert_with(Default::default);
@@ -1148,6 +1230,37 @@ impl RulesConfig {
                             return Err(unknown());
                         }
                         rule.blocklist = non_empty_path(&qualified, val)?;
+                    }
+                }
+                "dns_conflicting_response" | "dns_resolver_change" => {
+                    let rule = if name == "dns_conflicting_response" {
+                        rules.dns_conflicting_response.as_mut()
+                    } else {
+                        rules.dns_resolver_change.as_mut()
+                    }
+                    .expect("created at the section header");
+                    if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
+                        return Err(unknown());
+                    }
+                }
+                "dns_unlisted_resolver" => {
+                    let rule = rules
+                        .dns_unlisted_resolver
+                        .get_or_insert_with(Default::default);
+                    if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
+                        match key {
+                            "resolv_conf" => {
+                                rule.resolv_conf = parse_abs_paths(&qualified, val)?
+                                    .into_iter()
+                                    .map(PathBuf::from)
+                                    .collect();
+                            }
+                            "allow" => rule.allow = parse_networks(&qualified, val)?,
+                            "ignore_loopback" => {
+                                rule.ignore_loopback = parse_bool(&qualified, val)?
+                            }
+                            _ => return Err(unknown()),
+                        }
                     }
                 }
                 "hardware_change" => {
@@ -1276,6 +1389,20 @@ fn parse_usb_allow(key: &str, val: &str) -> Result<Vec<UsbMatch>, ConfigError> {
         allow.push(UsbMatch::parse(item).map_err(|msg| invalid(key, msg))?);
     }
     Ok(allow)
+}
+
+/// A space-separated list of addresses and networks (`100.64.0.23 10.64.0.0/10 fd00::/8`).
+fn parse_networks(key: &str, val: &str) -> Result<Vec<IpNet>, ConfigError> {
+    let nets = list_items(val)
+        .map(|s| s.parse::<IpNet>().map_err(|e| invalid(key, e)))
+        .collect::<Result<Vec<_>, _>>()?;
+    if nets.len() > MAX_RESOLVER_ALLOW {
+        return Err(invalid(
+            key,
+            format!("at most {MAX_RESOLVER_ALLOW} entries"),
+        ));
+    }
+    Ok(nets)
 }
 
 /// Parses a space-separated list of TCP ports.

@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::support::frame;
+use crate::model::support::*;
 use eyelid_logfmt::decoder::Anomaly;
 
 #[test]
@@ -16,81 +16,6 @@ fn anomaly_counts_and_markers_do_not() {
     })));
     assert_eq!(m.counters.reloads, 1);
     assert_eq!(m.counters.anomalies, 1);
-}
-
-fn ip(s: &str) -> IpAddr {
-    s.parse().unwrap()
-}
-
-fn exec_ev(pid: u32, ppid: u32, ts: u64, snapshot: bool) -> eyelid_common::ProcessEvent {
-    eyelid_common::ProcessEvent {
-        pid,
-        ppid,
-        uid: 1000,
-        gid: 1000,
-        comm: format!("c{pid}"),
-        filename: format!("/bin/c{pid}"),
-        exe_hash: None,
-        exe_path: None,
-        snapshot,
-        timestamp_ns: ts,
-    }
-}
-
-fn exec(pid: u32, ts: u64) -> TelemetryRecord {
-    TelemetryRecord::ProcessExec(exec_ev(pid, 1, ts, false))
-}
-
-fn exit(pid: u32, ts: u64) -> TelemetryRecord {
-    TelemetryRecord::ProcessExit(eyelid_common::ProcessExitEvent::new(pid, 0, ts))
-}
-
-fn sock_ev(pid: u32, sport: u16, old: u8, new: u8, ts: u64) -> eyelid_common::SocketEvent {
-    eyelid_common::SocketEvent {
-        pid,
-        protocol: 6,
-        family: 2,
-        saddr: ip("10.0.0.1"),
-        daddr: ip("93.184.216.34"),
-        sport,
-        dport: 443,
-        old_state: old,
-        new_state: new,
-        timestamp_ns: ts,
-        remote_domain: None,
-    }
-}
-
-fn sock(pid: u32, sport: u16, old: u8, new: u8, ts: u64) -> TelemetryRecord {
-    TelemetryRecord::SocketState(sock_ev(pid, sport, old, new, ts))
-}
-
-fn key_of(sport: u16) -> ConnKey {
-    ConnKey {
-        protocol: 6,
-        saddr: ip("10.0.0.1"),
-        sport,
-        daddr: ip("93.184.216.34"),
-        dport: 443,
-    }
-}
-
-fn dns(domain: &str, ts: u64) -> TelemetryRecord {
-    TelemetryRecord::DnsQuery(DnsEvent {
-        client_addr: "10.0.0.1:5353".parse().unwrap(),
-        server_addr: "10.0.0.53:53".parse().unwrap(),
-        client_pid: Some(1),
-        client_comm: None,
-        domain: domain.to_string(),
-        qtype: 1,
-        action: eyelid_common::DnsAction::Observed,
-        rcode: Some(0),
-        latency_us: 10,
-        timestamp_ns: ts,
-        answers: Vec::new(),
-        truncated: false,
-        unsolicited: false,
-    })
 }
 
 fn enc_dns(ts: u64) -> TelemetryRecord {
@@ -335,7 +260,7 @@ fn dns_recent_ring_drops_oldest() {
         m.apply(dns("d.test", i));
     }
     assert_eq!(m.dns_recent.len(), MAX_DNS_RECENT);
-    assert_eq!(m.dns_first_seq, 5);
+    assert_eq!(m.dns_first_seq, SEQ_BASE + 5);
     assert_eq!(m.dns_recent.front().unwrap().timestamp_ns, 5);
     assert_eq!(
         m.dns_recent.back().unwrap().timestamp_ns,
@@ -374,7 +299,8 @@ fn event_feed_is_bounded_and_newest_last() {
     );
     assert_eq!(m.counters.encrypted_dns, MAX_EVENTS as u64 + 3);
     assert_eq!(
-        m.events_first_seq, 3,
+        m.events_first_seq,
+        SEQ_BASE + 3,
         "row identity advances with each eviction"
     );
 }
@@ -478,6 +404,11 @@ mod notices {
         ));
         m.ingest(notice(
             "hardware baseline /etc/eyelid/hardware.toml: 3 entries, fingerprint 0123456789abcdef",
+        ));
+        // A VPN reconnecting changes the resolvers: routine, not an operator notice.
+        m.ingest(notice("DNS resolvers: 100.64.0.23 (from /etc/resolv.conf)"));
+        m.ingest(notice(
+            "DNS resolvers changed: 192.168.1.1 -> 100.64.0.23 (from /etc/resolv.conf)",
         ));
         assert_eq!(m.notice, None);
         assert_eq!(m.daemon_baseline.as_ref().unwrap().entries, 3);

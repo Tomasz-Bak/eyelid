@@ -386,10 +386,11 @@ top_checks_gadget() {
     grep -q '"rule":"usb_new_hid"' "$work/log-alerts.jsonl" || { cat "$work/log-alerts.jsonl" >&2; fail "eyelid-log alerts --min-severity high misses usb_new_hid"; }
     [ -s "$work/log-alerts.jsonl" ] && top_json_ok "$work/log-alerts.jsonl" "$cur" \
         || { cat "$work/log-alerts.jsonl" >&2; fail "eyelid-log alerts lines are not notification JSON v1 objects"; }
-    # Every exported line is checked against the log it came from (the seals are not checked without the seed).
+    # Every exported line is checked against the log it came from (the seals are not checked without the seed):
+    # the whole directory, since eyelid-top exports the alerts of every daemon run of this boot.
     for f in "$work/log-alerts.jsonl" "$work/top-export.jsonl"; do
         rc=0
-        "$L" verify-json --json "$f" "$cur" >"$work/verify-json.out" 2>&1 || rc=$?
+        "$L" verify-json --json "$f" "$LOG" >"$work/verify-json.out" 2>&1 || rc=$?
         [ "$rc" -eq 0 ] && grep -q ' result ok ' "$work/verify-json.out" && ! grep -qE '^line [0-9]+: (MISMATCH|not found|invalid|SEAL|unverifiable)' "$work/verify-json.out" \
             && grep -q '^line 1: verified' "$work/verify-json.out" \
             || { cat "$work/verify-json.out" >&2; fail "eyelid-log verify-json on $(basename "$f") exited $rc, or a line is not verified"; }

@@ -2,18 +2,24 @@
 
 use super::alerts::{alert_of, insert_sorted, AlertEntry, MAX_ALERTS};
 use super::hardware::Hardware;
-use super::{parse_baseline_notice, DaemonBaseline, Model};
+use super::{
+    parse_baseline_notice, ConnKey, DaemonBaseline, Model, RunSnapshot, MAX_CONNS, MAX_DNS_RECENT,
+    MAX_DOMAINS, MAX_EVENTS, MAX_PROCS,
+};
 use eyelid_common::{DeviceClass, DeviceEvent, HwInventory};
 use eyelid_logfmt::body::Body;
 use eyelid_logfmt::notification::Notification;
 use eyelid_logfmt::reader::Item;
-use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
+use std::collections::{HashSet, VecDeque};
 
 /// Most live hardware frames buffered while a history is being collected.
 pub const MAX_HISTORY_BUFFER: usize = 8192;
+/// Most exited pids and closed connections remembered while a history is being collected.
+const MAX_LIVE_REMOVALS: usize = 1 << 20;
 
-/// What a backfill accumulates, off the UI thread: alerts and hardware state of the part of
-/// the log before the live replay window.
+/// What a backfill accumulates, off the UI thread: alerts, hardware state and the process,
+/// connection, DNS and event state of the part of the log before the live replay window.
 #[derive(Debug, Default)]
 pub struct HistoryFold {
     /// Ordered by time, ties by arrival, at most `MAX_ALERTS`.
@@ -21,6 +27,9 @@ pub struct HistoryFold {
     pub hardware: Hardware,
     /// The last baseline announcement of the daemon in the history.
     pub daemon_baseline: Option<DaemonBaseline>,
+    /// Processes, connections, DNS and events, folded with the live model's own rules
+    /// (only its record state is used).
+    records: Model,
 }
 
 impl HistoryFold {
@@ -34,6 +43,8 @@ impl HistoryFold {
             return;
         };
         match &frame.body {
+            Body::Record(rec) => self.records.apply(rec.clone()),
+            Body::Boot(_) => self.records.begin_run(),
             Body::DeviceEvent(ev) => self.hardware.apply_event(ev),
             Body::HwInventory(inv) => self.hardware.apply_inventory(inv),
             Body::Notice(n) => {
@@ -64,6 +75,15 @@ pub(super) struct HistoryBuf {
     /// Hardware frames were ingested before buffering started, so they are in neither the
     /// fold nor `frames`.
     missed: bool,
+    /// Pids whose exit the live model saw: the history's processes with these pids are gone.
+    exited: HashSet<u32>,
+    /// Connections the live model saw close.
+    closed: HashSet<ConnKey>,
+    /// Snapshots of the daemon runs that started in the live part.
+    pub(super) snapshots: Vec<RunSnapshot>,
+    /// `exited` or `closed` hit their cap: the merged processes or connections may hold
+    /// some that are gone.
+    removals_lost: bool,
 }
 
 impl HistoryBuf {
@@ -72,6 +92,22 @@ impl HistoryBuf {
             self.frames.push(frame);
         } else {
             self.overflow = true;
+        }
+    }
+
+    pub(super) fn note_exit(&mut self, pid: u32) {
+        if self.exited.len() < MAX_LIVE_REMOVALS {
+            self.exited.insert(pid);
+        } else {
+            self.removals_lost = true;
+        }
+    }
+
+    pub(super) fn note_close(&mut self, key: ConnKey) {
+        if self.closed.len() < MAX_LIVE_REMOVALS {
+            self.closed.insert(key);
+        } else {
+            self.removals_lost = true;
         }
     }
 }
@@ -100,12 +136,30 @@ impl Model {
     }
 
     /// Merges a finished history: alerts by time (history first on equal times), hardware =
-    /// the history's state with the buffered live frames applied after it. Returns true
-    /// when the hardware merge is approximate: buffered frames were lost to the cap, or
-    /// hardware frames were ingested before `start_history` (or it was not called), so the
-    /// hardware is the history overlaid with the live state, which is exact for any class a live inventory replaced.
+    /// the history's state with the buffered live frames applied after it, processes and
+    /// connections = the history's that the live part did not see end, under the live ones,
+    /// DNS queries and events = the history's before the live ones. Returns true when the
+    /// merge is approximate: buffered frames were lost to the cap, or hardware frames were
+    /// ingested before `start_history` (or it was not called), so the hardware is the history
+    /// overlaid with the live state, which is exact for any class a live inventory replaced;
+    /// or live exits and closes were lost to their cap.
     pub fn merge_history(&mut self, fold: HistoryFold) -> bool {
         let buf = self.history.take();
+        let removals_lost = buf.as_ref().is_none_or(|b| b.removals_lost);
+        let mut older = fold.records;
+        if let Some(b) = &buf {
+            for s in &b.snapshots {
+                older.prune_to_snapshot(s);
+            }
+            for pid in &b.exited {
+                older.procs.remove(pid);
+                older.remove_pid_conns(*pid);
+            }
+            for key in &b.closed {
+                older.remove_conn(key);
+            }
+        }
+        self.merge_records(older);
         let (frames, overflow) =
             buf.map_or((Vec::new(), true), |b| (b.frames, b.overflow || b.missed));
 
@@ -147,8 +201,59 @@ impl Model {
             }
         }
         self.hardware = hw;
-        overflow
+        overflow || removals_lost
     }
+
+    /// Lays the live record state over `older` (the history's, already rid of what the live
+    /// part saw end): live entries win, rings keep the newest entries, row numbers of live
+    /// rows are kept when the rings allow.
+    fn merge_records(&mut self, older: Model) {
+        for (pid, p) in older.procs {
+            if self.procs.len() < MAX_PROCS && !self.procs.contains_key(&pid) {
+                self.procs.insert(pid, p);
+            }
+        }
+        for (key, c) in older.conns {
+            if self.conns.len() < MAX_CONNS && !self.conns.contains_key(&key) {
+                self.insert_conn(c);
+            }
+        }
+        for (name, d) in older.domains {
+            let room = self.domains.len() < MAX_DOMAINS;
+            match self.domains.entry(name) {
+                Entry::Occupied(mut live) => live.get_mut().queries += d.queries,
+                Entry::Vacant(slot) if room => {
+                    slot.insert(d);
+                }
+                Entry::Vacant(_) => {}
+            }
+        }
+        self.dns_first_seq = prepend(
+            &mut self.dns_recent,
+            older.dns_recent,
+            MAX_DNS_RECENT,
+            self.dns_first_seq,
+        );
+        self.events_first_seq = prepend(
+            &mut self.events,
+            older.events,
+            MAX_EVENTS,
+            self.events_first_seq,
+        );
+    }
+}
+
+/// Puts the newest of `older` before `ring` within `cap` and returns the sequence number of
+/// the new first row: `first_seq` minus the rows added, so live rows keep theirs (numbering
+/// starts at [`super::SEQ_BASE`], far above any ring's size).
+fn prepend<T>(ring: &mut VecDeque<T>, older: VecDeque<T>, cap: usize, first_seq: u64) -> u64 {
+    let room = cap.saturating_sub(ring.len());
+    let skip = older.len().saturating_sub(room);
+    let added = older.len() - skip;
+    for item in older.into_iter().skip(skip).rev() {
+        ring.push_front(item);
+    }
+    first_seq.saturating_sub(added as u64)
 }
 
 #[cfg(test)]

@@ -4,11 +4,13 @@
 //! holds the configuration and the shared, hot-swappable handle.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::{RwLock, RwLockReadGuard};
 
 use eyelid_common::Severity;
 
 use crate::blocklist::Blocklist;
+use crate::ipnet::IpNet;
 use crate::manifest::Manifest;
 
 /// Rule name of the manifest digest check, as it appears in alerts and `rules.toml`.
@@ -29,6 +31,16 @@ pub const RULE_SHELL_CONNECT: &str = "shell_connect";
 pub const RULE_NEW_LISTENER: &str = "new_listener";
 /// DNS query for a blocklisted domain.
 pub const RULE_DNS_BLOCKLIST: &str = "dns_blocklist";
+/// Two different responses to one DNS exchange (spoofing race).
+pub const RULE_DNS_CONFLICTING_RESPONSE: &str = "dns_conflicting_response";
+/// DNS query to a server that is neither a configured resolver nor allowed.
+pub const RULE_DNS_UNLISTED_RESOLVER: &str = "dns_unlisted_resolver";
+/// The configured resolvers changed to include one that is not allowed.
+pub const RULE_DNS_RESOLVER_CHANGE: &str = "dns_resolver_change";
+
+/// Default resolver configuration files: the system one, and systemd-resolved's list of
+/// upstream servers (its stub listens on loopback). Missing files list nothing.
+pub const DEFAULT_RESOLV_CONF: &str = "/etc/resolv.conf /run/systemd/resolve/resolv.conf";
 
 /// Default `writable_dir_exec.dirs`.
 pub const DEFAULT_WRITABLE_DIRS: &str = "/tmp /var/tmp /dev/shm";
@@ -201,6 +213,88 @@ impl Default for DnsBlocklistRule {
     }
 }
 
+/// `dns_conflicting_response`: a second response to a completed exchange (same client,
+/// server, id and question) whose answers or response code differ from the first.
+#[derive(Debug, Clone)]
+pub struct DnsConflictingResponseRule {
+    pub enabled: bool,
+    pub severity: Severity,
+}
+
+impl Default for DnsConflictingResponseRule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            severity: Severity::Critical,
+        }
+    }
+}
+
+/// `dns_unlisted_resolver`: a query to a server that is neither a resolver of the
+/// resolver files (now, or before a change within the grace period) nor in `allow`; loopback
+/// servers are skipped when `ignore_loopback`.
+#[derive(Debug, Clone)]
+pub struct DnsUnlistedResolverRule {
+    pub enabled: bool,
+    pub severity: Severity,
+    pub ignore_loopback: bool,
+}
+
+impl Default for DnsUnlistedResolverRule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            severity: Severity::High,
+            ignore_loopback: true,
+        }
+    }
+}
+
+/// `dns_resolver_change`: the resolver files changed and now list a server outside `allow`.
+/// Every change is also recorded as a notice.
+#[derive(Debug, Clone)]
+pub struct DnsResolverChangeRule {
+    pub enabled: bool,
+    pub severity: Severity,
+}
+
+impl Default for DnsResolverChangeRule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            severity: Severity::Medium,
+        }
+    }
+}
+
+/// Resolver settings shared by `dns_unlisted_resolver` and `dns_resolver_change`.
+#[derive(Debug, Clone)]
+pub struct DnsResolvers {
+    /// Files whose `nameserver` lines are the configured resolvers.
+    pub resolv_conf: Vec<PathBuf>,
+    /// Servers always acceptable (VPN and home resolvers, a local stub's upstreams).
+    pub allow: Vec<IpNet>,
+}
+
+impl Default for DnsResolvers {
+    fn default() -> Self {
+        Self {
+            resolv_conf: DEFAULT_RESOLV_CONF
+                .split_whitespace()
+                .map(PathBuf::from)
+                .collect(),
+            allow: Vec::new(),
+        }
+    }
+}
+
+impl DnsResolvers {
+    /// Whether `ip` is in `allow`.
+    pub fn allowed(&self, ip: std::net::IpAddr) -> bool {
+        self.allow.iter().any(|n| n.contains(ip))
+    }
+}
+
 /// Configuration of the `hash_mismatch` rule: an exec whose binary digest differs from the one
 /// the manifest lists for its path.
 #[derive(Debug, Clone)]
@@ -235,6 +329,10 @@ pub struct Ruleset {
     pub shell_connect: ShellConnectRule,
     pub new_listener: NewListenerRule,
     pub dns_blocklist: DnsBlocklistRule,
+    pub dns_conflicting_response: DnsConflictingResponseRule,
+    pub dns_unlisted_resolver: DnsUnlistedResolverRule,
+    pub dns_resolver_change: DnsResolverChangeRule,
+    pub dns_resolvers: DnsResolvers,
 }
 
 impl Ruleset {
@@ -249,6 +347,9 @@ impl Ruleset {
             self.shell_connect.enabled,
             self.new_listener.enabled,
             self.dns_blocklist.enabled,
+            self.dns_conflicting_response.enabled,
+            self.dns_unlisted_resolver.enabled,
+            self.dns_resolver_change.enabled,
         ]
         .into_iter()
         .filter(|&e| e)

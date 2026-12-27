@@ -2,7 +2,7 @@ use eyelid_common::proto::{TCP_CLOSE, TCP_ESTABLISHED};
 use eyelid_common::{DeviceEvent, DnsEvent, TelemetryRecord};
 use eyelid_logfmt::body::Body;
 use eyelid_logfmt::reader::Item;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 
 mod alerts;
@@ -23,6 +23,9 @@ pub const MAX_DNS_RECENT: usize = 1_000;
 pub const MAX_DOMAINS: usize = 4_096;
 pub const MAX_EVENTS: usize = 5_000;
 pub const MAX_DEVICE_EVENTS: usize = 256;
+/// First row number of the DNS and event rings: rows of a history merged in later are
+/// numbered below the live ones, so a live row keeps its number (and its selection).
+pub const SEQ_BASE: u64 = 1 << 40;
 
 #[derive(Debug, Clone)]
 pub struct Proc {
@@ -60,6 +63,20 @@ pub struct DomainStat {
     pub last_ns: u64,
 }
 
+/// The `/proc` snapshot a daemon run starts with (the `process_exec` records flagged
+/// `snapshot` that follow its `Boot`).
+///
+/// The snapshot lists every live process that started before the run's taps were attached:
+/// all of them when the run loaded new taps, only the oldest when it adopted taps pinned by an
+/// earlier run (their backlog then carries what happened meanwhile). Either way it is complete
+/// up to the latest start time it contains, so a known process that started no later and is
+/// not in it is gone: it exited while no daemon was reading the taps.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RunSnapshot {
+    pids: HashSet<u32>,
+    latest_start_ns: u64,
+}
+
 /// What the daemon last announced about the hardware baseline it loaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonBaseline {
@@ -89,6 +106,12 @@ pub fn parse_baseline_notice(msg: &str) -> Option<DaemonBaseline> {
 fn is_manifest_notice(msg: &str) -> bool {
     msg.strip_prefix("manifest ")
         .is_some_and(|rest| rest.contains(": ") && rest.contains(" entries, fingerprint "))
+}
+
+/// The DNS thread's `DNS resolvers: ...` / `DNS resolvers changed: ...` records: routine
+/// (a VPN reconnecting changes them); a change to a resolver that is not allowed is an alert.
+fn is_resolver_notice(msg: &str) -> bool {
+    msg.starts_with("DNS resolvers: ") || msg.starts_with("DNS resolvers changed: ")
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -132,6 +155,8 @@ pub struct Model {
     /// Every hardware class: items, inventory checks, change counters.
     pub hardware: Hardware,
     history: Option<history::HistoryBuf>,
+    /// The snapshot of the run whose `Boot` was seen last, until its first other record.
+    run_snapshot: Option<RunSnapshot>,
 }
 
 /// Removes and returns the entry with the smallest `age` when inserting `incoming` would
@@ -154,7 +179,11 @@ fn evict_oldest<K: Clone + Eq + std::hash::Hash, V>(
 
 impl Model {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            dns_first_seq: SEQ_BASE,
+            events_first_seq: SEQ_BASE,
+            ..Self::default()
+        }
     }
 
     fn unindex_conn(&mut self, pid: u32, key: &ConnKey) {
@@ -184,6 +213,40 @@ impl Model {
     fn remove_conn(&mut self, key: &ConnKey) {
         if let Some(c) = self.conns.remove(key) {
             self.unindex_conn(c.pid, key);
+        }
+    }
+
+    /// A daemon run starts: the snapshot records that follow describe the live processes.
+    pub(crate) fn begin_run(&mut self) {
+        self.run_snapshot = Some(RunSnapshot::default());
+    }
+
+    /// The run's snapshot is complete: drops the processes (and their connections) it shows
+    /// to be gone.
+    fn end_run_snapshot(&mut self) {
+        let Some(snapshot) = self.run_snapshot.take() else {
+            return;
+        };
+        if snapshot.pids.is_empty() {
+            return;
+        }
+        self.prune_to_snapshot(&snapshot);
+        if let Some(h) = &mut self.history {
+            h.snapshots.push(snapshot);
+        }
+    }
+
+    /// Removes the processes `snapshot` proves gone, with their connections.
+    pub(crate) fn prune_to_snapshot(&mut self, snapshot: &RunSnapshot) {
+        let gone: Vec<u32> = self
+            .procs
+            .values()
+            .filter(|p| p.started_ns <= snapshot.latest_start_ns && !snapshot.pids.contains(&p.pid))
+            .map(|p| p.pid)
+            .collect();
+        for pid in gone {
+            self.procs.remove(&pid);
+            self.remove_pid_conns(pid);
         }
     }
 
@@ -237,8 +300,9 @@ impl Model {
                 Body::Reload(_) => self.counters.reloads += 1,
                 Body::Notice(n) => match parse_baseline_notice(&n.message) {
                     Some(b) => self.daemon_baseline = Some(b),
-                    // The manifest announcement is as informational as the baseline one.
-                    None if is_manifest_notice(&n.message) => {}
+                    // The manifest and resolver announcements are as informational as the
+                    // baseline one.
+                    None if is_manifest_notice(&n.message) || is_resolver_notice(&n.message) => {}
                     None => self.notice = Some(n.message),
                 },
                 Body::LogTamper(_) | Body::Alert(_) => {
@@ -246,9 +310,9 @@ impl Model {
                         self.push_alert(n);
                     }
                 }
+                Body::Boot(_) => self.begin_run(),
                 // Nothing the dashboard shows.
-                Body::Boot(_)
-                | Body::Shutdown(_)
+                Body::Shutdown(_)
                 | Body::Heartbeat(_)
                 | Body::SegmentStart(_)
                 | Body::SegmentEnd(_)
@@ -281,14 +345,21 @@ impl Model {
     }
 
     pub fn apply(&mut self, rec: TelemetryRecord) {
-        match &rec {
-            TelemetryRecord::ProcessExec(e) if e.snapshot => {
+        if let TelemetryRecord::ProcessExec(e) = &rec {
+            if e.snapshot {
                 // A boot-time `/proc` snapshot entry: the process table needs it, but it is
                 // not a live exec, so it stays out of the exec counter (and thereby the event
                 // rate) and out of the event feed (a few hundred rows would flood it).
+                if let Some(s) = &mut self.run_snapshot {
+                    s.pids.insert(e.pid);
+                    s.latest_start_ns = s.latest_start_ns.max(e.timestamp_ns);
+                }
                 self.insert_proc(e);
                 return;
             }
+        }
+        self.end_run_snapshot();
+        match &rec {
             TelemetryRecord::ProcessExec(e) => {
                 self.counters.exec += 1;
                 self.insert_proc(e);
@@ -297,6 +368,9 @@ impl Model {
                 self.counters.exit += 1;
                 self.procs.remove(&e.pid);
                 self.remove_pid_conns(e.pid);
+                if let Some(h) = &mut self.history {
+                    h.note_exit(e.pid);
+                }
             }
             TelemetryRecord::SocketState(s) => {
                 self.counters.socket += 1;
@@ -316,6 +390,9 @@ impl Model {
                     });
                 } else if s.old_state == TCP_ESTABLISHED || s.new_state == TCP_CLOSE {
                     self.remove_conn(&key);
+                    if let Some(h) = &mut self.history {
+                        h.note_close(key);
+                    }
                 }
             }
             TelemetryRecord::DnsQuery(d) => {

@@ -58,6 +58,11 @@ observe = true
 # How long a query waits for its response before it is logged as unanswered, in milliseconds
 response_timeout_ms = 5000
 
+# How long after that an unanswered query is still remembered, in milliseconds (0 = not at all,
+# at most 600000): a response arriving in this window is logged as the late answer to its query
+# (a second event for it, with the real latency) instead of as an unsolicited response
+late_window_ms = 30000
+
 [devices]
 # Inventory the hardware (USB, PCI, DMI, disks, network interfaces, CPU) at startup, watch kernel
 # device events (USB plug and unplug, PCI hotplug, ...) and rescan periodically. Writes device_event

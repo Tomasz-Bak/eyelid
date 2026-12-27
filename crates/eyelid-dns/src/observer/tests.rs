@@ -771,3 +771,181 @@ fn unanswered_query_is_also_parked_for_attribution() {
     assert!(o.expire(t0 + TIMEOUT).is_empty());
     assert_eq!(o.expire(t0 + TIMEOUT + Duration::from_millis(100)).len(), 1);
 }
+
+const LATE: Duration = Duration::from_secs(30);
+
+fn late_observer() -> Observer<TableResolver> {
+    observer().with_late_window(LATE)
+}
+
+#[test]
+fn a_late_response_pairs_with_its_unanswered_query_within_the_window() {
+    let mut o = late_observer();
+    let t0 = Instant::now();
+    feed(
+        &mut o,
+        client(),
+        server(),
+        &query(4, "slow.test"),
+        t0,
+        1_000,
+    );
+    let unanswered = o.expire(t0 + TIMEOUT);
+    assert_eq!(unanswered.len(), 1);
+    assert_eq!(unanswered[0].rcode, None);
+    // Ten seconds after the query: past the timeout, inside the late window.
+    let evs = feed(
+        &mut o,
+        server(),
+        client(),
+        &reply(4, "slow.test", &[[5, 6, 7, 8]]),
+        t0 + Duration::from_secs(10),
+        1_000 + 10_000_000_000,
+    );
+    assert_eq!(evs.len(), 1);
+    let ev = &evs[0];
+    assert!(!ev.unsolicited, "a late response is not unsolicited");
+    assert_eq!(ev.rcode, Some(0));
+    assert_eq!(ev.timestamp_ns, 1_000, "timestamp is the query's");
+    assert_eq!(ev.latency_us, 10_000_000);
+    assert_eq!(ev.answers, vec![IpAddr::V4(Ipv4Addr::new(5, 6, 7, 8))]);
+    // It answered a query seen on the wire, so its answers may feed the domain cache.
+    assert_eq!(o.take_fresh_answers().len(), 1);
+    // A copy of it is a duplicate, not another late pairing.
+    assert!(feed(
+        &mut o,
+        server(),
+        client(),
+        &reply(4, "slow.test", &[[5, 6, 7, 8]]),
+        t0 + Duration::from_secs(10),
+        2
+    )
+    .is_empty());
+}
+
+#[test]
+fn late_responses_outside_the_window_or_for_another_question_stay_unsolicited() {
+    let t0 = Instant::now();
+    // Without a late window.
+    let mut o = observer();
+    feed(&mut o, client(), server(), &query(4, "slow.test"), t0, 1);
+    o.expire(t0 + TIMEOUT);
+    let evs = feed(
+        &mut o,
+        server(),
+        client(),
+        &reply(4, "slow.test", &[]),
+        t0 + Duration::from_secs(6),
+        2,
+    );
+    assert!(evs[0].unsolicited);
+
+    // After the window has run out.
+    let mut o = late_observer();
+    feed(&mut o, client(), server(), &query(4, "slow.test"), t0, 1);
+    o.expire(t0 + TIMEOUT);
+    o.expire(t0 + TIMEOUT + LATE);
+    let evs = feed(
+        &mut o,
+        server(),
+        client(),
+        &reply(4, "slow.test", &[]),
+        t0 + TIMEOUT + LATE,
+        2,
+    );
+    assert!(evs[0].unsolicited);
+
+    // Same client, server and id but another question: the key alone does not pair it.
+    let mut o = late_observer();
+    feed(&mut o, client(), server(), &query(4, "slow.test"), t0, 1);
+    o.expire(t0 + TIMEOUT);
+    let evs = feed(
+        &mut o,
+        server(),
+        client(),
+        &reply(4, "other.test", &[]),
+        t0 + Duration::from_secs(6),
+        2,
+    );
+    assert!(evs[0].unsolicited);
+    assert_eq!(evs[0].domain, "other.test");
+}
+
+#[test]
+fn a_different_second_response_is_a_conflict_and_copies_are_not() {
+    let mut o = observer();
+    let t0 = Instant::now();
+    feed(&mut o, client(), server(), &query(9, "bank.test"), t0, 1);
+    let genuine = reply(9, "bank.test", &[[1, 2, 3, 4], [1, 2, 3, 5]]);
+    assert_eq!(feed(&mut o, server(), client(), &genuine, t0, 2).len(), 1);
+    // Copies (another interface, a resend) are not conflicts, nor is the same set in another
+    // order.
+    assert!(feed(&mut o, server(), client(), &genuine, t0, 3).is_empty());
+    let reordered = reply(9, "bank.test", &[[1, 2, 3, 5], [1, 2, 3, 4]]);
+    assert!(feed(&mut o, server(), client(), &reordered, t0, 3).is_empty());
+    assert!(o.take_conflicts().is_empty());
+    // A response to another question under the same key is not a second answer to this one.
+    let other = reply(9, "other.test", &[[6, 6, 6, 6]]);
+    assert!(feed(&mut o, server(), client(), &other, t0, 4).is_empty());
+    assert!(o.take_conflicts().is_empty());
+
+    let forged = reply(9, "bank.test", &[[6, 6, 6, 6]]);
+    assert!(feed(&mut o, server(), client(), &forged, t0, 5).is_empty());
+    let conflicts = o.take_conflicts();
+    assert_eq!(conflicts.len(), 1);
+    let c = &conflicts[0];
+    assert_eq!((c.client, c.server), (client(), server()));
+    assert_eq!((c.domain.as_str(), c.qtype), ("bank.test", QTYPE_A));
+    assert_eq!((c.first_rcode, c.second_rcode), (0, 0));
+    assert_eq!(
+        c.first_answers,
+        [
+            IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+            IpAddr::V4(Ipv4Addr::new(1, 2, 3, 5))
+        ]
+    );
+    assert_eq!(c.second_answers, [IpAddr::V4(Ipv4Addr::new(6, 6, 6, 6))]);
+    assert_eq!(c.timestamp_ns, 5);
+    // One report per exchange: more forgeries add nothing.
+    let forged2 = reply(9, "bank.test", &[[7, 7, 7, 7]]);
+    feed(&mut o, server(), client(), &forged2, t0, 6);
+    assert!(o.take_conflicts().is_empty());
+}
+
+#[test]
+fn a_different_response_code_is_a_conflict_and_the_window_is_the_timeout() {
+    let mut o = observer();
+    let t0 = Instant::now();
+    feed(&mut o, client(), server(), &query(3, "x.test"), t0, 1);
+    // NOERROR without addresses (NODATA) first: only the response code tells the two apart.
+    feed(&mut o, server(), client(), &reply(3, "x.test", &[]), t0, 2);
+    let nxdomain = dns(3, 0x8183, "x.test", QTYPE_A, &[]);
+    feed(
+        &mut o,
+        server(),
+        client(),
+        &nxdomain,
+        t0 + Duration::from_millis(5),
+        3,
+    );
+    let c = o.take_conflicts();
+    assert_eq!(c.len(), 1);
+    assert_eq!((c[0].first_rcode, c[0].second_rcode), (0, 3));
+
+    // Once the exchange is forgotten (after the timeout), a different response is merely
+    // unsolicited.
+    let mut o = observer();
+    feed(&mut o, client(), server(), &query(3, "x.test"), t0, 1);
+    feed(
+        &mut o,
+        server(),
+        client(),
+        &reply(3, "x.test", &[[1, 1, 1, 1]]),
+        t0,
+        2,
+    );
+    o.expire(t0 + TIMEOUT);
+    let evs = feed(&mut o, server(), client(), &nxdomain, t0 + TIMEOUT, 3);
+    assert!(evs[0].unsolicited);
+    assert!(o.take_conflicts().is_empty());
+}

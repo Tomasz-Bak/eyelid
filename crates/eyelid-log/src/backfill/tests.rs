@@ -10,14 +10,14 @@ fn tmp_dir(name: &str) -> std::path::PathBuf {
     dir
 }
 
-fn boot(ts: u64) -> Body {
+fn boot(ts: u64, boot_id: Option<&str>) -> Body {
     Body::Boot(Boot {
         timestamp_ns: ts,
         daemon_pid: 1,
         version: "t".into(),
         bpf: false,
         observe: false,
-        boot_id: None,
+        boot_id: boot_id.map(str::to_string),
         boot_time_ns: None,
         seal: None,
     })
@@ -30,9 +30,19 @@ fn beat(n: u64) -> Body {
     })
 }
 
-/// Writes segment `index`: `SegmentStart`, an optional `Boot` at `boot_ts`, then heartbeats
-/// `beats`. Returns the start offset of every heartbeat.
+/// Writes segment `index`: `SegmentStart`, an optional `Boot` at `boot_ts` without a kernel
+/// boot id, then heartbeats `beats`. Returns the start offset of every heartbeat.
 fn segment(dir: &Path, index: u64, boot_ts: Option<u64>, beats: std::ops::Range<u64>) -> Vec<u64> {
+    segment_in_boot(dir, index, boot_ts.map(|ts| (ts, None)), beats)
+}
+
+/// [`segment`] whose `Boot` is `(time, kernel boot id)`.
+fn segment_in_boot(
+    dir: &Path,
+    index: u64,
+    boot_at: Option<(u64, Option<&str>)>,
+    beats: std::ops::Range<u64>,
+) -> Vec<u64> {
     let mut enc = FrameEncoder::new(None);
     let mut bytes = Vec::new();
     bytes.extend_from_slice(enc.encode(&Body::SegmentStart(SegmentStart {
@@ -41,8 +51,8 @@ fn segment(dir: &Path, index: u64, boot_ts: Option<u64>, beats: std::ops::Range<
         prev: None,
         prev_unreadable: false,
     })));
-    if let Some(ts) = boot_ts {
-        bytes.extend_from_slice(enc.encode(&boot(ts)));
+    if let Some((ts, id)) = boot_at {
+        bytes.extend_from_slice(enc.encode(&boot(ts, id)));
     }
     let mut offsets = Vec::new();
     for n in beats {
@@ -114,6 +124,104 @@ fn two_runs(dir: &Path) -> Vec<u64> {
     segment(dir, 4, Some(200), 30..33);
     segment(dir, 5, None, 40..43);
     segment(dir, 6, None, 50..55)
+}
+
+const BOOT_A: &str = "0f2c4e6a-0000-4000-8000-00000000000a";
+const BOOT_B: &str = "0f2c4e6a-0000-4000-8000-00000000000b";
+
+/// System boot A: daemon run at segment 1 (segments 1-2). System boot B: daemon runs at
+/// segments 3 (3-4), 5 (5) and 6 (6-7), restarts within one boot. Returns the heartbeat
+/// offsets of segment 7.
+fn restarts_within_a_boot(dir: &Path) -> Vec<u64> {
+    segment_in_boot(dir, 1, Some((100, Some(BOOT_A))), 0..2);
+    segment(dir, 2, None, 10..12);
+    segment_in_boot(dir, 3, Some((300, Some(BOOT_B))), 30..32);
+    segment(dir, 4, None, 40..42);
+    segment_in_boot(dir, 5, Some((500, Some(BOOT_B))), 50..52);
+    segment_in_boot(dir, 6, Some((600, Some(BOOT_B))), 60..62);
+    segment(dir, 7, None, 70..73)
+}
+
+#[test]
+fn daemon_restarts_within_a_boot_are_planned_back_to_the_first_run_of_the_boot() {
+    let dir = tmp_dir("sameboot");
+    restarts_within_a_boot(&dir);
+    let cutoff = Cutoff {
+        segment: 7,
+        offset: u64::MAX,
+    };
+    let plan = plan(&dir, &cutoff, None).unwrap();
+    // Segment 2 continues system boot A's run: it stops at the boot boundary, untruncated.
+    assert_eq!(indexes(&plan), vec![3, 4, 5, 6, 7]);
+    assert_eq!(plan.run_start_ns, Some(300));
+    assert_eq!(plan.runs, 3);
+    assert!(!plan.truncated);
+    assert_eq!(plan.total_bytes, plan.sizes.iter().sum::<u64>());
+    let (beats, anomalies, end) = beats_of(&plan, &cutoff, &mut Ctl::default());
+    assert_eq!(
+        beats,
+        [30, 31, 40, 41, 50, 51, 60, 61, 70, 71, 72],
+        "every run of the boot, in order"
+    );
+    assert_eq!((anomalies, end), (0, ScanEnd::Completed));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_run_without_a_boot_id_never_spans_into_earlier_runs() {
+    let dir = tmp_dir("noid");
+    restarts_within_a_boot(&dir);
+    // The newest run cannot tell its boot.
+    segment(&dir, 8, Some(800), 80..81);
+    let cutoff = Cutoff {
+        segment: 8,
+        offset: u64::MAX,
+    };
+    let p = plan(&dir, &cutoff, None).unwrap();
+    assert_eq!(indexes(&p), vec![8]);
+    assert_eq!((p.runs, p.truncated), (1, false));
+    // An earlier run without one is not taken for the same boot either.
+    std::fs::remove_file(seg_path(&dir, 8)).unwrap();
+    segment(&dir, 5, Some(500), 50..52);
+    let cutoff = Cutoff {
+        segment: 7,
+        offset: u64::MAX,
+    };
+    let p = plan(&dir, &cutoff, None).unwrap();
+    assert_eq!(indexes(&p), vec![6, 7]);
+    assert_eq!((p.run_start_ns, p.runs, p.truncated), (Some(600), 1, false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn segments_whose_run_start_is_gone_are_left_out_as_truncated() {
+    let dir = tmp_dir("retired");
+    restarts_within_a_boot(&dir);
+    let cutoff = Cutoff {
+        segment: 7,
+        offset: u64::MAX,
+    };
+    // A budget that ends inside an earlier run of the boot (segment 4 fits, its `Boot` in
+    // segment 3 does not) keeps only the runs whose start it reaches.
+    let seg = |i| std::fs::metadata(seg_path(&dir, i)).unwrap().len();
+    let budget = seg(7) + seg(6) + seg(5) + seg(4);
+    let p = plan(&dir, &cutoff, Some(budget)).unwrap();
+    assert_eq!(indexes(&p), vec![5, 6, 7]);
+    assert_eq!((p.run_start_ns, p.runs), (Some(500), 2));
+    assert!(p.truncated);
+    assert_eq!(p.total_bytes, budget - seg(4));
+
+    // Retention retired the oldest segments, up to the one holding the boot's first `Boot`:
+    // segment 4 can no longer be told apart from an earlier boot's run.
+    for i in 1..=3 {
+        std::fs::remove_file(seg_path(&dir, i)).unwrap();
+    }
+    let p = plan(&dir, &cutoff, None).unwrap();
+    assert_eq!(indexes(&p), vec![5, 6, 7]);
+    assert_eq!((p.run_start_ns, p.runs), (Some(500), 2));
+    assert!(p.truncated);
+    assert_eq!(p.total_bytes, p.sizes.iter().sum::<u64>());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

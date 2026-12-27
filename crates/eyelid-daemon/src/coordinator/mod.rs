@@ -4,6 +4,7 @@
 pub(crate) mod stream;
 
 use std::io;
+use std::net::IpAddr;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -14,7 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eyelid_common::events::{DnsEvent, TelemetryRecord};
-use eyelid_dns::{Observer, PacketSocket, ATTRIBUTION_GRACE_MS};
+use eyelid_dns::{Conflict, DnsSink, Observer, PacketSocket, ATTRIBUTION_GRACE_MS};
 use eyelid_hw::rules::RULE_HARDWARE_BASELINE_CHANGE;
 use eyelid_hw::sysfs::{DirectReader, HostRoot, PrivReader};
 use eyelid_hw::uevent::{Recv, UeventSocket};
@@ -25,8 +26,8 @@ use eyelid_logfmt::segment::list_segments;
 use eyelid_telemetry::helper::HelperClient;
 use eyelid_telemetry::rules::{RULE_DNS_BLOCKLIST, RULE_HASH_MISMATCH, RULE_MANIFEST_CHANGE};
 use eyelid_telemetry::{
-    Blocklist, DomainCache, Manifest, ManifestChange, Rules, Ruleset, SocketTable, TapProcessor,
-    Whitelist, DEFAULT_DOMAIN_CACHE_CAPACITY,
+    Blocklist, DnsFinding, DnsRuleChecker, DomainCache, Manifest, ManifestChange, Rules, Ruleset,
+    SocketTable, TapProcessor, Whitelist, DEFAULT_DOMAIN_CACHE_CAPACITY,
 };
 
 use crate::config::{DaemonConfig, OutputFormat, RulesConfig};
@@ -427,9 +428,14 @@ impl Coordinator {
             Arc::clone(&self.socket_table),
             Duration::from_millis(self.config.response_timeout_ms),
             attribution_grace,
-        );
-        let domain_cache = Arc::clone(&self.domain_cache);
-        let mut dns_rules = eyelid_telemetry::DnsRuleChecker::new(Arc::clone(&self.rules));
+        )
+        .with_late_window(Duration::from_millis(self.config.late_window_ms));
+        let mut sink = DnsStreamSink {
+            stream: Arc::clone(&stream),
+            rules: eyelid_telemetry::DnsRuleChecker::new(Arc::clone(&self.rules)),
+            domain_cache: record_domains.then(|| Arc::clone(&self.domain_cache)),
+            findings: Vec::new(),
+        };
         let shutdown = Arc::clone(shutdown);
         let liveness = Arc::clone(liveness);
         thread::spawn(move || {
@@ -441,26 +447,10 @@ impl Coordinator {
                     liveness.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            let result = eyelid_dns::observer::run(
-                &socket,
-                &mut observer,
-                &shutdown,
-                &liveness,
-                |event: DnsEvent| {
-                    let alert = dns_rules.check(&event);
-                    stream.record(&TelemetryRecord::DnsQuery(event));
-                    if let Some(alert) = alert {
-                        stream.alert(&alert);
-                    }
-                },
-                // Only answers of exchanges whose query was seen reach the cache.
-                |domain, answers, timestamp_ns| {
-                    if record_domains {
-                        domain_cache.record(domain, answers, timestamp_ns);
-                    }
-                },
-                |message| stream.notice(&message),
-            );
+            // The resolvers are read (and announced) before the first query is judged.
+            sink.tick();
+            let result =
+                eyelid_dns::observer::run(&socket, &mut observer, &shutdown, &liveness, &mut sink);
             if let Err(e) = result {
                 eyelid_common::error!("Error: DNS capture failed: {e}");
                 signals::set_shutdown_requested(true);
@@ -1300,6 +1290,21 @@ fn build_ruleset_lenient(cfg: &RulesConfig) -> (BuiltRules, Vec<(&'static str, S
         rs.new_listener.allow_comms = rule.allow_comms.clone();
         rs.new_listener.ignore_loopback = rule.ignore_loopback;
     }
+    if let Some(rule) = &cfg.dns_conflicting_response {
+        rs.dns_conflicting_response.enabled = rule.enabled;
+        rs.dns_conflicting_response.severity = rule.severity;
+    }
+    if let Some(rule) = &cfg.dns_unlisted_resolver {
+        rs.dns_unlisted_resolver.enabled = rule.enabled;
+        rs.dns_unlisted_resolver.severity = rule.severity;
+        rs.dns_unlisted_resolver.ignore_loopback = rule.ignore_loopback;
+        rs.dns_resolvers.resolv_conf = rule.resolv_conf.clone();
+        rs.dns_resolvers.allow = rule.allow.clone();
+    }
+    if let Some(rule) = &cfg.dns_resolver_change {
+        rs.dns_resolver_change.enabled = rule.enabled;
+        rs.dns_resolver_change.severity = rule.severity;
+    }
     if let Some(rule) = &cfg.dns_blocklist {
         rs.dns_blocklist.severity = rule.severity;
         if rule.enabled {
@@ -1480,6 +1485,56 @@ fn handle_tap_record(processor: &mut TapProcessor, stream: &Stream, mut rec: Tel
     }
     if let Some(message) = processor.take_notice() {
         stream.notice(&message);
+    }
+}
+
+/// Writes what the DNS capture finds to the log, after the DNS rules have judged it.
+struct DnsStreamSink {
+    stream: Arc<Stream>,
+    rules: DnsRuleChecker,
+    /// Learns domains from paired answers; only with taps, whose sockets use it.
+    domain_cache: Option<Arc<DomainCache>>,
+    findings: Vec<DnsFinding>,
+}
+
+impl DnsStreamSink {
+    fn flush(&mut self) {
+        for finding in self.findings.drain(..) {
+            match finding {
+                DnsFinding::Alert(alert) => self.stream.alert(&alert),
+                DnsFinding::Notice(message) => self.stream.notice(&message),
+            }
+        }
+    }
+}
+
+impl DnsSink for DnsStreamSink {
+    fn event(&mut self, event: DnsEvent) {
+        let now_ns = eyelid_common::util::now_epoch_ns();
+        self.rules.check(&event, now_ns, &mut self.findings);
+        self.stream.record(&TelemetryRecord::DnsQuery(event));
+        self.flush();
+    }
+
+    fn answers(&mut self, domain: &str, answers: &[IpAddr], timestamp_ns: u64) {
+        if let Some(cache) = &self.domain_cache {
+            cache.record(domain, answers, timestamp_ns);
+        }
+    }
+
+    fn conflict(&mut self, conflict: Conflict) {
+        self.rules.conflict(&conflict, &mut self.findings);
+        self.flush();
+    }
+
+    fn notice(&mut self, message: String) {
+        self.stream.notice(&message);
+    }
+
+    fn tick(&mut self) {
+        let now_ns = eyelid_common::util::now_epoch_ns();
+        self.rules.tick(now_ns, &mut self.findings);
+        self.flush();
     }
 }
 

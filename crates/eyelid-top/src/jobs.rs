@@ -124,7 +124,8 @@ fn scan_plan_in(
     Ok(backfill::scan(plan, cutoff, &mut adapter, on)? == ScanEnd::Completed)
 }
 
-/// Reads the alerts and hardware state of the run before `cutoff`. `None` when cancelled.
+/// Reads the alerts and hardware state of the current system boot before `cutoff`, across
+/// daemon restarts. `None` when cancelled.
 pub fn collect_history(
     dir: &Path,
     cutoff: &Cutoff,
@@ -142,7 +143,8 @@ pub fn collect_history(
     }))
 }
 
-/// The plan and cutoff that cover the run up to the current end of the live log.
+/// The plan and cutoff that cover the current system boot up to the current end of the live
+/// log.
 ///
 /// For a directory the cutoff is the end of the segment being followed (`live_segment`), so
 /// a run that was restarted since is never mixed in; without it, the newest segment.
@@ -176,6 +178,7 @@ fn plan_to_now(
                 }],
                 sizes: vec![len],
                 run_start_ns: None,
+                runs: 0,
                 total_bytes: len,
                 truncated: false,
             };
@@ -194,7 +197,7 @@ fn plan_to_now(
     }
 }
 
-/// The text of a drill-down over the current run; `None` when cancelled.
+/// The text of a drill-down over the current system boot; `None` when cancelled.
 pub fn run_drill(
     scope: &Scope,
     live_segment: Option<u64>,

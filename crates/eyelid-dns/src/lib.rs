@@ -11,5 +11,8 @@ pub mod pid;
 pub mod wire;
 
 pub use capture::PacketSocket;
-pub use observer::{Observer, ATTRIBUTION_GRACE_MS, DEFAULT_RESPONSE_TIMEOUT_MS};
+pub use observer::{
+    Conflict, DnsSink, Observer, ATTRIBUTION_GRACE_MS, DEFAULT_LATE_WINDOW_MS,
+    DEFAULT_RESPONSE_TIMEOUT_MS,
+};
 pub use pid::{NoopPidResolver, PidResolver};

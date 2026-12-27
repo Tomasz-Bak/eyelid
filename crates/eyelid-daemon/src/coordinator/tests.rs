@@ -931,15 +931,35 @@ fn build_ruleset_fills_every_rule_from_the_config() {
          [privilege_change]\nallow_parents = \"sudo\"\n\
          [shell_connect]\ncomms = \"bash\"\nports = \"4444\"\nignore_loopback = false\n\
          [new_listener]\nenabled = false\nallow_ports = \"22\"\nallow_comms = \"sshd\"\nseverity = \"low\"\n\
-         [dns_blocklist]\nblocklist = \"{}\"\nseverity = \"critical\"\n",
+         [dns_blocklist]\nblocklist = \"{}\"\nseverity = \"critical\"\n\
+         [dns_conflicting_response]\nseverity = \"high\"\n\
+         [dns_unlisted_resolver]\nallow = \"100.64.0.0/10\"\nresolv_conf = \"/srv/resolv.conf\"\nignore_loopback = false\n\
+         [dns_resolver_change]\nenabled = false\nseverity = \"low\"\n",
         blocklist.display()
     ))
     .unwrap();
     let rs = build_ruleset(&cfg).unwrap().ruleset;
     assert_eq!(
         rs.enabled_count(),
-        6,
-        "hash_mismatch absent, new_listener disabled"
+        8,
+        "hash_mismatch absent, new_listener and dns_resolver_change disabled"
+    );
+    assert!(rs.dns_conflicting_response.enabled);
+    assert_eq!(
+        rs.dns_conflicting_response.severity,
+        eyelid_common::Severity::High
+    );
+    assert!(rs.dns_unlisted_resolver.enabled && !rs.dns_unlisted_resolver.ignore_loopback);
+    assert_eq!(
+        rs.dns_resolvers.resolv_conf,
+        [PathBuf::from("/srv/resolv.conf")]
+    );
+    assert!(rs.dns_resolvers.allowed("100.100.0.1".parse().unwrap()));
+    assert!(!rs.dns_resolvers.allowed("8.8.8.8".parse().unwrap()));
+    assert!(!rs.dns_resolver_change.enabled);
+    assert_eq!(
+        rs.dns_resolver_change.severity,
+        eyelid_common::Severity::Low
     );
     assert!(!rs.hash_mismatch.enabled && !rs.new_listener.enabled);
     assert!(rs.fileless_exec.enabled);

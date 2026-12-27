@@ -20,6 +20,10 @@ use crate::wire::{self, DnsHeader};
 /// How long a query waits for its response before it is reported as unanswered.
 pub const DEFAULT_RESPONSE_TIMEOUT_MS: u64 = 5000;
 
+/// How long an unanswered query is still recognised after its timeout, so a late response
+/// pairs with it instead of counting as unsolicited.
+pub const DEFAULT_LATE_WINDOW_MS: u64 = 30_000;
+
 /// Upper bound on queries waiting for a response; the oldest is reported as unanswered first.
 pub const MAX_PENDING: usize = 4096;
 
@@ -86,6 +90,49 @@ struct Exchange {
     unsolicited: bool,
 }
 
+/// What a response says, to tell a copy of it from a different response to the same query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResponseSig {
+    domain: String,
+    qtype: u16,
+    rcode: u8,
+    /// Sorted, without repeats.
+    answers: Vec<IpAddr>,
+}
+
+/// A completed exchange, remembered for `timeout` so later copies are recognised.
+struct Recent {
+    at: Instant,
+    /// False for unsolicited responses: those only suppress later copies of the same
+    /// response, never a genuine query reusing the key.
+    solicited: bool,
+    /// The response that completed it, when its question parsed.
+    sig: Option<ResponseSig>,
+    /// A conflicting response was already reported for it.
+    conflicted: bool,
+}
+
+/// Two different responses to one exchange (same client, server and id, same question):
+/// one of them is not from the server, the signature of an off-path cache poisoning attempt
+/// that won or lost the race. Copies of one response are not conflicts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflict {
+    pub client: SocketAddr,
+    pub server: SocketAddr,
+    pub client_pid: Option<u32>,
+    pub client_comm: Option<String>,
+    pub domain: String,
+    pub qtype: u16,
+    /// The response that completed the exchange.
+    pub first_rcode: u8,
+    pub first_answers: Vec<IpAddr>,
+    /// The later, different one.
+    pub second_rcode: u8,
+    pub second_answers: Vec<IpAddr>,
+    /// Capture time of the second response.
+    pub timestamp_ns: u64,
+}
+
 /// How a response relates to the queries seen so far.
 enum Match {
     /// Pairs with `pending`, stored under `key`. `alias` is the response's own key when it
@@ -95,8 +142,10 @@ enum Match {
         alias: Option<Key>,
         pending: Pending,
     },
-    /// Another copy of a response already handled.
-    Duplicate,
+    /// Pairs with a query already reported unanswered, within the late window.
+    Late { key: Key, pending: Pending },
+    /// Another response for an exchange already completed under `Key`.
+    Duplicate(Key),
     /// No query seen for this question.
     Unsolicited(QuestionKey),
     /// The response repeats no parseable question.
@@ -110,10 +159,13 @@ pub struct Observer<R: PidResolver> {
     /// Pending queries by question; kept in lockstep with `pending` by `remove_pending`.
     by_question: HashMap<QuestionKey, Key>,
     /// Keys of exchanges completed within the last `timeout`: later copies are duplicates.
-    /// The flag is false for unsolicited responses: those only suppress later copies of the
-    /// same response, never a genuine query reusing the key.
-    recent: HashMap<Key, (Instant, bool)>,
+    recent: HashMap<Key, Recent>,
     recent_order: VecDeque<(Key, Instant)>,
+    /// Queries reported unanswered less than `late_window` ago, with the time they were.
+    expired: HashMap<Key, (Instant, Pending)>,
+    expired_order: VecDeque<(Key, Instant)>,
+    /// Conflicting responses seen since the last `take_conflicts`.
+    conflicts: Vec<Conflict>,
     /// Events waiting for the socket table to learn their client, with their deadline.
     parked: VecDeque<(DnsEvent, Instant)>,
     /// Domain/answers of exchanges paired since the last `take_fresh_answers`.
@@ -122,10 +174,12 @@ pub struct Observer<R: PidResolver> {
     malformed_suppressed: u64,
     resolver: Arc<R>,
     timeout: Duration,
+    late_window: Duration,
     attribution_grace: Duration,
 }
 
 impl<R: PidResolver> Observer<R> {
+    /// An observer without a late window (see [`with_late_window`](Self::with_late_window)).
     pub fn new(resolver: Arc<R>, timeout: Duration, attribution_grace: Duration) -> Self {
         Self {
             pending: HashMap::new(),
@@ -133,14 +187,31 @@ impl<R: PidResolver> Observer<R> {
             by_question: HashMap::new(),
             recent: HashMap::new(),
             recent_order: VecDeque::new(),
+            expired: HashMap::new(),
+            expired_order: VecDeque::new(),
+            conflicts: Vec::new(),
             parked: VecDeque::new(),
             fresh_answers: Vec::new(),
             malformed_last: HashMap::new(),
             malformed_suppressed: 0,
             resolver,
             timeout,
+            late_window: Duration::ZERO,
             attribution_grace,
         }
+    }
+
+    /// Keeps unanswered queries for `window` after their timeout: a response arriving then
+    /// still pairs with its query (reported as a second, answered event of it, its latency
+    /// beyond the timeout) instead of counting as unsolicited. Zero turns it off.
+    pub fn with_late_window(mut self, window: Duration) -> Self {
+        self.late_window = window;
+        self
+    }
+
+    /// Conflicting responses seen since the last call.
+    pub fn take_conflicts(&mut self) -> Vec<Conflict> {
+        mem::take(&mut self.conflicts)
     }
 
     /// Domain, answers and query time of every exchange paired since the last call. Only
@@ -245,6 +316,19 @@ impl<R: PidResolver> Observer<R> {
         out: &mut Vec<DnsEvent>,
     ) {
         let answers = wire::parse_answer_addrs(d.payload);
+        let sig = wire::parse_question(d.payload, wire::DNS_HEADER_LEN)
+            .ok()
+            .map(|q| {
+                let mut sorted = answers.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                ResponseSig {
+                    domain: q.domain,
+                    qtype: q.qtype,
+                    rcode: header.rcode,
+                    answers: sorted,
+                }
+            });
         let exchange =
             |client, server, domain, qtype, latency_us, timestamp_ns, answers, unsolicited| {
                 Exchange {
@@ -260,16 +344,38 @@ impl<R: PidResolver> Observer<R> {
                     unsolicited,
                 }
             };
-        let x = match self.match_response(d, header.id, now) {
+        let x = match self.match_response(d, header.id, now, &sig) {
             Match::Paired {
                 key,
                 alias,
                 pending,
             } => {
-                self.remember(key.clone(), now, true);
+                self.remember(key.clone(), now, true, sig.clone());
                 if let Some(alias) = alias {
-                    self.remember(alias, now, true);
+                    self.remember(alias, now, true, sig);
                 }
+                if !answers.is_empty() {
+                    self.fresh_answers.push((
+                        pending.question.domain.clone(),
+                        answers.clone(),
+                        pending.timestamp_ns,
+                    ));
+                }
+                let QuestionKey { domain, qtype, .. } = pending.question;
+                let latency_us = now_ns.saturating_sub(pending.timestamp_ns) / 1000;
+                exchange(
+                    key.client,
+                    key.server,
+                    domain,
+                    qtype,
+                    latency_us,
+                    pending.timestamp_ns,
+                    answers,
+                    false,
+                )
+            }
+            Match::Late { key, pending } => {
+                self.remember(key.clone(), now, true, sig);
                 if !answers.is_empty() {
                     self.fresh_answers.push((
                         pending.question.domain.clone(),
@@ -295,14 +401,65 @@ impl<R: PidResolver> Observer<R> {
             Match::Unsolicited(q) => {
                 exchange(d.dst, d.src, q.domain, q.qtype, 0, now_ns, answers, true)
             }
-            Match::Duplicate | Match::Unusable => return,
+            Match::Duplicate(key) => {
+                self.check_conflict(&key, sig, now_ns);
+                return;
+            }
+            Match::Unusable => return,
         };
         out.extend(self.finish(x, now));
     }
 
+    /// Records a conflict when `sig`, another response for the completed exchange `key`, asks
+    /// the same question but answers differently. Reported once per exchange.
+    fn check_conflict(&mut self, key: &Key, sig: Option<ResponseSig>, now_ns: u64) {
+        let Some(second) = sig else {
+            return;
+        };
+        let Some(recent) = self.recent.get_mut(key) else {
+            return;
+        };
+        let Some(first) = &recent.sig else {
+            return;
+        };
+        if recent.conflicted
+            || first.domain != second.domain
+            || first.qtype != second.qtype
+            || (first.rcode == second.rcode && first.answers == second.answers)
+        {
+            return;
+        }
+        recent.conflicted = true;
+        let first = first.clone();
+        let (client_pid, client_comm) = self
+            .resolver
+            .resolve_udp_client(key.client.port(), key.server.ip())
+            .map_or((None, None), |(pid, comm)| (Some(pid), comm));
+        self.conflicts.push(Conflict {
+            client: key.client,
+            server: key.server,
+            client_pid,
+            client_comm,
+            domain: second.domain,
+            qtype: second.qtype,
+            first_rcode: first.rcode,
+            first_answers: first.answers,
+            second_rcode: second.rcode,
+            second_answers: second.answers,
+            timestamp_ns: now_ns,
+        });
+    }
+
     /// Finds the query a response answers: the exact (client, server, id) one, else, for a copy
-    /// seen after NAT, the pending query with the same (server, id, name, type).
-    fn match_response(&mut self, d: &Datagram<'_>, id: u16, now: Instant) -> Match {
+    /// seen after NAT, the pending query with the same (server, id, name, type), else a query
+    /// reported unanswered within the late window that asked the same question.
+    fn match_response(
+        &mut self,
+        d: &Datagram<'_>,
+        id: u16,
+        now: Instant,
+        sig: &Option<ResponseSig>,
+    ) -> Match {
         let key = Key {
             client: d.dst,
             server: d.src,
@@ -316,7 +473,7 @@ impl<R: PidResolver> Observer<R> {
             };
         }
         if self.is_recent(&key, now, false) {
-            return Match::Duplicate;
+            return Match::Duplicate(key);
         }
         let Ok(q) = wire::parse_question(d.payload, wire::DNS_HEADER_LEN) else {
             return Match::Unusable;
@@ -347,7 +504,18 @@ impl<R: PidResolver> Observer<R> {
                 };
             }
         }
-        self.remember(key, now, false);
+        // A late response must repeat the question: the window is long, so the key alone
+        // (a 16-bit id and a port) is not enough to accept it.
+        if self
+            .expired
+            .get(&key)
+            .is_some_and(|(_, p)| p.question == question)
+        {
+            if let Some((_, pending)) = self.expired.remove(&key) {
+                return Match::Late { key, pending };
+            }
+        }
+        self.remember(key, now, false, sig.clone());
         Match::Unsolicited(question)
     }
 
@@ -363,24 +531,53 @@ impl<R: PidResolver> Observer<R> {
     /// Whether `key` completed an exchange less than `timeout` ago.
     /// With `solicited_only`, entries left by unsolicited responses do not count.
     fn is_recent(&self, key: &Key, now: Instant, solicited_only: bool) -> bool {
-        self.recent.get(key).is_some_and(|(at, solicited)| {
-            (*solicited || !solicited_only) && now.saturating_duration_since(*at) < self.timeout
+        self.recent.get(key).is_some_and(|r| {
+            (r.solicited || !solicited_only) && now.saturating_duration_since(r.at) < self.timeout
         })
     }
 
-    fn remember(&mut self, key: Key, now: Instant, solicited: bool) {
+    fn remember(&mut self, key: Key, now: Instant, solicited: bool, sig: Option<ResponseSig>) {
         while self.recent_order.len() >= 4 * MAX_PENDING {
             self.pop_recent();
         }
         self.recent_order.push_back((key.clone(), now));
-        self.recent.insert(key, (now, solicited));
+        self.recent.insert(
+            key,
+            Recent {
+                at: now,
+                solicited,
+                sig,
+                conflicted: false,
+            },
+        );
     }
 
     /// Drops the oldest `recent_order` entry (and its map entry unless it was refreshed since).
     fn pop_recent(&mut self) {
         if let Some((key, at)) = self.recent_order.pop_front() {
-            if self.recent.get(&key).is_some_and(|(t, _)| *t == at) {
+            if self.recent.get(&key).is_some_and(|r| r.at == at) {
                 self.recent.remove(&key);
+            }
+        }
+    }
+
+    /// Keeps an unanswered query for the late window.
+    fn keep_expired(&mut self, key: Key, pending: Pending, now: Instant) {
+        if self.late_window.is_zero() {
+            return;
+        }
+        while self.expired_order.len() >= 4 * MAX_PENDING {
+            self.pop_expired();
+        }
+        self.expired_order.push_back((key.clone(), now));
+        self.expired.insert(key, (now, pending));
+    }
+
+    /// Drops the oldest `expired_order` entry (and its map entry unless it was replaced since).
+    fn pop_expired(&mut self) {
+        if let Some((key, at)) = self.expired_order.pop_front() {
+            if self.expired.get(&key).is_some_and(|(t, _)| *t == at) {
+                self.expired.remove(&key);
             }
         }
     }
@@ -409,6 +606,12 @@ impl<R: PidResolver> Observer<R> {
                 break;
             }
             self.pop_recent();
+        }
+        while let Some((_, at)) = self.expired_order.front() {
+            if now.saturating_duration_since(*at) < self.late_window {
+                break;
+            }
+            self.pop_expired();
         }
         out
     }
@@ -452,7 +655,10 @@ impl<R: PidResolver> Observer<R> {
         let Some(p) = self.remove_pending(key) else {
             return false;
         };
-        let QuestionKey { domain, qtype, .. } = p.question;
+        let domain = p.question.domain.clone();
+        let qtype = p.question.qtype;
+        let timestamp_ns = p.timestamp_ns;
+        self.keep_expired(key.clone(), p, now);
         out.extend(self.finish(
             Exchange {
                 client: key.client,
@@ -461,7 +667,7 @@ impl<R: PidResolver> Observer<R> {
                 qtype,
                 rcode: None,
                 latency_us: 0,
-                timestamp_ns: p.timestamp_ns,
+                timestamp_ns,
                 answers: Vec::new(),
                 truncated: false,
                 unsolicited: false,
@@ -565,9 +771,24 @@ fn wait_readable(fd: RawFd, timeout_ms: i32) {
     unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
 }
 
-/// Capture loop: reads packets until `shutdown` is set, emitting finished events through `emit`,
-/// the domain and answers of every paired exchange through `on_answers`, and operational
-/// notices (kernel packet drops, suppressed malformed datagrams) through `on_notice`.
+/// Where the capture loop delivers what it finds.
+pub trait DnsSink {
+    /// A finished exchange.
+    fn event(&mut self, event: DnsEvent);
+    /// Domain and answers of an exchange whose query was seen on the wire.
+    fn answers(&mut self, domain: &str, answers: &[IpAddr], timestamp_ns: u64);
+    /// Two different responses to one exchange.
+    fn conflict(&mut self, conflict: Conflict);
+    /// An operational notice (kernel packet drops, suppressed malformed datagrams).
+    fn notice(&mut self, message: String);
+    /// Called about once per second, also without traffic.
+    fn tick(&mut self);
+}
+
+/// How often [`DnsSink::tick`] runs.
+const TICK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Capture loop: reads packets until `shutdown` is set and hands what it finds to `sink`.
 /// `liveness` is incremented on every pass (at least every 50 ms) for watchdog supervision.
 /// Returns on a fatal socket error.
 pub fn run<R: PidResolver>(
@@ -575,12 +796,11 @@ pub fn run<R: PidResolver>(
     observer: &mut Observer<R>,
     shutdown: &AtomicBool,
     liveness: &AtomicU64,
-    mut emit: impl FnMut(DnsEvent),
-    mut on_answers: impl FnMut(&str, &[IpAddr], u64),
-    mut on_notice: impl FnMut(String),
+    sink: &mut impl DnsSink,
 ) -> std::io::Result<()> {
     let mut buf = [0u8; 4096];
     let mut last_stats = Instant::now();
+    let mut last_tick = Instant::now();
     while !shutdown.load(Ordering::Relaxed) {
         // One tick per pass: the wait below is bounded, so a stalled counter means a stuck loop.
         liveness.fetch_add(1, Ordering::Relaxed);
@@ -589,35 +809,42 @@ pub fn run<R: PidResolver>(
         while let Some(c) = socket.recv(&mut buf)? {
             if let Some(d) = decode_udp(&buf[..c.len]) {
                 for ev in observer.on_datagram(&d, Instant::now(), c.timestamp_ns) {
-                    emit(ev);
+                    sink.event(ev);
                 }
                 for (domain, answers, ts) in observer.take_fresh_answers() {
-                    on_answers(&domain, &answers, ts);
+                    sink.answers(&domain, &answers, ts);
+                }
+                for conflict in observer.take_conflicts() {
+                    sink.conflict(conflict);
                 }
             }
         }
         let now = Instant::now();
         for ev in observer.expire(now) {
-            emit(ev);
+            sink.event(ev);
+        }
+        if now.duration_since(last_tick) >= TICK_INTERVAL {
+            last_tick = now;
+            sink.tick();
         }
         if now.duration_since(last_stats) >= STATS_INTERVAL {
             last_stats = now;
             let drops = socket.take_drops()?;
             if drops > 0 {
-                on_notice(format!(
+                sink.notice(format!(
                     "DNS capture dropped {drops} packets: the observer is not keeping up"
                 ));
             }
             let suppressed = observer.take_malformed_suppressed();
             if suppressed > 0 {
-                on_notice(format!(
+                sink.notice(format!(
                     "suppressed {suppressed} malformed datagrams on UDP port 53 (non-DNS traffic, e.g. a VPN using port 53)"
                 ));
             }
         }
     }
     for ev in observer.drain() {
-        emit(ev);
+        sink.event(ev);
     }
     Ok(())
 }

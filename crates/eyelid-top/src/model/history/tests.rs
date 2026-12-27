@@ -1,5 +1,6 @@
 use super::*;
-use crate::model::support::{frame, usb};
+use crate::model::support::*;
+use crate::model::SEQ_BASE;
 use eyelid_common::{Alert, DeviceAction, Severity};
 use eyelid_hw::digest::class_digest;
 
@@ -295,4 +296,160 @@ fn history_supplies_the_daemon_baseline_unless_a_live_one_is_newer() {
         m.daemon_baseline.as_ref().unwrap().fingerprint,
         "cccccccccccccccc"
     );
+}
+
+fn boot_item(ts: u64) -> Item {
+    frame(Body::Boot(eyelid_logfmt::body::Boot {
+        timestamp_ns: ts,
+        daemon_pid: 1,
+        version: "t".into(),
+        bpf: true,
+        observe: false,
+        boot_id: Some("b".into()),
+        boot_time_ns: None,
+        seal: None,
+    }))
+}
+
+fn rec(r: eyelid_common::TelemetryRecord) -> Item {
+    frame(Body::Record(r))
+}
+
+fn snapshot_exec(pid: u32, started: u64) -> Item {
+    rec(eyelid_common::TelemetryRecord::ProcessExec(exec_ev(
+        pid, 1, started, true,
+    )))
+}
+
+fn pids(m: &Model) -> Vec<u32> {
+    let mut v: Vec<u32> = m.procs.keys().copied().collect();
+    v.sort_unstable();
+    v
+}
+
+/// Folds `history` and live-ingests `live` after `start_history`, then merges.
+fn merged(history: &[Item], live: &[Item]) -> Model {
+    let mut m = Model::new();
+    m.start_history();
+    for i in live {
+        m.ingest(i.clone());
+    }
+    let mut fold = HistoryFold::new();
+    for i in history {
+        fold.ingest(i, None);
+    }
+    assert!(!m.merge_history(fold), "exact merge");
+    m
+}
+
+#[test]
+fn processes_connections_and_dns_of_earlier_runs_survive_a_restart() {
+    use eyelid_common::proto::{TCP_CLOSE, TCP_ESTABLISHED};
+    let history = [
+        boot_item(1),
+        rec(exec(10, 100)),
+        rec(exec(11, 110)),
+        rec(exec(12, 120)),
+        rec(sock(10, 1000, 0, TCP_ESTABLISHED, 130)),
+        rec(sock(11, 1001, 0, TCP_ESTABLISHED, 131)),
+        rec(sock(12, 1002, 0, TCP_ESTABLISHED, 132)),
+        rec(dns("a.example", 140)),
+        rec(dns("b.example", 141)),
+    ];
+    // The daemon restarted with its taps adopted: the snapshot holds only the process that
+    // predates them, the backlog and live records the rest.
+    let live = [
+        boot_item(200),
+        snapshot_exec(1, 5),
+        rec(exit(11, 210)),
+        rec(sock(12, 1002, TCP_ESTABLISHED, TCP_CLOSE, 211)),
+        rec(exec(13, 220)),
+        rec(dns("a.example", 230)),
+    ];
+    let m = merged(&history, &live);
+    // 11 exited in the live part; 10 and 12 run on from before the restart.
+    assert_eq!(pids(&m), [1, 10, 12, 13]);
+    assert_eq!(m.procs[&10].started_ns, 100);
+    // 10's connection is still open; 11's went with its process, 12's closed.
+    let mut conns: Vec<u16> = m.conns.keys().map(|k| k.sport).collect();
+    conns.sort_unstable();
+    assert_eq!(conns, [1000]);
+    assert_eq!(m.pid_conns[&10], [key_of(1000)]);
+    // DNS queries of both runs, oldest first; per-domain counts add up.
+    let names: Vec<&str> = m.dns_recent.iter().map(|d| d.domain.as_str()).collect();
+    assert_eq!(names, ["a.example", "b.example", "a.example"]);
+    assert_eq!(m.domains["a.example"].queries, 2);
+    assert_eq!(m.domains["a.example"].last_ns, 230);
+    assert_eq!(m.domains["b.example"].queries, 1);
+    // The event feed has both runs too (snapshot entries stay out of it).
+    assert_eq!(m.events.len(), 8 + 4);
+}
+
+#[test]
+fn a_restart_snapshot_drops_processes_that_died_while_no_daemon_ran() {
+    let history = [
+        boot_item(1),
+        rec(exec(10, 100)),
+        rec(exec(11, 300)),
+        rec(exec(14, 500)),
+    ];
+    // New taps: the snapshot lists every live process. 11 is not among them although it
+    // started before the latest snapshot entry (350): it is gone. 14 started later, which a
+    // snapshot of adopted taps would not show either, so it is kept.
+    let live = [
+        boot_item(1000),
+        snapshot_exec(10, 100),
+        snapshot_exec(12, 350),
+        rec(exec(15, 1010)),
+    ];
+    let m = merged(&history, &live);
+    assert_eq!(pids(&m), [10, 12, 14, 15]);
+
+    // The same inside the history, across two earlier runs.
+    let mut fold_only = history.to_vec();
+    fold_only.extend([
+        boot_item(1000),
+        snapshot_exec(10, 100),
+        snapshot_exec(12, 350),
+        rec(exec(15, 1010)),
+    ]);
+    let m = merged(&fold_only, &[]);
+    assert_eq!(pids(&m), [10, 12, 14, 15]);
+}
+
+#[test]
+fn live_rows_keep_their_numbers_when_history_rows_go_before_them() {
+    let history: Vec<Item> = (0..3).map(|i| rec(dns("h.example", 10 + i))).collect();
+    let mut m = Model::new();
+    m.start_history();
+    for i in 0..(MAX_DNS_RECENT as u64 + 5) {
+        m.ingest(rec(dns("l.example", 100 + i)));
+    }
+    // Five live rows were evicted: the first kept one is number 5.
+    assert_eq!(m.dns_first_seq, SEQ_BASE + 5);
+    let newest = m.dns_recent.back().unwrap().timestamp_ns;
+    let mut fold = HistoryFold::new();
+    for i in &history {
+        fold.ingest(i, None);
+    }
+    m.merge_history(fold);
+    // The ring is full of newer live rows: nothing from the history fits, numbers unchanged.
+    assert_eq!(m.dns_recent.len(), MAX_DNS_RECENT);
+    assert_eq!(m.dns_first_seq, SEQ_BASE + 5);
+    assert_eq!(m.dns_recent.back().unwrap().timestamp_ns, newest);
+    assert_eq!(m.domains["h.example"].queries, 3);
+
+    // With room, the history rows go first and live rows keep their numbers.
+    let mut m = Model::new();
+    m.start_history();
+    m.ingest(rec(dns("l.example", 100)));
+    let mut fold = HistoryFold::new();
+    for i in &history {
+        fold.ingest(i, None);
+    }
+    m.merge_history(fold);
+    let names: Vec<&str> = m.dns_recent.iter().map(|d| d.domain.as_str()).collect();
+    assert_eq!(names, ["h.example", "h.example", "h.example", "l.example"]);
+    // The live row (number SEQ_BASE) keeps its number: the three history rows are below it.
+    assert_eq!(m.dns_first_seq, SEQ_BASE - 3);
 }

@@ -1,6 +1,7 @@
-//! Loading the history of the newest daemon run from a log directory: the part of the run that
-//! precedes what a followed log delivers live (`eyelid-top` fills its alert list and hardware
-//! state with it).
+//! Loading the history of the current system boot from a log directory: the part of the log
+//! that precedes what a followed log delivers live (`eyelid-top` fills its alert list and
+//! hardware state with it). A daemon restart or reload within one boot does not end it: the
+//! newest daemon run and every earlier run with the same kernel boot id are read.
 //!
 //! [`plan`] picks the segments, reading only the first frames of each; [`scan`] decodes them,
 //! stopping at the [`Cutoff`] (where the live follow begins), so no frame is seen twice.
@@ -42,12 +43,16 @@ pub struct RunPlan {
     /// Bytes each source contributes (the cutoff segment only up to the cutoff); parallel to
     /// `sources`.
     pub sizes: Vec<u64>,
-    /// Time of the `Boot` that starts the run, when its segment is part of the plan.
+    /// Time of the oldest planned `Boot`: the start of the first daemon run of this system
+    /// boot the plan reaches.
     pub run_start_ns: Option<u64>,
+    /// Daemon runs the plan starts (`Boot` frames among its segment heads).
+    pub runs: usize,
     /// Sum of `sizes`.
     pub total_bytes: u64,
-    /// The plan may not reach back to the run's start: older segments were left out (byte
-    /// budget), or a segment's head was damaged so the run boundary is unknown.
+    /// The plan may not reach back to the start of the system boot: older segments were left
+    /// out (byte budget), a segment's head was damaged so a run boundary is unknown, or the
+    /// segment holding a run's `Boot` is gone so its boot cannot be told.
     pub truncated: bool,
 }
 
@@ -70,8 +75,9 @@ const PROGRESS_STEP: u64 = 64 * 1024;
 
 /// What the first two frames of a segment say about where its run starts.
 enum Head {
-    /// A `Boot` is among them (it is always the frame right after the `SegmentStart`): its time.
-    Boot(u64),
+    /// A `Boot` is among them (it is always the frame right after the `SegmentStart`): its
+    /// time and kernel boot id.
+    Boot { ts: u64, boot_id: Option<String> },
     /// Two clean frames and no `Boot`: the segment continues a run.
     Continues,
     /// An anomaly or read error among the head frames: whether a `Boot` was damaged is unknown.
@@ -84,7 +90,10 @@ fn head_of(file: &File) -> Head {
         match item {
             Ok(Item::Frame(f)) => {
                 if let Body::Boot(b) = &f.body {
-                    return Head::Boot(b.timestamp_ns);
+                    return Head::Boot {
+                        ts: b.timestamp_ns,
+                        boot_id: b.boot_id.clone(),
+                    };
                 }
                 frames += 1;
                 if frames == 2 {
@@ -98,16 +107,27 @@ fn head_of(file: &File) -> Head {
     Head::Continues
 }
 
-/// The segments of the newest daemon run in `dir`, up to and including the cutoff segment.
+/// The segments of the current system boot in `dir`, up to and including the cutoff segment.
 ///
-/// Segments are walked newest to oldest, reading only their first frames, until one starts a
-/// run (a `Boot` right after its `SegmentStart`). With `max_bytes`, the oldest segments beyond
-/// the budget are dropped (`truncated`); the newest segment is always kept. Segments that
-/// vanish meanwhile are skipped.
+/// Segments are walked newest to oldest, reading only their first frames. A segment that
+/// starts a daemon run (a `Boot` right after its `SegmentStart`) ends the walk unless its
+/// kernel boot id is known and the same as the newest run's: a restart or reload of the
+/// daemon continues the walk, a system boot (or a `Boot` without a boot id) stops it. The
+/// segments between two runs are kept only once the older run's `Boot` shows they belong to
+/// this boot. With `max_bytes`, the oldest segments beyond the budget are dropped
+/// (`truncated`); the newest segment is always kept. Segments that vanish meanwhile are
+/// skipped.
 pub fn plan(dir: &Path, cutoff: &Cutoff, max_bytes: Option<u64>) -> io::Result<RunPlan> {
     let mut picked: Vec<(Source, u64)> = Vec::new();
     let mut total = 0u64;
+    // Leading entries of `picked` (and their bytes) known to belong to this boot; the rest
+    // belong to a run whose `Boot` has not been reached yet.
+    let mut confirmed = 0usize;
+    let mut confirmed_total = 0u64;
+    // The newest run's boot id, once its `Boot` was seen.
+    let mut boot: Option<Option<String>> = None;
     let mut run_start_ns = None;
+    let mut runs = 0usize;
     let mut truncated = false;
     for (index, path) in list_segments(dir)?
         .into_iter()
@@ -132,27 +152,55 @@ pub fn plan(dir: &Path, cutoff: &Cutoff, max_bytes: Option<u64>) -> io::Result<R
             }
         }
         let head = head_of(&file);
-        picked.push((
-            Source::File {
-                path,
-                segment: Some(index),
-            },
-            bytes,
-        ));
-        total += bytes;
+        let source = Source::File {
+            path,
+            segment: Some(index),
+        };
         match head {
-            Head::Boot(ts) => {
+            Head::Boot { ts, boot_id } => {
+                let same_boot = match &boot {
+                    None => true,
+                    Some(newest) => newest.is_some() && *newest == boot_id,
+                };
+                if !same_boot {
+                    // An earlier system boot: the segments since the last planned `Boot`
+                    // continue its run.
+                    picked.truncate(confirmed);
+                    total = confirmed_total;
+                    break;
+                }
+                picked.push((source, bytes));
+                total += bytes;
+                confirmed = picked.len();
+                confirmed_total = total;
                 run_start_ns = Some(ts);
-                break;
+                runs += 1;
+                let known = boot_id.is_some();
+                boot.get_or_insert(boot_id);
+                if !known {
+                    break;
+                }
             }
-            Head::Continues => {}
+            Head::Continues => {
+                picked.push((source, bytes));
+                total += bytes;
+            }
             // The run's start cannot be told from here; older segments may belong to an
             // earlier run, so the walk stops and the plan is marked `truncated`.
             Head::Unknown => {
+                picked.push((source, bytes));
+                total += bytes;
                 truncated = true;
                 break;
             }
         }
+    }
+    if boot.is_some() && picked.len() > confirmed {
+        // Segments older than the oldest planned `Boot` whose own run start was not reached
+        // (retired, damaged, or cut by the budget): they may come from an earlier system boot.
+        picked.truncate(confirmed);
+        total = confirmed_total;
+        truncated = true;
     }
     picked.reverse();
     let (sources, sizes) = picked.into_iter().unzip();
@@ -160,6 +208,7 @@ pub fn plan(dir: &Path, cutoff: &Cutoff, max_bytes: Option<u64>) -> io::Result<R
         sources,
         sizes,
         run_start_ns,
+        runs,
         total_bytes: total,
         truncated,
     })

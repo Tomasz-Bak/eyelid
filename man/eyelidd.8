@@ -308,6 +308,13 @@ Needs
 .B response_timeout_ms
 How long a query waits for its response before it is logged as unanswered.
 Default: 5000; must be greater than 0.
+.TP
+.B late_window_ms
+How long after that an unanswered query is still remembered.
+A response to it arriving in this window, repeating its question, is logged as
+its late answer (a second event for the query, with the real latency) instead
+of as an unsolicited response.
+Default: 30000; 0 turns it off; at most 600000.
 .SS [devices]
 Hardware inventory and device monitoring (reads sysfs only; see
 .BR "HARDWARE BASELINE" ).
@@ -528,6 +535,89 @@ The alert carries the client process and the details
 .B qtype
 and
 .BR server .
+.TP
+.B dns_conflicting_response
+(on, critical)
+A second response to a DNS query (same client, server, port, query id and
+question) that answers differently from the first: other addresses or another
+response code.
+A resolver answers a query once, so one of the two was forged: the trace of an
+off\-path cache poisoning attempt, whether it won or lost the race.
+Copies of one response (captured on two interfaces, resent) are not conflicts.
+Responses are compared for
+.B response_timeout_ms
+after the first; one alert per server and question every 10 minutes.
+Details:
+.BR domain ,
+.BR qtype ,
+.BR server ,
+.BR client ,
+.BR first_rcode ,
+.BR first_answers ,
+.BR second_rcode ,
+.BR second_answers .
+.TP
+.B dns_unlisted_resolver
+(on, high)
+A DNS query sent to a server that is not a configured resolver.
+The configured resolvers are the
+.B nameserver
+lines of the
+.B resolv_conf
+files (default
+.IR "/etc/resolv.conf /run/systemd/resolve/resolv.conf" ;
+a missing file lists nothing), read when the DNS capture starts, re\-read
+whenever one of them changes (checked every second, and before a query is
+judged unlisted), and announced in a
+.B "DNS resolvers: ..."
+notice.
+After a change the previous resolvers stay acceptable for 60 seconds, for
+queries in flight.
+Key
+.BR allow :
+addresses or networks
+.RI ( "100.64.0.0/10 192.168.1.1" )
+that are always acceptable; also used by
+.BR dns_resolver_change .
+Key
+.B ignore_loopback
+(default
+.BR true ):
+skip queries to a loopback server (a local stub).
+Unsolicited responses are not queries.
+The rule stays quiet while no file lists a resolver.
+One alert per client process and server every 10 minutes; details
+.BR domain ,
+.BR qtype ,
+.BR server ,
+.BR client ,
+.BR resolvers .
+.TP
+.B dns_resolver_change
+(on, medium)
+The
+.B resolv_conf
+files of
+.B [dns_unlisted_resolver]
+(its defaults when that section is absent) now list a resolver that is not in
+its
+.BR allow .
+Every change of the resolvers, allowed or not, is logged as a
+.B "DNS resolvers changed: OLD -> NEW"
+notice.
+Details:
+.BR old ,
+.BR new ,
+.B added
+(the resolvers that are not allowed),
+.BR files .
+The resolver files are watched by the DNS capture thread, so
+.B dns_unlisted_resolver
+and
+.B dns_resolver_change
+need
+.B [dns] observe
+on.
 .PP
 The device rules are described under
 .BR "HARDWARE BASELINE" .
