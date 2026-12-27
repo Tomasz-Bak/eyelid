@@ -297,7 +297,7 @@ The overhead is 40 bytes per frame. `timestamp_ns` lives only in the header; pay
 | 15 | `DeviceEvent` | A kernel device event or a rescan difference (see "Device Frames") |
 | 16 | `HwInventory` | One part of a class inventory, written at startup and when a class changed (see "Device Frames") |
 
-Kinds 0-4 are the telemetry records; the others are out-of-band. Kinds 15 and 16 were added after 0.1.1 (unreleased): the log format stays version 1, but a 0.1.x reader rejects a log that contains them (an unknown kind byte makes the header invalid). `eyelid-top` ignores `Boot`, `Shutdown`, `Heartbeat` and the segment frames (it counts `Reload` frames; kinds 15 and 16 feed its Hardware tab; `Alert` and `LogTamper` frames feed its Alerts tab).
+Kinds 0-4 are the telemetry records; the others are out-of-band. Kinds 15 and 16 were added in 0.2.0: the log format stays version 1, but a 0.1.x reader rejects a log that contains them (an unknown kind byte makes the header invalid). `eyelid-top` ignores `Boot`, `Shutdown`, `Heartbeat` and the segment frames (it counts `Reload` frames; kinds 15 and 16 feed its Hardware tab; `Alert` and `LogTamper` frames feed its Alerts tab).
 
 ### Primitives
 

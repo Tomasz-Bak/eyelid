@@ -8,6 +8,8 @@ under **Changed** with the migration path.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
 ### Added
 
 - `eyelid-log verify-json --json FILE|- [--key-file F]... [--strict] [PATH...]` checks notification
@@ -183,6 +185,7 @@ First release.
 
 See [ARCHITECTURE.md, section 11](ARCHITECTURE.md#11-known-limitations).
 
-[Unreleased]: https://github.com/Tomasz-Bak/eyelid/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/Tomasz-Bak/eyelid/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Tomasz-Bak/eyelid/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/Tomasz-Bak/eyelid/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Tomasz-Bak/eyelid/releases/tag/v0.1.0

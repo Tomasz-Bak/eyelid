@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "eyelid-bpf"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "eyelid-common",
  "libc",
@@ -97,11 +97,11 @@ dependencies = [
 
 [[package]]
 name = "eyelid-common"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "eyelid-daemon"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "eyelid-bpf",
  "eyelid-common",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "eyelid-dns"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "eyelid-common",
  "libc",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "eyelid-hw"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "eyelid-common",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "eyelid-init"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "eyelid-bpf",
  "libc",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "eyelid-log"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "eyelid-common",
  "eyelid-hw",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "eyelid-logfmt"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "eyelid-common",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "eyelid-notify"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "eyelid-common",
  "eyelid-logfmt",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "eyelid-telemetry"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "eyelid-common",
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "eyelid-top"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "eyelid-common",
  "eyelid-hw",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "eyelid-tui"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "libc",
 ]
