@@ -55,7 +55,7 @@ const HELP: &[&str] = &[
     "  Enter report of the process   t timeline",
     "",
     "Anywhere",
-    "  S log summary of the current run   p pause   ? this help   q or Ctrl-C quit",
+    "  S log summary of the current system boot   p pause   ? this help   q or Ctrl-C quit",
 ];
 
 /// A transient message in the footer.
@@ -65,7 +65,7 @@ struct StatusMsg {
     until: Instant,
 }
 
-/// Where the older part of the run is read from.
+/// Where the older part of the system boot is read from.
 struct HistoryPlan {
     dir: PathBuf,
     cutoff: Cutoff,
@@ -79,7 +79,7 @@ pub struct Init {
     pub baseline: BaselineView,
     pub ids: Ids,
     pub history_mb: u64,
-    /// Read the older part of the run (never for pipes and non-segment files).
+    /// Read the older part of the system boot (never for pipes and non-segment files).
     pub history: bool,
 }
 
@@ -189,7 +189,7 @@ impl Top {
             self.history,
             HistoryState::Truncated | HistoryState::TruncatedApproximate
         ) {
-            notes.push("history truncated by --history-mb; older alerts not included");
+            notes.push("history truncated; older alerts not included");
         }
         if self.model.alerts.len() >= MAX_ALERTS {
             notes.push("alert list capped; older alerts not included");
@@ -205,7 +205,7 @@ impl Top {
         }
     }
 
-    /// Starts reading the older part of the run in the background.
+    /// Starts reading the older part of the system boot in the background.
     pub fn begin_history(&mut self) {
         let Some(plan) = self.history_plan.take() else {
             return;
@@ -223,7 +223,7 @@ impl Top {
         }
     }
 
-    /// Reads the older part of the run now, on this thread.
+    /// Reads the older part of the system boot now, on this thread.
     pub fn load_history_blocking(&mut self) {
         let Some(plan) = self.history_plan.take() else {
             return;

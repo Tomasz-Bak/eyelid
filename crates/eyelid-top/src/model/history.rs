@@ -141,8 +141,8 @@ impl Model {
     /// DNS queries and events = the history's before the live ones. Returns true when the
     /// merge is approximate: buffered frames were lost to the cap, or hardware frames were
     /// ingested before `start_history` (or it was not called), so the hardware is the history
-    /// overlaid with the live state, which is exact for any class a live inventory replaced;
-    /// or live exits and closes were lost to their cap.
+    /// overlaid with the live state, which is exact for any class with a complete live
+    /// inventory; or live exits and closes were lost to their cap.
     pub fn merge_history(&mut self, fold: HistoryFold) -> bool {
         let buf = self.history.take();
         let removals_lost = buf.as_ref().is_none_or(|b| b.removals_lost);

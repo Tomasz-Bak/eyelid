@@ -1,7 +1,7 @@
 //! Loading the history of the current system boot from a log directory: the part of the log
-//! that precedes what a followed log delivers live (`eyelid-top` fills its alert list and
-//! hardware state with it). A daemon restart or reload within one boot does not end it: the
-//! newest daemon run and every earlier run with the same kernel boot id are read.
+//! that precedes what a followed log delivers live (`eyelid-top` fills its tabs with it and
+//! runs its reports, timelines and summary over it). A daemon restart within one boot does not
+//! end it: the newest daemon run and every earlier run with the same kernel boot id are read.
 //!
 //! [`plan`] picks the segments, reading only the first frames of each; [`scan`] decodes them,
 //! stopping at the [`Cutoff`] (where the live follow begins), so no frame is seen twice.

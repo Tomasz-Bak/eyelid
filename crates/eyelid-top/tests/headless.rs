@@ -473,7 +473,7 @@ fn export_says_when_the_history_was_truncated() {
     ok(&o);
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(
-        err.contains("exported 1 alerts") && err.contains("history truncated by --history-mb"),
+        err.contains("exported 1 alerts") && err.contains("history truncated;"),
         "{err}"
     );
     let _ = std::fs::remove_dir_all(&dir);

@@ -17,7 +17,7 @@ pub fn snapshot(top: &mut Top, cols: u16, rows: u16, tab: TabId) -> Vec<String> 
         .collect()
 }
 
-/// Writes every alert of the run to `file`; returns the message for stderr.
+/// Writes every alert of the current system boot to `file`; returns the message for stderr.
 pub fn export_alerts(
     top: &Top,
     file: &str,

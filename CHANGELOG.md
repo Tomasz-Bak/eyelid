@@ -16,7 +16,7 @@ under **Changed** with the migration path.
   (medium: the resolvers changed to one outside `allow`). The configured resolvers are read from
   `/etc/resolv.conf` and systemd-resolved's upstream list (`resolv_conf`) and re-read when the
   files change, so a VPN reconnecting is followed; the previous resolvers stay acceptable for
-  60 s. Every change is logged as a `DNS resolvers changed: OLD -> NEW` notice. A kept
+  60 s. Every change is logged as a `DNS resolvers changed: OLD -> NEW (from FILES)` notice. A kept
   `rules.toml` does not have these sections: copy them from `init/rules.toml` (install.sh says
   so) and list your VPN and home resolvers in `[dns_unlisted_resolver] allow`.
 - `[dns] late_window_ms` (default 30000): a response arriving after `response_timeout_ms` but
@@ -24,7 +24,7 @@ under **Changed** with the migration path.
 - `eyelid-top` Hardware tab: PCI devices are named from `pci.ids` (vendor, device, class,
   subsystem), USB devices without strings from `usb.ids`, and network interfaces after the PCI
   or USB device they were registered on, with the driver. New `SOURCE` column (how an item was
-  first learned of: inventory, hotplug, rescan) and `GONE` count; the details show the
+  first learned of, e.g. inventory, hotplug, rescan) and `GONE` count; the details show the
   registration (bus, parent, port, driver, devpath, first seen and last change with how).
 
 ### Changed
@@ -36,12 +36,12 @@ under **Changed** with the migration path.
   existing baselines lack these attributes, so every bound PCI device and every physical
   network interface reports `changed` after the upgrade; review `sudo eyelidd hardware diff`,
   then `sudo eyelidd hardware accept --all --class pci --class net --reason "new hardware attributes"`.
-
 - `eyelid-top` history, reports, timelines, summary and alert export cover the current system
   boot instead of the current daemon run: a daemon restart (rules update, development) no longer
   hides what the earlier runs of the same boot logged. Runs are told apart by the kernel boot id
   in `Boot`; the history stops at a run of another boot or one without a boot id, and reports
-  `history truncated` when the start of a run of this boot is retired or damaged.
+  `history truncated` when the start of a run of this boot is retired or damaged. The
+  export note for it reads `history truncated` (it said `by --history-mb`).
 - `eyelid-top` history also fills the Processes, Connections, DNS and Events tabs. Processes
   and connections still running from before a daemon restart stay listed (with adopted taps the
   new run's `/proc` snapshot holds only the oldest processes, so the earlier runs' log is the only

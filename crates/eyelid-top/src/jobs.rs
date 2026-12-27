@@ -24,7 +24,7 @@ const SUMMARY_TOP: usize = 10;
 /// Bytes per mebibyte.
 pub const MIB: u64 = 1024 * 1024;
 
-/// Where the log of the run can be read from, besides the followed file.
+/// Where the log of the system boot can be read from, besides the followed file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
     /// A directory of named segments.
@@ -97,7 +97,8 @@ impl ScanCtl for Adapter<'_> {
 #[derive(Debug)]
 pub struct History {
     pub fold: HistoryFold,
-    /// Older segments of the run were left out (byte budget).
+    /// Older segments of the boot were left out: the byte budget, or the start of one of its
+    /// runs is retired or damaged.
     pub truncated: bool,
 }
 
@@ -124,8 +125,8 @@ fn scan_plan_in(
     Ok(backfill::scan(plan, cutoff, &mut adapter, on)? == ScanEnd::Completed)
 }
 
-/// Reads the alerts and hardware state of the current system boot before `cutoff`, across
-/// daemon restarts. `None` when cancelled.
+/// Reads the alerts, hardware state and the process, connection, DNS and event state of the
+/// current system boot before `cutoff`, across daemon restarts. `None` when cancelled.
 pub fn collect_history(
     dir: &Path,
     cutoff: &Cutoff,

@@ -7,8 +7,9 @@
 //!
 //! - **Events**: a `usb_device` bind is evaluated against the USB rules; interface events
 //!   re-read the owning device and evaluate again (the identity rule excluded: the interface
-//!   list may still be incomplete). For the other classes an add, change or remove rescans
-//!   that class and compares it with the baseline. A `remove` carries the last item seen for
+//!   list may still be incomplete). For the other classes an add, change, move, remove, bind
+//!   or unbind rescans that class (a PCI item records its bound driver) and an add, change,
+//!   remove, bind or unbind compares it with the baseline. A `remove` carries the last item seen for
 //!   its devpath (the sysfs node is gone by then).
 //! - **Rescans**: periodic, and after a uevent buffer overflow. Differences from the previous
 //!   scan are logged as `Rescan` events (a vanished item as `Remove`), alerts follow, and a

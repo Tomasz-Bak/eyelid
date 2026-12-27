@@ -1,4 +1,4 @@
-//! Detection ruleset evaluated by the tap processor, swappable at runtime.
+//! Detection ruleset evaluated by the tap processor and the DNS observer, swappable at runtime.
 //!
 //! The ruleset is built by the daemon from `rules.toml` and its manifest; this module only
 //! holds the configuration and the shared, hot-swappable handle.
@@ -357,8 +357,8 @@ impl Ruleset {
     }
 }
 
-/// Thread-safe holder of the active [`Ruleset`]: the tap thread reads it per exec while the
-/// coordinator thread replaces it on `SIGHUP`.
+/// Thread-safe holder of the active [`Ruleset`]: the tap thread reads it per exec and the DNS
+/// thread per exchange while the coordinator thread replaces it on `SIGHUP`.
 #[derive(Debug, Default)]
 pub struct Rules {
     inner: RwLock<Ruleset>,

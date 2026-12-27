@@ -11,14 +11,15 @@ Usage: eyelid-top [--replay-mb N] [--history-mb N] [--no-history] [--baseline PA
   PATH                 binary eyelid log to follow (default /var/log/eyelid/current.elog)
   -                    read a binary eyelid log from stdin (no history backfill)
   --replay-mb N        replay at most N MiB of existing log at startup (default 16, 0 = start at end)
-  --history-mb N       read at most N MiB of the current daemon run before the replay window
-                       to fill alerts and hardware (default 256)
-  --no-history         do not read the older part of the run
+  --history-mb N       read at most N MiB of the current system boot (every daemon run since
+                       the machine started) before the replay window to fill the tabs (default 256)
+  --no-history         do not read the older part of the system boot
   --baseline PATH      hardware baseline to compare devices with (default /etc/eyelid/hardware.toml)
   --snapshot COLSxROWS[:TAB]
                        print one screen as plain text and exit; TAB is alerts, hardware,
                        processes, connections, dns or events (default alerts)
-  --export-alerts FILE write every alert (and log tamper event) of the run to FILE and exit
+  --export-alerts FILE write every alert (and log tamper event) of the current system boot to
+                       FILE and exit
   --format jsonl|csv   export format (default: csv for *.csv, else jsonl)
   --force              replace an existing export file
   -h, --help           show this help

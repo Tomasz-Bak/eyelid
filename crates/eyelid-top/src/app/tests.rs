@@ -523,7 +523,7 @@ fn export_notes_name_why_the_list_is_incomplete() {
     let mut t = fixture("notes");
     assert!(t.export_notes().is_empty());
     t.history = HistoryState::Truncated;
-    let truncated = ["history truncated by --history-mb; older alerts not included"];
+    let truncated = ["history truncated; older alerts not included"];
     assert_eq!(t.export_notes(), truncated);
     t.history = HistoryState::TruncatedApproximate;
     assert_eq!(t.export_notes(), truncated);

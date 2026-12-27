@@ -80,7 +80,7 @@ pub struct DocCtx {
     pub hardware: Option<(DeviceClass, String)>,
 }
 
-/// A report, timeline or summary over the current run.
+/// A report, timeline or summary over the current system boot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Drill {
     Report { pid: u32, at_ns: u64 },

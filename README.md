@@ -267,7 +267,7 @@ eyelidd --check-caps   # exit 0 with CAP_NET_RAW or as root, else 1 with remedia
 Passive: an `AF_PACKET` socket on all interfaces with a locked (`SO_LOCK_FILTER`) UDP/53 filter. Not in the resolution path; `/etc/resolv.conf` untouched; a stopped or crashed daemon cannot break DNS. One `dns_query` record per exchange: client, `server_addr`, name, type, `rcode`, latency, answers, and the sending process (with taps).
 
 - Sees queries to any server, including ones bypassing the configured resolver. No response within `response_timeout_ms`: logged without `rcode`. A response that still arrives within `late_window_ms` (default 30 s) after that is logged as the late answer to its query (a second event with the real latency), not as unsolicited.
-- Spoofing and hijacking: a second, different response to one query raises `dns_conflicting_response` (critical); a query to a server that is not a configured resolver raises `dns_unlisted_resolver` (high). The configured resolvers are the `nameserver` lines of `/etc/resolv.conf` (and systemd-resolved's upstream list), re-read when the file changes: every change is logged as a `DNS resolvers changed: old -> new` notice, and a change to a resolver outside `allow` raises `dns_resolver_change`. List your VPN and home resolvers in `[dns_unlisted_resolver] allow` so a VPN reconnecting stays quiet.
+- Spoofing and hijacking: a second, different response to one query raises `dns_conflicting_response` (critical); a query to a server that is not a configured resolver raises `dns_unlisted_resolver` (high). The configured resolvers are the `nameserver` lines of `/etc/resolv.conf` (and systemd-resolved's upstream list), re-read when the file changes: every change is logged as a `DNS resolvers changed: old -> new (from <files>)` notice, and a change to a resolver outside `allow` raises `dns_resolver_change`. List your VPN and home resolvers in `[dns_unlisted_resolver] allow` so a VPN reconnecting stays quiet.
 - Blind to DNS over TCP, fragmented datagrams, IPv6 with extension headers.
 - Kernel packet drops are reported as a `notice`.
 - The daemon keeps only the socket descriptor: a compromised daemon reads DNS datagrams, nothing else on the wire.
@@ -636,7 +636,7 @@ Each start logs the hardware inventory; kernel device events are logged as they 
 | `pci` | slot (`0000:00:1f.3`) | `vendor`, `device`, subsystem ids, `class`, `revision`, `driver` (bound driver) |
 | `dmi` | `dmi` | vendor, product, BIOS, root-only serials and UUID |
 | `block` | `wwn:…`, else `serial:<model>:<serial>` | `model`, `serial`, `wwn`, `removable`, `transport` (whole disks) |
-| `net` | `mac:<permanent address>` | `driver`, `bus`, `parent` (`pci:<slot>` or `usb:<vid>:<pid>`), `perm_addr` (physical only) |
+| `net` | `mac:<permanent address>` | `driver`, `bus`, `parent` (`pci:<slot>`, `usb:<vid>:<pid>`, else `<subsystem>:<name>`), `perm_addr` (physical only) |
 | `cpu` | `cpu` | model, family, stepping, `microcode`, `logical_cpus` |
 
 - Duplicate keys within a class (cloned serials): later one stored as `<key>#<sysfs name>`. `/devices/virtual/` is never recorded.
@@ -721,7 +721,7 @@ Replays the last 16 MiB (`--replay-mb`), then follows. A background pass reads t
 | Tab | Content |
 |---|---|
 | `1` Alerts | alerts and tamper events, newest first; unseen in bold; header counts unseen by severity |
-| `2` Hardware | six classes, per-item baseline status, recent device events |
+| `2` Hardware | six classes, per-item baseline status, devices removed this boot kept as `REMOVED`, how each was first seen, PCI and USB names from `pci.ids`/`usb.ids`, recent device events |
 | `3` Processes | live processes: parent, age, hash, path |
 | `4` Connections | sockets with owning process |
 | `5` DNS | recent queries, domains seen |
@@ -733,7 +733,7 @@ Replays the last 16 MiB (`--replay-mb`), then follows. A background pass reads t
 | Up/Down, `j`/`k`, PgUp/PgDn, Home/End, `g`/`G` | move selection (sticks to its row) |
 | `/` | filter (Esc clears) |
 | Enter | details; process report in Processes and Connections; none in DNS and Events |
-| `S` / `p` / `?` / `q`, Ctrl-C | run summary / pause / help / quit |
+| `S` / `p` / `?` / `q`, Ctrl-C | summary of the current system boot / pause / help / quit |
 | Alerts: `s`, `a`, `e` | cycle severity floor / mark all seen / export listed rows |
 | Alert details: `r`, `t`, `h` | process report / timeline / jump to device |
 | Hardware: Left/Right, `a` | switch pane / show the `eyelidd hardware accept` command (never run) |
@@ -746,7 +746,7 @@ Full key reference: `eyelid-top(1)`.
 **Alert export.** `e` prompts for a file (default `./eyelid-alerts-<UTC time>.jsonl`; `.csv` selects CSV) and confirms overwrites. Headless:
 
 ```bash
-eyelid-top --export-alerts alerts.jsonl                # all alerts and tamper events of the run
+eyelid-top --export-alerts alerts.jsonl                # all alerts and tamper events of the current boot
 eyelid-top --export-alerts alerts.csv --force          # replace existing file
 eyelid-top --snapshot 200x50:hardware                  # one screen as text (alerts|hardware|processes|connections|dns|events)
 eyelid-log alerts --min-severity high --since 1d       # same export from the log files

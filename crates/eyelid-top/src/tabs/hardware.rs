@@ -71,7 +71,7 @@ impl RowStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Presence {
     Present,
-    /// Seen in this run, gone since (removed, or no longer in an inventory).
+    /// Seen in this boot, gone since (removed, or no longer in an inventory).
     Removed,
     /// Known only from the baseline.
     Unseen,
@@ -169,7 +169,7 @@ fn source_long(action: Option<DeviceAction>) -> &'static str {
     }
 }
 
-/// Devices seen in this run that are gone now.
+/// Devices seen in this boot that are gone now.
 fn removed_style() -> Style {
     Style::new().fg(Color::Red)
 }
@@ -495,7 +495,7 @@ impl HardwareTab {
         }
         match hw {
             Some(h) if h.present => lines.push("present:      yes".into()),
-            Some(_) => lines.push("present:      REMOVED (seen in this run, gone since)".into()),
+            Some(_) => lines.push("present:      REMOVED (seen in this boot, gone since)".into()),
             None => lines.push("present:      no (known only from the baseline)".into()),
         }
         lines.push("registration:".into());
@@ -536,7 +536,7 @@ impl HardwareTab {
                 eyelid_common::util::format_utc(h.last_change_ns)
             ));
         } else {
-            lines.push("  not seen in this run".into());
+            lines.push("  not seen in this boot".into());
         }
         lines.push("attributes:".into());
         match attrs {

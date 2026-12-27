@@ -25,7 +25,7 @@ pub enum InventoryCheck {
     Mismatch { computed: [u8; 32] },
 }
 
-/// The inventory a class was last replaced by.
+/// The latest inventory of a class (folded over the items known before it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InventoryMeta {
     pub timestamp_ns: u64,
@@ -43,7 +43,8 @@ pub struct InventoryMeta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HwItem {
     pub item: DeviceItem,
-    /// False once a `remove` was seen; the item stays listed.
+    /// False once a `remove` was seen or a complete inventory no longer listed it; the item
+    /// stays listed.
     pub present: bool,
     /// Kernel device path; empty for items known only from an inventory.
     pub devpath: String,

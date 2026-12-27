@@ -147,7 +147,7 @@ ignore_loopback = true
 
 # dns_resolver_change: the resolv_conf files (see dns_unlisted_resolver) now list a resolver that
 # is not in [dns_unlisted_resolver] allow. Every change of the resolvers is also logged as a
-# "DNS resolvers changed: old -> new" notice, allowed or not. Something rewriting resolv.conf to
+# "DNS resolvers changed: old -> new (from files)" notice, allowed or not. Something rewriting resolv.conf to
 # its own server is how DNS gets hijacked on a host; a VPN connecting does the same, so list the
 # VPN's and the home network's resolvers in allow to keep their changes quiet.
 [dns_resolver_change]

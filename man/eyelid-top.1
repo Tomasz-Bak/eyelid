@@ -189,6 +189,13 @@ for a daemon inventory,
 for a kernel add event,
 .B rescan
 for a periodic rescan finding,
+.B removal
+for a device first seen going away, the event name
+.RB ( change ,
+.BR bind ,
+.BR unbind ,
+.BR move )
+for one first seen in another event, and
 .B baseline
 for an item never seen)
 and
@@ -539,8 +546,8 @@ The result or the error is shown in the footer.
 .PP
 The headless export writes all alerts and log tamper events of the current system boot, oldest first, and prints
 .B eyelid\-top: exported N alerts to FILE
-on standard error, followed by a parenthesized note when the history was truncated by
-.B \-\-history\-mb
+on standard error, followed by a parenthesized note when the history was truncated (see
+.BR HISTORY )
 or the alert list was capped at 10000.
 .SH HEADLESS MODES
 .B \-\-snapshot
