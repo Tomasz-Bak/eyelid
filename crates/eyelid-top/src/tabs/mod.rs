@@ -7,6 +7,7 @@ pub mod events;
 pub mod hardware;
 pub mod processes;
 
+use crate::ids::Ids;
 use crate::model::{BaselineView, Model};
 use eyelid_common::{DeviceClass, Severity};
 use eyelid_logfmt::notification::Notification;
@@ -62,6 +63,8 @@ impl TabId {
 pub struct Env<'a> {
     pub model: &'a Model,
     pub baseline: &'a BaselineView,
+    /// PCI and USB id names, for display only.
+    pub ids: &'a Ids,
     pub now_ns: u64,
 }
 

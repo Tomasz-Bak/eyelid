@@ -1,8 +1,11 @@
 //! Hardware state of all six device classes: every item ever learned of (present or gone),
 //! the verified inventory it came from, and a change counter per class.
+//!
+//! A new inventory does not forget anything: items it lists are confirmed or updated, and
+//! once all its parts are in, the present items it does not list are marked gone.
 
 use eyelid_common::{DeviceAction, DeviceClass, DeviceEvent, DeviceItem, HwInventory};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Most items kept per class; absent items are evicted first, then the oldest.
 pub const MAX_HW_ITEMS: usize = 4096;
@@ -46,9 +49,11 @@ pub struct HwItem {
     pub devpath: String,
     pub first_seen_ns: u64,
     pub last_change_ns: u64,
-    /// Action of the last event that touched it; `None` for inventory-only items.
+    /// How it was first learned of: the event's action, `None` for an inventory.
+    pub first_action: Option<DeviceAction>,
+    /// Action of the last event that changed it; `None` when that was an inventory (which
+    /// listed it, or, for an absent item, no longer listed it).
     pub last_action: Option<DeviceAction>,
-    pub from_inventory: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -56,6 +61,8 @@ struct Collect {
     parts: BTreeSet<u16>,
     items: Vec<DeviceItem>,
     overflow: bool,
+    /// Keys present before this inventory that none of its parts listed yet.
+    stale: HashSet<String>,
 }
 
 /// State of one class.
@@ -95,18 +102,50 @@ impl ClassState {
         self.items.insert(hw.item.key.clone(), hw);
     }
 
-    /// Adds or refreshes a present item, keeping the time it was first seen.
+    /// Adds or refreshes a present item, keeping how and when it was first seen and, when
+    /// `devpath` is empty (inventories, rescans), the device path. An inventory listing a
+    /// present item unchanged changes nothing.
     fn upsert(&mut self, item: DeviceItem, devpath: String, ts: u64, action: Option<DeviceAction>) {
-        let first_seen_ns = self.items.get(&item.key).map_or(ts, |i| i.first_seen_ns);
-        self.put(HwItem {
-            item,
-            present: true,
-            devpath,
-            first_seen_ns,
-            last_change_ns: ts,
-            last_action: action,
-            from_inventory: action.is_none(),
-        });
+        let Some(old) = self.items.get_mut(&item.key) else {
+            self.put(HwItem {
+                item,
+                present: true,
+                devpath,
+                first_seen_ns: ts,
+                last_change_ns: ts,
+                first_action: action,
+                last_action: action,
+            });
+            return;
+        };
+        if action.is_none() && old.present && old.item == item {
+            return;
+        }
+        old.item = item;
+        old.present = true;
+        if !devpath.is_empty() {
+            old.devpath = devpath;
+        }
+        old.last_change_ns = ts;
+        old.last_action = action;
+    }
+
+    /// Whether every part of the current inventory is in, consistently.
+    fn inventory_complete(&self) -> bool {
+        self.inventory
+            .as_ref()
+            .is_some_and(|m| !m.conflict && m.received == m.parts)
+    }
+
+    /// Marks the items the complete inventory of `ts` did not list as gone.
+    fn sweep(&mut self, ts: u64) {
+        for key in std::mem::take(&mut self.collect.stale) {
+            if let Some(hw) = self.items.get_mut(&key).filter(|h| h.present) {
+                hw.present = false;
+                hw.last_change_ns = ts;
+                hw.last_action = None;
+            }
+        }
     }
 
     fn apply_remove(&mut self, ev: &DeviceEvent) -> bool {
@@ -130,8 +169,8 @@ impl ClassState {
                     devpath: ev.devpath.clone(),
                     first_seen_ns: ev.timestamp_ns,
                     last_change_ns: ev.timestamp_ns,
+                    first_action: Some(DeviceAction::Remove),
                     last_action: Some(DeviceAction::Remove),
-                    from_inventory: false,
                 });
                 hit = true;
             }
@@ -168,7 +207,8 @@ impl Hardware {
         self.class(class).generation
     }
 
-    /// Folds one device event in. `bind`/`unbind` change nothing here.
+    /// Folds one device event in. A `bind`/`unbind` carries the device as it is afterwards
+    /// (a PCI item records its driver).
     pub fn apply_event(&mut self, ev: &DeviceEvent) {
         let st = &mut self.classes[ev.class as usize];
         let changed = match ev.action {
@@ -176,7 +216,9 @@ impl Hardware {
             DeviceAction::Add
             | DeviceAction::Change
             | DeviceAction::Move
-            | DeviceAction::Rescan => match ev.item.as_ref().filter(|i| i.class == ev.class) {
+            | DeviceAction::Rescan
+            | DeviceAction::Bind
+            | DeviceAction::Unbind => match ev.item.as_ref().filter(|i| i.class == ev.class) {
                 Some(item) => {
                     st.upsert(
                         item.clone(),
@@ -188,15 +230,15 @@ impl Hardware {
                 }
                 None => false,
             },
-            DeviceAction::Bind | DeviceAction::Unbind => false,
         };
         if changed {
             st.generation += 1;
         }
     }
 
-    /// Folds one inventory part in. The first part of a new `(timestamp, digest)` replaces
-    /// the whole class; the digest is checked once every part is in.
+    /// Folds one inventory part in. The first part of a new `(timestamp, digest)` starts a
+    /// new inventory of the class; once every part is in, the digest is checked and present
+    /// items no part listed are marked gone.
     pub fn apply_inventory(&mut self, inv: &HwInventory) {
         if inv.parts == 0 || inv.part == 0 || inv.part > inv.parts {
             return;
@@ -207,8 +249,15 @@ impl Hardware {
             .as_ref()
             .is_none_or(|m| (m.timestamp_ns, m.digest) != (inv.timestamp_ns, inv.digest));
         if fresh {
-            st.items.clear();
-            st.collect = Collect::default();
+            st.collect = Collect {
+                stale: st
+                    .items
+                    .values()
+                    .filter(|h| h.present)
+                    .map(|h| h.item.key.clone())
+                    .collect(),
+                ..Collect::default()
+            };
             st.inventory = Some(InventoryMeta {
                 timestamp_ns: inv.timestamp_ns,
                 digest: inv.digest,
@@ -246,6 +295,7 @@ impl Hardware {
             }
         }
         for item in inv.items.iter().filter(|i| i.class == inv.class) {
+            st.collect.stale.remove(&item.key);
             st.upsert(item.clone(), String::new(), inv.timestamp_ns, None);
         }
         let received = st.collect.parts.len() as u16;
@@ -266,6 +316,9 @@ impl Hardware {
             meta.received = received;
             meta.check = check;
         }
+        if st.inventory_complete() {
+            st.sweep(inv.timestamp_ns);
+        }
     }
 
     /// Raises every generation by `by`, so a replaced state never repeats an old value.
@@ -276,12 +329,25 @@ impl Hardware {
     }
 
     /// Lays the state `live` accumulated over `self`: a class `live` has an inventory for is
-    /// taken whole (the inventory replaced everything before it), otherwise its items win.
+    /// taken from `live`, with the earlier items it does not know kept as gone (pending
+    /// while that inventory is incomplete); otherwise the items of `live` win.
     pub(super) fn overlay(&mut self, live: &Hardware) {
         for (st, l) in self.classes.iter_mut().zip(&live.classes) {
-            if l.inventory.is_some() {
+            if let Some(meta) = &l.inventory {
                 let generation = st.generation + 1;
-                *st = l.clone();
+                let earlier = std::mem::replace(st, l.clone());
+                for (key, hw) in earlier.items {
+                    if st.items.contains_key(&key) {
+                        continue;
+                    }
+                    if hw.present {
+                        st.collect.stale.insert(key);
+                    }
+                    st.put(hw);
+                }
+                if st.inventory_complete() {
+                    st.sweep(meta.timestamp_ns);
+                }
                 st.generation = generation;
             } else if !l.items.is_empty() {
                 for hw in l.items.values() {

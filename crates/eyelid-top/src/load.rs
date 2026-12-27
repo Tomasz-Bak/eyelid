@@ -2,6 +2,7 @@
 
 use crate::app::{Init, Top};
 use crate::cli::{Mode, Options};
+use crate::ids::Ids;
 use crate::jobs::MIB;
 use crate::model::{BaselineView, Model};
 use eyelid_logfmt::follow::{self, LogSource};
@@ -82,6 +83,7 @@ pub fn open_top(opts: &Options) -> Result<Top, Fail> {
         model,
         source: Some(source),
         baseline: BaselineView::new(&opts.baseline),
+        ids: Ids::load_system(),
         history_mb: opts.history_mb,
         history,
     }))

@@ -132,8 +132,13 @@ pub fn fixture_model() -> Model {
         devpath: "/devices/pci0000:00/0000:00:02.0".into(),
         item: Some(DeviceItem::new(
             DeviceClass::Pci,
-            "pci:0000:00:02.0",
-            vec![("model".into(), "GPU".into())],
+            "0000:00:02.0",
+            vec![
+                ("vendor".into(), "8086".into()),
+                ("device".into(), "46a6".into()),
+                ("class".into(), "030000".into()),
+                ("driver".into(), "i915".into()),
+            ],
         )),
     })));
     m
@@ -171,6 +176,7 @@ pub fn top(model: Model, baseline: &std::path::Path) -> Top {
         model,
         source: None,
         baseline: BaselineView::new(baseline),
+        ids: crate::ids::Ids::default(),
         history_mb: 1,
         history: false,
     });

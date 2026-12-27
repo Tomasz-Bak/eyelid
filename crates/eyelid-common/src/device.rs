@@ -148,6 +148,7 @@ pub mod attr {
     pub const SUBSYSTEM_DEVICE: &str = "subsystem_device";
     pub const CLASS: &str = "class"; // 6 lowercase hex digits
     pub const REVISION: &str = "revision"; // 2 lowercase hex digits
+                                           // DRIVER (below): the bound driver, absent while unbound
 
     // dmi (single item, key `dmi`)
     pub const SYS_VENDOR: &str = "sys_vendor";
@@ -171,8 +172,12 @@ pub mod attr {
     pub const TRANSPORT: &str = "transport"; // usb | sata | nvme | scsi | mmc | virtio | other
 
     // net (physical interfaces only)
+    /// Driver bound to the device (pci) or to the interface's parent device (net).
     pub const DRIVER: &str = "driver";
     pub const BUS: &str = "bus"; // pci | usb | other
+    /// The device the interface was registered on: `pci:<slot>`, `usb:<vid>:<pid>` (the
+    /// owning USB device), else `<subsystem>:<device name>` (`virtio:virtio0`).
+    pub const PARENT: &str = "parent";
     pub const PERM_ADDR: &str = "perm_addr"; // lowercase colon-separated MAC
     pub const ADDR_ASSIGN_TYPE: &str = "addr_assign_type"; // permanent | random | stolen | set
 

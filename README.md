@@ -627,10 +627,10 @@ Each start logs the hardware inventory; kernel device events are logged as they 
 | Class | Item key | Attributes (examples) |
 |---|---|---|
 | `usb` | `vid:pid:serial`, else `vid:pid@port` | `manufacturer`, `product`, `port`, `interfaces` (class/subclass/protocol) |
-| `pci` | slot (`0000:00:1f.3`) | `vendor`, `device`, subsystem ids, `class`, `revision` |
+| `pci` | slot (`0000:00:1f.3`) | `vendor`, `device`, subsystem ids, `class`, `revision`, `driver` (bound driver) |
 | `dmi` | `dmi` | vendor, product, BIOS, root-only serials and UUID |
 | `block` | `wwn:…`, else `serial:<model>:<serial>` | `model`, `serial`, `wwn`, `removable`, `transport` (whole disks) |
-| `net` | `mac:<permanent address>` | `driver`, `bus`, `perm_addr` (physical only) |
+| `net` | `mac:<permanent address>` | `driver`, `bus`, `parent` (`pci:<slot>` or `usb:<vid>:<pid>`), `perm_addr` (physical only) |
 | `cpu` | `cpu` | model, family, stepping, `microcode`, `logical_cpus` |
 
 - Duplicate keys within a class (cloned serials): later one stored as `<key>#<sysfs name>`. `/devices/virtual/` is never recorded.

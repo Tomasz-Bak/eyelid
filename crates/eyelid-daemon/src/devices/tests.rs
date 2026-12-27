@@ -545,6 +545,42 @@ fn pci_change_rescans_the_class_and_alerts_against_the_baseline() {
 }
 
 #[test]
+fn pci_driver_rebind_alerts_without_waiting_for_the_rescan() {
+    let _g = CLOCK_LOCK.lock().unwrap();
+    let fx = base_fixture();
+    let slot = "devices/pci0000:00/0000:00:1f.3";
+    fx.link(
+        &format!("{slot}/driver"),
+        "../../../bus/pci/drivers/snd_hda_intel",
+    );
+    let known = fx.host().scan(DeviceClass::Pci, &NoPrivReader);
+    let baseline = Baseline::from_inventory(&[(DeviceClass::Pci, known)], ann());
+    let mut m = monitor(&fx, baseline);
+    let sink = Recorder::default();
+
+    // Rebound to vfio-pci, which hands the device to user space (DMA).
+    fs::remove_file(fx.root.join("sys").join(slot).join("driver")).unwrap();
+    fx.link(
+        &format!("{slot}/driver"),
+        "../../../bus/pci/drivers/vfio-pci",
+    );
+    let dev = "/devices/pci0000:00/0000:00:1f.3";
+    feed(&mut m, &uevent(DeviceAction::Bind, dev, "pci", None), &sink);
+    let out = sink.take();
+    assert_eq!(
+        out[0],
+        Out::Event(
+            DeviceAction::Bind,
+            DeviceClass::Pci,
+            dev.to_owned(),
+            Some("0000:00:1f.3".to_owned())
+        )
+    );
+    assert_eq!(alert_rules(&out), ["hardware_change"]);
+    assert!(matches!(&out[1], Out::Alert(_, Severity::High, k) if k == "0000:00:1f.3"));
+}
+
+#[test]
 fn periodic_rescan_reports_only_differences_and_rewrites_changed_inventories() {
     let fx = base_fixture();
     let mut m = monitor(&fx, Baseline::default());

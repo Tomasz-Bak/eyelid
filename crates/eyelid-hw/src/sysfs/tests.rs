@@ -275,6 +275,10 @@ fn pci_scan_and_item_at() {
     fx.put(&format!("{slot}/class"), "0x040300\n");
     fx.put(&format!("{slot}/revision"), "0x20\n");
     fx.link(
+        &format!("{slot}/driver"),
+        "../../../bus/pci/drivers/snd_hda_intel",
+    );
+    fx.link(
         "bus/pci/devices/0000:00:1f.3",
         "../../../devices/pci0000:00/0000:00:1f.3",
     );
@@ -295,6 +299,8 @@ fn pci_scan_and_item_at() {
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].key, "0000:00:1c.0");
     assert_eq!(items[0].attr("subsystem_vendor"), None);
+    // Unbound: no driver attribute.
+    assert_eq!(items[0].attr("driver"), None);
     let a = &items[1];
     assert_eq!(a.key, "0000:00:1f.3");
     assert_eq!(a.attr("vendor"), Some("8086"));
@@ -303,6 +309,7 @@ fn pci_scan_and_item_at() {
     assert_eq!(a.attr("subsystem_device"), Some("22c0"));
     assert_eq!(a.attr("class"), Some("040300"));
     assert_eq!(a.attr("revision"), Some("20"));
+    assert_eq!(a.attr("driver"), Some("snd_hda_intel"));
     let at = fx
         .host()
         .item_at(
@@ -568,6 +575,14 @@ fn net_fixture() -> Fx {
     fx.link(&format!("{eth}/driver"), "../../../bus/pci/drivers/e1000e");
     fx.link(&format!("{eth}/subsystem"), "../../../bus/pci");
     fx.link("class/net/eno1", &format!("../../{eth}/net/eno1"));
+    fx.put(
+        "devices/pci0000:00/0000:00:14.0/usb1/1-4/idVendor",
+        "0BDA\n",
+    );
+    fx.put(
+        "devices/pci0000:00/0000:00:14.0/usb1/1-4/idProduct",
+        "8153\n",
+    );
     let usbn = "devices/pci0000:00/0000:00:14.0/usb1/1-4/1-4:1.0";
     fx.put(
         &format!("{usbn}/net/enx001122334455/addr_assign_type"),
@@ -608,12 +623,14 @@ fn net_scan_with_and_without_permanent_address() {
     assert_eq!(usb.attr("driver"), Some("cdc_ether"));
     assert_eq!(usb.attr("perm_addr"), None);
     assert_eq!(usb.attr("addr_assign_type"), Some("set"));
+    assert_eq!(usb.attr("parent"), Some("usb:0bda:8153"));
     let pci = &items[0];
     assert_eq!(pci.key, "mac:3c:52:82:ab:cd:01");
     assert_eq!(pci.attr("perm_addr"), Some("3c:52:82:ab:cd:01"));
     assert_eq!(pci.attr("bus"), Some("pci"));
     assert_eq!(pci.attr("driver"), Some("e1000e"));
     assert_eq!(pci.attr("addr_assign_type"), Some("permanent"));
+    assert_eq!(pci.attr("parent"), Some("pci:0000:00:1f.6"));
     // The default fixture root has no ioctl seam: keys fall back to paths.
     assert!(fx
         .host()

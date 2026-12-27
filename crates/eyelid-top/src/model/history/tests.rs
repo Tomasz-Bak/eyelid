@@ -103,20 +103,26 @@ fn merge_equals_applying_history_then_live() {
 }
 
 #[test]
-fn live_inventory_after_history_wins_the_class() {
+fn live_inventory_after_history_keeps_earlier_items_as_gone() {
     let mut m = Model::new();
     m.start_history();
     m.ingest(inv_item(50, &["x"]));
     let mut fold = HistoryFold::new();
     fold.ingest(&inv_item(10, &["old"]), None);
     m.merge_history(fold);
+    let presence: Vec<_> = snapshot(&m.hardware)
+        .into_iter()
+        .map(|s| (s.0, s.1))
+        .collect();
     assert_eq!(
-        snapshot(&m.hardware)
-            .iter()
-            .map(|s| s.0.as_str())
-            .collect::<Vec<_>>(),
-        ["x"]
+        presence,
+        [("old".to_string(), false), ("x".to_string(), true)]
     );
+    // Same as reading the run in order.
+    let mut expect = Model::new();
+    expect.ingest(inv_item(10, &["old"]));
+    expect.ingest(inv_item(50, &["x"]));
+    assert_eq!(snapshot(&m.hardware), snapshot(&expect.hardware));
 }
 
 #[test]

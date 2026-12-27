@@ -8,6 +8,30 @@ under **Changed** with the migration path.
 
 ## [Unreleased]
 
+### Added
+
+- `eyelid-top` Hardware tab: PCI devices are named from `pci.ids` (vendor, device, class,
+  subsystem), USB devices without strings from `usb.ids`, and network interfaces after the PCI
+  or USB device they were registered on, with the driver. New `SOURCE` column (how an item was
+  first learned of: inventory, hotplug, rescan) and `GONE` count; the details show the
+  registration (bus, parent, port, driver, devpath, first seen and last change with how).
+
+### Changed
+
+- Hardware items record more of their identity: `pci` gains `driver` (the bound driver) and
+  `net` gains `parent` (`pci:<slot>`, `usb:<vid>:<pid>`, else `<subsystem>:<name>`). A PCI
+  bind or unbind now rescans the class, so rebinding a device to another driver (`vfio-pci`)
+  raises `hardware_change` at once instead of at the next periodic rescan. **Migration:**
+  existing baselines lack these attributes, so every bound PCI device and every physical
+  network interface reports `changed` after the upgrade; review `sudo eyelidd hardware diff`,
+  then `sudo eyelidd hardware accept --all --class pci --class net --reason "new hardware attributes"`.
+
+### Fixed
+
+- `eyelid-top` keeps removed devices listed (`REMOVED`, greyed out) when the daemon writes a
+  new inventory; before, a new inventory dropped every device it no longer listed. An inventory
+  that lists an unchanged device no longer resets its last change time or device path.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

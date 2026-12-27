@@ -167,16 +167,43 @@ and
 .B CHG
 (new and changed items against the baseline),
 .B MISS
-(baseline items not present) and
+(baseline items not present),
+.B GONE
+(items seen in this run that are gone now) and
 .BR INVENTORY ;
 the items of the selected class with
 .BR STATUS ,
 .BR KEY ,
 .BR DEVICE ,
 .B PRESENT
+.RB ( yes ,
+.B REMOVED
+for a device seen in this run that was removed or is no longer in the daemon's inventory, or
+.B no
+for a baseline item never seen),
+.B SOURCE
+(how the item was first learned of:
+.B inventory
+for a daemon inventory,
+.B hotplug
+for a kernel add event,
+.B rescan
+for a periodic rescan finding,
+.B baseline
+for an item never seen)
 and
-.BR "LAST CHANGE" ;
-and the recent device events (columns
+.BR "LAST CHANGE" .
+Removed devices stay listed, greyed out, for the rest of the session.
+.B DEVICE
+is the device's own strings (USB, disks, DMI, CPU); PCI devices are named from
+.I pci.ids
+(vendor and device, else the class and the raw ids) with the bound driver in parentheses, and a
+network interface after the PCI or USB device it was registered on, with its driver and
+.B parent
+attribute.
+USB devices without strings are named from
+.IR usb.ids .
+The lower pane lists the recent device events (columns
 .BR "TIME UTC" ,
 .BR ACTION ,
 .BR CLASS ,
@@ -327,7 +354,7 @@ Move between the class list and the item list.
 .TP
 .B Enter
 In the class list, move to the item list.
-In the item list, item details: attributes, baseline attributes with the changed ones marked, the baseline annotation (who and why) and the alerts that name the item.
+In the item list, item details: the name (for PCI also the class and the subsystem), presence, the registration (bus, parent device, port, bound driver, kernel device path, and when and how the item was first seen and last changed: inventory, hotplug add, rescan, driver bind or unbind, removal), attributes, baseline attributes with the changed ones marked, the baseline annotation (who and why) and the alerts that name the item.
 .TP
 .B a
 Show the command an administrator runs to accept the device into the baseline.
@@ -522,6 +549,12 @@ Default log.
 .TP
 .I /etc/eyelid/hardware.toml
 Default hardware baseline.
+.TP
+.IR /usr/share/hwdata/pci.ids ", " /usr/share/misc/pci.ids ", " /usr/share/pci.ids
+PCI id names (first found), for display only: they never affect a status.
+.TP
+.IR /usr/share/hwdata/usb.ids ", " /usr/share/misc/usb.ids ", " /usr/share/usb.ids ", " /var/lib/usbutils/usb.ids
+USB id names (first found), for display only.
 .SH EXIT STATUS
 .TP
 .B 0

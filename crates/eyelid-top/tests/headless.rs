@@ -107,8 +107,14 @@ fn fixture(dir: &Path) -> PathBuf {
                 devpath: "/devices/pci0000:00/0000:00:02.0".into(),
                 item: Some(DeviceItem::new(
                     DeviceClass::Pci,
-                    "pci:0000:00:02.0",
-                    vec![("model".into(), "GPU".into())],
+                    "0000:00:02.0",
+                    vec![
+                        // Unassigned ids: the name is short with any pci.ids.
+                        ("vendor".into(), "fff0".into()),
+                        ("device".into(), "0001".into()),
+                        ("class".into(), "030000".into()),
+                        ("driver".into(), "i915".into()),
+                    ],
                 )),
             }),
             Body::Record(TelemetryRecord::ProcessExec(ProcessEvent {
@@ -159,10 +165,15 @@ fn snapshot_of_each_tab_fills_the_requested_size() {
     assert!(out.contains("missing"), "baseline file state: {out}");
     let usb = lines.iter().find(|l| l.starts_with("usb")).unwrap();
     assert!(usb.contains("verified"), "{usb}");
+    // The PCI device is not in the selected (usb) class: it shows in the device events pane.
+    let events = lines
+        .iter()
+        .position(|l| l.contains("TIME UTC") && l.contains("ACTION"))
+        .unwrap_or_else(|| panic!("no device events pane: {out}"));
     assert!(
-        lines
+        lines[events + 1..]
             .iter()
-            .any(|l| l.contains("pci:0000:00:02.0") && l.contains("GPU")),
+            .any(|l| l.contains("0000:00:02.0") && l.contains("[fff0:0001] (i915)")),
         "{out}"
     );
     for tab in [

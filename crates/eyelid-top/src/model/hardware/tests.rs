@@ -90,7 +90,7 @@ fn remove_keeps_the_item_as_absent_and_readd_revives_it() {
     let h = hw.get(DeviceClass::Usb, "a").unwrap();
     assert!(h.present);
     assert_eq!((h.first_seen_ns, h.last_change_ns), (5, 20));
-    assert!(!h.from_inventory);
+    assert_eq!(h.first_action, Some(DeviceAction::Add));
 }
 
 #[test]
@@ -107,9 +107,26 @@ fn remove_matches_by_key_and_never_by_an_empty_devpath() {
     // A remove of a device never seen is remembered as gone.
     hw.apply_event(&ev(c, DeviceAction::Remove, "/d/z", Some(usb("z", "Z")), 5));
     assert!(!hw.get(c, "z").unwrap().present);
-    // Bind/unbind change nothing.
-    hw.apply_event(&ev(c, DeviceAction::Bind, "/d/z", Some(usb("z", "Z")), 6));
-    assert!(!hw.get(c, "z").unwrap().present);
+    // A bind carries the device as it is now (a PCI driver, for instance).
+    let p = DeviceClass::Pci;
+    hw.apply_event(&ev(
+        p,
+        DeviceAction::Add,
+        "/d/p",
+        Some(item(p, "p", "a")),
+        6,
+    ));
+    hw.apply_event(&ev(
+        p,
+        DeviceAction::Bind,
+        "/d/p",
+        Some(item(p, "p", "b")),
+        7,
+    ));
+    let h = hw.get(p, "p").unwrap();
+    assert_eq!(h.item, item(p, "p", "b"));
+    assert_eq!(h.last_action, Some(DeviceAction::Bind));
+    assert_eq!(h.first_action, Some(DeviceAction::Add));
 }
 
 fn inv_event(c: DeviceClass, key: &str) -> DeviceEvent {
@@ -117,7 +134,7 @@ fn inv_event(c: DeviceClass, key: &str) -> DeviceEvent {
 }
 
 #[test]
-fn inventory_replaces_the_class_and_leaves_other_classes_alone() {
+fn inventory_keeps_removed_items_and_leaves_other_classes_alone() {
     let mut hw = Hardware::default();
     hw.apply_event(&inv_event(DeviceClass::Usb, "old"));
     hw.apply_event(&ev(
@@ -136,10 +153,17 @@ fn inventory_replaces_the_class_and_leaves_other_classes_alone() {
         .map(|h| h.item.key.clone())
         .collect();
     keys.sort();
-    assert_eq!(keys, ["a", "b"], "the absent old item is replaced too");
+    assert_eq!(keys, ["a", "b", "old"], "the removed item stays listed");
+    let old = hw.get(DeviceClass::Usb, "old").unwrap();
+    assert!(!old.present);
+    assert_eq!(
+        (old.last_change_ns, old.last_action),
+        (2, Some(DeviceAction::Remove))
+    );
     assert!(hw
         .items(DeviceClass::Usb)
-        .all(|h| h.present && h.from_inventory && h.devpath.is_empty()));
+        .filter(|h| h.item.key != "old")
+        .all(|h| h.present && h.first_action.is_none() && h.devpath.is_empty()));
     assert_eq!(hw.class(DeviceClass::Pci).items.len(), 1);
     // A later inventory replaces again; the same one repeated does not.
     let g = hw.generation(DeviceClass::Usb);
@@ -153,6 +177,7 @@ fn inventory_replaces_the_class_and_leaves_other_classes_alone() {
     );
     hw.apply_inventory(&again);
     assert_eq!(hw.generation(DeviceClass::Usb), g);
+    // A later inventory that no longer lists `a` and `b` marks them gone at its time.
     hw.apply_inventory(&inv(
         DeviceClass::Usb,
         1,
@@ -161,11 +186,101 @@ fn inventory_replaces_the_class_and_leaves_other_classes_alone() {
         [9; 32],
         vec![usb("c", "C")],
     ));
+    let present: Vec<_> = hw
+        .items(DeviceClass::Usb)
+        .filter(|h| h.present)
+        .map(|h| h.item.key.as_str())
+        .collect();
+    assert_eq!(present, ["c"]);
+    let a = hw.get(DeviceClass::Usb, "a").unwrap();
     assert_eq!(
-        hw.class(DeviceClass::Usb).items.keys().collect::<Vec<_>>(),
-        ["c"]
+        (a.present, a.last_change_ns, a.last_action),
+        (false, 200, None)
     );
+    assert_eq!(a.first_seen_ns, 100);
+    assert_eq!(hw.class(DeviceClass::Usb).items.len(), 4);
     assert!(hw.generation(DeviceClass::Usb) > g);
+}
+
+#[test]
+fn overlay_keeps_earlier_items_the_live_inventory_does_not_list_as_gone() {
+    let c = DeviceClass::Usb;
+    let mut history = Hardware::default();
+    let earlier = vec![usb("old", "O"), usb("keep", "K")];
+    history.apply_inventory(&inv(c, 1, 1, 10, class_digest(&earlier), earlier));
+
+    // A complete live inventory: what it does not list is gone as of its time.
+    let now = vec![usb("keep", "K"), usb("x", "X")];
+    let mut live = Hardware::default();
+    live.apply_inventory(&inv(c, 1, 1, 50, class_digest(&now), now.clone()));
+    let mut merged = history.clone();
+    merged.overlay(&live);
+    let old = merged.get(c, "old").unwrap();
+    assert_eq!((old.present, old.last_change_ns), (false, 50));
+    assert_eq!(old.first_seen_ns, 10);
+    assert!(merged.get(c, "keep").unwrap().present);
+    assert!(merged.get(c, "x").unwrap().present);
+
+    // An incomplete one: the earlier item stays present until the last part is in.
+    let mut live = Hardware::default();
+    let digest = class_digest(&now);
+    live.apply_inventory(&inv(c, 1, 2, 50, digest, vec![now[0].clone()]));
+    let mut merged = history.clone();
+    merged.overlay(&live);
+    assert!(merged.get(c, "old").unwrap().present);
+    merged.apply_inventory(&inv(c, 2, 2, 50, digest, vec![now[1].clone()]));
+    assert!(!merged.get(c, "old").unwrap().present);
+    assert!(merged.get(c, "keep").unwrap().present);
+}
+
+#[test]
+fn inventory_sweeps_only_once_complete_and_keeps_unchanged_items_untouched() {
+    let c = DeviceClass::Pci;
+    let mut hw = Hardware::default();
+    hw.apply_event(&ev(
+        c,
+        DeviceAction::Add,
+        "/d/a",
+        Some(item(c, "a", "1")),
+        5,
+    ));
+    hw.apply_event(&ev(
+        c,
+        DeviceAction::Add,
+        "/d/b",
+        Some(item(c, "b", "1")),
+        6,
+    ));
+    let all = vec![item(c, "a", "1"), item(c, "n", "1")];
+    let digest = class_digest(&all);
+    hw.apply_inventory(&inv(c, 1, 2, 50, digest, vec![all[0].clone()]));
+    // `b` is not listed yet, but part 2 may still list it.
+    assert!(hw.get(c, "b").unwrap().present);
+    let a = hw.get(c, "a").unwrap();
+    assert_eq!(
+        (a.last_change_ns, a.last_action, a.devpath.as_str()),
+        (5, Some(DeviceAction::Add), "/d/a"),
+        "an unchanged item keeps its history"
+    );
+    hw.apply_inventory(&inv(c, 2, 2, 50, digest, vec![all[1].clone()]));
+    let b = hw.get(c, "b").unwrap();
+    assert_eq!((b.present, b.last_change_ns), (false, 50));
+    assert!(hw.get(c, "n").unwrap().present);
+    assert_eq!(hw.inventory(c).unwrap().check, InventoryCheck::Verified);
+    // A changed item is updated and keeps its device path.
+    hw.apply_inventory(&inv(
+        c,
+        1,
+        1,
+        60,
+        class_digest(&[item(c, "a", "2")]),
+        vec![item(c, "a", "2")],
+    ));
+    let a = hw.get(c, "a").unwrap();
+    assert_eq!(a.item, item(c, "a", "2"));
+    assert_eq!((a.last_change_ns, a.last_action), (60, None));
+    assert_eq!(a.devpath, "/d/a");
+    assert_eq!(a.first_action, Some(DeviceAction::Add));
 }
 
 #[test]

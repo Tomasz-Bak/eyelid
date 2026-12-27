@@ -501,10 +501,13 @@ impl DeviceMonitor {
             }
             (None, _) => {}
         }
+        // A PCI item records its bound driver, so a (re)bind changes it: rebinding a device
+        // to another driver (vfio-pci) must not wait for the periodic rescan.
         let inventory_changed = matches!(
             action,
             DeviceAction::Add | DeviceAction::Remove | DeviceAction::Change | DeviceAction::Move
-        );
+        ) || (class != DeviceClass::Usb
+            && matches!(action, DeviceAction::Bind | DeviceAction::Unbind));
         if inventory_changed && (class != DeviceClass::Usb || action == DeviceAction::Remove) {
             // A full rescan keeps keys, including the suffix of devices sharing one, in step
             // with what the scan assigns.

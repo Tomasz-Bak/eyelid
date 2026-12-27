@@ -2,6 +2,7 @@
 
 use crate::chrome::{self, Footer, Header, HistoryState};
 use crate::export::{self, ExportFlow, Step};
+use crate::ids::Ids;
 use crate::jobs::{self, Blocking, History, Scope, MIB};
 use crate::model::{BaselineView, Model, MAX_ALERTS};
 use crate::overlay::{Doc, DrillPopup, DrillResult, Overlay};
@@ -76,6 +77,7 @@ pub struct Init {
     pub model: Model,
     pub source: Option<LogSource>,
     pub baseline: BaselineView,
+    pub ids: Ids,
     pub history_mb: u64,
     /// Read the older part of the run (never for pipes and non-segment files).
     pub history: bool,
@@ -85,6 +87,7 @@ pub struct Top {
     model: Model,
     source: Option<LogSource>,
     baseline: BaselineView,
+    ids: Ids,
     label: String,
     tabs: Tabs,
     active: TabId,
@@ -114,6 +117,7 @@ impl Top {
             mut model,
             source,
             baseline,
+            ids,
             history_mb,
             history,
         } = init;
@@ -136,6 +140,7 @@ impl Top {
             model,
             source,
             baseline,
+            ids,
             tabs: Tabs::default(),
             active: TabId::Alerts,
             paused: false,
@@ -161,6 +166,11 @@ impl Top {
     #[cfg(test)]
     pub fn set_now_ns(&mut self, ns: u64) {
         self.now_ns = ns;
+    }
+
+    #[cfg(test)]
+    pub fn set_ids(&mut self, ids: Ids) {
+        self.ids = ids;
     }
 
     pub fn set_active(&mut self, tab: TabId) {
@@ -546,6 +556,7 @@ impl App for Top {
         let env = Env {
             model: &self.model,
             baseline: &self.baseline,
+            ids: &self.ids,
             now_ns: self.now_ns,
         };
         match self.tabs.get_mut(self.active).on_key(key, &env) {
@@ -668,6 +679,7 @@ impl App for Top {
         let env = Env {
             model: &self.model,
             baseline: &self.baseline,
+            ids: &self.ids,
             now_ns: self.now_ns,
         };
         let tab = self.tabs.get_mut(self.active);

@@ -1,7 +1,8 @@
 use super::*;
 use crate::testutil::*;
-use eyelid_common::Severity;
+use eyelid_common::{DeviceAction, DeviceEvent, DeviceItem, HwInventory, Severity};
 use eyelid_logfmt::body::Body;
+use eyelid_logfmt::reader::Item;
 
 fn fixture(tag: &str) -> Top {
     top(fixture_model(), &write_baseline(tag))
@@ -124,7 +125,7 @@ fn detail_h_jumps_to_the_hardware_item() {
         (eyelid_common::DeviceClass::Usb, Some(USB_B))
     );
     let s = screen(&mut t, 120, 35);
-    let row = lines_with(&s, USB_B);
+    let row = item_rows(&s, USB_B);
     assert!(row.iter().any(|l| l.contains("CHANGED")), "{s}");
 }
 
@@ -150,43 +151,45 @@ fn hardware_tab_shows_classes_statuses_and_the_baseline_line() {
     t.set_active(TabId::Hardware);
     let s = screen(&mut t, 120, 35);
     assert!(s.contains("loaded, fingerprint"), "{s}");
-    let usb_row = lines_with(&s, "usb")
-        .into_iter()
-        .find(|l| l.contains("verified"))
-        .unwrap();
-    // 2 present, 0 new, 1 changed, 1 missing.
+    let usb_row = class_row(&s, "usb");
+    // 2 present, 0 new, 1 changed, 1 missing, none removed.
     let cells: Vec<&str> = usb_row.split_whitespace().collect();
     assert_eq!(
-        &cells[..6],
-        ["usb", "2", "-", "1", "1", "verified"],
+        &cells[..7],
+        ["usb", "2", "-", "1", "1", "-", "verified"],
         "{usb_row}"
     );
-    let pci_row = lines_with(&s, "pci")
-        .into_iter()
-        .find(|l| l.contains(" - "))
-        .unwrap();
+    let pci_row = class_row(&s, "pci");
     assert_eq!(
-        pci_row.split_whitespace().take(6).collect::<Vec<_>>(),
-        ["pci", "1", "1", "-", "-", "-"]
+        pci_row.split_whitespace().take(7).collect::<Vec<_>>(),
+        ["pci", "1", "1", "-", "-", "-", "-"]
     );
 
     press(&mut t, &[Key::Right, Key::Down]);
     let s = screen(&mut t, 120, 35);
     assert!(
-        lines_with(&s, "MISSING")
+        item_rows(&s, USB_GONE)
             .iter()
-            .any(|l| l.contains("Ghost")),
+            .any(|l| l.contains("MISSING") && l.contains("Ghost")),
         "{s}"
     );
-    assert!(lines_with(&s, "CHANGED")
-        .iter()
-        .any(|l| l.contains("Acme Stick")));
-    assert!(lines_with(&s, "known")
-        .iter()
-        .any(|l| l.contains("Acme Receiver")));
+    assert!(
+        item_rows(&s, USB_B)
+            .iter()
+            .any(|l| l.contains("CHANGED") && l.contains("Acme Stick")),
+        "{s}"
+    );
+    assert!(
+        item_rows(&s, USB_A)
+            .iter()
+            .any(|l| l.contains("known") && l.contains("Acme Receiver")),
+        "{s}"
+    );
     // Recent device events pane.
     assert!(
-        lines_with(&s, "add").iter().any(|l| l.contains("pci")),
+        event_rows(&s)
+            .iter()
+            .any(|l| l.contains("add") && l.contains("pci") && l.contains("0000:00:02.0")),
         "{s}"
     );
 }
@@ -219,6 +222,264 @@ fn hardware_item_detail_and_accept_command() {
         .lines()
         .iter()
         .any(|l| l.trim() == "sudo eyelidd hardware accept --reason 'TEXT' usb:1234:5678:Y"));
+}
+
+/// The Hardware tab's screen split into the rows above the device events pane (class list
+/// and item list side by side) and the events pane's rows. The events pane repeats keys and
+/// names devices afresh on every draw, so it must never satisfy a check on the lists.
+fn hw_panes(screen: &str) -> (Vec<&str>, Vec<&str>) {
+    let lines: Vec<&str> = screen.lines().collect();
+    let header = lines
+        .iter()
+        .position(|l| l.contains("TIME UTC") && l.contains("ACTION"))
+        .unwrap_or_else(|| panic!("no device events pane: {screen}"));
+    (lines[..header].to_vec(), lines[header + 1..].to_vec())
+}
+
+/// Rows of the item list naming `key`.
+fn item_rows<'a>(screen: &'a str, key: &str) -> Vec<&'a str> {
+    let (lists, _) = hw_panes(screen);
+    lists
+        .into_iter()
+        .filter(|l| {
+            let w = usize::from(crate::tabs::hardware::CLASS_PANE_W);
+            l.chars().skip(w).collect::<String>().contains(key)
+        })
+        .collect()
+}
+
+/// The class list's row of `class` (the list is the leftmost pane).
+fn class_row<'a>(screen: &'a str, class: &str) -> &'a str {
+    let (lists, _) = hw_panes(screen);
+    lists
+        .into_iter()
+        .find(|l| l.split_whitespace().next() == Some(class))
+        .unwrap_or_else(|| panic!("no class row {class}: {screen}"))
+}
+
+fn event_rows(screen: &str) -> Vec<&str> {
+    hw_panes(screen).1
+}
+
+fn device_event(action: DeviceAction, devpath: &str, item: DeviceItem, t: u64) -> Item {
+    frame(Body::DeviceEvent(DeviceEvent {
+        timestamp_ns: (T0 + t) * SEC,
+        action,
+        class: item.class,
+        devpath: devpath.into(),
+        item: Some(item),
+    }))
+}
+
+#[test]
+fn removed_devices_stay_listed_after_a_new_inventory() {
+    let mut t = fixture("hwremoved");
+    let dongle = usb("9999:0001:Z", "Dongle");
+    t.model.ingest(device_event(
+        DeviceAction::Add,
+        "/devices/u/1-9",
+        dongle.clone(),
+        100,
+    ));
+    t.model.ingest(device_event(
+        DeviceAction::Remove,
+        "/devices/u/1-9",
+        dongle,
+        110,
+    ));
+    // The daemon's next inventory no longer lists it.
+    let items = vec![usb(USB_A, "Receiver"), usb(USB_B, "Stick")];
+    t.model.ingest(frame(Body::HwInventory(HwInventory {
+        timestamp_ns: (T0 + 120) * SEC,
+        class: DeviceClass::Usb,
+        part: 1,
+        parts: 1,
+        digest: eyelid_hw::digest::class_digest(&items),
+        items,
+    })));
+    t.set_active(TabId::Hardware);
+    press(&mut t, &[Key::Right]);
+    let s = screen(&mut t, 140, 35);
+    let row = item_rows(&s, "9999:0001:Z")
+        .into_iter()
+        .find(|l| l.contains("NEW"))
+        .unwrap_or_else(|| panic!("{s}"));
+    assert!(
+        row.contains("Acme Dongle") && row.contains("REMOVED"),
+        "{row}"
+    );
+    assert!(row.contains("hotplug"), "how it was registered: {row}");
+    let usb_row = class_row(&s, "usb");
+    assert_eq!(
+        usb_row.split_whitespace().take(6).collect::<Vec<_>>(),
+        ["usb", "2", "-", "1", "1", "1"],
+        "one gone: {usb_row}"
+    );
+}
+
+#[test]
+fn pci_and_net_items_are_named_with_driver_and_parent() {
+    let mut t = fixture("hwnames");
+    t.set_ids(crate::ids::Ids {
+        pci: Some(crate::ids::IdsFile::parse(
+            "8086  Intel Corporation\n\t15bc  Ethernet Connection (7) I219-V\n\t\t17aa 3e2b  ThinkPad\nC 02  Network controller\n\t00  Ethernet controller\n"
+                .into(),
+        )),
+        usb: None,
+    });
+    let attrs = |v: &[(&str, &str)]| {
+        v.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect::<Vec<_>>()
+    };
+    let nic = DeviceItem::new(
+        DeviceClass::Pci,
+        "0000:00:1f.6",
+        attrs(&[
+            ("vendor", "8086"),
+            ("device", "15bc"),
+            ("subsystem_vendor", "17aa"),
+            ("subsystem_device", "3e2b"),
+            ("class", "020000"),
+            ("driver", "e1000e"),
+        ]),
+    );
+    // Unknown to the database: named by class and ids.
+    let other = DeviceItem::new(
+        DeviceClass::Pci,
+        "0000:00:1f.7",
+        attrs(&[("vendor", "1af4"), ("device", "1000"), ("class", "020000")]),
+    );
+    let eth = DeviceItem::new(
+        DeviceClass::Net,
+        "mac:3c:52:82:ab:cd:01",
+        attrs(&[
+            ("bus", "pci"),
+            ("driver", "e1000e"),
+            ("parent", "pci:0000:00:1f.6"),
+        ]),
+    );
+    // A USB adapter: named after the USB device it hangs off.
+    let dongle = DeviceItem::new(
+        DeviceClass::Usb,
+        "0bda:8153:S1",
+        attrs(&[
+            ("vendor_id", "0bda"),
+            ("product_id", "8153"),
+            ("manufacturer", "Realtek"),
+            ("product", "USB 10/100/1000 LAN"),
+        ]),
+    );
+    let usb_eth = DeviceItem::new(
+        DeviceClass::Net,
+        "mac:00:e0:4c:68:00:01",
+        attrs(&[
+            ("bus", "usb"),
+            ("driver", "r8152"),
+            ("parent", "usb:0bda:8153"),
+        ]),
+    );
+    // The interface arrives, and is drawn, before its PCI device is known.
+    t.model.ingest(device_event(
+        DeviceAction::Add,
+        "/devices/pci0000:00/0000:00:1f.6/net/eno1",
+        eth,
+        99,
+    ));
+    t.model.ingest(device_event(
+        DeviceAction::Add,
+        "/devices/pci0000:00/0000:00:14.0/usb1/1-4",
+        dongle,
+        97,
+    ));
+    t.model.ingest(device_event(
+        DeviceAction::Add,
+        "/devices/pci0000:00/0000:00:14.0/usb1/1-4/1-4:1.0/net/enx1",
+        usb_eth,
+        98,
+    ));
+    t.set_active(TabId::Hardware);
+    t.tabs
+        .hardware
+        .select(DeviceClass::Net, "mac:3c:52:82:ab:cd:01");
+    let s = screen(&mut t, 220, 35);
+    assert!(
+        item_rows(&s, "mac:3c:52:82")
+            .iter()
+            .any(|l| l.contains("PCI device 0000:00:1f.6 (e1000e, pci:0000:00:1f.6)")),
+        "{s}"
+    );
+    t.model.ingest(device_event(
+        DeviceAction::Add,
+        "/devices/pci0000:00/0000:00:1f.6",
+        nic,
+        100,
+    ));
+    t.model.ingest(device_event(
+        DeviceAction::Add,
+        "/devices/pci0000:00/0000:00:1f.7",
+        other,
+        101,
+    ));
+    t.tabs.hardware.select(DeviceClass::Pci, "0000:00:1f.6");
+    let s = screen(&mut t, 220, 35);
+    assert!(
+        item_rows(&s, "0000:00:1f.6")
+            .iter()
+            .any(|l| l.contains("Intel Corporation Ethernet Connection (7) I219-V (e1000e)")),
+        "{s}"
+    );
+    assert!(
+        item_rows(&s, "0000:00:1f.7")
+            .iter()
+            .any(|l| l.contains("Ethernet controller [1af4:1000]")),
+        "{s}"
+    );
+    let key = "0000:00:1f.6";
+    t.tabs.hardware.select(DeviceClass::Pci, key);
+    press(&mut t, &[Key::Enter]);
+    let Some(Overlay::Doc(d)) = &t.overlay else {
+        panic!()
+    };
+    let text = d.pager.lines().join("\n");
+    assert!(
+        text.contains("kind:         Network controller / Ethernet controller"),
+        "{text}"
+    );
+    assert!(text.contains("subsystem:    ThinkPad"), "{text}");
+    assert!(text.contains("  driver:      e1000e"), "{text}");
+    assert!(text.contains("(via hotplug add event)"), "{text}");
+
+    press(&mut t, &[Key::Esc]);
+    t.tabs
+        .hardware
+        .select(DeviceClass::Net, "mac:3c:52:82:ab:cd:01");
+    let s = screen(&mut t, 220, 35);
+    // The name follows the PCI device that arrived after the interface was first drawn
+    // (only the PCI class changed since).
+    assert!(
+        item_rows(&s, "mac:3c:52:82").iter().any(|l| l.contains(
+            "Intel Corporation Ethernet Connection (7) I219-V (e1000e, pci:0000:00:1f.6)"
+        )),
+        "{s}"
+    );
+    assert!(
+        item_rows(&s, "mac:00:e0:4c")
+            .iter()
+            .any(|l| l.contains("Realtek USB 10/100/1000 LAN (r8152, usb:0bda:8153)")),
+        "{s}"
+    );
+    press(&mut t, &[Key::Enter]);
+    let Some(Overlay::Doc(d)) = &t.overlay else {
+        panic!()
+    };
+    let text = d.pager.lines().join("\n");
+    assert!(
+        text.contains(
+            "  parent:      pci:0000:00:1f.6 (Intel Corporation Ethernet Connection (7) I219-V)"
+        ),
+        "{text}"
+    );
 }
 
 #[test]
@@ -351,6 +612,7 @@ fn process_selection_follows_its_pid_and_enter_asks_for_a_report() {
     let env = Env {
         model: &t.model,
         baseline: &t.baseline,
+        ids: &t.ids,
         now_ns: t.now_ns,
     };
     use crate::tabs::Tab;

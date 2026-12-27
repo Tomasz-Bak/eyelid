@@ -83,8 +83,8 @@ fn missing_and_unreadable_and_invalid_files() {
         devpath: String::new(),
         first_seen_ns: 0,
         last_change_ns: 0,
+        first_action: None,
         last_action: None,
-        from_inventory: true,
     };
     assert_eq!(v.status(DeviceClass::Usb, &hw), ItemStatus::NoBaseline);
     assert!(v.missing(DeviceClass::Usb, &Hardware::default()).is_empty());

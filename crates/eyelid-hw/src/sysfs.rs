@@ -304,7 +304,8 @@ impl HostRoot {
         }
         let mut a = Attrs::default();
         a.put(attr::DRIVER, link_leaf(&dir.join("device/driver")));
-        let bus = match link_leaf(&dir.join("device/subsystem")).as_deref() {
+        let subsystem = link_leaf(&dir.join("device/subsystem"));
+        let bus = match subsystem.as_deref() {
             Some("pci") => "pci",
             Some("usb") => "usb",
             Some(_) => "other",
@@ -312,6 +313,10 @@ impl HostRoot {
             None => "other",
         };
         a.put(attr::BUS, Some(bus.into()));
+        a.put(
+            attr::PARENT,
+            subsystem.and_then(|s| net_parent(&dir.join("device"), &s)),
+        );
         let perm = (self.perm_addr)(name);
         a.put(attr::PERM_ADDR, perm.map(format_mac));
         let assign = read_text(&dir.join("addr_assign_type")).map(|v| {
@@ -486,6 +491,19 @@ fn usb_interfaces(dir: &Path, port: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+/// The `parent` of a network interface whose `device` link is `device` on bus `subsystem`:
+/// `usb:<vid>:<pid>` of the USB device owning the interface, else `<subsystem>:<name>`.
+fn net_parent(device: &Path, subsystem: &str) -> Option<String> {
+    let dev = fs::canonicalize(device).ok()?;
+    if subsystem == "usb" {
+        let owner = dev.parent()?;
+        let vid = read_hex(&owner.join("idVendor"), 4)?;
+        let pid = read_hex(&owner.join("idProduct"), 4)?;
+        return Some(format!("usb:{vid}:{pid}"));
+    }
+    bounded(&format!("{subsystem}:{}", dev.file_name()?.to_str()?))
+}
+
 fn pci_item(dir: &Path, slot: &str) -> Option<DeviceItem> {
     let mut a = Attrs::default();
     a.put(attr::VENDOR, Some(read_hex(&dir.join("vendor"), 4)?));
@@ -500,6 +518,7 @@ fn pci_item(dir: &Path, slot: &str) -> Option<DeviceItem> {
     );
     a.put(attr::CLASS, read_hex(&dir.join("class"), 6));
     a.put(attr::REVISION, read_hex(&dir.join("revision"), 2));
+    a.put(attr::DRIVER, link_leaf(&dir.join("driver")));
     Some(finish(DeviceClass::Pci, slot.to_string(), a))
 }
 

@@ -1,19 +1,22 @@
 //! Hardware: the six device classes against the baseline file.
 
+mod names;
+
 use super::{is_navigation, navigate, pane_style, short_utc, DocCtx, Env, Outcome, Request, Tab};
 use crate::model::{BaselineState, HwItem, InventoryCheck, ItemStatus};
 use eyelid_common::device::attr;
-use eyelid_common::{format_time, DeviceClass, DeviceItem};
+use eyelid_common::{format_time, DeviceAction, DeviceClass};
 use eyelid_tui::buffer::{Buffer, Rect};
 use eyelid_tui::keys::Key;
 use eyelid_tui::layout::{hsplit, vsplit, Constraint};
 use eyelid_tui::style::{Color, Style};
 use eyelid_tui::text::format_age;
 use eyelid_tui::widgets::table::{Align, Cell, Column, Row, Table, TableState};
+use names::Namer;
 use std::collections::HashSet;
 
 /// Width of the class list.
-const CLASS_PANE_W: u16 = 36;
+pub(crate) const CLASS_PANE_W: u16 = 41;
 /// Most related alerts listed in an item's detail.
 const MAX_RELATED: usize = 20;
 
@@ -64,6 +67,16 @@ impl RowStatus {
     }
 }
 
+/// Whether a listed device is here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Presence {
+    Present,
+    /// Seen in this run, gone since (removed, or no longer in an inventory).
+    Removed,
+    /// Known only from the baseline.
+    Unseen,
+}
+
 /// One listed device of a class.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ItemRow {
@@ -72,7 +85,9 @@ struct ItemRow {
     /// Attributes that differ from the baseline.
     changed: Vec<String>,
     device: String,
-    present: bool,
+    presence: Presence,
+    /// How the item was first learned of (`None`: an inventory); unused for `Unseen`.
+    first_action: Option<DeviceAction>,
     last_change_ns: u64,
 }
 
@@ -82,10 +97,12 @@ struct Counts {
     new: usize,
     changed: usize,
     missing: usize,
+    removed: usize,
 }
 
 /// Statuses of one class, valid for the generations they were computed at.
 struct ClassCache {
+    /// [`hw_generation`] of the class.
     hw_gen: u64,
     baseline_gen: u64,
     rows: Vec<ItemRow>,
@@ -116,26 +133,45 @@ impl Default for HardwareTab {
     }
 }
 
-/// What names an item for humans: manufacturer and product, or the best single attribute.
-pub fn describe(item: &DeviceItem) -> String {
-    let product = [
-        attr::PRODUCT,
-        attr::MODEL,
-        attr::PRODUCT_NAME,
-        attr::MODEL_NAME,
-    ]
-    .iter()
-    .find_map(|n| item.attr(n))
-    .filter(|s| !s.is_empty());
-    match (
-        item.attr(attr::MANUFACTURER).filter(|s| !s.is_empty()),
-        product,
-    ) {
-        (Some(m), Some(p)) => format!("{m} {p}"),
-        (None, Some(p)) => p.to_owned(),
-        (Some(m), None) => m.to_owned(),
-        (None, None) => String::new(),
+/// Changes whenever what the rows of `class` are made of changes: network interfaces are
+/// named after their PCI or USB parent. Generations only grow, so the sum does too.
+fn hw_generation(env: &Env, class: DeviceClass) -> u64 {
+    let hw = &env.model.hardware;
+    match class {
+        DeviceClass::Net => {
+            hw.generation(class) + hw.generation(DeviceClass::Pci) + hw.generation(DeviceClass::Usb)
+        }
+        _ => hw.generation(class),
     }
+}
+
+/// How an item was learned of, for the SOURCE column.
+fn source_short(action: Option<DeviceAction>) -> &'static str {
+    match action {
+        None => "inventory",
+        Some(DeviceAction::Add) => "hotplug",
+        Some(DeviceAction::Remove) => "removal",
+        Some(a) => a.as_str(),
+    }
+}
+
+/// How an item was learned of or last changed, for the details.
+fn source_long(action: Option<DeviceAction>) -> &'static str {
+    match action {
+        None => "inventory",
+        Some(DeviceAction::Add) => "hotplug add event",
+        Some(DeviceAction::Remove) => "remove event",
+        Some(DeviceAction::Change) => "change event",
+        Some(DeviceAction::Bind) => "driver bind event",
+        Some(DeviceAction::Unbind) => "driver unbind event",
+        Some(DeviceAction::Move) => "move event",
+        Some(DeviceAction::Rescan) => "rescan",
+    }
+}
+
+/// Devices seen in this run that are gone now.
+fn removed_style() -> Style {
+    Style::new().fg(Color::Red)
 }
 
 fn inventory_label(check: Option<&InventoryCheck>) -> (&'static str, Style) {
@@ -193,6 +229,10 @@ fn accept_lines(class: DeviceClass, row: &ItemRow) -> Vec<String> {
         lines.push("   find it with: eyelid-log hardware)".into());
     }
     lines.push(String::new());
+    if row.presence == Presence::Removed && verb == "accept" {
+        lines.push("The device is not present now: accept reads the live hardware, so".into());
+        lines.push("plug it in again before running the command.".into());
+    }
     lines.push("Replace TEXT with the reason for the change.".into());
     lines.push("eyelid-top never runs this command.".into());
     lines
@@ -203,7 +243,7 @@ impl HardwareTab {
     fn refresh(&mut self, env: &Env) {
         let baseline_gen = env.baseline.generation();
         for class in DeviceClass::ALL {
-            let hw_gen = env.model.hardware.generation(class);
+            let hw_gen = hw_generation(env, class);
             let slot = &mut self.cache[class as usize];
             if slot
                 .as_ref()
@@ -228,6 +268,7 @@ impl HardwareTab {
             Column::fixed("NEW", 3, Align::Right),
             Column::fixed("CHG", 3, Align::Right),
             Column::fixed("MISS", 4, Align::Right),
+            Column::fixed("GONE", 4, Align::Right),
             Column::flex("INVENTORY", Align::Left),
         ]);
         let num = |n: usize, style: Style| {
@@ -252,6 +293,7 @@ impl HardwareTab {
                     num(counts.new, RowStatus::New.style()),
                     num(counts.changed, RowStatus::Changed.style()),
                     num(counts.missing, RowStatus::Missing.style()),
+                    num(counts.removed, removed_style()),
                     Cell::styled(inv, inv_style),
                 ],
             ));
@@ -265,9 +307,11 @@ impl HardwareTab {
             Column::fixed("KEY", 22, Align::Left),
             Column::flex("DEVICE", Align::Left),
             Column::fixed("PRESENT", 7, Align::Left),
+            Column::fixed("SOURCE", 9, Align::Left),
             Column::fixed("LAST CHANGE", 11, Align::Right),
         ]);
         table.filter = self.filter.clone();
+        let gone = Style::new().fg(Color::Gray);
         for r in self.rows() {
             let last = if r.last_change_ns == 0 {
                 "-".to_string()
@@ -277,13 +321,34 @@ impl HardwareTab {
                     format_age(env.now_ns.saturating_sub(r.last_change_ns))
                 )
             };
+            let (key, device, presence, source) = match r.presence {
+                Presence::Present => (
+                    Cell::plain(r.key.as_str()),
+                    Cell::plain(r.device.as_str()),
+                    Cell::plain("yes"),
+                    Cell::plain(source_short(r.first_action)),
+                ),
+                Presence::Removed => (
+                    Cell::styled(r.key.as_str(), gone),
+                    Cell::styled(r.device.as_str(), gone),
+                    Cell::styled("REMOVED", removed_style()),
+                    Cell::styled(source_short(r.first_action), gone),
+                ),
+                Presence::Unseen => (
+                    Cell::styled(r.key.as_str(), gone),
+                    Cell::styled(r.device.as_str(), gone),
+                    Cell::styled("no", gone),
+                    Cell::styled("baseline", gone),
+                ),
+            };
             table.push(Row::new(
                 r.key.as_str(),
                 vec![
                     Cell::styled(r.status.label(), r.status.style()),
-                    Cell::plain(r.key.as_str()),
-                    Cell::plain(r.device.as_str()),
-                    Cell::plain(if r.present { "yes" } else { "no" }),
+                    key,
+                    device,
+                    presence,
+                    source,
                     Cell::plain(last),
                 ],
             ));
@@ -300,20 +365,25 @@ impl HardwareTab {
             Column::flex("DEVICE", Align::Left),
         ]);
         table.filter = self.filter.clone();
+        let namer = Namer::new(env);
         for (i, ev) in env.model.device_events.iter().enumerate().rev() {
-            let name = ev.item.as_ref().map(describe).unwrap_or_default();
+            let name = ev
+                .item
+                .as_ref()
+                .map(|it| namer.describe(it))
+                .unwrap_or_default();
             let detail = if name.is_empty() {
                 ev.devpath.clone()
             } else {
                 format!("{name} ({})", ev.devpath)
             };
             let action = match ev.action {
-                eyelid_common::DeviceAction::Add => Style::new().fg(Color::Cyan),
-                eyelid_common::DeviceAction::Remove => Style::new().fg(Color::Gray),
-                eyelid_common::DeviceAction::Change
-                | eyelid_common::DeviceAction::Move
-                | eyelid_common::DeviceAction::Rescan => Style::new().fg(Color::Yellow),
-                _ => Style::new(),
+                DeviceAction::Add => Style::new().fg(Color::Cyan),
+                DeviceAction::Remove => removed_style(),
+                DeviceAction::Change | DeviceAction::Move | DeviceAction::Rescan => {
+                    Style::new().fg(Color::Yellow)
+                }
+                DeviceAction::Bind | DeviceAction::Unbind => Style::new(),
             };
             table.push(Row::new(
                 i.to_string(),
@@ -393,6 +463,7 @@ impl HardwareTab {
         let class = self.class;
         let hw = env.model.hardware.get(class, &row.key);
         let base = env.baseline.item(class, &row.key);
+        let namer = Namer::new(env);
         let mut lines = vec![
             format!("class:        {}", class.as_str()),
             format!("key:          {}", row.key),
@@ -403,29 +474,70 @@ impl HardwareTab {
             format!("{} ({})", row.status.label(), row.changed.join(", "))
         };
         lines.push(format!("status:       {status}"));
+        let attrs = hw.map(|h| &h.item).or(base);
+        if let Some(item) = attrs {
+            let name = namer.describe(item);
+            if !name.is_empty() {
+                lines.push(format!("name:         {name}"));
+            }
+            if class == DeviceClass::Pci {
+                if let Some((base_class, sub)) = namer.pci_class(item) {
+                    let kind = match sub {
+                        Some(sub) => format!("{base_class} / {sub}"),
+                        None => base_class,
+                    };
+                    lines.push(format!("kind:         {kind}"));
+                }
+                if let Some(s) = namer.pci_subsystem(item) {
+                    lines.push(format!("subsystem:    {s}"));
+                }
+            }
+        }
+        match hw {
+            Some(h) if h.present => lines.push("present:      yes".into()),
+            Some(_) => lines.push("present:      REMOVED (seen in this run, gone since)".into()),
+            None => lines.push("present:      no (known only from the baseline)".into()),
+        }
+        lines.push("registration:".into());
+        if let Some(item) = attrs {
+            if let Some(bus) = item.attr(attr::BUS) {
+                lines.push(format!("  bus:         {bus}"));
+            }
+            if let Some(p) = item.attr(attr::PARENT) {
+                match namer.parent(p) {
+                    Some(name) => lines.push(format!("  parent:      {p} ({name})")),
+                    None => lines.push(format!("  parent:      {p}")),
+                }
+            }
+            if let Some(port) = item.attr(attr::PORT) {
+                lines.push(format!("  port:        {port}"));
+            }
+            match item.attr(attr::DRIVER) {
+                Some(d) => lines.push(format!("  driver:      {d}")),
+                None if class == DeviceClass::Pci => lines.push("  driver:      none bound".into()),
+                None => {}
+            }
+        }
         if let Some(h) = hw {
-            lines.push(format!(
-                "present:      {}",
-                if h.present { "yes" } else { "no" }
-            ));
             if !h.devpath.is_empty() {
-                lines.push(format!("devpath:      {}", h.devpath));
+                lines.push(format!("  devpath:     {}", h.devpath));
             }
             lines.push(format!(
-                "first seen:   {}",
-                eyelid_common::util::format_utc(h.first_seen_ns)
+                "  first seen:  {} (via {})",
+                eyelid_common::util::format_utc(h.first_seen_ns),
+                source_long(h.first_action)
             ));
-            let how = h
-                .last_action
-                .map_or("inventory".to_string(), |a| a.as_str().to_string());
+            let how = match (h.present, h.last_action) {
+                (false, None) => "no longer in the inventory",
+                (_, a) => source_long(a),
+            };
             lines.push(format!(
-                "last change:  {} ({how})",
+                "  last change: {} (via {how})",
                 eyelid_common::util::format_utc(h.last_change_ns)
             ));
         } else {
-            lines.push("present:      no (known only from the baseline)".into());
+            lines.push("  not seen in this run".into());
         }
-        let attrs = hw.map(|h| &h.item).or(base);
         lines.push("attributes:".into());
         match attrs {
             Some(item) if !item.attrs.is_empty() => {
@@ -493,9 +605,10 @@ fn compute(env: &Env, class: DeviceClass, hw_gen: u64, baseline_gen: u64) -> Cla
     let hw = &env.model.hardware;
     let missing = env.baseline.missing(class, hw);
     let missing_keys: HashSet<&str> = missing.iter().map(|i| i.key.as_str()).collect();
+    let namer = Namer::new(env);
 
     let describe_hw = |h: &HwItem| {
-        let d = describe(&h.item);
+        let d = namer.describe(&h.item);
         if d.is_empty() {
             h.devpath.clone()
         } else {
@@ -521,37 +634,51 @@ fn compute(env: &Env, class: DeviceClass, hw_gen: u64, baseline_gen: u64) -> Cla
                 status,
                 changed,
                 device: describe_hw(h),
-                present: h.present,
+                presence: if h.present {
+                    Presence::Present
+                } else {
+                    Presence::Removed
+                },
+                first_action: h.first_action,
                 last_change_ns: h.last_change_ns,
             }
         })
         .collect();
     for item in &missing {
         if hw.get(class, &item.key).is_none() {
-            let d = describe(item);
             rows.push(ItemRow {
                 key: item.key.clone(),
                 status: RowStatus::Missing,
                 changed: Vec::new(),
-                device: d,
-                present: false,
+                device: namer.describe(item),
+                presence: Presence::Unseen,
+                first_action: None,
                 last_change_ns: 0,
             });
         }
     }
-    rows.sort_by(|a, b| (!a.status.attention(), &a.key).cmp(&(!b.status.attention(), &b.key)));
+    // Attention first; within each group present devices before removed and unseen ones.
+    let order = |r: &ItemRow| (!r.status.attention(), r.presence != Presence::Present);
+    rows.sort_by(|a, b| (order(a), &a.key).cmp(&(order(b), &b.key)));
 
+    let present = |r: &&ItemRow| r.presence == Presence::Present;
     let counts = Counts {
         present: hw.class(class).present_count(),
         new: rows
             .iter()
-            .filter(|r| r.present && r.status == RowStatus::New)
+            .filter(present)
+            .filter(|r| r.status == RowStatus::New)
             .count(),
         changed: rows
             .iter()
-            .filter(|r| r.present && r.status == RowStatus::Changed)
+            .filter(present)
+            .filter(|r| r.status == RowStatus::Changed)
             .count(),
         missing: missing.len(),
+        removed: rows
+            .iter()
+            .filter(|r| r.presence == Presence::Removed)
+            .count(),
     };
     ClassCache {
         hw_gen,

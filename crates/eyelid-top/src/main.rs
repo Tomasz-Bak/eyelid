@@ -5,6 +5,7 @@ mod chrome;
 mod cli;
 mod export;
 mod headless;
+mod ids;
 mod jobs;
 mod load;
 mod model;
