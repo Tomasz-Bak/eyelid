@@ -138,7 +138,8 @@ impl Model {
     /// Merges a finished history: alerts by time (history first on equal times), hardware =
     /// the history's state with the buffered live frames applied after it, processes and
     /// connections = the history's that the live part did not see end, under the live ones,
-    /// DNS queries and events = the history's before the live ones. Returns true when the
+    /// DNS queries and events = the history's before the live ones, event counters = the sums
+    /// of both parts. Returns true when the
     /// merge is approximate: buffered frames were lost to the cap, or hardware frames were
     /// ingested before `start_history` (or it was not called), so the hardware is the history
     /// overlaid with the live state, which is exact for any class with a complete live
@@ -208,6 +209,13 @@ impl Model {
     /// part saw end): live entries win, rings keep the newest entries, row numbers of live
     /// rows are kept when the rings allow.
     fn merge_records(&mut self, older: Model) {
+        // The cutoff keeps every frame in exactly one of the two parts: the sum is exact.
+        let c = &older.counters;
+        self.counters.exec += c.exec;
+        self.counters.exit += c.exit;
+        self.counters.socket += c.socket;
+        self.counters.dns += c.dns;
+        self.counters.encrypted_dns += c.encrypted_dns;
         for (pid, p) in older.procs {
             if self.procs.len() < MAX_PROCS && !self.procs.contains_key(&pid) {
                 self.procs.insert(pid, p);

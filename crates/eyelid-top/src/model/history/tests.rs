@@ -453,3 +453,39 @@ fn live_rows_keep_their_numbers_when_history_rows_go_before_them() {
     // The live row (number SEQ_BASE) keeps its number: the three history rows are below it.
     assert_eq!(m.dns_first_seq, SEQ_BASE - 3);
 }
+
+#[test]
+fn header_counters_cover_history_plus_live() {
+    let history = [
+        boot_item(1),
+        rec(exec(10, 100)),
+        rec(exec(11, 110)),
+        rec(exit(10, 120)),
+        rec(sock(
+            11,
+            1000,
+            0,
+            eyelid_common::proto::TCP_ESTABLISHED,
+            130,
+        )),
+        rec(dns("a.example", 140)),
+        rec(dns("b.example", 141)),
+        rec(enc_dns(150)),
+    ];
+    let live = [
+        rec(exec(12, 200)),
+        rec(exec(13, 210)),
+        rec(exec(14, 220)),
+        rec(exit(12, 230)),
+        rec(dns("a.example", 240)),
+        rec(enc_dns(250)),
+        rec(enc_dns(251)),
+    ];
+    let m = merged(&history, &live);
+    assert_eq!(m.counters.exec, 2 + 3);
+    assert_eq!(m.counters.exit, 1 + 1);
+    assert_eq!(m.counters.socket, 1);
+    assert_eq!(m.counters.dns, 2 + 1);
+    assert_eq!(m.counters.encrypted_dns, 1 + 2);
+    assert_eq!(m.total_events(), 5 + 2 + 1 + 3 + 3);
+}

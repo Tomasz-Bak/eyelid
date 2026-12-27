@@ -241,7 +241,10 @@ impl Top {
     fn finish_history(&mut self, r: HistoryResult) {
         match r {
             Ok(Some(h)) => {
+                let before = self.model.total_events();
                 let approx = self.model.merge_history(h.fold);
+                // The rate stays live: the history's events are not a burst.
+                self.rate_total += self.model.total_events() - before;
                 self.history = HistoryState::finished(h.truncated, approx);
             }
             Ok(None) => {

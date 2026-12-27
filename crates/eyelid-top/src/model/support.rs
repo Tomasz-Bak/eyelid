@@ -114,3 +114,17 @@ pub(crate) fn dns(domain: &str, ts: u64) -> eyelid_common::TelemetryRecord {
         unsolicited: false,
     })
 }
+
+pub(crate) fn enc_dns(ts: u64) -> eyelid_common::TelemetryRecord {
+    eyelid_common::TelemetryRecord::EncryptedDns(eyelid_common::EncryptedDnsEvent {
+        pid: 1,
+        comm: None,
+        kind: eyelid_common::EncryptedDnsKind::Dot,
+        protocol: 6,
+        daddr: ip("1.1.1.1"),
+        dport: 853,
+        basis: eyelid_common::EncryptedDnsBasis::Port,
+        remote_domain: None,
+        timestamp_ns: ts,
+    })
+}

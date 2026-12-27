@@ -18,20 +18,6 @@ fn anomaly_counts_and_markers_do_not() {
     assert_eq!(m.counters.anomalies, 1);
 }
 
-fn enc_dns(ts: u64) -> TelemetryRecord {
-    TelemetryRecord::EncryptedDns(eyelid_common::EncryptedDnsEvent {
-        pid: 1,
-        comm: None,
-        kind: eyelid_common::EncryptedDnsKind::Dot,
-        protocol: 6,
-        daddr: ip("1.1.1.1"),
-        dport: 853,
-        basis: eyelid_common::EncryptedDnsBasis::Port,
-        remote_domain: None,
-        timestamp_ns: ts,
-    })
-}
-
 /// Asserts `conns` and `pid_conns` describe exactly the same set of connections.
 fn assert_index_consistent(m: &Model) {
     let indexed: usize = m.pid_conns.values().map(Vec::len).sum();

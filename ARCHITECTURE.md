@@ -546,7 +546,6 @@ Not implemented (syslog, network sink); `eyelid-notify` adapters are the only of
 - **Watchdog scope.** The systemd watchdog proves the main loop, BPF tap thread, DNS observer and device thread make progress, not that events still arrive; the log tamper tap thread is not covered.
 - **A run killed before its first heartbeat** has no sealed trailer and is reported `sealed no` (warning) although its `Boot` carried seal info; only the unclean stop that follows tells it from a stripped run.
 - **`eyelid-top` history is bounded** by `--history-mb`; a longer boot is shown truncated, and a merge that dropped buffered live device frames or live exits and closes is shown approximate.
-- **`eyelid-top` counters are live.** The header counters (`exec`, `exit`, `sock`, `dns`, `enc-dns`) count what the followed log delivered since start; the tabs include the boot's history.
 - **`eyelid-top --replay-mb 0`** can count one spurious anomaly when opened while a frame spanning a page boundary is half written (display only).
 - **rpm manifest annotations are not re-verified.** The unprivileged daemon cannot read the rpm database, so an rpm-basis refresh is logged medium with `reverified=unavailable`.
 - **Manifest baseline reads only the newest segment.** With no segment, or no notice for that path (first start, log wiped together with a manifest edit), there is no baseline and no alert.

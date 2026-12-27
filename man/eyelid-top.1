@@ -407,7 +407,13 @@ Each run's start\-up inventory marks the devices it no longer lists as removed.
 Processes and connections that were running before a restart stay listed unless the log shows them end; a restart whose snapshot of
 .I /proc
 shows a process gone (it exited while no daemon was running) drops it and its connections.
-The DNS and event lists start with the history's newest entries, and per\-domain query counts add up across runs.
+The DNS and event lists start with the history's newest entries, and per\-domain query counts add up across runs, and so do the header counters
+.RB ( exec ,
+.BR exit ,
+.BR sock ,
+.BR dns ,
+.BR enc\-dns ).
+The events per second stay live.
 The header shows
 .B history N%
 while the scan runs and nothing when it is complete, otherwise:

@@ -47,6 +47,8 @@ under **Changed** with the migration path.
   new run's `/proc` snapshot holds only the oldest processes, so the earlier runs' log is the only
   place their exec is recorded); a restart snapshot that shows a process gone drops it and its
   connections. DNS and event lists get the history's newest rows first; per-domain counts add up.
+  The header counters `exec`, `exit`, `sock`, `dns` and `enc-dns` include the history too, so they
+  match the tabs (they counted only what the log delivered since start).
 
 ### Fixed
 
