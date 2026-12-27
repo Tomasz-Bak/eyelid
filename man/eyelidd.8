@@ -361,6 +361,52 @@ Template:
 Load the eBPF taps.
 Default:
 .BR true .
+.SS [notices]
+Severity of the daemon's notices.
+Every notice belongs to a category; the
+.B severity
+(low, medium, high or critical) written into the frame is the one set here,
+so a host decides which notices are routine.
+.BR eyelid\-notify (1)
+forwards it (adapters filter with
+.BR min_severity )
+and
+.BR eyelid\-top (1)
+raises its header notice for medium and above.
+Read at start; not reloaded on
+.BR SIGHUP .
+A category name that is not listed below, or a severity that is not one of the four,
+is a configuration error.
+.TP
+.B default
+Severity of every category that has no key of its own, replacing the built\-in
+severities of the table.
+Without it each category uses its built\-in severity.
+.TP
+.I category
+One of the names below, set to
+.BR low ,
+.BR medium ,
+.B high
+or
+.BR critical .
+.PP
+.TS
+l l l.
+Category	Built\-in	Covers
+_
+taps	high	pinned taps discarded, eBPF ring buffer full (events lost)
+exe_helper	high	exe helper lost
+log	high	log keeper, rotation, retention, append\-only flag, orphaned\-output check, startup sync
+seal	high	sealing disabled, seal key not saved
+devices	high	device event monitoring disabled or stopped, event buffer overflow
+hardware_baseline	low	hardware baseline fingerprint announcement
+manifest	low	manifest fingerprint announcement
+rules	medium	rule disabled at start, device rules disabled, failed reload, resolver writer watch unavailable or lost events
+dns_observer	medium	kernel packet drops, suppressed malformed datagrams
+dns_resolvers	low	resolver announcements
+general	medium	notices of logs written before categories existed
+.TE
 .SH DETECTION RULES
 Rules are configured in
 .IR rules.toml ,
@@ -1232,6 +1278,8 @@ Notices (ring buffer overflow, dropped packets, helper death, failed seal key
 save, retention overruns) are written to the log as
 .B notice
 frames.
+Each carries a category and a severity (see
+.BR [notices] ).
 .SH PRIVILEGE MODEL
 .B eyelidd
 starts as root.

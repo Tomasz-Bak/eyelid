@@ -359,7 +359,7 @@ eyelid-log verify --strict /var/log/eyelid   # also fails unclean stops, torn ta
 <details>
 <summary><h2>Detection Rules &amp; Notifications</h2></summary>
 
-Rule matches are written as `alert` frames. `eyelid-notify` forwards alerts, `log_tamper` frames, daemon notices and integrity anomalies to syslog and adapters. Alerts also appear in `eyelid-log summary`, the `eyelid-top` Alerts tab, and exports (`eyelid-log alerts`, `eyelid-top --export-alerts`).
+Rule matches are written as `alert` frames. `eyelid-notify` forwards alerts, `log_tamper` frames, daemon notices and integrity anomalies to syslog and adapters. Every daemon notice has a category and a severity set per category in `[notices]` (`eyelid.toml`), so adapters' `min_severity` drops routine notices. Alerts also appear in `eyelid-log summary`, the `eyelid-top` Alerts tab, and exports (`eyelid-log alerts`, `eyelid-top --export-alerts`).
 
 ```mermaid
 flowchart LR
@@ -432,7 +432,7 @@ Runs as `eyelid-notify` (group `eyelid`). Options: `EYELID_NOTIFY_OPTS` (OpenRC)
 |---|---|---|---|
 | `alert` frame | `alert` | rule id | from the rule |
 | `log_tamper` frame | `log_tamper` | `log_tamper` | `high` |
-| `notice` frame | `notice` | `daemon_notice` | `medium` |
+| `notice` frame | `notice` | `daemon_notice` | from the notice (`[notices]`) |
 | decoder anomaly | `anomaly` | `log_integrity` | `high` |
 
 ### Adapters

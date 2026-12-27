@@ -272,7 +272,7 @@ Overhead 40 bytes per frame. `timestamp_ns` lives only in the header.
 | 15 | `DeviceEvent` | A kernel device event or a rescan difference (see "Device Frames") |
 | 16 | `HwInventory` | One part of a class inventory, written at startup and when a class changed (see "Device Frames") |
 
-Kinds 0-4 are telemetry records; the rest are out-of-band. Kinds 15 and 16 were added in 0.2.0: the format stays version 1, but a 0.1.x reader rejects a log containing them (unknown kind byte = invalid header).
+Kinds 0-4 are telemetry records; the rest are out-of-band. Kinds 15 and 16 were added in 0.2.0: the format stays version 1, but a 0.1.x reader rejects a log containing them (unknown kind byte = invalid header). The `Notice` payload gained `category` and `severity` after 0.2.x: a 0.2.x reader rejects such a frame (trailing bytes), a current reader accepts both forms.
 
 ### Primitives
 
@@ -302,7 +302,7 @@ Field order is normative. Optional fields are in brackets.
 | `Boot` | `daemon_pid u32, version str, flags u8, [boot_id [u8;16]], [boot_time_ns u64], [seal_info]` | 0 bpf, 1 observe, 2 boot_id, 3 boot_time_ns, 4 seal_info |
 | `Shutdown` | `flags u8, [boot_id [u8;16]], seal_trailer` | 0 boot_id |
 | `Heartbeat` | `beat u64, seal_trailer` | none |
-| `Notice` | `level u8, message str` | level 1 = warning, others rejected |
+| `Notice` | `level u8, message str, category str, severity u8` | level 1 = warning, others rejected; `category` at most 32 bytes (see "Notice Frame"); `severity` 1-4 as in `Alert`; a payload that ends after `message` is a 0.2.x notice, read as category `general`, severity medium |
 | `Reload` | `target str, rules u32, elapsed_ms u32 (saturating), path str` | none |
 | `LogTamper` | `pid u32, ops u8, flags u8, [comm str], path str` | 0 comm |
 | `SegmentStart` | `segment u64, flags u8, [prev_segment u64, prev_link [u8;16], prev_seq u64]` | 0 prev, 1 prev_truncated, 2 prev_unreadable |
@@ -366,7 +366,7 @@ One `HwInventory` record set per class at every start; `DeviceEvent` frames whil
 
 ### Notice Frame
 
-Operator-visible daemon warnings, also written to stderr as `Warning: <message>`. `eyelid-top` raises its header notice for all but the informational `hardware baseline`, `manifest`, `DNS resolvers` and `DNS resolvers changed` announcements.
+Operator-visible daemon warnings, also written to stderr as `Warning: <message>`. Every notice has a `category` (stable snake_case name, `NoticeCategory`; the list is in eyelidd(8)) and a `severity` the operator set per category in `[notices]` (read at start, not on `SIGHUP`); the daemon writes the resolved severity into the frame, so readers need no configuration. A category name a reader does not know is kept as written. Consumers decide by severity: `eyelid-notify` forwards it (adapters filter with `min_severity`), `eyelid-top` raises its header notice for medium and above.
 
 ### Notification JSON v1
 
@@ -381,6 +381,7 @@ Operator-visible daemon warnings, also written to stderr as `Warning: <message>`
 - `details`: string values, unique keys; a repeated key becomes `key#2`, `key#3`, … (`unique_detail_keys`, shared with the CSV writer).
 - `host` is the producing host (notifier or exporter); not in the log.
 - `src` = `{"segment":N|null,"seq":N,"link":"<32 hex>"}` for notifications built from a log frame (`alert`, `log_tamper`, `notice`): `seq` is the frame's sequence number in its segment, `link` its 16-byte chain link (identifies the frame alone), `segment` the segment read from (`null` for stdin before the first `SegmentStart`). `null` for `anomaly` notifications. CSV exports carry `segment,seq,link` as columns.
+- A `notice` notification keeps `rule` `daemon_notice`, takes `severity` from the frame and carries `details.category`.
 - `eyelid_logfmt::json::parse` is strict: RFC 8259, no duplicate keys, depth at most 64.
 
 `eyelid-log verify-json` (eyelid-log(1)) rebuilds each line from the frame named by `src.link` and compares it structurally. A notification frame is covered only by the next seal-bearing frame with an intact chain up to it; `host` is not covered. Known limit: in a run whose `Boot` declared no sealing, a forger who rewrites or appends correctly linked frames is indistinguishable from the genuine run.

@@ -531,6 +531,8 @@ fn tail_runs(dir: &Path, long: [bool; 2]) {
                 // Exactly 600 s after the heartbeat seal at `ts + 2`.
                 timestamp_ns: ts + 2 + 600_000_000_000,
                 level: NoticeLevel::Warning,
+                category: "general".into(),
+                severity: eyelid_common::Severity::Medium,
                 message: "late".into(),
             })));
         }

@@ -134,6 +134,8 @@ mod tests {
         Body::Notice(Notice {
             timestamp_ns: 1000 + i,
             level: NoticeLevel::Warning,
+            category: "general".into(),
+            severity: eyelid_common::Severity::Medium,
             message: format!("notice number {i}"),
         })
     }

@@ -333,6 +333,8 @@ fn notice_frame_sets_and_replaces_header_notice() {
         frame(Body::Notice(Notice {
             timestamp_ns: 1,
             level: NoticeLevel::Warning,
+            category: "general".into(),
+            severity: eyelid_common::Severity::Medium,
             message: msg.into(),
         }))
     };
@@ -374,35 +376,51 @@ mod notices {
     use super::*;
     use eyelid_logfmt::body::{Notice, NoticeLevel};
 
-    fn notice(msg: &str) -> Item {
+    fn notice(msg: &str, severity: eyelid_common::Severity) -> Item {
         frame(Body::Notice(Notice {
             timestamp_ns: 1,
             level: NoticeLevel::Warning,
+            category: "general".into(),
+            severity,
             message: msg.into(),
         }))
     }
 
     #[test]
-    fn informational_announcements_do_not_raise_the_header_notice() {
+    fn only_notices_of_medium_or_higher_severity_raise_the_header_notice() {
+        use eyelid_common::Severity::{Critical, High, Low, Medium};
         let mut m = Model::new();
         m.ingest(notice(
             "manifest /etc/eyelid/manifest.toml: 12 entries, fingerprint 0123456789abcdef",
+            Low,
         ));
         m.ingest(notice(
             "hardware baseline /etc/eyelid/hardware.toml: 3 entries, fingerprint 0123456789abcdef",
+            Low,
         ));
-        // A VPN reconnecting changes the resolvers: routine, not an operator notice.
-        m.ingest(notice("DNS resolvers: 192.0.2.53 (from /etc/resolv.conf)"));
         m.ingest(notice(
-            "DNS resolvers changed: 192.168.1.1 -> 192.0.2.53 (from /etc/resolv.conf)",
+            "DNS resolvers: 192.0.2.53 (from /etc/resolv.conf)",
+            Low,
         ));
         assert_eq!(m.notice, None);
         assert_eq!(m.daemon_baseline.as_ref().unwrap().entries, 3);
-        // Only the exact announcement shape is informational.
-        m.ingest(notice("manifest changed while the daemon was stopped"));
+        // The wording does not matter, the configured severity does.
+        m.ingest(notice(
+            "manifest changed while the daemon was stopped",
+            Medium,
+        ));
         assert_eq!(
             m.notice.as_deref(),
             Some("manifest changed while the daemon was stopped")
         );
+        m.ingest(notice("exe helper lost", High));
+        assert_eq!(m.notice.as_deref(), Some("exe helper lost"));
+        m.ingest(notice(
+            "DNS resolvers: 192.0.2.54 (from /etc/resolv.conf)",
+            Low,
+        ));
+        assert_eq!(m.notice.as_deref(), Some("exe helper lost"));
+        m.ingest(notice("seal key could not be saved", Critical));
+        assert_eq!(m.notice.as_deref(), Some("seal key could not be saved"));
     }
 }

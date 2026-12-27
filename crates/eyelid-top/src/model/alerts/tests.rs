@@ -94,6 +94,8 @@ fn log_tamper_is_an_alert_and_notices_are_not() {
     m.ingest(frame(Body::Notice(Notice {
         timestamp_ns: 8,
         level: NoticeLevel::Warning,
+        category: "general".into(),
+        severity: eyelid_common::Severity::Medium,
         message: "exe helper lost".into(),
     })));
     assert_eq!(m.notice.as_deref(), Some("exe helper lost"));

@@ -91,6 +91,7 @@ fn binary_stream(scratch: &Scratch) -> (Stream, PathBuf) {
         logs,
         u64::MAX,
         Duration::from_secs(3600),
+        eyelid_logfmt::notice::NoticePolicy::default(),
     );
     (started.stream, segment)
 }
@@ -677,7 +678,9 @@ fn startup_with_an_unusable_manifest_disables_only_that_rule_and_says_so() {
     let c = coordinator(Some(&rules), None);
     assert_eq!(c.startup_notices.len(), 1);
     assert!(
-        c.startup_notices[0].starts_with("hash_mismatch rule disabled: cannot read manifest"),
+        c.startup_notices[0]
+            .1
+            .starts_with("hash_mismatch rule disabled: cannot read manifest"),
         "{:?}",
         c.startup_notices
     );
@@ -695,7 +698,7 @@ fn startup_with_an_unusable_manifest_disables_only_that_rule_and_says_so() {
     let rules = rules_toml(&s, &manifest);
     let c = coordinator(Some(&rules), None);
     assert!(
-        c.startup_notices[0].contains("has no '<blake3-hash>"),
+        c.startup_notices[0].1.contains("has no '<blake3-hash>"),
         "{:?}",
         c.startup_notices
     );
@@ -814,7 +817,13 @@ fn log_services_depend_on_format_and_directory() {
     config.log.dir = None;
     let (keeper, tap, store) = open_log_services(&config, &mut notices).ok().unwrap();
     assert!(keeper.is_none() && tap.is_none() && store.is_none());
-    assert_eq!(notices, ["log sealing disabled: stdout mode"]);
+    assert_eq!(
+        notices,
+        [(
+            NoticeCategory::Seal,
+            "log sealing disabled: stdout mode".to_owned()
+        )]
+    );
 
     // A log directory that cannot be opened stops startup, before anything is forked.
     config.log.dir = Some(s.path("missing"));
@@ -857,11 +866,13 @@ fn seal_store_states_become_notices_or_startup_errors() {
     assert!(open_seal_store(&config, &mut notices).unwrap().is_none());
     assert_eq!(notices.len(), 1);
     assert!(
-        notices[0].starts_with("log sealing disabled: no seal key at "),
+        notices[0]
+            .1
+            .starts_with("log sealing disabled: no seal key at "),
         "{notices:?}"
     );
     assert!(
-        notices[0].ends_with("(run eyelid-log setup-keys)"),
+        notices[0].1.ends_with("(run eyelid-log setup-keys)"),
         "{notices:?}"
     );
 
@@ -874,7 +885,7 @@ fn seal_store_states_become_notices_or_startup_errors() {
     assert!(open_seal_store(&config, &mut notices).unwrap().is_none());
     assert_eq!(notices.len(), 1);
     assert!(
-        notices[0].starts_with("log sealing disabled: "),
+        notices[0].1.starts_with("log sealing disabled: "),
         "{notices:?}"
     );
 
@@ -1001,14 +1012,16 @@ fn blocklist_file_missing_disables_the_rule_at_startup_but_empty_is_valid() {
     let (loaded, _, _) = load_rules(&config, &mut notices).unwrap();
     assert_eq!(notices.len(), 1);
     assert!(
-        notices[0].starts_with("dns_blocklist rule disabled: cannot read blocklist '"),
-        "{}",
         notices[0]
+            .1
+            .starts_with("dns_blocklist rule disabled: cannot read blocklist '"),
+        "{}",
+        notices[0].1
     );
     assert!(
-        notices[0].contains(missing.to_str().unwrap()),
+        notices[0].1.contains(missing.to_str().unwrap()),
         "{}",
-        notices[0]
+        notices[0].1
     );
     let rs = loaded.read();
     assert!(!rs.dns_blocklist.enabled);
@@ -1297,7 +1310,10 @@ fn manifest_fingerprint_notice_at_startup_and_on_reload() {
         manifest.display(),
         Manifest::fingerprint_hex(&first)
     );
-    assert_eq!(c.startup_notices, std::slice::from_ref(&want_first));
+    assert_eq!(
+        c.startup_notices,
+        [(NoticeCategory::Manifest, want_first.clone())]
+    );
 
     let second = format!("{first}{}  /usr/bin/c\n", hex("33"));
     std::fs::write(&manifest, &second).unwrap();
@@ -1508,16 +1524,22 @@ fn startup_compares_the_manifest_with_the_newest_segments_last_notice() {
 
     let (stream, _) = binary_stream(&s);
     // A segment with no notice for this manifest, or one for another file: no baseline.
-    stream.notice("something else");
-    stream.notice("manifest /other/manifest.b3: 1 entries, fingerprint 0123456789abcdef");
+    stream.notice(NoticeCategory::General, "something else");
+    stream.notice(
+        NoticeCategory::Manifest,
+        "manifest /other/manifest.b3: 1 entries, fingerprint 0123456789abcdef",
+    );
     assert!(baseline_alerts(&logs, &loaded).is_empty());
 
     // The last notice for this path wins; an unchanged file raises nothing.
-    stream.notice(&format!(
-        "manifest {}: 1 entries, fingerprint 0123456789abcdef",
-        manifest.display()
-    ));
-    stream.notice(&loaded.notice());
+    stream.notice(
+        NoticeCategory::Manifest,
+        &format!(
+            "manifest {}: 1 entries, fingerprint 0123456789abcdef",
+            manifest.display()
+        ),
+    );
+    stream.notice(NoticeCategory::Manifest, &loaded.notice());
     assert!(baseline_alerts(&logs, &loaded).is_empty());
 
     // A different fingerprint means the file changed while the daemon was down.
@@ -1547,10 +1569,13 @@ fn only_the_newest_segment_is_the_baseline() {
     let (_, loaded, _) = load_rules(&quiet_config(Some(&rules), None), &mut notices).unwrap();
     let loaded = loaded.unwrap();
     let (stream, _) = binary_stream(&s);
-    stream.notice(&format!(
-        "manifest {}: 1 entries, fingerprint 0123456789abcdef",
-        manifest.display()
-    ));
+    stream.notice(
+        NoticeCategory::Manifest,
+        &format!(
+            "manifest {}: 1 entries, fingerprint 0123456789abcdef",
+            manifest.display()
+        ),
+    );
     // A newer segment that holds no notice hides the older one's.
     let logs = s.path("log");
     let newer = std::fs::File::create(logs.join(segment_name(2))).unwrap();
@@ -1643,7 +1668,9 @@ fn startup_loads_the_baseline_with_a_notice_or_disables_the_device_rules() {
     assert!(!hw.rules.hardware_change.enabled && !hw.rules.usb_unknown_device.enabled);
     assert_eq!(notices.len(), 1);
     assert!(
-        notices[0].starts_with("device rules disabled: cannot read hardware baseline"),
+        notices[0]
+            .1
+            .starts_with("device rules disabled: cannot read hardware baseline"),
         "{notices:?}"
     );
 
@@ -1652,7 +1679,9 @@ fn startup_loads_the_baseline_with_a_notice_or_disables_the_device_rules() {
     let mut notices = Vec::new();
     let (_, _, hw) = load_rules(&hw_config(&rules), &mut notices).unwrap();
     assert!(hw.source.is_none());
-    assert!(notices[0].starts_with("device rules disabled: invalid hardware baseline"));
+    assert!(notices[0]
+        .1
+        .starts_with("device rules disabled: invalid hardware baseline"));
 
     // Usable: the notice carries entry count and fingerprint.
     let text = write_baseline(&baseline, &[pci_item("0000:00:1f.3")], "alice");
@@ -1661,10 +1690,13 @@ fn startup_loads_the_baseline_with_a_notice_or_disables_the_device_rules() {
     assert!(hw.rules.hardware_change.enabled && hw.rules.usb_unknown_device.enabled);
     assert_eq!(
         notices,
-        [format!(
-            "hardware baseline {}: 1 entries, fingerprint {}",
-            baseline.display(),
-            Baseline::fingerprint_hex(&text)
+        [(
+            NoticeCategory::HardwareBaseline,
+            format!(
+                "hardware baseline {}: 1 entries, fingerprint {}",
+                baseline.display(),
+                Baseline::fingerprint_hex(&text)
+            )
         )]
     );
 
@@ -1692,10 +1724,12 @@ fn startup_compares_the_hardware_baseline_with_the_newest_segments_last_notice()
     assert!(hardware_baseline_alerts(&logs, &before).is_empty());
 
     let (stream, _) = binary_stream(&s);
-    stream
-        .notice("hardware baseline /other/hardware.toml: 1 entries, fingerprint 0123456789abcdef");
+    stream.notice(
+        NoticeCategory::HardwareBaseline,
+        "hardware baseline /other/hardware.toml: 1 entries, fingerprint 0123456789abcdef",
+    );
     assert!(hardware_baseline_alerts(&logs, &before).is_empty());
-    stream.notice(&before.notice());
+    stream.notice(NoticeCategory::HardwareBaseline, &before.notice());
     assert!(hardware_baseline_alerts(&logs, &before).is_empty());
 
     // Edited while the daemon was stopped.
@@ -1720,11 +1754,14 @@ fn startup_compares_the_hardware_baseline_with_the_newest_segments_last_notice()
 
     // A newer manifest notice for the same path and in the same shape is not mistaken for the
     // hardware baseline's last notice.
-    stream.notice(&after.notice());
-    stream.notice(&format!(
-        "manifest {}: 1 entries, fingerprint 0123456789abcdef",
-        baseline.display()
-    ));
+    stream.notice(NoticeCategory::HardwareBaseline, &after.notice());
+    stream.notice(
+        NoticeCategory::Manifest,
+        &format!(
+            "manifest {}: 1 entries, fingerprint 0123456789abcdef",
+            baseline.display()
+        ),
+    );
     assert!(hardware_baseline_alerts(&logs, &after).is_empty());
 }
 
@@ -1768,7 +1805,7 @@ fn startup_writes_the_inventory_of_every_class_then_the_alerts() {
         initial,
     });
     let (stream, segment) = binary_stream(&s);
-    stream.notice("boot");
+    stream.notice(NoticeCategory::General, "boot");
     let setup = c.announce_devices(Arc::new(NoPrivReader), &stream);
     assert!(setup.is_some());
     assert!(c.device_boot.is_none());

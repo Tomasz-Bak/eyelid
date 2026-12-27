@@ -538,6 +538,8 @@ fn segment_bytes(n: u64) -> (Vec<u8>, usize, [u8; 16], u64) {
         out.extend_from_slice(enc.encode(&Body::Notice(Notice {
             timestamp_ns: 1000 + i,
             level: NoticeLevel::Warning,
+            category: "general".into(),
+            severity: eyelid_common::Severity::Medium,
             message: format!("notice {i}"),
         })));
     }

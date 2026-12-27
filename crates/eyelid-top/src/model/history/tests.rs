@@ -231,6 +231,8 @@ fn fold_ignores_unrelated_frames() {
         frame(Body::Notice(Notice {
             timestamp_ns: 4,
             level: NoticeLevel::Warning,
+            category: "general".into(),
+            severity: eyelid_common::Severity::Medium,
             message: "exe helper lost".into(),
         })),
         Item::Anomaly(eyelid_logfmt::decoder::Anomaly::ChainBreak { offset: 0, seq: 1 }),
@@ -269,6 +271,8 @@ fn baseline_notice(fp: &str) -> Item {
     frame(Body::Notice(eyelid_logfmt::body::Notice {
         timestamp_ns: 1,
         level: eyelid_logfmt::body::NoticeLevel::Warning,
+        category: "hardware_baseline".into(),
+        severity: eyelid_common::Severity::Low,
         message: format!("hardware baseline /b.toml: 1 entries, fingerprint {fp}"),
     }))
 }

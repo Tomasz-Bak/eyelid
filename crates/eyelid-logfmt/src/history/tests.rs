@@ -122,6 +122,8 @@ fn notice(ts: u64) -> Body {
     Body::Notice(Notice {
         timestamp_ns: ts,
         level: NoticeLevel::Warning,
+        category: "general".into(),
+        severity: eyelid_common::Severity::Medium,
         message: "n".into(),
     })
 }

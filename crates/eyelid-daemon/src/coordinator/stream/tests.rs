@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::thread;
 
 use eyelid_common::events::ProcessExitEvent;
+use eyelid_common::Severity;
 use eyelid_logfmt::decoder::{Anomaly, Frame, SealCheck, StreamDecoder};
 use eyelid_logfmt::history::{HistoryReport, HistoryVerifier};
 use eyelid_logfmt::reader::{FrameReader, Item};
@@ -126,6 +127,7 @@ fn rig(name: &str, plan: Vec<Plan>, max_bytes: u64) -> Rig {
         logs.clone(),
         max_bytes,
         Duration::from_secs(3600),
+        NoticePolicy::default(),
     );
     assert!(started.seal.is_some());
     started.stream.startup(
@@ -240,6 +242,7 @@ fn unreadable_predecessor_is_recorded_in_the_segment_start() {
         logs.clone(),
         u64::MAX,
         Duration::from_secs(3600),
+        NoticePolicy::default(),
     );
     started.stream.boot(&boot_info(), started.seal);
     let frames = frames_of(&logs.join(segment_name(5)));
@@ -251,6 +254,42 @@ fn unreadable_predecessor_is_recorded_in_the_segment_start() {
         }
         other => panic!("first frame is {other:?}"),
     }
+}
+
+#[test]
+fn notices_carry_their_category_and_the_configured_severity() {
+    let (logs, opened) = lone_segment("notice-severity");
+    let mut policy = NoticePolicy::default();
+    policy.set(NoticeCategory::Manifest, Severity::Critical);
+    let started = Stream::binary_segments(
+        None,
+        0,
+        opened,
+        Box::new(NoSource),
+        logs.clone(),
+        u64::MAX,
+        Duration::from_secs(3600),
+        policy,
+    );
+    started.stream.boot(&boot_info(), started.seal);
+    started.stream.notice(NoticeCategory::Manifest, "m");
+    started.stream.notice(NoticeCategory::DnsResolvers, "r");
+    started.stream.notice(NoticeCategory::Seal, "s");
+    let got: Vec<(String, Severity)> = frames_of(&logs.join(segment_name(5)))
+        .into_iter()
+        .filter_map(|f| match f.body {
+            Body::Notice(n) => Some((n.category, n.severity)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("manifest".to_owned(), Severity::Critical),
+            ("dns_resolvers".to_owned(), Severity::Low),
+            ("seal".to_owned(), Severity::High),
+        ]
+    );
 }
 
 #[test]
@@ -278,13 +317,17 @@ fn retirement_at_start_followed_by_a_startup_notice_verifies_clean() {
         logs.clone(),
         u64::MAX,
         Duration::from_secs(3600),
+        NoticePolicy::default(),
     );
     started.stream.startup(
         &boot_info(),
         started.seal,
         started.retired,
         started.notices,
-        vec!["log sealing disabled: no seal key".to_owned()],
+        vec![(
+            NoticeCategory::Seal,
+            "log sealing disabled: no seal key".to_owned(),
+        )],
     );
     started.stream.shutdown(9, None);
 
@@ -330,13 +373,14 @@ fn failing_begin_run_still_writes_the_start_and_continues_unsealed() {
         logs.clone(),
         u64::MAX,
         Duration::from_secs(3600),
+        NoticePolicy::default(),
     );
     assert!(started.seal.is_none());
     assert!(
         started
             .notices
             .iter()
-            .any(|n| n.contains("log sealing disabled")),
+            .any(|n| n.1.contains("log sealing disabled")),
         "{:?}",
         started.notices
     );

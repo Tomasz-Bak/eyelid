@@ -39,6 +39,8 @@ fn bodies() -> Vec<Body> {
         Body::Notice(Notice {
             timestamp_ns: 3500 * SEC,
             level: NoticeLevel::Warning,
+            category: "general".into(),
+            severity: eyelid_common::Severity::Medium,
             message: "dropped".into(),
         }),
         alert("r_crit", Severity::Critical, 4000, "=crit"),

@@ -162,11 +162,15 @@ fn samples() -> Vec<Body> {
         Body::Notice(Notice {
             timestamp_ns: TS,
             level: NoticeLevel::Warning,
+            category: "general".into(),
+            severity: eyelid_common::Severity::Medium,
             message: String::new(),
         }),
         Body::Notice(Notice {
             timestamp_ns: TS,
             level: NoticeLevel::Warning,
+            category: "general".into(),
+            severity: eyelid_common::Severity::Medium,
             message: "x".repeat(MAX_STR),
         }),
         Body::Reload(Reload {
@@ -500,6 +504,90 @@ fn boot_with_out_of_range_epoch_length_is_undecodable() {
 }
 
 #[test]
+fn notice_category_and_severity_round_trip() {
+    let notice = Body::Notice(Notice {
+        timestamp_ns: TS,
+        level: NoticeLevel::Warning,
+        message: "m".into(),
+        category: "dns_resolvers".into(),
+        severity: Severity::Low,
+    });
+    let mut p = Vec::new();
+    encode_payload(&notice, &mut p);
+    assert_eq!(
+        p,
+        [&[1u8, 1, 0, b'm', 13, 0][..], b"dns_resolvers", &[1]].concat()
+    );
+    assert_eq!(decode_payload(FrameKind::Notice, TS, &p).unwrap().0, notice);
+}
+
+#[test]
+fn notice_without_category_is_general_medium() {
+    // A 0.2.x payload ends after the message.
+    let (b, _) = decode_payload(FrameKind::Notice, TS, &[1, 1, 0, b'm']).unwrap();
+    assert_eq!(
+        b,
+        Body::Notice(Notice {
+            timestamp_ns: TS,
+            level: NoticeLevel::Warning,
+            message: "m".into(),
+            category: "general".into(),
+            severity: Severity::Medium,
+        })
+    );
+}
+
+#[test]
+fn notice_category_must_be_snake_case_and_is_never_written_otherwise() {
+    for bad in ["", "Taps", "a-b", "a b", "dns\u{e9}"] {
+        let mut p = vec![1, 0, 0];
+        p.extend((bad.len() as u16).to_le_bytes());
+        p.extend(bad.as_bytes());
+        p.push(2);
+        assert_eq!(
+            decode_payload(FrameKind::Notice, TS, &p),
+            Err(DecodeError::Invalid("notice category")),
+            "{bad:?}"
+        );
+        let notice = Body::Notice(Notice {
+            timestamp_ns: TS,
+            level: NoticeLevel::Warning,
+            message: "m".into(),
+            category: bad.into(),
+            severity: Severity::Low,
+        });
+        let mut p = Vec::new();
+        encode_payload(&notice, &mut p);
+        match decode_payload(FrameKind::Notice, TS, &p).unwrap().0 {
+            Body::Notice(n) => assert_eq!(n.category, "general", "{bad:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn notice_rejects_bad_severity_oversize_category_and_trailing_bytes() {
+    let mut p = vec![1, 0, 0, 1, 0, b'x', 5];
+    assert_eq!(
+        decode_payload(FrameKind::Notice, TS, &p),
+        Err(DecodeError::BadEnum {
+            field: "notice severity"
+        })
+    );
+    p[6] = 0;
+    assert!(decode_payload(FrameKind::Notice, TS, &p).is_err());
+    let mut p = vec![1, 0, 0, 33, 0];
+    p.extend([b'x'; 33]);
+    p.push(2);
+    assert_eq!(
+        decode_payload(FrameKind::Notice, TS, &p),
+        Err(DecodeError::Invalid("notice category"))
+    );
+    let p = [&[1u8, 0, 0, 1, 0, b'x', 2][..], &[0]].concat();
+    assert!(decode_payload(FrameKind::Notice, TS, &p).is_err());
+}
+
+#[test]
 fn unknown_flag_and_enum_values_are_errors() {
     // Notice level 2 is reserved.
     let mut p = vec![2, 0, 0];
@@ -651,7 +739,15 @@ fn every_strict_prefix_fails() {
         if p.len() > 400 {
             continue;
         }
+        // A notice cut after its message is the 0.2.x payload.
+        let legacy_notice = match &body {
+            Body::Notice(n) => Some(3 + n.message.len()),
+            _ => None,
+        };
         for n in 0..p.len() {
+            if legacy_notice == Some(n) {
+                continue;
+            }
             assert!(
                 decode_payload(body.kind(), TS, &p[..n]).is_err(),
                 "{:?} prefix {n}",

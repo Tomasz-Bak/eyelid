@@ -86,6 +86,8 @@ fn encode_log(sealing: Option<Sealing>) -> (Vec<Vec<u8>>, FrameEncoder) {
         Body::Notice(Notice {
             timestamp_ns: 13 * SEC,
             level: NoticeLevel::Warning,
+            category: "general".into(),
+            severity: eyelid_common::Severity::Medium,
             message: "dropped".into(),
         }),
         Body::Heartbeat(Heartbeat {
@@ -310,6 +312,36 @@ fn edited_fields_are_mismatches_naming_the_path() {
     assert_eq!(r.code, 1);
     assert!(r.summary().contains("not_found 1"), "{}", r.summary());
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_forwarded_notice_severity_and_category_are_checked_against_the_frame() {
+    let dir = tmp_dir("vj-notice");
+    let log = write_log(&dir, None);
+    let lines: Vec<String> = export_lines(&log, &[])
+        .into_iter()
+        .filter(|l| l.contains("\"type\":\"notice\""))
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("\"severity\":\"medium\""), "{}", lines[0]);
+    assert!(
+        lines[0].contains("\"details\":{\"category\":\"general\"}"),
+        "{}",
+        lines[0]
+    );
+    let run = |from: &str, to: &str| {
+        let edited = [lines[0].replacen(from, to, 1)];
+        run_with(&dir, &edited, &log, &[])
+    };
+    assert_eq!(
+        run("\"medium\"", "\"low\"").out[0],
+        "line 1: MISMATCH severity"
+    );
+    assert_eq!(
+        run("\"general\"", "\"seal\"").out[0],
+        "line 1: MISMATCH details.category"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

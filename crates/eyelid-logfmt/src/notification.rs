@@ -123,12 +123,12 @@ impl Notification {
             Body::Notice(n) => Some(Notification {
                 kind: Kind::Notice,
                 rule: "daemon_notice".to_owned(),
-                severity: Severity::Medium,
+                severity: n.severity,
                 timestamp_ns: n.timestamp_ns,
                 pid: None,
                 comm: None,
                 summary: n.message.clone(),
-                details: Vec::new(),
+                details: vec![("category".to_owned(), n.category.clone())],
                 src: None,
             }),
             _ => None,
@@ -398,6 +398,8 @@ mod tests {
                     timestamp_ns: 9,
                     level: NoticeLevel::Warning,
                     message: "queue overflow".into(),
+                    category: "devices".into(),
+                    severity: Severity::High,
                 }),
             ),
             Some(0),
@@ -405,12 +407,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             (n.kind, n.rule.as_str(), n.severity),
-            (Kind::Notice, "daemon_notice", Severity::Medium)
+            (Kind::Notice, "daemon_notice", Severity::High)
         );
         assert_eq!(n.summary, "queue overflow");
         assert!(n
             .to_json("h")
-            .contains("\"pid\":null,\"comm\":null,\"summary\":\"queue overflow\",\"details\":{},\"src\":{\"segment\":0,\"seq\":2,\"link\":"));
+            .contains("\"pid\":null,\"comm\":null,\"summary\":\"queue overflow\",\"details\":{\"category\":\"devices\"},\"src\":{\"segment\":0,\"seq\":2,\"link\":"));
     }
 
     #[test]
@@ -456,6 +458,8 @@ mod tests {
                     timestamp_ns: 1,
                     level: NoticeLevel::Warning,
                     message: "m".into(),
+                    category: "general".into(),
+                    severity: eyelid_common::Severity::Medium,
                 }),
             ),
             None,
@@ -493,6 +497,8 @@ mod tests {
                 timestamp_ns: 1,
                 level: NoticeLevel::Warning,
                 message: "m".into(),
+                category: "general".into(),
+                severity: eyelid_common::Severity::Medium,
             }),
         )));
         assert_eq!(t.current(), Some(5));

@@ -148,6 +148,25 @@ pub struct Notice {
     pub timestamp_ns: u64,
     pub level: NoticeLevel,
     pub message: String,
+    /// Stable snake_case category (at most [`NOTICE_MAX_CATEGORY`] bytes); see
+    /// [`NoticeCategory`](crate::notice::NoticeCategory). A name this build does not know is
+    /// kept as written.
+    pub category: String,
+    /// The severity the operator configured for the category when the notice was written.
+    pub severity: Severity,
+}
+
+/// Longest notice category name in bytes.
+pub const NOTICE_MAX_CATEGORY: usize = 32;
+
+/// Category of a notice whose frame carries none (written before categories existed).
+pub const NOTICE_LEGACY_CATEGORY: &str = "general";
+
+/// A category is 1 to [`NOTICE_MAX_CATEGORY`] bytes of `[a-z0-9_]`.
+fn valid_notice_category(c: &str) -> bool {
+    (1..=NOTICE_MAX_CATEGORY).contains(&c.len())
+        && c.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// A rule reload.
@@ -577,6 +596,14 @@ pub fn encode_payload(body: &Body, out: &mut Vec<u8>) {
         Body::Notice(n) => {
             e.put_u8(n.level as u8);
             e.put_str(&n.message);
+            // Never writes a frame the decoder rejects.
+            let category = if valid_notice_category(&n.category) {
+                &n.category
+            } else {
+                NOTICE_LEGACY_CATEGORY
+            };
+            e.put_str(category);
+            e.put_u8(n.severity as u8);
         }
         Body::Reload(r) => {
             e.put_str(&r.target);
@@ -849,10 +876,26 @@ pub fn decode_payload(
                     })
                 }
             };
+            let message = d.get_str()?;
+            // A payload that ends after the message is a 0.2.x notice.
+            let (category, severity) = if d.remaining() == 0 {
+                (NOTICE_LEGACY_CATEGORY.to_owned(), Severity::Medium)
+            } else {
+                let category = get_str_max(&mut d, NOTICE_MAX_CATEGORY, "notice category")?;
+                if !valid_notice_category(&category) {
+                    return Err(DecodeError::Invalid("notice category"));
+                }
+                let severity = Severity::from_u8(d.get_u8()?).ok_or(DecodeError::BadEnum {
+                    field: "notice severity",
+                })?;
+                (category, severity)
+            };
             Body::Notice(Notice {
                 timestamp_ns: ts,
                 level,
-                message: d.get_str()?,
+                message,
+                category,
+                severity,
             })
         }
         FrameKind::Reload => Body::Reload(Reload {

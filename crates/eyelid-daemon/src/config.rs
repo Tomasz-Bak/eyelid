@@ -9,6 +9,7 @@ use std::time::Duration;
 use eyelid_common::conf::{strip_inline_comment, unquote};
 use eyelid_common::{DeviceClass, Severity};
 use eyelid_hw::rules::UsbMatch;
+use eyelid_logfmt::notice::{NoticeCategory, NoticePolicy};
 use eyelid_telemetry::rules::{
     list_items, DEFAULT_BLOCKLIST_PATH, DEFAULT_CONNECT_COMMS, DEFAULT_LISTENER_COMMS,
     DEFAULT_LISTENER_PORTS, DEFAULT_PRIVILEGE_PARENTS, DEFAULT_RESOLV_CONF, DEFAULT_SERVICES,
@@ -142,6 +143,8 @@ pub struct DaemonConfig {
     pub seal_key: PathBuf,
     /// Log directory, rotation and retention (`[log]`).
     pub log: LogConfig,
+    /// Severity of each notice category (`[notices]`); read at start, not on `SIGHUP`.
+    pub notices: NoticePolicy,
     /// Flag indicating `--check-caps` was requested.
     pub check_caps: bool,
     /// Flag indicating `--help` was requested.
@@ -366,6 +369,7 @@ impl Default for DaemonConfig {
             devices: DevicesConfig::default(),
             seal_key: PathBuf::from(eyelid_logfmt::DEFAULT_SEAL_KEY_PATH),
             log: LogConfig::default(),
+            notices: NoticePolicy::default(),
             show_version: false,
             hash_paths: Vec::new(),
         }
@@ -590,6 +594,24 @@ impl DaemonConfig {
                     }
                     ("log", "append_only") => {
                         self.log.append_only = parse_bool("log.append_only", val)?;
+                    }
+                    ("notices", name) => {
+                        let key = format!("notices.{name}");
+                        let severity: Severity =
+                            val.parse().map_err(|message| invalid(&key, message))?;
+                        if name == "default" {
+                            self.notices.set_default(severity);
+                        } else if let Some(category) = NoticeCategory::parse(name) {
+                            self.notices.set(category, severity);
+                        } else {
+                            return Err(invalid(
+                                &key,
+                                format!(
+                                    "unknown notice category (one of: {})",
+                                    NoticeCategory::ALL.map(NoticeCategory::as_str).join(", ")
+                                ),
+                            ));
+                        }
                     }
                     ("devices", "monitor") => {
                         self.devices.monitor = parse_bool("devices.monitor", val)?;

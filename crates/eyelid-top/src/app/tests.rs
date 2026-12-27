@@ -492,6 +492,8 @@ fn hardware_warns_when_the_daemon_loaded_another_baseline() {
         eyelid_logfmt::body::Notice {
             timestamp_ns: 1,
             level: eyelid_logfmt::body::NoticeLevel::Warning,
+            category: "hardware_baseline".into(),
+            severity: eyelid_common::Severity::Low,
             message: format!("hardware baseline {path}: 3 entries, fingerprint 0123456789abcdef"),
         },
     )));
@@ -509,6 +511,8 @@ fn a_daemon_baseline_at_another_path_is_not_a_mismatch() {
         .ingest(frame(Body::Notice(eyelid_logfmt::body::Notice {
             timestamp_ns: 1,
             level: eyelid_logfmt::body::NoticeLevel::Warning,
+            category: "general".into(),
+            severity: eyelid_common::Severity::Medium,
             message:
                 "hardware baseline /etc/eyelid/other.toml: 3 entries, fingerprint 0123456789abcdef"
                     .into(),
@@ -690,6 +694,8 @@ fn daemon_notice_turns_the_header_into_a_warning() {
         .ingest(frame(Body::Notice(eyelid_logfmt::body::Notice {
             timestamp_ns: 1,
             level: eyelid_logfmt::body::NoticeLevel::Warning,
+            category: "general".into(),
+            severity: eyelid_common::Severity::Medium,
             message: "exe helper lost".into(),
         })));
     let s = screen(&mut t, 100, 30);

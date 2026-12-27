@@ -17,6 +17,7 @@ use eyelid_logfmt::body::{
     Retire, SealInfo, SegmentEnd, SegmentStart, Shutdown,
 };
 use eyelid_logfmt::encoder::FrameEncoder;
+use eyelid_logfmt::notice::{NoticeCategory, NoticePolicy};
 use eyelid_logfmt::render::{format_device_event, format_hw_inventory};
 use eyelid_logfmt::segment::segment_name;
 
@@ -25,6 +26,9 @@ use crate::log_guard;
 use crate::log_keeper::{KeeperClient, KeeperError, OpenReason, Opened};
 use crate::log_tap::{describe, Tamper};
 use crate::seal_store::SealStore;
+
+/// A notice waiting to be written: its category and text.
+pub(crate) type PendingNotice = (NoticeCategory, String);
 
 /// Pause between rotation attempts after a failure, so a stuck keeper is not asked per frame.
 const ROTATION_RETRY: Duration = Duration::from_secs(1);
@@ -243,6 +247,8 @@ pub(crate) struct BinarySink {
     manifest_notice: Option<String>,
     /// The same for the hardware baseline fingerprint notice.
     hardware_notice: Option<String>,
+    /// Severity written with each notice.
+    notices: NoticePolicy,
 }
 
 fn saturating_u32(v: impl TryInto<u32>) -> u32 {
@@ -276,18 +282,20 @@ impl BinarySink {
         }
     }
 
-    fn notice_frame(&mut self, message: &str) {
+    fn notice_frame(&mut self, category: NoticeCategory, message: &str) {
         self.emit(&Body::Notice(Notice {
             timestamp_ns: now_epoch_ns(),
             level: NoticeLevel::Warning,
             message: message.to_owned(),
+            category: category.as_str().to_owned(),
+            severity: self.notices.severity(category),
         }));
     }
 
     /// stderr plus a notice frame, without a rotation check.
-    fn notice_inner(&mut self, message: &str) {
+    fn notice_inner(&mut self, category: NoticeCategory, message: &str) {
         eyelid_common::warn!("Warning: {message}");
-        self.notice_frame(message);
+        self.notice_frame(category, message);
     }
 
     fn check_age(&mut self) {
@@ -309,7 +317,10 @@ impl BinarySink {
             Ok(opened) => self.switch(opened),
             Err(KeeperError::Lost) => {
                 w.lost = true;
-                self.notice_inner("log rotation disabled: log keeper lost");
+                self.notice_inner(
+                    NoticeCategory::Log,
+                    "log rotation disabled: log keeper lost",
+                );
             }
             Err(err) => {
                 w.retry_at = Some(Instant::now() + w.retry_after);
@@ -321,9 +332,10 @@ impl BinarySink {
                         KeeperError::Timeout => "log keeper timed out".to_owned(),
                         KeeperError::Lost => unreachable!("handled above"),
                     };
-                    self.notice_inner(&format!(
-                        "log rotation failed: {why}; keeping the current segment"
-                    ));
+                    self.notice_inner(
+                        NoticeCategory::Log,
+                        &format!("log rotation failed: {why}; keeping the current segment"),
+                    );
                 }
             }
         }
@@ -376,25 +388,31 @@ impl BinarySink {
             }),
             prev_unreadable: false,
         }));
-        self.keeper_events(retired, notices);
+        self.keeper_events(
+            retired,
+            notices
+                .into_iter()
+                .map(|message| (NoticeCategory::Log, message))
+                .collect(),
+        );
         if let Some(message) = self.manifest_notice.take() {
-            self.notice_frame(&message);
+            self.notice_frame(NoticeCategory::Manifest, &message);
             self.manifest_notice = Some(message);
         }
         if let Some(message) = self.hardware_notice.take() {
-            self.notice_frame(&message);
+            self.notice_frame(NoticeCategory::HardwareBaseline, &message);
             self.hardware_notice = Some(message);
         }
         self.persist_seal();
     }
 
     /// Frames for what the keeper reports about an open: retirements, then notices.
-    fn keeper_events(&mut self, retired: Vec<Retire>, notices: Vec<String>) {
+    fn keeper_events(&mut self, retired: Vec<Retire>, notices: Vec<PendingNotice>) {
         for r in retired {
             self.emit(&Body::Retire(r));
         }
-        for message in notices {
-            self.notice_inner(&message);
+        for (category, message) in notices {
+            self.notice_inner(category, &message);
         }
     }
 
@@ -420,9 +438,12 @@ impl BinarySink {
             Ok(()) => self.persist_warned = false,
             Err(err) if !self.persist_warned => {
                 self.persist_warned = true;
-                self.notice_inner(&format!(
-                    "seal key could not be saved: {err}; forward security is weakened until it can"
-                ));
+                self.notice_inner(
+                    NoticeCategory::Seal,
+                    &format!(
+                        "seal key could not be saved: {err}; forward security is weakened until it can"
+                    ),
+                );
             }
             Err(_) => {}
         }
@@ -452,7 +473,7 @@ pub(crate) struct Started {
     /// Retirements the keeper reported with the open.
     pub(crate) retired: Vec<Retire>,
     /// Keeper notices plus any raised while starting the run.
-    pub(crate) notices: Vec<String>,
+    pub(crate) notices: Vec<PendingNotice>,
 }
 
 impl DeviceSink for Stream {
@@ -469,7 +490,7 @@ impl DeviceSink for Stream {
     }
 
     fn notice(&self, message: &str) {
-        Stream::notice(self, message);
+        Stream::notice(self, NoticeCategory::Devices, message);
     }
 }
 
@@ -490,7 +511,7 @@ impl Stream {
 
     /// Binary to stdout: one segment, index 0, no predecessor. Stdout is never sealed, so no
     /// seal state is involved.
-    pub(crate) fn binary_stdout() -> Self {
+    pub(crate) fn binary_stdout(notices: NoticePolicy) -> Self {
         let mut sink = BinarySink {
             enc: FrameEncoder::new(None),
             store: None,
@@ -498,6 +519,7 @@ impl Stream {
             persist_warned: false,
             manifest_notice: None,
             hardware_notice: None,
+            notices,
         };
         sink.emit(&Body::SegmentStart(SegmentStart {
             timestamp_ns: now_epoch_ns(),
@@ -513,6 +535,10 @@ impl Stream {
     /// fails the run continues unsealed and `Started::notices` says so. The caller writes the
     /// boot frame with `Started::seal` and then hands the retirements and notices to
     /// [`Stream::keeper_events`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "called from one place; the arguments are the stream's whole configuration"
+    )]
     pub(crate) fn binary_segments(
         store: Option<SealStore>,
         now_ns: u64,
@@ -521,9 +547,13 @@ impl Stream {
         dir: PathBuf,
         max_bytes: u64,
         max_age: Duration,
+        policy: NoticePolicy,
     ) -> Started {
         let retired = std::mem::take(&mut opened.retired);
-        let mut notices = std::mem::take(&mut opened.notices);
+        let mut notices: Vec<PendingNotice> = std::mem::take(&mut opened.notices)
+            .into_iter()
+            .map(|message| (NoticeCategory::Log, message))
+            .collect();
         let segment = opened.segment;
         let start = Body::SegmentStart(SegmentStart {
             timestamp_ns: now_epoch_ns(),
@@ -551,6 +581,7 @@ impl Stream {
             persist_warned: false,
             manifest_notice: None,
             hardware_notice: None,
+            notices: policy,
         };
         sink.emit(&start);
 
@@ -568,14 +599,18 @@ impl Stream {
                     seal = Some(run.info);
                     if let Some(err) = run.cleanup_error {
                         // The run number is committed: carry on sealed, as `persist_seal` does.
-                        notices.push(format!(
-                            "seal key could not be saved: {err}; forward security is weakened until it can"
+                        notices.push((
+                            NoticeCategory::Seal,
+                            format!(
+                                "seal key could not be saved: {err}; forward security is weakened until it can"
+                            ),
                         ));
                     }
                     sink.store = Some(store);
                 }
-                Err(err) => notices.push(format!(
-                    "log sealing disabled: seal state could not be updated: {err}"
+                Err(err) => notices.push((
+                    NoticeCategory::Seal,
+                    format!("log sealing disabled: seal state could not be updated: {err}"),
                 )),
             }
         }
@@ -625,7 +660,7 @@ impl Stream {
     }
 
     /// Prints an operator-visible warning to stderr and the telemetry stream.
-    pub(crate) fn notice(&self, message: &str) {
+    pub(crate) fn notice(&self, category: NoticeCategory, message: &str) {
         match self {
             Stream::Ansi => {
                 eyelid_common::warn!("Warning: {message}");
@@ -633,7 +668,7 @@ impl Stream {
             }
             Stream::Binary(sink) => {
                 let mut sink = Self::sink(sink);
-                sink.notice_inner(message);
+                sink.notice_inner(category, message);
                 sink.after_frame();
             }
         }
@@ -650,7 +685,7 @@ impl Stream {
     /// Writes the manifest fingerprint notice and repeats it at every later segment start.
     pub(super) fn manifest_notice(&self, message: &str) {
         self.remember_manifest_notice(message.to_owned());
-        self.notice(message);
+        self.notice(NoticeCategory::Manifest, message);
     }
 
     /// Records the hardware baseline notice repeated at every segment rotation, without
@@ -664,7 +699,7 @@ impl Stream {
     /// Writes the hardware baseline fingerprint notice and repeats it at every later segment start.
     pub(super) fn hardware_notice(&self, message: &str) {
         self.remember_hardware_notice(message.to_owned());
-        self.notice(message);
+        self.notice(NoticeCategory::HardwareBaseline, message);
     }
 
     /// A kernel device event or rescan finding: a `device_event` frame, or a line in ANSI mode.
@@ -699,13 +734,13 @@ impl Stream {
         boot: &BootInfo,
         seal: Option<SealInfo>,
         retired: Vec<Retire>,
-        keeper_notices: Vec<String>,
-        startup_notices: Vec<String>,
+        keeper_notices: Vec<PendingNotice>,
+        startup_notices: Vec<PendingNotice>,
     ) {
         self.boot(boot, seal);
         self.keeper_events(retired, keeper_notices);
-        for message in startup_notices {
-            self.notice(&message);
+        for (category, message) in startup_notices {
+            self.notice(category, &message);
         }
         // `begin_run` already saved the new run counter, and the keeper already deleted the
         // retired files durably: the frames recording both go to disk now, not at the first
@@ -713,15 +748,16 @@ impl Stream {
         if let Stream::Binary(sink) = self {
             let mut sink = Self::sink(sink);
             if let Err(err) = sink.out.sync_data() {
-                sink.notice_inner(&format!(
-                    "startup frames could not be synced to disk: {err}"
-                ));
+                sink.notice_inner(
+                    NoticeCategory::Log,
+                    &format!("startup frames could not be synced to disk: {err}"),
+                );
             }
         }
     }
 
     /// Retire frames and notices the keeper returned with the run's first segment.
-    pub(super) fn keeper_events(&self, retired: Vec<Retire>, notices: Vec<String>) {
+    pub(super) fn keeper_events(&self, retired: Vec<Retire>, notices: Vec<PendingNotice>) {
         if let Stream::Binary(sink) = self {
             Self::sink(sink).keeper_events(retired, notices);
         }
@@ -803,7 +839,7 @@ impl Stream {
             return;
         };
         if let Some(message) = guard.observe(verdict, Some(&path)) {
-            sink.notice_inner(&message);
+            sink.notice_inner(NoticeCategory::Log, &message);
         }
     }
 }

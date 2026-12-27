@@ -141,7 +141,11 @@ need
 .BR \-\-export\-alerts .
 .SH TABS
 Header: title, log source, LIVE, PAUSED or ENDED, events per second, the number of unseen alerts by severity (highest first) and the history state.
-A warning from the daemon turns the header red and is shown last, so on a narrow terminal it is cut off before the status, the alert counts or the history state.
+A daemon notice of severity medium or higher (see
+.B [notices]
+in
+.BR eyelidd (8))
+turns the header red and is shown last, so on a narrow terminal it is cut off before the status, the alert counts or the history state.
 Below it a counter line, the tab bar, the tab and a footer with key hints and transient messages.
 .PP
 Every list has a selection that follows its row, not its position: rows arriving or being evicted do not move it.

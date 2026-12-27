@@ -183,22 +183,36 @@ fn severity_filter_and_mapping() {
         (kept.severity, kept.summary.as_str()),
         (Severity::Critical, "c")
     );
-    // Notices are medium: kept at medium, dropped at high.
-    let note = Body::Notice(Notice {
-        timestamp_ns: 1,
-        level: NoticeLevel::Warning,
-        message: "m".into(),
-    });
-    let kept = notification_for(item(note.clone()), Some(1), "s", 0, Severity::Medium).unwrap();
+    // A notice carries its configured severity: a low one is filtered by min_severity medium.
+    let notice = |category: &str, severity| {
+        Body::Notice(Notice {
+            timestamp_ns: 1,
+            level: NoticeLevel::Warning,
+            category: category.into(),
+            severity,
+            message: "m".into(),
+        })
+    };
+    let kept = notification_for(
+        item(notice("seal", Severity::High)),
+        Some(1),
+        "s",
+        0,
+        Severity::High,
+    )
+    .unwrap();
     assert_eq!(
         (kept.kind, kept.severity, kept.summary.as_str()),
         (
             eyelid_logfmt::notification::Kind::Notice,
-            Severity::Medium,
+            Severity::High,
             "m"
         )
     );
-    assert!(notification_for(item(note), Some(1), "s", 0, Severity::High).is_none());
+    assert_eq!(kept.details, [("category".to_owned(), "seal".to_owned())]);
+    let routine = notice("dns_resolvers", Severity::Low);
+    assert!(notification_for(item(routine.clone()), Some(1), "s", 0, Severity::Medium).is_none());
+    assert!(notification_for(item(routine), Some(1), "s", 0, Severity::Low).is_some());
 }
 
 #[test]

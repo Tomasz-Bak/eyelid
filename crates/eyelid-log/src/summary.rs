@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use eyelid_common::{proto, Alert, DnsAction, EventType, TelemetryRecord};
-use eyelid_logfmt::body::{Body, Boot, Heartbeat, LogTamper, Shutdown};
+use eyelid_logfmt::body::{Body, Boot, Heartbeat, LogTamper, Notice, Shutdown};
 use eyelid_logfmt::decoder::Anomaly;
 
 use crate::coverage::{CoverageGap, CoverageTracker};
@@ -141,7 +141,7 @@ pub struct Summary {
     pub by_type: Vec<Count>,
     pub integrity: Integrity,
     pub segments: SegmentStats,
-    pub notices: Vec<String>,
+    pub notices: Vec<Notice>,
     pub reloads: u64,
     /// Daemon start markers, in log order.
     pub daemon_starts: Vec<DaemonStart>,
@@ -223,7 +223,7 @@ pub struct SummaryBuilder {
     anomalies: [u64; 6],
     anomaly_examples: Vec<IntegrityExample>,
     segments: SegmentStats,
-    notices: Vec<String>,
+    notices: Vec<Notice>,
     daemon_starts: Vec<DaemonStart>,
     shutdowns: u64,
     coverage: CoverageTracker,
@@ -304,7 +304,7 @@ impl SummaryBuilder {
             Body::Boot(b) => self.add_boot(b),
             Body::Shutdown(s) => self.add_shutdown(s),
             Body::Heartbeat(h) => self.add_heartbeat(h),
-            Body::Notice(n) => self.notices.push(n.message.clone()),
+            Body::Notice(n) => self.notices.push(n.clone()),
             Body::Reload(_) => self.reloads += 1,
             Body::LogTamper(t) => self.add_log_tamper(t),
             Body::Alert(a) => self.add_alert(a),
@@ -618,8 +618,10 @@ impl fmt::Display for Summary {
             writeln!(f, "  (none)")?;
         }
         for n in &self.notices {
-            f.write_str("  ")?;
-            write_escaped(f, n)?;
+            f.write_str("  [")?;
+            write_escaped(f, &n.category)?;
+            write!(f, " {}] ", n.severity)?;
+            write_escaped(f, &n.message)?;
             writeln!(f)?;
         }
         writeln!(f, "\nReloads")?;

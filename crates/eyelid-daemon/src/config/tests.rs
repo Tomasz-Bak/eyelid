@@ -1240,3 +1240,37 @@ fn hardware_rule_typos_and_bad_values_are_rejected() {
     assert!(parse_err("[usb_new_hids]\n").contains("unknown section [usb_new_hids]"));
     assert!(parse_err("[hardware_baseline_change]\n").contains("unknown section"));
 }
+
+#[test]
+fn notices_section_sets_categories_and_default_in_any_order() {
+    let config =
+        toml("[notices]\ntaps = \"low\"\ndefault = \"critical\"\nmanifest = \"high\"\n").unwrap();
+    let p = config.notices;
+    assert_eq!(p.severity(NoticeCategory::Taps), Severity::Low);
+    assert_eq!(p.severity(NoticeCategory::Manifest), Severity::High);
+    assert_eq!(p.severity(NoticeCategory::Rules), Severity::Critical);
+}
+
+#[test]
+fn notices_default_to_built_in_severities() {
+    let p = toml("[daemon]\nheartbeat_secs = 30\n").unwrap().notices;
+    assert_eq!(p.severity(NoticeCategory::DnsResolvers), Severity::Low);
+    assert_eq!(p.severity(NoticeCategory::ExeHelper), Severity::High);
+    assert_eq!(p.severity(NoticeCategory::DnsObserver), Severity::Medium);
+}
+
+#[test]
+fn notices_reject_unknown_category_and_severity() {
+    assert_eq!(
+        invalid_key(toml("[notices]\ndns = \"low\"\n")),
+        "notices.dns"
+    );
+    assert_eq!(
+        invalid_key(toml("[notices]\ntaps = \"urgent\"\n")),
+        "notices.taps"
+    );
+    assert_eq!(
+        invalid_key(toml("[notices]\ndefault = \"\"\n")),
+        "notices.default"
+    );
+}

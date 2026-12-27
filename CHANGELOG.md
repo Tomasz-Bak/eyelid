@@ -10,6 +10,15 @@ under **Changed** with the migration path.
 
 ### Added
 
+- `[notices]` in `eyelid.toml`: every daemon notice has a category (`taps`, `exe_helper`, `log`,
+  `seal`, `devices`, `hardware_baseline`, `manifest`, `rules`, `dns_observer`, `dns_resolvers`;
+  listed in eyelidd(8)) and the operator sets its severity per category (`low|medium|high|critical`,
+  `default` for the rest). Built-in: fingerprint and resolver announcements low, degraded modes
+  (taps, exe helper, log, seal, devices) high, the rest medium. Read at start, not on `SIGHUP`. An
+  unknown category or severity is a configuration error. `eyelid-notify` forwards the configured
+  severity (`min_severity` drops routine notices) and the category as `details.category`
+  (`rule` stays `daemon_notice`); `eyelid-top` raises its header notice for medium and above
+  instead of recognising announcement texts; `eyelid-log summary` lists `[category severity]`.
 - DNS security rules in `rules.toml`: `dns_conflicting_response` (critical: two different
   responses to one query, the trace of a spoofing race), `dns_unlisted_resolver` (high: a query
   to a server that is neither a configured resolver nor in `allow`) and `dns_resolver_change`
@@ -29,6 +38,14 @@ under **Changed** with the migration path.
 
 ### Changed
 
+- Log format: the `notice` frame carries a category and a severity after the message. The
+  format version stays 1; readers of 0.2.x (`eyelid-log`, `eyelid-top`, `eyelid-notify`) reject
+  the new frames, so upgrade them together with the daemon. Current readers still read 0.2.x
+  logs (category `general`, severity medium). `eyelid-notify` forwarded every notice as medium;
+  it now forwards the configured severity, so adapters with `min_severity = "medium"` no longer
+  get the low-severity announcements (manifest, hardware baseline, DNS resolvers).
+  Restart `eyelidd` after upgrading (`install.sh` does): notices written by a daemon that is
+  still the older version count as medium, so `eyelid-top` shows its announcements in red.
 - A daemon adopting pinned taps (after `eyelid-init` or a restart) now also snapshots processes
   that started after the taps attached but have no exec in the ring-buffer backlog (forked
   without exec: zygotes, `dhcpcd`, `supervise-daemon`). They were unknown to `eyelid-top` and

@@ -55,7 +55,7 @@ Source	type	rule	severity
 _
 alert frame	alert	the rule id	from the rule
 log_tamper frame	log_tamper	log_tamper	high
-notice frame	notice	daemon_notice	medium
+notice frame	notice	daemon_notice	from the notice
 decoder anomaly	anomaly	log_integrity	high
 .TE
 .PP
@@ -69,7 +69,17 @@ details are
 and
 .BR path .
 .B notice
-is a message from the daemon itself.
+is a message from the daemon itself; its severity is the one configured for
+its category (see
+.B [notices]
+in
+.BR eyelidd (8)),
+so
+.B min_severity
+drops the routine ones, and its details hold
+.B category
+(for example
+.BR seal ).
 .B anomaly
 is a problem found while decoding the followed log (chain break, corrupt
 frame and similar); its details are

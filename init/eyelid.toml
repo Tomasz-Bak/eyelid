@@ -93,3 +93,20 @@ rules = "/etc/eyelid/rules.toml"
 
 # Load eBPF process/socket taps (requires starting as root; privileges drop to [daemon] user/group after loading)
 bpf = true
+
+[notices]
+# Severity of the daemon's notices (low|medium|high|critical), per category. eyelid-notify forwards it
+# (adapters filter with min_severity); eyelid-top raises its header notice for medium and above.
+# Read at start, not on SIGHUP. Every key is optional; the values below are the built-in defaults.
+# `default` replaces the built-in severity of every category not listed.
+# default = "medium"
+# taps = "high"               # pinned taps discarded, eBPF ring buffer full
+# exe_helper = "high"         # exe helper lost
+# log = "high"                # log keeper, rotation, retention, append-only flag, orphaned output
+# seal = "high"               # sealing disabled, seal key not saved
+# devices = "high"            # device event monitoring disabled or stopped, buffer overflow
+# hardware_baseline = "low"   # hardware baseline fingerprint announcement
+# manifest = "low"            # manifest fingerprint announcement
+# rules = "medium"            # rule disabled at start, device rules disabled, failed reload
+# dns_observer = "medium"     # kernel packet drops, suppressed malformed datagrams
+# dns_resolvers = "low"       # resolver announcements

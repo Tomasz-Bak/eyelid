@@ -11,6 +11,7 @@ pub mod frame;
 pub mod history;
 pub mod json;
 pub mod kind;
+pub mod notice;
 pub mod notification;
 pub mod reader;
 pub mod render;

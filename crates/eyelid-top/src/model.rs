@@ -1,5 +1,5 @@
 use eyelid_common::proto::{TCP_CLOSE, TCP_ESTABLISHED};
-use eyelid_common::{DeviceEvent, DnsEvent, TelemetryRecord};
+use eyelid_common::{DeviceEvent, DnsEvent, Severity, TelemetryRecord};
 use eyelid_logfmt::body::Body;
 use eyelid_logfmt::reader::Item;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -99,19 +99,6 @@ pub fn parse_baseline_notice(msg: &str) -> Option<DaemonBaseline> {
         entries: entries.parse().ok()?,
         fingerprint: fingerprint.to_string(),
     })
-}
-
-/// The daemon's `manifest <path>: <N> entries, fingerprint <hex>` announcement (at every
-/// reload and segment start).
-fn is_manifest_notice(msg: &str) -> bool {
-    msg.strip_prefix("manifest ")
-        .is_some_and(|rest| rest.contains(": ") && rest.contains(" entries, fingerprint "))
-}
-
-/// The DNS thread's `DNS resolvers: ...` / `DNS resolvers changed: ...` records: routine
-/// (a VPN reconnecting changes them); a change to a resolver that is not allowed is an alert.
-fn is_resolver_notice(msg: &str) -> bool {
-    msg.starts_with("DNS resolvers: ") || msg.starts_with("DNS resolvers changed: ")
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -298,13 +285,15 @@ impl Model {
             Item::Frame(frame) => match frame.body {
                 Body::Record(rec) => self.apply(rec),
                 Body::Reload(_) => self.counters.reloads += 1,
-                Body::Notice(n) => match parse_baseline_notice(&n.message) {
-                    Some(b) => self.daemon_baseline = Some(b),
-                    // The manifest and resolver announcements are as informational as the
-                    // baseline one.
-                    None if is_manifest_notice(&n.message) || is_resolver_notice(&n.message) => {}
-                    None => self.notice = Some(n.message),
-                },
+                Body::Notice(n) => {
+                    if let Some(b) = parse_baseline_notice(&n.message) {
+                        self.daemon_baseline = Some(b);
+                    }
+                    // Routine notices are the ones the operator configured below medium.
+                    if n.severity >= Severity::Medium {
+                        self.notice = Some(n.message);
+                    }
+                }
                 Body::LogTamper(_) | Body::Alert(_) => {
                     if let Some(n) = alerts::alert_of(&frame, segment) {
                         self.push_alert(n);

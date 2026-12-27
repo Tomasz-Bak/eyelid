@@ -21,6 +21,7 @@ use eyelid_hw::sysfs::{DirectReader, HostRoot, PrivReader};
 use eyelid_hw::uevent::{Recv, UeventSocket};
 use eyelid_logfmt::body::{Body, Retire, SealInfo};
 use eyelid_logfmt::decoder::StreamDecoder;
+use eyelid_logfmt::notice::NoticeCategory;
 use eyelid_logfmt::reader::{FrameReader, Item};
 use eyelid_logfmt::segment::list_segments;
 use eyelid_telemetry::helper::HelperClient;
@@ -42,7 +43,7 @@ use crate::sd_notify::{self, Notifier, Watchdog};
 use crate::seal_store::SealStore;
 use crate::signals;
 use crate::snapshot;
-use stream::{BootInfo, Heartbeat, Stream};
+use stream::{BootInfo, Heartbeat, PendingNotice, Stream};
 
 /// Interval between periodic orphaned-output checks.
 const LOG_GUARD_INTERVAL: Duration = Duration::from_secs(5);
@@ -82,11 +83,11 @@ pub struct Coordinator {
     /// Forward-secure seal state (opened while root; moved into the stream by `run`).
     pub seal_store: Option<SealStore>,
     /// Operator notices raised during setup, emitted right after the boot frame.
-    pub startup_notices: Vec<String>,
+    pub startup_notices: Vec<PendingNotice>,
     /// Seal parameters of this run, set by `open_stream` for the boot frame.
     seal_info: Option<SealInfo>,
     /// Retirements and notices the keeper returned with the run's first segment.
-    keeper_events: Option<(Vec<Retire>, Vec<String>)>,
+    keeper_events: Option<(Vec<Retire>, Vec<PendingNotice>)>,
     /// The last manifest ever loaded, kept while `hash_mismatch` is disabled so that the next
     /// load is diffed against it.
     last_manifest: Mutex<Option<LastManifest>>,
@@ -357,7 +358,7 @@ impl Coordinator {
         let store = self.seal_store.take();
         let Some((mut client, proc)) = self.keeper.take() else {
             // Binary to stdout is never sealed: no seal state is touched.
-            return Ok((Stream::binary_stdout(), None));
+            return Ok((Stream::binary_stdout(self.config.notices), None));
         };
         let dir = self
             .config
@@ -378,6 +379,7 @@ impl Coordinator {
             dir,
             self.config.log.segment_max_bytes,
             self.config.log.segment_max_age,
+            self.config.notices,
         );
         self.seal_info = started.seal;
         self.keeper_events = Some((started.retired, started.notices));
@@ -713,9 +715,10 @@ impl Coordinator {
                     stream.alert(alert);
                 }
             }
-            Err(err) => stream.notice(&format!(
-                "rules reload failed: {err}; previous rules retained"
-            )),
+            Err(err) => stream.notice(
+                NoticeCategory::Rules,
+                &format!("rules reload failed: {err}; previous rules retained"),
+            ),
         }
     }
 
@@ -761,12 +764,18 @@ type LogServices = (
 ///
 /// Order matters: the keeper is forked before the seal key is read, so no key material exists
 /// in the parent when a helper is forked (the exe helper is forked even earlier).
-fn open_log_services(config: &DaemonConfig, notices: &mut Vec<String>) -> io::Result<LogServices> {
+fn open_log_services(
+    config: &DaemonConfig,
+    notices: &mut Vec<PendingNotice>,
+) -> io::Result<LogServices> {
     if config.format != OutputFormat::Binary {
         return Ok((None, None, None));
     }
     let Some(dir) = config.log.dir.as_deref() else {
-        notices.push("log sealing disabled: stdout mode".to_owned());
+        notices.push((
+            NoticeCategory::Seal,
+            "log sealing disabled: stdout mode".to_owned(),
+        ));
         return Ok((None, None, None));
     };
     let dir_file = std::fs::OpenOptions::new()
@@ -811,7 +820,7 @@ fn open_log_services(config: &DaemonConfig, notices: &mut Vec<String>) -> io::Re
 /// state the sealing configuration cannot work with is a startup error.
 fn open_seal_store(
     config: &DaemonConfig,
-    notices: &mut Vec<String>,
+    notices: &mut Vec<PendingNotice>,
 ) -> io::Result<Option<SealStore>> {
     match SealStore::open(&config.seal_key) {
         Ok(Some(store)) => {
@@ -821,17 +830,19 @@ fn open_seal_store(
             Ok(Some(store))
         }
         Ok(None) => {
-            notices.push(format!(
-                "log sealing disabled: no seal key at {} (run eyelid-log setup-keys)",
-                config.seal_key.display()
+            notices.push((
+                NoticeCategory::Seal,
+                format!(
+                    "log sealing disabled: no seal key at {} (run eyelid-log setup-keys)",
+                    config.seal_key.display()
+                ),
             ));
             Ok(None)
         }
         Err(err) => {
-            notices.push(seal_open_notice(
-                &config.seal_key,
-                &err,
-                privileges::is_root(),
+            notices.push((
+                NoticeCategory::Seal,
+                seal_open_notice(&config.seal_key, &err, privileges::is_root()),
             ));
             Ok(None)
         }
@@ -935,12 +946,13 @@ struct DeviceBoot {
 
 /// Opens the kernel uevent socket and scans every device class as root (privileged attributes
 /// such as DMI serials are readable now). A socket that cannot be opened is a notice, not an error.
-fn open_devices(notices: &mut Vec<String>) -> DeviceBoot {
+fn open_devices(notices: &mut Vec<PendingNotice>) -> DeviceBoot {
     let socket = match UeventSocket::open() {
         Ok(socket) => Some(socket),
         Err(err) => {
-            notices.push(format!(
-                "device event monitoring disabled: cannot open the uevent socket: {err}"
+            notices.push((
+                NoticeCategory::Devices,
+                format!("device event monitoring disabled: cannot open the uevent socket: {err}"),
             ));
             None
         }
@@ -1372,7 +1384,7 @@ fn build_ruleset(cfg: &RulesConfig) -> Result<BuiltRules, String> {
 /// disables the rule that needs it, with a notice in the log.
 fn load_rules(
     config: &DaemonConfig,
-    notices: &mut Vec<String>,
+    notices: &mut Vec<PendingNotice>,
 ) -> io::Result<(Arc<Rules>, Option<LoadedManifest>, Hardware)> {
     let Some(path) = &config.rules_path else {
         eyelid_common::info!(
@@ -1383,22 +1395,36 @@ fn load_rules(
     let cfg =
         read_rules_config(path).map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
     let (built, unusable) = build_ruleset_lenient(&cfg);
+    notices.extend(unusable.into_iter().map(|(rule, err)| {
+        (
+            NoticeCategory::Rules,
+            format!("{rule} rule disabled: {err}"),
+        )
+    }));
     notices.extend(
-        unusable
-            .into_iter()
-            .map(|(rule, err)| format!("{rule} rule disabled: {err}")),
+        built
+            .manifest
+            .as_ref()
+            .map(|m| (NoticeCategory::Manifest, m.notice())),
     );
-    notices.extend(built.manifest.as_ref().map(LoadedManifest::notice));
     // An unusable baseline turns the device rules off, like an unusable manifest does.
     let hardware = if config.devices.monitor {
         Hardware::load(&cfg).unwrap_or_else(|err| {
-            notices.push(format!("device rules disabled: {err}"));
+            notices.push((
+                NoticeCategory::Rules,
+                format!("device rules disabled: {err}"),
+            ));
             Hardware::disabled()
         })
     } else {
         Hardware::disabled()
     };
-    notices.extend(hardware.source.as_ref().map(BaselineSource::notice));
+    notices.extend(
+        hardware
+            .source
+            .as_ref()
+            .map(|s| (NoticeCategory::HardwareBaseline, s.notice())),
+    );
     eyelid_common::info!(
         "eyelidd: loaded {} detection rule(s) from '{}'",
         built.ruleset.enabled_count(),
@@ -1417,7 +1443,10 @@ fn load_rules(
 fn report_drops(taps: &mut eyelid_bpf::Taps, stream: &Stream) -> bool {
     match taps.take_dropped() {
         Ok(0) => {}
-        Ok(n) => stream.notice(&format!("eBPF ring buffer was full: {n} events lost")),
+        Ok(n) => stream.notice(
+            NoticeCategory::Taps,
+            &format!("eBPF ring buffer was full: {n} events lost"),
+        ),
         Err(err) => {
             eyelid_common::warn!("Warning: cannot read the eBPF lost-event counter, lost events go unreported: {err}");
             return false;
@@ -1430,7 +1459,7 @@ fn report_drops(taps: &mut eyelid_bpf::Taps, stream: &Stream) -> bool {
 /// being root. Problems an operator should see in the log are pushed to `notices`.
 fn load_taps(
     config: &DaemonConfig,
-    notices: &mut Vec<String>,
+    notices: &mut Vec<PendingNotice>,
 ) -> io::Result<(eyelid_bpf::Taps, (HelperClient, HelperProcess))> {
     load_taps_as(config, notices, privileges::is_root())
 }
@@ -1438,7 +1467,7 @@ fn load_taps(
 /// [`load_taps`] with the "running as root" fact supplied by the caller.
 fn load_taps_as(
     config: &DaemonConfig,
-    notices: &mut Vec<String>,
+    notices: &mut Vec<PendingNotice>,
     is_root: bool,
 ) -> io::Result<(eyelid_bpf::Taps, (HelperClient, HelperProcess))> {
     if !is_root {
@@ -1470,8 +1499,9 @@ fn load_taps_as(
             discarded,
         } => {
             if let Some(reason) = discarded {
-                notices.push(format!(
-                    "discarded the pinned eBPF taps ({reason}) and loaded new ones"
+                notices.push((
+                    NoticeCategory::Taps,
+                    format!("discarded the pinned eBPF taps ({reason}) and loaded new ones"),
                 ));
             }
             match seed {
@@ -1501,7 +1531,7 @@ fn handle_tap_record(processor: &mut TapProcessor, stream: &Stream, mut rec: Tel
         stream.alert(&alert);
     }
     if let Some(message) = processor.take_notice() {
-        stream.notice(&message);
+        stream.notice(NoticeCategory::ExeHelper, &message);
     }
 }
 
@@ -1519,7 +1549,9 @@ impl DnsStreamSink {
         for finding in self.findings.drain(..) {
             match finding {
                 DnsFinding::Alert(alert) => self.stream.alert(&alert),
-                DnsFinding::Notice(message) => self.stream.notice(&message),
+                DnsFinding::Notice(message) => {
+                    self.stream.notice(NoticeCategory::DnsResolvers, &message);
+                }
             }
         }
     }
@@ -1545,7 +1577,7 @@ impl DnsSink for DnsStreamSink {
     }
 
     fn notice(&mut self, message: String) {
-        self.stream.notice(&message);
+        self.stream.notice(NoticeCategory::DnsObserver, &message);
     }
 
     fn tick(&mut self) {

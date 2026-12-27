@@ -741,18 +741,29 @@ Encrypted DNS
             elapsed_ms: 1,
             path: "/x".into(),
         }));
-        for m in ["first", "second"] {
+        for (category, severity, m) in [
+            ("general", eyelid_common::Severity::Medium, "first"),
+            ("dns_resolvers", eyelid_common::Severity::Low, "second"),
+        ] {
             b.add_body(&Body::Notice(Notice {
                 timestamp_ns: 1,
                 level: NoticeLevel::Warning,
+                category: category.into(),
+                severity,
                 message: m.into(),
             }));
         }
         let s = b.finish();
-        assert_eq!(s.notices, ["first", "second"]);
-        assert!(s
-            .to_string()
-            .contains("\nNotices\n  first\n  second\n\nReloads\n           1  reload markers\n"));
+        assert_eq!(
+            s.notices
+                .iter()
+                .map(|n| n.message.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert!(s.to_string().contains(
+            "\nNotices\n  [general medium] first\n  [dns_resolvers low] second\n\nReloads\n           1  reload markers\n"
+        ));
     }
 
     fn tamper(ts: u64, comm: Option<&str>) -> Body {
@@ -869,6 +880,8 @@ Encrypted DNS
         b.add_body(&Body::Notice(Notice {
             timestamp_ns: 3 * SEC,
             level: NoticeLevel::Warning,
+            category: "general".into(),
+            severity: eyelid_common::Severity::Medium,
             message: "bad path /tmp/\x1b]0;t\x07".into(),
         }));
         let s = b.finish();
@@ -886,7 +899,10 @@ Encrypted DNS
             );
         }
         assert!(text.contains("\nNotices\n  "), "{text}");
-        assert!(text.contains("bad path /tmp/\\x1b]0;t\\x07\n"), "{text}");
+        assert!(
+            text.contains("[general medium] bad path /tmp/\\x1b]0;t\\x07\n"),
+            "{text}"
+        );
         assert!(
             !text.chars().any(|c| c.is_control() && c != '\n'),
             "{text:?}"

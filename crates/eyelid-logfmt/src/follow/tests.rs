@@ -22,6 +22,8 @@ fn notice(text: &str) -> Body {
     Body::Notice(Notice {
         timestamp_ns: 5,
         level: NoticeLevel::Warning,
+        category: "general".into(),
+        severity: eyelid_common::Severity::Medium,
         message: text.to_string(),
     })
 }
