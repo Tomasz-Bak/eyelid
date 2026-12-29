@@ -23,6 +23,8 @@ pub const RULE_FOREIGN_EXEC: &str = "foreign_exec";
 pub const RULE_FOREIGN_EXEC_DROPPED: &str = "foreign_exec_dropped";
 /// Exec of a `memfd:` or deleted binary.
 pub const RULE_FILELESS_EXEC: &str = "fileless_exec";
+/// Process still running a binary that an update replaced.
+pub const RULE_STALE_BINARY: &str = "stale_binary";
 /// Exec of a binary under a world-writable directory.
 pub const RULE_WRITABLE_DIR_EXEC: &str = "writable_dir_exec";
 /// Shell or interpreter started by a network service.
@@ -145,6 +147,26 @@ impl Default for FilelessExecRule {
         Self {
             enabled: false,
             severity: Severity::Critical,
+        }
+    }
+}
+
+/// `stale_binary`: a deleted binary whose digest the current or the previous manifest lists for
+/// its original path. Takes such execs out of `fileless_exec`; needs the exe helper's digest.
+#[derive(Debug, Clone)]
+pub struct StaleBinaryRule {
+    pub enabled: bool,
+    pub severity: Severity,
+    /// Entries of `<manifest>.prev`; empty when absent or untrusted.
+    pub previous: Manifest,
+}
+
+impl Default for StaleBinaryRule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            severity: Severity::Low,
+            previous: Manifest::default(),
         }
     }
 }
@@ -399,6 +421,7 @@ pub struct Ruleset {
     pub foreign_exec: ForeignExecRule,
     pub foreign_exec_dropped: ForeignExecDroppedRule,
     pub fileless_exec: FilelessExecRule,
+    pub stale_binary: StaleBinaryRule,
     pub writable_dir_exec: WritableDirExecRule,
     pub service_shell: ServiceShellRule,
     pub privilege_change: PrivilegeChangeRule,
@@ -419,6 +442,7 @@ impl Ruleset {
             self.foreign_exec.enabled,
             self.foreign_exec_dropped.enabled,
             self.fileless_exec.enabled,
+            self.stale_binary.enabled,
             self.writable_dir_exec.enabled,
             self.service_shell.enabled,
             self.privilege_change.enabled,

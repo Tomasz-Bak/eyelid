@@ -1235,6 +1235,15 @@ fn alerts_since_prev(
     (!alerts.is_empty()).then_some(alerts)
 }
 
+/// Entries of `<manifest>.prev` for `stale_binary`; empty when it is absent or not trusted
+/// (see [`read_trusted`]), so an unreadable file only means fewer matches.
+fn load_previous_manifest(manifest: &Path, owner_uid: u32) -> Manifest {
+    let mut prev = manifest.as_os_str().to_owned();
+    prev.push(".prev");
+    read_trusted(Path::new(&prev), owner_uid)
+        .map_or_else(Manifest::default, |c| Manifest::parse(&c))
+}
+
 /// Reads a regular file (never a symlink) owned by `owner_uid` and not writable by group or
 /// others; the checks are made on the opened file.
 fn read_trusted(path: &Path, owner_uid: u32) -> Option<String> {
@@ -1640,6 +1649,15 @@ fn build_ruleset_lenient(cfg: &RulesConfig) -> (BuiltRules, Vec<(&'static str, S
     if let Some(rule) = &cfg.fileless_exec {
         rs.fileless_exec.enabled = rule.enabled;
         rs.fileless_exec.severity = rule.severity;
+    }
+    if let Some(rule) = &cfg.stale_binary {
+        rs.stale_binary.enabled = rule.enabled;
+        rs.stale_binary.severity = rule.severity;
+        if rule.enabled {
+            if let Some(loaded) = &built.manifest {
+                rs.stale_binary.previous = load_previous_manifest(&loaded.path, 0);
+            }
+        }
     }
     if let Some(rule) = &cfg.writable_dir_exec {
         rs.writable_dir_exec.enabled = rule.enabled;

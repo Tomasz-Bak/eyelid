@@ -551,6 +551,10 @@ fi
 if ! grep -qE '^[[:space:]]*\[(foreign_exec|foreign_exec_dropped)\][[:space:]]*(#.*)?$' /etc/eyelid/rules.toml; then
     echo "install.sh: /etc/eyelid/rules.toml has no container rules; copy the [foreign_exec] and [foreign_exec_dropped] sections from $REPO/init/rules.toml, then: $RELOAD_CMD"
 fi
+# ...nor stale_binary
+if ! grep -qE '^[[:space:]]*\[stale_binary\][[:space:]]*(#.*)?$' /etc/eyelid/rules.toml; then
+    echo "install.sh: /etc/eyelid/rules.toml has no [stale_binary] rule; copy the section from $REPO/init/rules.toml so processes outliving an upgrade are not reported as fileless_exec, then: $RELOAD_CMD"
+fi
 
 # 8c. Package-manager integration for manifest refresh (code-owned, idempotent). The hooks only refresh
 # digests the package database confirms (eyelidd manifest refresh --verified-only); every change is

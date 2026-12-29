@@ -869,6 +869,116 @@ fn container_tap(configure: impl FnOnce(&mut Ruleset)) -> TapProcessor {
 
 const CONTAINER: &str = "docker-0123abcd.scope";
 
+const DELETED_BIN: &str = "/srv/bin/prog (deleted)";
+
+fn stale_tap(configure: impl FnOnce(&mut Ruleset)) -> TapProcessor {
+    tap(|r| {
+        r.fileless_exec.enabled = true;
+        r.stale_binary.enabled = true;
+        r.hash_mismatch.manifest =
+            Manifest::parse(&format!("{}  {HOST_BIN}\n", util::hex_encode_32(&[1; 32])));
+        r.stale_binary.previous =
+            Manifest::parse(&format!("{}  {HOST_BIN}\n", util::hex_encode_32(&[2; 32])));
+        configure(r);
+    })
+}
+
+/// Runs a snapshot exec of `path` whose helper digest is `hash`.
+fn go_deleted(p: &mut TapProcessor, pid: u32, path: &str, hash: Option<[u8; 32]>) -> Vec<Alert> {
+    let TelemetryRecord::ProcessExec(mut e) = run(pid, 1, 33, "prog", path, 5, true) else {
+        unreachable!()
+    };
+    let r = hash.map(|h| ResolvedExe {
+        path: path.into(),
+        ..resolved(h, FileKind::Host, "")
+    });
+    p.on_exec_resolved(&mut e, r);
+    taken(p)
+}
+
+#[test]
+fn deleted_binary_matching_the_manifest_is_stale_binary_not_fileless() {
+    let mut p = stale_tap(|_| {});
+    let alerts = go_deleted(&mut p, 10, DELETED_BIN, Some([1; 32]));
+    assert_eq!(alerts.len(), 1, "no fileless_exec next to stale_binary");
+    let a = &alerts[0];
+    assert_eq!(
+        (a.rule.as_str(), a.severity, a.pid),
+        ("stale_binary", Severity::Low, Some(10))
+    );
+    assert_eq!(
+        a.summary,
+        "process prog runs a replaced binary /srv/bin/prog; restart it"
+    );
+    assert_eq!(
+        details(a),
+        [
+            ("path", HOST_BIN),
+            ("hash", util::hex_encode_32(&[1; 32]).as_str()),
+            ("matched", "current"),
+            ("uid", "33"),
+            ("ppid", "1"),
+            ("snapshot", "true"),
+        ]
+    );
+    assert!(
+        go_deleted(&mut p, 11, DELETED_BIN, Some([1; 32])).is_empty(),
+        "deduplicated like fileless_exec"
+    );
+}
+
+#[test]
+fn deleted_binary_matching_only_the_previous_manifest_is_stale_binary() {
+    let mut p = stale_tap(|_| {});
+    let alerts = go_deleted(&mut p, 10, DELETED_BIN, Some([2; 32]));
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].rule, "stale_binary");
+    assert_eq!(alerts[0].detail("matched"), Some("previous"));
+}
+
+#[test]
+fn deleted_binary_without_a_digest_match_stays_fileless_exec() {
+    for (pid, path, hash) in [
+        (10, DELETED_BIN, Some([3; 32])),
+        (11, DELETED_BIN, None),
+        (12, "/srv/bin/other (deleted)", Some([1; 32])),
+        (13, "/memfd:prog (deleted)", Some([1; 32])),
+    ] {
+        let mut p = stale_tap(|_| {});
+        let alerts = go_deleted(&mut p, pid, path, hash);
+        assert_eq!(alerts.len(), 1, "{path} {hash:?}");
+        assert_eq!(
+            (alerts[0].rule.as_str(), alerts[0].severity),
+            ("fileless_exec", Severity::Critical),
+            "{path} {hash:?}"
+        );
+    }
+}
+
+#[test]
+fn deleted_binary_is_fileless_exec_when_stale_binary_is_disabled() {
+    let mut p = stale_tap(|r| r.stale_binary.enabled = false);
+    let alerts = go_deleted(&mut p, 10, DELETED_BIN, Some([1; 32]));
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].rule, "fileless_exec");
+}
+
+#[test]
+fn foreign_deleted_binary_is_never_matched_against_the_host_manifest() {
+    let mut p = stale_tap(|_| {});
+    let TelemetryRecord::ProcessExec(mut e) = run(10, 1, 0, "prog", HOST_BIN, 5, true) else {
+        unreachable!()
+    };
+    let r = ResolvedExe {
+        path: DELETED_BIN.into(),
+        ..resolved([1; 32], FileKind::Foreign, CONTAINER)
+    };
+    p.on_exec_resolved(&mut e, Some(r));
+    let rules: Vec<_> = taken(&mut p).into_iter().map(|a| a.rule).collect();
+    assert!(!rules.contains(&"stale_binary".to_string()), "{rules:?}");
+    assert!(rules.contains(&"fileless_exec".to_string()), "{rules:?}");
+}
+
 #[test]
 fn host_file_with_another_digest_is_a_hash_mismatch() {
     let mut p = container_tap(|_| {});

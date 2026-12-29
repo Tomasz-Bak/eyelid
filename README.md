@@ -130,7 +130,7 @@ sudo ./scripts/uninstall.sh [--init openrc|systemd] [--purge] [--force]
 | `--default-config` | replaces `eyelid.toml`, `rules.toml`, `notify.toml` (and the OpenRC `conf.d` files) with the shipped ones; each previous file is kept as `<file>.<UTC timestamp>`. Manifest, baseline and seal key are kept. |
 | `--viewer USER` | adds USER to group `eyelid` |
 | `--early-boot` | installs `/usr/local/sbin/eyelid-init` (test-run, then atomic rename). Never touches the kernel command line. |
-| Kept `rules.toml` without device rules | not rewritten; prints a hint to copy `[hardware_change]` and `[usb_*]` from `init/rules.toml` |
+| Kept `rules.toml` without a rule section | not rewritten; prints a hint per missing group (device, DNS, container, `[stale_binary]`) to copy it from `init/rules.toml` |
 | Kept `notify.toml` without `[adapter.file]` | not rewritten; prints a hint |
 | Uninstall | stops services, removes code including `eyelid-init`. Keeps configs, rules, manifest, hardware baseline (`hardware.toml`, `.prev`), seal key, log, accounts. Refuses while `/proc/cmdline` has `init=/usr/local/sbin/eyelid-init`; `--force` overrides. |
 | `--purge` | removes everything, append-only segments and `/var/log/eyelid-notify` included |
@@ -386,7 +386,8 @@ flowchart LR
 | `hash_mismatch` | on | critical | a manifest-listed host binary runs with another BLAKE3 (unlisted, unhashable or a container's own file: never) | `manifest` | `path`, `expected`, `actual`, `filename` (if differs), `uid`, `ppid`, `snapshot` |
 | `foreign_exec` | on | medium | exec of a container's own file (not the host's file at that path) from the image layers; needs the exe helper | `allow` (glob patterns on the cgroup leaf) | `path`, `hash`, `cgroup`, `mntns`, `snapshot` |
 | `foreign_exec_dropped` | on | high | exec of a container file from the overlayfs writable layer; no allowlist | | `path`, `hash`, `cgroup`, `mntns`, `upperdir`, `snapshot` |
-| `fileless_exec` | on | critical | exec from `/memfd:` or a deleted binary | | `path`, `uid`, `ppid` |
+| `stale_binary` | on | low | a deleted binary whose helper-taken digest the manifest or `manifest.b3.prev` lists for the original path (process outliving an upgrade); replaces `fileless_exec` for it | | `path`, `hash`, `matched` (`current`/`previous`), `uid`, `ppid`, `snapshot` |
+| `fileless_exec` | on | critical | exec from `/memfd:` or a deleted binary not matched by `stale_binary` | | `path`, `uid`, `ppid`, `snapshot` |
 | `writable_dir_exec` | on | high | exec from `dirs` (`/tmp /var/tmp /dev/shm`) | `dirs`, `allow_paths`, `allow_parents` | `path`, `uid`, `ppid`, `parent_comm` |
 | `service_shell` | on | high | a `services` process starts a `shells` program | `shells`, `services` | `parent_comm`, `ppid`, `path`, `uid` |
 | `privilege_change` | off | high | root process whose parent ran non-root, parent not in `allow_parents` | `allow_parents` | `parent_comm`, `parent_uid`, `ppid`, `path` |
@@ -404,7 +405,7 @@ Common false positives:
 | Rule | Typical cause | Tune |
 |---|---|---|
 | `foreign_exec` | every container image binary | `allow` |
-| `fileless_exec` | process outliving a package upgrade; JIT or sandbox launchers | |
+| `fileless_exec` | JIT or sandbox launchers; a process outliving an upgrade that `stale_binary` cannot match (no manifest entry or digest) | `enabled = false` |
 | `writable_dir_exec` | builds, tests, installers in `/tmp` | `allow_paths`, `allow_parents` |
 | `service_shell` | services shelling out (PHP mail, node, java tooling) | trim `shells`/`services` |
 | `privilege_change` | setuid helpers, session components | `allow_parents` |

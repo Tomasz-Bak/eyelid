@@ -542,13 +542,38 @@ key: every such exec is reported.
 Same dedup and requirements as
 .BR foreign_exec .
 .TP
+.B stale_binary
+(on, low)
+A process whose binary was deleted or replaced after it started
+.RI ( "(deleted)" )
+and whose digest, taken by the exe helper from the open file, is the one the manifest lists for the original path
+.RB ( matched=current )
+or
+.I manifest.b3.prev
+did
+.RB ( matched=previous ):
+a process that outlived an upgrade, to be restarted.
+It replaces
+.B fileless_exec
+for that exec; a deleted binary with no digest, another digest or no entry stays
+.BR fileless_exec .
+A
+.I .prev
+that is absent, not a regular file owned by root or writable by group or others adds no entries.
+Needs the exe helper and
+.BR hash_mismatch ;
+container files are never matched.
+Same dedup as
+.BR fileless_exec .
+No other keys.
+.TP
 .B fileless_exec
 (on, critical)
 A process executed from an anonymous memory file
 .RI ( /memfd:... )
 or from a binary deleted after it started
 .RI ( "(deleted)" ).
-False positives: JIT and sandbox launchers, software updated while running.
+False positives: JIT and sandbox launchers.
 There is no allowlist; set
 .B enabled = false
 if noisy.

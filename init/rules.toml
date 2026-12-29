@@ -23,7 +23,13 @@ allow = ""
 enabled = true
 severity = "high"
 
-# fileless_exec: exec from /memfd:... or a deleted binary. FP: JIT launchers, updated-while-running software. No allowlist.
+# stale_binary: a deleted binary whose digest (exe helper) the manifest lists for its original path, or manifest.b3.prev did:
+# a process outliving an upgrade. Replaces fileless_exec for it; any other deleted binary stays fileless_exec. Needs the exe helper.
+[stale_binary]
+enabled = true
+severity = "low"
+
+# fileless_exec: exec from /memfd:... or a deleted binary. FP: JIT launchers. No allowlist.
 [fileless_exec]
 enabled = true
 severity = "critical"

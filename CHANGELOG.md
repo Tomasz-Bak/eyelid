@@ -10,6 +10,11 @@ under **Changed** with the migration path.
 
 ### Added
 
+- Rule `stale_binary` (low): a process still running a binary that an upgrade replaced (exe
+  `... (deleted)`) whose digest, taken by the exe helper, matches the manifest entry of the original
+  path or `manifest.b3.prev`. It replaces the critical `fileless_exec` false positive for
+  such processes; a deleted binary without a digest match stays `fileless_exec`. Add the
+  `[stale_binary]` section from `init/rules.toml` to a kept `rules.toml` (`install.sh` says so).
 - Rules `foreign_exec` (medium) and `foreign_exec_dropped` (high): an executed file that is not
   the host's own file at that path (a container's own binary), from the image layers or from the
   overlayfs writable layer (written or modified after the container started). `foreign_exec`

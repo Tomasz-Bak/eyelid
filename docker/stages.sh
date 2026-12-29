@@ -1096,6 +1096,9 @@ EOF
     # entered with chroot from its own cgroup: its /usr/bin/true is not the host's file.
     check_foreign_exec
 
+    # --- Run 11: processes that outlive an upgrade of their binary
+    check_stale_binary
+
     echo "PASS: e2e"
 }
 
@@ -1167,6 +1170,54 @@ check_foreign_exec() {
         if mf_alerts "$f" '/usr/bin/false' | grep -q .; then mf_alerts "$f" >&2; fail "the host's own /usr/bin/false raised $f"; fi
     done
     ok "fake container: own /usr/bin/true is foreign_exec (medium), an upper-layer binary foreign_exec_dropped (high), neither hash_mismatch; the host's file still is; one containers notice"
+}
+
+# check_stale_binary: a deleted binary whose digest the manifest (or its .prev) lists for the
+# original path is a low stale_binary, not fileless_exec; one the manifest does not list stays
+# a critical fileless_exec. The processes predate the daemon, so the boot snapshot sees them.
+check_stale_binary() {
+    local dir="$work/stale" name digest pid_current pid_previous pid_unlisted
+    mkdir -p "$dir"
+    for name in current previous unlisted; do cp /usr/bin/sleep "$dir/$name"; done
+    digest="$("$BIN/eyelidd" --hash /usr/bin/sleep | cut -d' ' -f1)"
+    printf '%s  %s/current\n' "$digest" "$dir" >"$work/manifest11.b3"
+    printf '%s  %s/previous\n' "$digest" "$dir" >"$work/manifest11.b3.prev"
+    chmod 0644 "$work/manifest11.b3" "$work/manifest11.b3.prev"
+    "$dir/current" 60 & pid_current=$!
+    "$dir/previous" 60 & pid_previous=$!
+    "$dir/unlisted" 60 & pid_unlisted=$!
+    sleep 1
+    # An upgrade replaces the files; the processes keep running the old ones
+    for name in current previous unlisted; do rm "$dir/$name"; done
+    cp /usr/bin/sleep "$dir/current"
+    printf 'upgraded\n' >>"$dir/current"
+    cp "$work/rules.toml" "$work/rules.toml.keep"
+    printf '[hash_mismatch]\nmanifest = "%s"\n[stale_binary]\n[fileless_exec]\n' "$work/manifest11.b3" >"$work/rules.toml"
+    start_daemon run11
+    for _ in $(seq 1 40); do
+        [ -n "$(mf_alerts stale_binary "\"path\":\"$dir/previous\"")" ] \
+            && [ -n "$(mf_alerts fileless_exec "$dir/unlisted")" ] && break
+        sleep 0.5
+    done
+    sleep 1
+    stop_daemon run11
+    cp "$work/rules.toml.keep" "$work/rules.toml"
+    kill "$pid_current" "$pid_previous" "$pid_unlisted" 2>/dev/null || true
+    wait "$pid_current" "$pid_previous" "$pid_unlisted" 2>/dev/null || true
+
+    mf_alerts stale_binary '"severity":"low"' "\"path\":\"$dir/current\"" '"matched":"current"' | grep -q . \
+        || { mf_alerts stale_binary >&2; fail "replaced $dir/current: no low stale_binary alert with matched=current"; }
+    mf_alerts stale_binary '"severity":"low"' "\"path\":\"$dir/previous\"" '"matched":"previous"' | grep -q . \
+        || { mf_alerts stale_binary >&2; fail "replaced $dir/previous: no low stale_binary alert with matched=previous"; }
+    if mf_alerts stale_binary "$dir/unlisted" | grep -q .; then
+        mf_alerts stale_binary >&2; fail "$dir/unlisted, not in the manifest, raised stale_binary"
+    fi
+    if mf_alerts fileless_exec "$dir/current" | grep -q . || mf_alerts fileless_exec "$dir/previous" | grep -q .; then
+        mf_alerts fileless_exec >&2; fail "a replaced manifest-listed binary raised fileless_exec"
+    fi
+    mf_alerts fileless_exec '"severity":"critical"' "$dir/unlisted (deleted)" | grep -q . \
+        || { mf_alerts fileless_exec >&2; fail "control: deleted $dir/unlisted raised no critical fileless_exec"; }
+    ok "processes running a replaced binary: stale_binary (low) when the manifest or its .prev lists the digest, fileless_exec (critical) for an unlisted one"
 }
 
 # --- install: scripts/install.sh and scripts/uninstall.sh under OpenRC ---------------------

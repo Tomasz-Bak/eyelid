@@ -4,10 +4,11 @@ use crate::hasher::Blake3Hasher;
 use crate::helper::wire::{FileKind, Origin};
 use crate::helper::{HelperClient, Resolution, ResolvedExe};
 use crate::lineage::{Lineage, ProcInfo};
+use crate::manifest::Manifest;
 use crate::rules::{
     glob_match, Rules, RULE_FILELESS_EXEC, RULE_FOREIGN_EXEC, RULE_FOREIGN_EXEC_DROPPED,
     RULE_HASH_MISMATCH, RULE_NEW_LISTENER, RULE_PRIVILEGE_CHANGE, RULE_SERVICE_SHELL,
-    RULE_SHELL_CONNECT, RULE_WRITABLE_DIR_EXEC,
+    RULE_SHELL_CONNECT, RULE_STALE_BINARY, RULE_WRITABLE_DIR_EXEC,
 };
 use crate::socket_table::SocketTable;
 use crate::whitelist::Whitelist;
@@ -371,9 +372,13 @@ impl TapProcessor {
         });
     }
 
-    /// Exec rules: `fileless_exec`, `writable_dir_exec`, `service_shell`, `privilege_change`.
-    /// Runs before the exec'ing process is tracked, so parent lookups never see itself.
-    fn check_exec_rules(&mut self, e: &ProcessEvent) {
+    /// Exec rules: `stale_binary`, `fileless_exec`, `writable_dir_exec`, `service_shell`,
+    /// `privilege_change`. Runs before the exec'ing process is tracked, so parent lookups never
+    /// see itself.
+    ///
+    /// `host_digest` is the exe helper's digest of the running file of a host process; `None`
+    /// for containers and without the helper, so `stale_binary` never matches those.
+    fn check_exec_rules(&mut self, e: &ProcessEvent, host_digest: Option<&[u8; 32]>) {
         let rules = self.rules.read();
         let path = e.exe_path.as_deref().unwrap_or(&e.filename);
         let timestamp_ns = if e.snapshot {
@@ -401,8 +406,47 @@ impl TapProcessor {
                 });
             };
 
+        let stale = host_digest.and_then(|digest| {
+            let r = &rules.stale_binary;
+            let original = path.strip_suffix(" (deleted)")?;
+            if !r.enabled {
+                return None;
+            }
+            let listed = |m: &Manifest| m.get(original).is_some_and(|(_, d)| d == digest);
+            let matched = if listed(&rules.hash_mismatch.manifest) {
+                "current"
+            } else if listed(&r.previous) {
+                "previous"
+            } else {
+                return None;
+            };
+            Some((original, matched, digest))
+        });
+        if let Some((original, matched, digest)) = stale {
+            if dedup_allows(
+                recent,
+                RULE_STALE_BINARY,
+                format!("{path}\0{comm}"),
+                timestamp_ns,
+            ) {
+                raise(
+                    RULE_STALE_BINARY,
+                    rules.stale_binary.severity,
+                    format!("process {comm} runs a replaced binary {original}; restart it"),
+                    vec![
+                        ("path".to_string(), original.to_string()),
+                        ("hash".to_string(), util::hex_encode_32(digest)),
+                        ("matched".to_string(), matched.to_string()),
+                        ("uid".to_string(), e.uid.to_string()),
+                        ("ppid".to_string(), e.ppid.to_string()),
+                    ],
+                );
+            }
+        }
+
         let r = &rules.fileless_exec;
-        if r.enabled
+        if stale.is_none()
+            && r.enabled
             && (path.starts_with("/memfd:")
                 || path.starts_with("memfd:")
                 || path.ends_with(" (deleted)"))
@@ -701,7 +745,9 @@ impl TapProcessor {
         let mut hash_bytes = None;
         let mut resolved_path = None;
         let mut origin = Origin::default();
+        let mut host_digest = None;
         if let Some(r) = resolved {
+            host_digest = (!r.origin.kind.is_foreign()).then_some(r.hash);
             e.exe_hash = Some(r.hash);
             hash_bytes = Some(r.hash);
             resolved_path = Some(r.path);
@@ -742,7 +788,7 @@ impl TapProcessor {
             }
         }
         // Trusted binaries are still evaluated: an attacker may abuse one.
-        self.check_exec_rules(e);
+        self.check_exec_rules(e, host_digest.as_ref());
         if let Some(lineage) = &self.lineage {
             let exe = e.exe_path.as_deref().unwrap_or(&e.filename);
             lineage.record_exec(

@@ -803,6 +803,22 @@ impl Default for FilelessExecConfig {
     }
 }
 
+/// Settings of the `[stale_binary]` section of `rules.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleBinaryConfig {
+    pub enabled: bool,
+    pub severity: Severity,
+}
+
+impl Default for StaleBinaryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            severity: Severity::Low,
+        }
+    }
+}
+
 /// Settings of the `[writable_dir_exec]` section of `rules.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WritableDirExecConfig {
@@ -1066,6 +1082,8 @@ pub struct RulesConfig {
     pub foreign_exec_dropped: Option<ForeignExecDroppedConfig>,
     /// The `[fileless_exec]` section, if present.
     pub fileless_exec: Option<FilelessExecConfig>,
+    /// The `[stale_binary]` section, if present.
+    pub stale_binary: Option<StaleBinaryConfig>,
     /// The `[writable_dir_exec]` section, if present.
     pub writable_dir_exec: Option<WritableDirExecConfig>,
     /// The `[service_shell]` section, if present.
@@ -1179,6 +1197,9 @@ impl RulesConfig {
                     "fileless_exec" => {
                         rules.fileless_exec.get_or_insert_with(Default::default);
                     }
+                    "stale_binary" => {
+                        rules.stale_binary.get_or_insert_with(Default::default);
+                    }
                     "writable_dir_exec" => {
                         rules.writable_dir_exec.get_or_insert_with(Default::default);
                     }
@@ -1277,6 +1298,12 @@ impl RulesConfig {
                 }
                 "fileless_exec" => {
                     let rule = rules.fileless_exec.get_or_insert_with(Default::default);
+                    if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
+                        return Err(unknown());
+                    }
+                }
+                "stale_binary" => {
+                    let rule = rules.stale_binary.get_or_insert_with(Default::default);
                     if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
                         return Err(unknown());
                     }

@@ -14,7 +14,7 @@ Eyelid is a Linux telemetry and DNS observation suite. `eyelidd` combines eBPF p
 
 `eyelidd` rules:
 
-- Process and network: hash mismatch against an integrity manifest, fileless or writable-directory exec, service shells, privilege changes, shell connects, new listeners.
+- Process and network: hash mismatch against an integrity manifest, stale (replaced) binaries, fileless or writable-directory exec, service shells, privilege changes, shell connects, new listeners.
 - DNS: blocklist, conflicting responses, unlisted resolvers, resolver changes.
 - Hardware: inventory of USB, PCI, DMI, disks, network interfaces and CPU plus kernel device events, compared with an audited baseline; alerts on new, changed or suspicious devices (BadUSB-style keyboards, spoofed USB identities, implant PCI devices, swapped firmware).
 
@@ -61,7 +61,7 @@ graph TD
 | `eyelid-dns` | Passive DNS observer: locked `AF_PACKET` capture, decoding, pairing, conflict detection | `Observer` |
 | `eyelid-bpf` | Custom ELF64/BTF loader, tracepoint links, pinning/adoption, ringbuf consumer | `Taps` |
 | `eyelid-init` | Early-boot loader (PID 1); `--load`/`--unload` outside PID 1 | binary |
-| `eyelid-telemetry` | BLAKE3 hashing, socket/domain tables, whitelist, the thirteen detection rules, encrypted-DNS classification, exe-helper protocol (`HelperClient` implements `eyelid_hw::sysfs::PrivReader`) | `TapProcessor` |
+| `eyelid-telemetry` | BLAKE3 hashing, socket/domain tables, whitelist, the fourteen detection rules, encrypted-DNS classification, exe-helper protocol (`HelperClient` implements `eyelid_hw::sysfs::PrivReader`) | `TapProcessor` |
 | `eyelid-daemon` | `eyelidd`: config, privilege phases, helper and keeper processes, log tap, seal state, `sd_notify`, device thread, `eyelidd manifest`/`hardware` | `Coordinator` |
 | `eyelid-tui` | Terminal UI library; the only `unsafe` of the UI | `App` |
 | `eyelid-top` | Dashboard, no `unsafe` | `app::Top` |

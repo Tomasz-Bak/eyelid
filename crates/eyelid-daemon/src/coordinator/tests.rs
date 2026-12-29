@@ -937,6 +937,7 @@ fn build_ruleset_fills_every_rule_from_the_config() {
     let blocklist = s.file("blocklist.txt", "evil.example\n");
     let cfg = RulesConfig::parse(&format!(
         "[fileless_exec]\nseverity = \"high\"\n\
+         [stale_binary]\nseverity = \"medium\"\n\
          [writable_dir_exec]\ndirs = \"/srv/up\"\nallow_paths = \"/srv/up/ok\"\nallow_parents = \"make\"\n\
          [service_shell]\nshells = \"sh\"\nservices = \"nginx\"\n\
          [privilege_change]\nallow_parents = \"sudo\"\n\
@@ -955,9 +956,11 @@ fn build_ruleset_fills_every_rule_from_the_config() {
     let rs = build_ruleset(&cfg).unwrap().ruleset;
     assert_eq!(
         rs.enabled_count(),
-        10,
+        11,
         "hash_mismatch absent, new_listener and dns_resolver_change disabled"
     );
+    assert!(rs.stale_binary.enabled);
+    assert_eq!(rs.stale_binary.severity, eyelid_common::Severity::Medium);
     assert!(rs.foreign_exec.enabled && rs.foreign_exec_dropped.enabled);
     assert_eq!(rs.foreign_exec.severity, eyelid_common::Severity::Low);
     assert_eq!(rs.foreign_exec.allow, ["docker-*.scope"]);
@@ -1012,6 +1015,35 @@ fn build_ruleset_fills_every_rule_from_the_config() {
     assert_eq!(
         rs.dns_blocklist.blocklist.matches("a.evil.example"),
         Some("evil.example")
+    );
+}
+
+#[test]
+fn stale_binary_reads_the_previous_manifest_only_when_trusted() {
+    let s = Scratch::new("stale-prev");
+    let digest = blake3_of(b"old build");
+    let manifest = s.file(
+        "manifest.b3",
+        &format!("{}  /srv/bin/a\n", hex32(&blake3_of(b"x"))),
+    );
+    assert!(
+        load_previous_manifest(&manifest, me()).is_empty(),
+        "absent .prev: no entries"
+    );
+    let prev = s.file(
+        "manifest.b3.prev",
+        &format!("{}  /srv/bin/prog\n", hex32(&digest)),
+    );
+    let loaded = load_previous_manifest(&manifest, me());
+    assert_eq!(loaded.get("/srv/bin/prog").map(|(_, d)| *d), Some(digest));
+    assert!(
+        load_previous_manifest(&manifest, me() + 1).is_empty(),
+        "foreign owner"
+    );
+    std::fs::set_permissions(&prev, std::os::unix::fs::PermissionsExt::from_mode(0o666)).unwrap();
+    assert!(
+        load_previous_manifest(&manifest, me()).is_empty(),
+        "group/other-writable"
     );
 }
 

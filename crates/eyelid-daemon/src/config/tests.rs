@@ -841,6 +841,30 @@ fn new_rule_sections_default_to_enabled_with_contract_defaults() {
 }
 
 #[test]
+fn stale_binary_section_defaults_to_low_and_takes_the_common_keys() {
+    let d = RulesConfig::parse("[stale_binary]\n").unwrap();
+    assert_eq!(
+        d.stale_binary,
+        Some(StaleBinaryConfig {
+            enabled: true,
+            severity: Severity::Low
+        })
+    );
+    let r = RulesConfig::parse("[stale_binary]\nenabled = false\nseverity = \"medium\"\n").unwrap();
+    assert_eq!(
+        r.stale_binary,
+        Some(StaleBinaryConfig {
+            enabled: false,
+            severity: Severity::Medium
+        })
+    );
+    let err = RulesConfig::parse("[stale_binary]\nallow = \"x\"\n").unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("unknown key 'allow' in [stale_binary]"));
+}
+
+#[test]
 fn new_rule_sections_accept_overrides() {
     let rules = RulesConfig::parse(
         r#"
@@ -1108,6 +1132,7 @@ fn shipped_rules_template_parses_with_the_intended_defaults() {
     let state = |enabled: Option<bool>| enabled.expect("section missing from init/rules.toml");
     assert!(state(cfg.hash_mismatch.as_ref().map(|r| r.enabled)));
     assert!(state(cfg.fileless_exec.as_ref().map(|r| r.enabled)));
+    assert!(state(cfg.stale_binary.as_ref().map(|r| r.enabled)));
     assert!(state(cfg.writable_dir_exec.as_ref().map(|r| r.enabled)));
     assert!(state(cfg.service_shell.as_ref().map(|r| r.enabled)));
     assert!(state(cfg.shell_connect.as_ref().map(|r| r.enabled)));
