@@ -1067,7 +1067,14 @@ EOF
 
 # --- install: scripts/install.sh and scripts/uninstall.sh under OpenRC ---------------------
 
-INSTALL=/src/scripts/install.sh
+# The stage installs the build it made itself (/src is read-only and owned by the host user)
+INSTALL=/usr/local/sbin/e2e-install
+case "$STAGE" in
+    install|systemd)
+        printf '#!/bin/sh\nexec /src/scripts/install.sh --no-build "$@"\n' >"$INSTALL"
+        chmod 0755 "$INSTALL"
+        ;;
+esac
 UNINSTALL=/src/scripts/uninstall.sh
 
 # run_script LABEL RC SCRIPT ARGS...: SCRIPT must exit RC; its output is kept in $work/LABEL.log.
@@ -1337,6 +1344,98 @@ mf_sed_digest() { # PATH [HEXCHAR]: the digest becomes 64 times HEXCHAR (default
 }
 # mf_count_alerts TEXT: how many alerts in the log summary carry TEXT.
 mf_count_alerts() { { "$BIN/eyelid-log" summary "$LOG" 2>/dev/null | grep -cF "$1" || true; }; }
+# mf_alerts RULE [FRAGMENT...]: the RULE alerts of the log as JSON lines, filtered by every fragment.
+mf_alerts() {
+    local out frag
+    out="$("$BIN/eyelid-log" alerts --rule "$1" "$LOG" 2>/dev/null || true)"
+    shift
+    for frag in "$@"; do out="$(grep -F -- "$frag" <<<"$out" || true)"; done
+    [ -z "$out" ] || printf '%s\n' "$out"
+}
+
+# check_self_refresh: a re-install whose kept manifest lists other digests for eyelid's own binaries
+# (an upgrade) refreshes them with basis install:eyelid-<version>: one medium manifest_change per
+# binary, no critical one, and no hash_mismatch for the new binaries.
+check_self_refresh() {
+    local ver p crit0 hm0
+    ver="$("$BIN/eyelidd" --version | awk '{ print $NF }')"
+    # Simulate the previous build's entries; the reload makes the edited manifest the logged one.
+    mf_sed_digest /usr/local/bin/eyelidd c
+    mf_sed_digest /usr/local/bin/eyelid-log c
+    svc_do reload eyelidd >/dev/null || fail "reload after the self-entry edit failed"
+    mf_wait_fp "notice after the self-entry edit"
+    for _ in $(seq 1 60); do
+        [ -z "$(mf_alerts manifest_change '"severity":"critical"' '"path":"/usr/local/bin/eyelid-log"')" ] || break
+        sleep 0.5
+    done
+    [ -n "$(mf_alerts manifest_change '"severity":"critical"' '"path":"/usr/local/bin/eyelid-log"')" ] \
+        || fail "the hand edit of the self entries raised no critical manifest_change"
+    # mf_wait_fp ran /usr/local/bin/eyelidd against the edited entry; let that hash_mismatch land first
+    sleep 2
+    crit0="$(mf_alerts manifest_change '"severity":"critical"' | wc -l)"
+    hm0="$(mf_alerts hash_mismatch '/usr/local/bin/eyelid' | wc -l)"
+
+    run_script install-again 0 "$INSTALL" "$@"
+    for p in /usr/local/bin/eyelidd /usr/local/bin/eyelid-log; do
+        grep -qE "^refreshed $p .*\\(install:eyelid-$ver\\)" "$work/install-again.log" \
+            || { cat "$work/install-again.log" >&2; fail "re-install did not refresh $p with basis install:eyelid-$ver"; }
+        grep -B1 -E "^[0-9a-f]{64}  $p\$" "$MF" | head -n 1 | grep -qE " basis=install:eyelid-$ver reason=" \
+            || { grep -B2 -F "$p" "$MF" >&2; fail "no basis=install:eyelid-$ver annotation before $p"; }
+    done
+    wait_service reinstall
+    for p in /usr/local/bin/eyelidd /usr/local/bin/eyelid-log; do
+        for _ in $(seq 1 60); do
+            [ -z "$(mf_alerts manifest_change '"severity":"medium"' "\"path\":\"$p\"" "\"basis\":\"install:eyelid-$ver\"" '"reverified":"ok"')" ] || break
+            sleep 0.5
+        done
+        [ -n "$(mf_alerts manifest_change '"severity":"medium"' "\"path\":\"$p\"" "\"basis\":\"install:eyelid-$ver\"" '"reverified":"ok"')" ] \
+            || { mf_alerts manifest_change >&2; fail "no medium manifest_change (basis install:eyelid-$ver, reverified ok) for $p"; }
+    done
+    /usr/local/bin/eyelid-log --version >/dev/null
+    sleep 2
+    [ "$(mf_alerts manifest_change '"severity":"critical"' | wc -l)" -eq "$crit0" ] \
+        || { mf_alerts manifest_change '"severity":"critical"' >&2; fail "the upgrade raised a critical manifest_change"; }
+    [ "$(mf_alerts hash_mismatch '/usr/local/bin/eyelid' | wc -l)" -eq "$hm0" ] \
+        || { mf_alerts hash_mismatch >&2; fail "an eyelid binary raised hash_mismatch after the upgrade"; }
+    ok "upgrade: eyelid's own manifest entries refreshed (basis install:eyelid-$ver), one medium manifest_change per binary, no critical alert, no hash_mismatch"
+}
+
+# check_default_config ARGS...: install.sh --default-config replaces the configs with the shipped ones,
+# keeps each previous file as <file>.<timestamp>; the originals are put back afterwards.
+check_default_config() {
+    local f files="/etc/eyelid/eyelid.toml /etc/eyelid/rules.toml /etc/eyelid/notify.toml" kept
+    [ "$STAGE" = systemd ] || files="$files /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify"
+    for f in $files; do
+        printf '# e2e marker\n' >>"$f"
+        cp -p "$f" "$work/default-config.$(basename "$f")"
+    done
+    run_script install-default 0 "$INSTALL" --default-config "$@"
+    for f in $files; do
+        case "$f" in
+            /etc/conf.d/eyelidd) cmp -s "$f" /src/init/openrc/eyelidd.confd ;;
+            /etc/conf.d/eyelid-notify) cmp -s "$f" /src/init/openrc/eyelid-notify.confd ;;
+            *) cmp -s "$f" "/src/init/$(basename "$f")" ;;
+        esac || fail "--default-config did not install the shipped $f"
+        kept="$(ls "$f".2*Z 2>/dev/null | tail -n 1 || true)"
+        [ -n "$kept" ] && cmp -s "$kept" "$work/default-config.$(basename "$f")" \
+            || fail "--default-config did not keep the previous $f"
+        grep -qF "previous file kept as $kept" "$work/install-default.log" || fail "--default-config did not report $kept"
+        [ "$(stat -c '%U:%G %a' "$kept")" = "$(stat -c '%U:%G %a' "$work/default-config.$(basename "$f")")" ] \
+            || fail "$kept lost the owner or mode of $f"
+    done
+    assert_file /etc/eyelid/notify.toml "root:eyelid 640"
+    wait_service default-config
+    # Put the stage's configs back
+    for f in $files; do
+        mv -f "$(ls "$f".2*Z | tail -n 1)" "$f"
+        sed -i '/^# e2e marker$/d' "$f"
+    done
+    svc_do restart eyelidd >/dev/null
+    wait_service default-config-restored
+    svc_do restart eyelid-notify >/dev/null
+    wait_notify default-config-restored
+    ok "--default-config installs the shipped configs and keeps the previous ones (owner and mode) as <file>.<timestamp>"
+}
 
 # Hook, apt drop-in (both inits) and, under OpenRC, the portage bashrc block after an install.
 assert_manifest_packaging() {
@@ -1812,9 +1911,9 @@ stage_install() {
     hw_check_admin
     verify_expect "log with hardware alerts still verifies" 0 "sealed yes" --key-file "$work/seed.hex" "$LOG"
 
-    # --- Re-install over a running service ---------------------------------------------------
+    # --- Re-install over a running service, as an upgrade ------------------------------------
     hw_md5="$(md5 "$HWB")"
-    run_script install-again 0 "$INSTALL"
+    check_self_refresh
     grep -qF "keeping existing $HWB" "$work/install-again.log" || fail "re-install did not keep the hardware baseline"
     [ "$(md5 "$HWB")" = "$hw_md5" ] || fail "re-install changed the hardware baseline"
     grep -q "keeping existing /etc/eyelid/eyelid.toml" "$work/install-again.log" || fail "re-install did not keep the config"
@@ -1845,6 +1944,8 @@ stage_install() {
     [ "$(stat -c %Y /usr/local/bin/eyelidd)" = "$bin_before" ] || fail "a refused install replaced the binary"
     svc_up || fail "a refused install stopped the service"
     ok "refused installs (ansi format, invalid config) change nothing"
+
+    check_default_config
 
     # --- Early-boot loader -------------------------------------------------------------------
     check_early_boot
@@ -2185,7 +2286,7 @@ stage_systemd() {
     # --- Re-install over a running service ---------------------------------------------------
     pid_before="$(main_pid)"
     hw_md5="$(md5 "$HWB")"
-    run_script install-again 0 "$INSTALL" --init systemd
+    check_self_refresh --init systemd
     grep -q "keeping existing /etc/eyelid/eyelid.toml" "$work/install-again.log" || fail "re-install did not keep the config"
     grep -qF "keeping existing $HWB" "$work/install-again.log" || fail "re-install did not keep the hardware baseline"
     [ "$(md5 "$HWB")" = "$hw_md5" ] || fail "re-install changed the hardware baseline"
@@ -2211,6 +2312,8 @@ stage_systemd() {
     [ "$(md5 "$SD_SYSTEM/eyelidd.service")" = "$unit_before" ] || fail "a refused install replaced the unit"
     svc_up && [ "$(main_pid)" = "$pid_before" ] || fail "a refused install restarted or stopped the service"
     ok "a refused install (invalid config) changes nothing"
+
+    check_default_config --init systemd
 
     # --- Uninstall keeping state, then install again -----------------------------------------
     run_script uninstall-keep 0 "$UNINSTALL" --init systemd

@@ -117,15 +117,17 @@ cargo build --release -p eyelid-daemon -p eyelid-init -p eyelid-top -p eyelid-lo
 <summary><h2>Installation</h2></summary>
 
 ```bash
-sudo ./scripts/install.sh   [--init openrc|systemd] [--viewer USER] [--early-boot]
+sudo ./scripts/install.sh   [--init openrc|systemd] [--viewer USER] [--early-boot] [--default-config] [--no-build]
 sudo ./scripts/uninstall.sh [--init openrc|systemd] [--purge] [--force]
 ```
 
-Binaries are read from `$CARGO_TARGET_DIR/release`, else `target/release`.
+`install.sh` first runs `cargo build --release --locked` as the repository's owner (login shell), so a stale build is never installed; `--no-build` installs the existing build and refuses a binary older than its sources (cargo's `<bin>.d`). Binaries are read from `$CARGO_TARGET_DIR/release`, else `target/release`.
 
 | Action | Result |
 |---|---|
 | Install | accounts `eyelid`, `eyelid-notify`; binaries; `notify-file` and `notify-mako` adapters; man pages; init scripts or units; configs `eyelid.toml`, `rules.toml`, `notify.toml`, `whitelist.txt`, comments-only `blocklist.txt` (each only when absent). Generates `/etc/eyelid/manifest.b3` and `/etc/eyelid/hardware.toml` when absent. Enables and starts both services. |
+| Re-install / upgrade | keeps configs, manifest and baseline; stops `eyelidd` while the binaries are replaced and refreshes their entries in a kept manifest (`eyelidd manifest refresh --installed`, basis `install:eyelid-<version>`, one medium `manifest_change` per binary); restarts both services. |
+| `--default-config` | replaces `eyelid.toml`, `rules.toml`, `notify.toml` (and the OpenRC `conf.d` files) with the shipped ones; each previous file is kept as `<file>.<UTC timestamp>`. Manifest, baseline and seal key are kept. |
 | `--viewer USER` | adds USER to group `eyelid` |
 | `--early-boot` | installs `/usr/local/sbin/eyelid-init` (test-run, then atomic rename). Never touches the kernel command line. |
 | Re-install | keeps configs, restarts services. Updates an installed `eyelid-init` with or without `--early-boot`; refuses before any change if `eyelid-init` was not built. Warns when `init=` names the loader but it is missing. |

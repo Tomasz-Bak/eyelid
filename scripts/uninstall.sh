@@ -142,7 +142,7 @@ if [ "$PURGE" -eq 1 ]; then
     chattr -R -a /var/log/eyelid 2>/dev/null || true
     rm -f /usr/local/lib/tmpfiles.d/eyelid.conf /usr/local/lib/systemd/user/eyelid-notify-desktop.service
     rm -rf /etc/eyelid /var/log/eyelid /var/log/eyelid-notify /var/lib/eyelid /run/eyelidd
-    rm -f /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify /run/eyelid-notify.pid
+    rm -f /etc/conf.d/eyelidd /etc/conf.d/eyelid-notify /etc/conf.d/eyelidd.2*Z /etc/conf.d/eyelid-notify.2*Z /run/eyelid-notify.pid
     if getent passwd eyelid-notify >/dev/null 2>&1; then
         userdel eyelid-notify
     fi

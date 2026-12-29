@@ -10,6 +10,17 @@ under **Changed** with the migration path.
 
 ### Added
 
+- `install.sh --default-config`: replaces `eyelid.toml`, `rules.toml`, `notify.toml` and, under
+  OpenRC, `/etc/conf.d/eyelidd` and `/etc/conf.d/eyelid-notify` with the shipped defaults; each
+  previous file is kept as `<file>.<UTC timestamp>` (owner and mode preserved). A failed
+  validation restores the previous files.
+- Upgrades no longer raise `hash_mismatch` for eyelid's own binaries: with a kept manifest,
+  `install.sh` stops `eyelidd`, replaces the binaries, refreshes their entries with
+  `eyelidd manifest refresh --installed` and starts it again (one medium `manifest_change` per
+  changed binary).
+- `install.sh` builds the release binaries first (`cargo build --release --locked` as the
+  repository's owner; cargo rebuilds only what changed). `--no-build` installs the existing build
+  and refuses a binary older than one of its sources (cargo's `<bin>.d` dep-info).
 - `eyelidd manifest refresh --installed`: attests eyelid's own binaries
   (`/usr/local/bin/{eyelidd,eyelid-top,eyelid-log,eyelid-notify}`, `/usr/local/sbin/eyelid-init`)
   with basis `install:eyelid-<version>`, without a package database; other paths are refused. The

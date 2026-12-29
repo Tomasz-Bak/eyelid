@@ -8,7 +8,9 @@ RELEASE="${CARGO_TARGET_DIR:-$REPO/target}/release"
 VIEWER=""
 INIT=""
 EARLY_BOOT=0
-USAGE="Usage: install.sh [--init openrc|systemd] [--viewer USER] [--early-boot]"
+DEFAULT_CONFIG=0
+BUILD=1
+USAGE="Usage: install.sh [--init openrc|systemd] [--viewer USER] [--early-boot] [--default-config] [--no-build]"
 # Early-boot loader (README, "Early Boot Monitoring"); the kernel parameter is never edited here.
 INIT_BIN=/usr/local/sbin/eyelid-init
 
@@ -43,11 +45,23 @@ while [ $# -gt 0 ]; do
             EARLY_BOOT=1
             shift
             ;;
+        --default-config)
+            DEFAULT_CONFIG=1
+            shift
+            ;;
+        --no-build)
+            BUILD=0
+            shift
+            ;;
         -h|--help)
             echo "$USAGE"
             echo "  --init: service manager (default: systemd when /run/systemd/system is a directory, else openrc)"
             echo "  --early-boot: also install the early-boot loader $INIT_BIN (an installed one is always"
             echo "                updated); the init= kernel parameter that runs it is left to you"
+            echo "  --default-config: replace eyelid.toml, rules.toml, notify.toml (and the OpenRC conf.d files)"
+            echo "                with the shipped defaults; each replaced file is kept as <file>.<UTC timestamp>"
+            echo "  --no-build: install the existing release build instead of running cargo build --release first"
+            echo "                (as the owner of the repository); a binary older than its sources is refused"
             exit 0
             ;;
         *)
@@ -71,6 +85,19 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
+# 2b. Release build as the repository's owner (never as root: target/ stays theirs); cargo rebuilds
+# only what changed. A login shell gives the owner's PATH and HOME (rustup, registry).
+if [ "$BUILD" -eq 1 ]; then
+    OWNER="$(stat -c %U "$REPO")"
+    BUILD_CMD="cd $(printf '%q' "$REPO") && ${CARGO_TARGET_DIR:+CARGO_TARGET_DIR=$(printf '%q' "$CARGO_TARGET_DIR") }cargo build --release --locked -p eyelid-daemon -p eyelid-top -p eyelid-log -p eyelid-notify -p eyelid-init"
+    echo "install.sh: building as $OWNER: cargo build --release"
+    if [ "$OWNER" = root ]; then BUILD_AS=(bash -lc); else BUILD_AS=(runuser -l "$OWNER" -c); fi
+    if ! "${BUILD_AS[@]}" "$BUILD_CMD"; then
+        echo "install.sh: the release build failed (see above); nothing was changed. Fix it, or install an existing build with --no-build" >&2
+        exit 1
+    fi
+fi
+
 # 3. Pre-flight checks (no system changes yet)
 if [ ! -f "$RELEASE/eyelidd" ]; then
     echo "install.sh: missing $RELEASE/eyelidd; build first: cargo build --release -p eyelid-daemon -p eyelid-top -p eyelid-log -p eyelid-notify" >&2
@@ -89,6 +116,22 @@ fi
 
 if [ ! -f "$RELEASE/eyelid-notify" ]; then
     echo "install.sh: missing $RELEASE/eyelid-notify; build first: cargo build --release -p eyelid-daemon -p eyelid-top -p eyelid-log -p eyelid-notify" >&2
+    exit 1
+fi
+
+# A binary older than one of its sources (cargo's dep-info <bin>.d) lacks what this script relies on
+STALE=""
+for b in eyelidd eyelid-top eyelid-log eyelid-notify eyelid-init; do
+    [ -f "$RELEASE/$b" ] && [ -f "$RELEASE/$b.d" ] || continue
+    for src in $(sed 's/^[^:]*://' "$RELEASE/$b.d"); do
+        if [ "$src" -nt "$RELEASE/$b" ]; then
+            STALE="$STALE $b"
+            break
+        fi
+    done
+done
+if [ -n "$STALE" ]; then
+    echo "install.sh: $RELEASE has binaries older than the sources:$STALE; rebuild first: cargo build --release -p eyelid-daemon -p eyelid-top -p eyelid-log -p eyelid-notify -p eyelid-init" >&2
     exit 1
 fi
 
@@ -192,6 +235,10 @@ else
     RESTART_NOTIFY_CMD="rc-service eyelid-notify restart"
     ALERT_LOG="syslog"
 fi
+# --default-config also resets these; all of them are backed up and restored on a failed validation
+if [ "$DEFAULT_CONFIG" -eq 1 ]; then
+    CONFIG_FILES="$CONFIG_FILES /etc/eyelid/rules.toml /etc/eyelid/notify.toml"
+fi
 
 # 4. Account setup (idempotent)
 if ! getent group eyelid >/dev/null 2>&1; then
@@ -218,13 +265,6 @@ fi
 install -d -m 0755 /etc/eyelid
 
 BACKUP="$(mktemp -d)"
-trap 'rm -rf "$BACKUP"' EXIT
-for f in $CONFIG_FILES; do
-    if [ -e "$f" ]; then
-        cp -p "$f" "$BACKUP/$(basename "$f")"
-    fi
-done
-
 restore_configs() {
     for f in $CONFIG_FILES; do
         if [ -e "$BACKUP/$(basename "$f")" ]; then
@@ -232,8 +272,31 @@ restore_configs() {
         fi
     done
 }
-# Any failure before the configuration validated (step 7) puts the old configs back
-trap 'restore_configs; rm -rf "$BACKUP"' ERR
+# Any exit (failure or signal) before the configuration validated (step 7) puts the old configs back;
+# an exit while step 8 has the daemon stopped starts it again.
+VALIDATED=0
+STOPPED=0
+on_exit() {
+    [ "$VALIDATED" -eq 1 ] || restore_configs
+    if [ "$STOPPED" -eq 1 ]; then
+        svc_start_or_restart eyelidd || true
+    fi
+    rm -rf "$BACKUP"
+}
+trap on_exit EXIT
+for f in $CONFIG_FILES; do
+    if [ -e "$f" ]; then
+        cp -p "$f" "$BACKUP/$(basename "$f")"
+    fi
+done
+
+# --default-config: remove the current files so the defaults below are installed; the originals stay
+# in $BACKUP until validation passed and are then kept next to the new files
+if [ "$DEFAULT_CONFIG" -eq 1 ]; then
+    for f in $CONFIG_FILES; do
+        rm -f "$f"
+    done
+fi
 
 if [ "$INIT" = openrc ]; then
     if [ ! -e /etc/conf.d/eyelidd ]; then
@@ -346,14 +409,26 @@ else
         exit 1
     fi
 fi
-trap - ERR
+
+# Dated copies are made before VALIDATED=1, so a failed copy still restores the originals
+if [ "$DEFAULT_CONFIG" -eq 1 ]; then
+    STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+    for f in $CONFIG_FILES; do
+        if [ -e "$BACKUP/$(basename "$f")" ]; then
+            cp -p "$BACKUP/$(basename "$f")" "$f.$STAMP"
+            echo "install.sh: installed the default $f; previous file kept as $f.$STAMP"
+        fi
+    done
+fi
+VALIDATED=1
 
 # 8. Code-owned files (always overwrite); only reached once the configuration validated
-install -D -m 0755 -o root -g root "$RELEASE/eyelidd" /usr/local/bin/eyelidd
-install -D -m 0755 -o root -g root "$RELEASE/eyelid-top" /usr/local/bin/eyelid-top
-install -D -m 0755 -o root -g root "$RELEASE/eyelid-log" /usr/local/bin/eyelid-log
-install -D -m 0755 -o root -g root "$RELEASE/eyelid-notify" /usr/local/bin/eyelid-notify
-# Early-boot loader: replaced atomically (the next boot may exec it as PID 1), after a test run.
+# A kept manifest lists the previous eyelid binaries. The daemon is stopped while they are replaced and
+# their entries are refreshed (basis install:eyelid-<version>), so no new binary runs against the old
+# entries; with pinned taps, execs in between are judged from the backlog against the refreshed manifest.
+EYELID_PATHS="/usr/local/bin/eyelidd /usr/local/bin/eyelid-top /usr/local/bin/eyelid-log /usr/local/bin/eyelid-notify $INIT_BIN"
+# Early-boot loader: replaced atomically (the next boot may exec it as PID 1), after a test run. The
+# temporary path is in no manifest, so the test run happens before the daemon is stopped.
 INIT_BIN_STATE=""
 if [ "$INSTALL_INIT" -eq 1 ]; then
     if [ -e "$INIT_BIN" ]; then INIT_BIN_STATE=updated; else INIT_BIN_STATE=installed; fi
@@ -365,7 +440,31 @@ if [ "$INSTALL_INIT" -eq 1 ]; then
         echo "install.sh: $RELEASE/eyelid-init does not run here; $INIT_BIN left unchanged" >&2
         exit 1
     fi
+fi
+REFRESH_SELF=0
+if [ -e /etc/eyelid/manifest.b3 ]; then
+    REFRESH_SELF=1
+    if svc_is_running eyelidd; then
+        STOPPED=1
+        svc_stop eyelidd
+    fi
+fi
+install -D -m 0755 -o root -g root "$RELEASE/eyelidd" /usr/local/bin/eyelidd
+install -D -m 0755 -o root -g root "$RELEASE/eyelid-top" /usr/local/bin/eyelid-top
+install -D -m 0755 -o root -g root "$RELEASE/eyelid-log" /usr/local/bin/eyelid-log
+install -D -m 0755 -o root -g root "$RELEASE/eyelid-notify" /usr/local/bin/eyelid-notify
+if [ "$INSTALL_INIT" -eq 1 ]; then
     mv -f "$INIT_TMP" "$INIT_BIN"
+fi
+if [ "$REFRESH_SELF" -eq 1 ]; then
+    SELF_ARGS=()
+    for p in $EYELID_PATHS; do
+        [ -f "$p" ] && SELF_ARGS+=("$p")
+    done
+    VERSION="$(/usr/local/bin/eyelidd --version | awk '{ print $NF }')"
+    if ! /usr/local/bin/eyelidd manifest refresh --installed --no-reload --reason "install.sh: eyelid $VERSION" "${SELF_ARGS[@]}"; then
+        echo "install.sh: could not refresh eyelid's own entries in /etc/eyelid/manifest.b3; their execs raise hash_mismatch until fixed (eyelidd manifest diff)" >&2
+    fi
 fi
 # Shipped notification adapters (code-owned; operators add their own next to them)
 install -D -m 0755 -o root -g root "$REPO/init/adapters/notify-mako" /usr/local/libexec/eyelid/notify-mako
@@ -528,6 +627,7 @@ fi
 # 9. Service start
 svc_enable eyelidd
 svc_start_or_restart eyelidd
+STOPPED=0
 
 sleep 1
 
