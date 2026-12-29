@@ -1938,8 +1938,15 @@ fn load_taps_as(
         eyelid_bpf::Origin::Loaded {
             seed,
             pinned,
+            exe_link,
             discarded,
         } => {
+            if let Err(why) = exe_link {
+                notices.push((
+                    NoticeCategory::Taps,
+                    format!("exe link check unavailable: {why}"),
+                ));
+            }
             if let Some(reason) = discarded {
                 notices.push((
                     NoticeCategory::Taps,

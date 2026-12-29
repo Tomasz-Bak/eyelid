@@ -16,6 +16,8 @@ fn exec_event() -> ProcessEvent {
         exe_hash: None,
         exe_path: None,
         snapshot: false,
+        unlinked: false,
+        exe_name: String::new(),
         timestamp_ns: 0,
     }
 }
@@ -174,6 +176,20 @@ fn exe_hash_hex_is_lowercase_64_chars() {
     p.exe_hash = Some(h);
     let hex = p.exe_hash_hex().unwrap();
     assert_eq!(hex, format!("ab{}0f", "00".repeat(30)));
+}
+
+#[test]
+fn exec_line_names_the_unlinked_executable() {
+    let mut p = exec_event();
+    p.unlinked = true;
+    let line = TelemetryRecord::from(p.clone()).format_plain();
+    assert!(line.ends_with(" [unlinked]"), "{line}");
+    p.exe_path = Some("/memfd:evil (deleted)".into());
+    let line = TelemetryRecord::from(p).format_plain();
+    assert!(
+        line.ends_with(" [unlinked: /memfd:evil (deleted)]"),
+        "{line}"
+    );
 }
 
 #[test]

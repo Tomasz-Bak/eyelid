@@ -330,7 +330,8 @@ pub enum RetireReason {
 const EXEC_HASH: u8 = 1 << 0;
 const EXEC_PATH: u8 = 1 << 1;
 const EXEC_SNAPSHOT: u8 = 1 << 2;
-const EXEC_FLAGS: u8 = EXEC_HASH | EXEC_PATH | EXEC_SNAPSHOT;
+const EXEC_UNLINKED: u8 = 1 << 3;
+const EXEC_FLAGS: u8 = EXEC_HASH | EXEC_PATH | EXEC_SNAPSHOT | EXEC_UNLINKED;
 
 const EXIT_DURATION: u8 = 1 << 0;
 
@@ -699,7 +700,8 @@ fn encode_record(r: &TelemetryRecord, e: &mut Enc<'_>) {
             e.put_u8(
                 flag(p.exe_hash.is_some(), EXEC_HASH)
                     | flag(p.exe_path.is_some(), EXEC_PATH)
-                    | flag(p.snapshot, EXEC_SNAPSHOT),
+                    | flag(p.snapshot, EXEC_SNAPSHOT)
+                    | flag(p.unlinked, EXEC_UNLINKED),
             );
             e.put_str(&p.comm);
             e.put_str(&p.filename);
@@ -1104,6 +1106,8 @@ fn decode_record(
                 exe_hash,
                 exe_path,
                 snapshot: flags & EXEC_SNAPSHOT != 0,
+                unlinked: flags & EXEC_UNLINKED != 0,
+                exe_name: String::new(),
                 timestamp_ns: ts,
             })
         }

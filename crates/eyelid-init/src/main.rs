@@ -98,6 +98,7 @@ fn describe(outcome: &PinOutcome) -> String {
         PinOutcome::Pinned {
             seed,
             fib_attached,
+            exe_link,
             discarded,
         } => {
             let mut text = format!("taps attached and pinned in {}", eyelid_bpf::PIN_DIR);
@@ -107,6 +108,9 @@ fn describe(outcome: &PinOutcome) -> String {
             match seed {
                 Ok(s) => text.push_str(&format!("; {} pre-existing sockets attributed", s.sockets)),
                 Err(err) => text.push_str(&format!("; socket attribution failed: {err}")),
+            }
+            if let Err(why) = exe_link {
+                text.push_str(&format!("; exe link check unavailable: {why}"));
             }
             if !fib_attached {
                 text.push_str("; routing-lookup taps unavailable (UDP clients stay unattributed)");

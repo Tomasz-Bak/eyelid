@@ -75,6 +75,12 @@ pub struct ProcessEvent {
     /// True for records synthesized from a `/proc` scan at daemon start (processes that were
     /// already running), not observed live. `timestamp_ns` is then the process start time.
     pub snapshot: bool,
+    /// The executable's inode had no links left at exec (memfd, deleted file), as seen by the
+    /// kernel probe: known even when the process exits before the helper can read its exe link.
+    pub unlinked: bool,
+    /// Dentry name of the unlinked executable (`memfd:evil`). Probe-only: the processor folds it
+    /// into `exe_path`; it is not logged.
+    pub exe_name: String,
     pub timestamp_ns: u64,
 }
 
@@ -339,8 +345,13 @@ impl TelemetryRecord {
                     None => String::new(),
                 };
                 let snapshot_str = if p.snapshot { " [snapshot]" } else { "" };
+                let unlinked_str = match (p.unlinked, &p.exe_path) {
+                    (false, _) => String::new(),
+                    (true, None) => " [unlinked]".to_string(),
+                    (true, Some(path)) => format!(" [unlinked: {}]", escape_control(path)),
+                };
                 format!(
-                    "[{}] {} PID: {:<6} PPID: {:<5} COMM: {:<12} PATH: {}{}{}",
+                    "[{}] {} PID: {:<6} PPID: {:<5} COMM: {:<12} PATH: {}{}{}{}",
                     ts,
                     badge,
                     p.pid,
@@ -348,6 +359,7 @@ impl TelemetryRecord {
                     escape_control(&p.comm),
                     escape_control(&p.filename),
                     hash_str,
+                    unlinked_str,
                     snapshot_str
                 )
             }

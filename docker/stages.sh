@@ -929,7 +929,12 @@ EOF
         grep -F "  $1  " "$work/alerts.txt" | grep -qF -- "$2" || {
             cat "$work/alerts.txt" >&2; fail "no $1 alert containing '$2'"; }
     }
-    alert_has fileless_exec "runs from a fileless or deleted binary /memfd:evil"
+    alert_has fileless_exec "runs from a fileless or deleted binary /memfd:evil (deleted)"
+    # The kernel probe flags the unlinked exe at exec, so the log names it even though /bin/true
+    # exits before the exe helper can read /proc/<pid>/exe.
+    "$L" filter --type process_exec "$LOG" | grep -F -- '[unlinked: /memfd:evil (deleted)]' | grep -qE 'PATH: /(proc/self|dev)/fd/[0-9]+' || {
+        "$L" filter --type process_exec "$LOG" | grep -F unlinked >&2
+        fail "the logged memfd exec lacks the unlinked flag and the /memfd:evil (deleted) path"; }
     alert_has writable_dir_exec "binary executed from writable directory: $work/wdx/wd-bad"
     if [ "$shm_exec" -eq 1 ]; then
         alert_has writable_dir_exec "binary executed from writable directory: /dev/shm/wd-shm"

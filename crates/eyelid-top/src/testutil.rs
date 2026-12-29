@@ -66,6 +66,8 @@ fn exec(pid: u32, comm: &str, t: u64) -> Item {
         exe_hash: None,
         exe_path: None,
         snapshot: false,
+        unlinked: false,
+        exe_name: String::new(),
         timestamp_ns: (T0 + t) * SEC,
     })))
 }

@@ -58,6 +58,8 @@ fn exec(pid: u32, t: u64) -> Body {
         exe_hash: None,
         exe_path: None,
         snapshot: false,
+        unlinked: false,
+        exe_name: String::new(),
         timestamp_ns: (T0 + t) * SEC,
     }))
 }

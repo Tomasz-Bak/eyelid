@@ -61,9 +61,33 @@ fn decodes_exec_event_fields_and_applies_offset() {
             exe_hash: None,
             exe_path: None,
             snapshot: false,
+            unlinked: false,
+            exe_name: String::new(),
             timestamp_ns: 1_005,
         })
     );
+}
+
+#[test]
+fn unlinked_flag_carries_the_dentry_name() {
+    let mut s = exec_sample();
+    put_u32(&mut s, 20, 1);
+    s[48..64].copy_from_slice(b"/dev/fd/3\0\0\0\0\0\0\0");
+    s[304..316].copy_from_slice(b"memfd:evil\0\0");
+    let TelemetryRecord::ProcessExec(e) = decode_event(&s, 0).unwrap() else {
+        panic!()
+    };
+    assert!(e.unlinked);
+    assert_eq!(e.exe_name, "memfd:evil");
+    assert_eq!(e.filename, "/dev/fd/3");
+
+    // Without the flag a stale name is ignored; unknown flag bits do not set it.
+    put_u32(&mut s, 20, 2);
+    let TelemetryRecord::ProcessExec(e) = decode_event(&s, 0).unwrap() else {
+        panic!()
+    };
+    assert!(!e.unlinked);
+    assert_eq!(e.exe_name, "");
 }
 
 #[test]
@@ -249,6 +273,7 @@ fn c_packed_layout(name: &str) -> (Vec<(String, usize)>, usize) {
                 let n = match n {
                     "TASK_COMM_LEN" => 16,
                     "MAX_FILENAME_LEN" => 256,
+                    "EXE_NAME_LEN" => 64,
                     n => n.parse().unwrap(),
                 };
                 (f, n)
@@ -282,9 +307,11 @@ fn fixture_offsets_match_the_c_struct_layout() {
         ("ppid", 8),
         ("uid", 12),
         ("gid", 16),
+        ("flags", 20),
         ("timestamp_ns", 24),
         ("comm", 32),
         ("filename", 48),
+        ("exe_name", 304),
     ] {
         assert_eq!(at(&l, m), o, "process_event_t.{m}");
     }

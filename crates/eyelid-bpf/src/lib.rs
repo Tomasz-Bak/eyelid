@@ -34,6 +34,28 @@ use pin::Meta;
 /// Ring buffer size in bytes (must equal RINGBUF_BYTES in bpf/vmlinux_defs.h).
 const RINGBUF_BYTES: u32 = 8 * 1024 * 1024;
 
+/// Size of `struct task_offsets_t` in `bpf/vmlinux_defs.h`.
+const TASK_OFFSETS_SIZE: u32 = 40;
+
+/// Offsets the exec probe needs to tell whether the new executable is unlinked, in the order of
+/// `task_offsets_t` from `mm`: `task_struct.mm`, `mm_struct.exe_file`, `file.f_inode`,
+/// `file.f_path.dentry`, `inode.i_nlink`, `dentry.d_name.name`.
+fn exe_link_offsets(btf: &btf::Btf) -> io::Result<[u32; 6]> {
+    // The link count is a member of an anonymous union, named `__i_nlink` on current kernels
+    // and `i_nlink` on older ones.
+    let nlink = btf
+        .offset("inode", "__i_nlink")
+        .or_else(|_| btf.offset("inode", "i_nlink"))?;
+    Ok([
+        btf.offset("task_struct", "mm")?,
+        btf.offset("mm_struct", "exe_file")?,
+        btf.offset("file", "f_inode")?,
+        btf.offset("file", "f_path.dentry")?,
+        nlink,
+        btf.offset("dentry", "d_name.name")?,
+    ])
+}
+
 fn create_map(
     name: &str,
     map_type: u32,
@@ -99,6 +121,9 @@ pub enum Origin {
         seed: Result<SeedStats, String>,
         /// Whether the set was pinned (and so keeps running after this process exits).
         pinned: Result<(), String>,
+        /// Whether the probe can flag unlinked executables; the kernel BTF lacks a field it
+        /// reads if not (the flag then stays clear).
+        exe_link: Result<(), String>,
         /// Why a pinned set was found unusable and discarded first, if one was.
         discarded: Option<String>,
     },
@@ -113,6 +138,8 @@ pub enum PinOutcome {
     Pinned {
         seed: Result<SeedStats, String>,
         fib_attached: bool,
+        /// As [`Origin::Loaded`]'s `exe_link`.
+        exe_link: Result<(), String>,
         /// Why a pinned set was found unusable and discarded first, if one was.
         discarded: Option<String>,
     },
@@ -132,6 +159,7 @@ struct Loaded {
     attached_at_boot_ns: u64,
     fib_attached: bool,
     seed: Result<SeedStats, String>,
+    exe_link: Result<(), String>,
 }
 
 impl Loaded {
@@ -160,7 +188,13 @@ fn load(abi: u64) -> io::Result<Loaded> {
     let ringbuf_fd = create_map("ringbuf", sys::BPF_MAP_TYPE_RINGBUF, 0, 0, RINGBUF_BYTES)?;
     let drops_fd = create_map("drops", sys::BPF_MAP_TYPE_ARRAY, 4, 8, 1)?;
     let meta_fd = create_map("meta", sys::BPF_MAP_TYPE_ARRAY, 4, pin::META_VALUE_SIZE, 1)?;
-    let task_offsets_fd = create_map("task_offsets", sys::BPF_MAP_TYPE_ARRAY, 4, 16, 1)?;
+    let task_offsets_fd = create_map(
+        "task_offsets",
+        sys::BPF_MAP_TYPE_ARRAY,
+        4,
+        TASK_OFFSETS_SIZE,
+        1,
+    )?;
     let sk_pids_fd = create_map("sk_pids", sys::BPF_MAP_TYPE_HASH, 8, 4, 65536)?;
     let listen_pids_fd = create_map("listen_pids", sys::BPF_MAP_TYPE_HASH, 4, 4, 4096)?;
     let seed_pids_fd = create_map("seed_pids", sys::BPF_MAP_TYPE_HASH, 40, 4, 65536)?;
@@ -176,17 +210,31 @@ fn load(abi: u64) -> io::Result<Loaded> {
     let vmlinux_btf = std::fs::read("/sys/kernel/btf/vmlinux")
         .map_err(sys::context("read /sys/kernel/btf/vmlinux"))?;
 
-    let real_parent = btf::member_byte_offset(&vmlinux_btf, "task_struct", "real_parent")
+    let btf = btf::Btf::parse(&vmlinux_btf).map_err(sys::context("parse vmlinux BTF"))?;
+    let real_parent = btf
+        .offset("task_struct", "real_parent")
         .map_err(sys::context("lookup task_struct.real_parent"))?;
-    let tgid = btf::member_byte_offset(&vmlinux_btf, "task_struct", "tgid")
+    let tgid = btf
+        .offset("task_struct", "tgid")
         .map_err(sys::context("lookup task_struct.tgid"))?;
-    let exit_code = btf::member_byte_offset(&vmlinux_btf, "task_struct", "exit_code")
+    let exit_code = btf
+        .offset("task_struct", "exit_code")
         .map_err(sys::context("lookup task_struct.exit_code"))?;
+    let exe_link = exe_link_offsets(&btf).map_err(|e| e.to_string());
 
-    let mut offsets_val = [0u8; 16];
-    offsets_val[0..4].copy_from_slice(&real_parent.to_le_bytes());
-    offsets_val[4..8].copy_from_slice(&tgid.to_le_bytes());
-    offsets_val[8..12].copy_from_slice(&exit_code.to_le_bytes());
+    let mut offsets_val = [0u8; TASK_OFFSETS_SIZE as usize];
+    let mut put = |index: usize, value: u32| {
+        offsets_val[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    put(0, real_parent);
+    put(1, tgid);
+    put(2, exit_code);
+    if let Ok(o) = &exe_link {
+        put(3, 1);
+        for (i, v) in o.iter().enumerate() {
+            put(4 + i, *v);
+        }
+    }
 
     let key = 0u32;
     sys::bpf_map_update_elem(
@@ -303,6 +351,7 @@ fn load(abi: u64) -> io::Result<Loaded> {
         attached_at_boot_ns,
         fib_attached,
         seed,
+        exe_link: exe_link.map(drop),
     })
 }
 
@@ -362,6 +411,7 @@ impl Taps {
             Origin::Loaded {
                 seed: loaded.seed,
                 pinned,
+                exe_link: loaded.exe_link,
                 discarded,
             },
         )
@@ -384,6 +434,7 @@ impl Taps {
         Ok(PinOutcome::Pinned {
             seed: loaded.seed,
             fib_attached: loaded.fib_attached,
+            exe_link: loaded.exe_link,
             discarded,
         })
     }

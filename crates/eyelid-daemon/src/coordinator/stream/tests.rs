@@ -751,6 +751,7 @@ fn boot_reports_taps_loaded_only_for_a_freshly_loaded_set() {
     let loaded = Origin::Loaded {
         seed: Err("unused".into()),
         pinned: Ok(()),
+        exe_link: Ok(()),
         discarded: None,
     };
     assert!(BootInfo::capture(true, false, Some(&loaded)).taps_loaded);

@@ -406,7 +406,7 @@ or
 l l l.
 Category	Built\-in	Covers
 _
-taps	high	pinned taps discarded, eBPF ring buffer full (events lost)
+taps	high	pinned taps discarded, eBPF ring buffer full (events lost), exe link check unavailable
 exe_helper	high	exe helper lost
 log	high	log keeper, rotation, retention, append\-only flag, orphaned\-output check, startup sync
 seal	high	sealing disabled, seal key not saved
@@ -638,6 +638,14 @@ A process executed from an anonymous memory file
 .RI ( /memfd:... )
 or from a binary deleted after it started
 .RI ( "(deleted)" ).
+The exec probe flags an executable that has no links left at exec, so a process that exits at once is still caught;
+without the flag (older kernels, see the
+.B taps
+notice
+.IR "exe link check unavailable" )
+only the path the exe helper reads from
+.I /proc/PID/exe
+matches.
 False positives: JIT and sandbox launchers.
 There is no allowlist; set
 .B enabled = false

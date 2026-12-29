@@ -388,7 +388,7 @@ flowchart LR
 | `image_mismatch` | on | critical | exec of a file from an audited container image layer (`eyelidd manifest image`) whose digest differs from the layer manifest or is not listed; replaces `foreign_exec`, a match raises nothing; needs the exe helper | `image_manifests` (directory, default `/etc/eyelid/images`) | `path`, `hash`, `expected` (if listed), `layer`, `image`, `cgroup`, `mntns`, `snapshot` |
 | `foreign_exec_dropped` | on | high | exec of a container file from the overlayfs writable layer; no allowlist | | `path`, `hash`, `cgroup`, `mntns`, `upperdir`, `snapshot` |
 | `stale_binary` | on | low | a deleted binary whose helper-taken digest the manifest or `manifest.b3.prev` lists for the original path (process outliving an upgrade); replaces `fileless_exec` for it | | `path`, `hash`, `matched` (`current`/`previous`), `uid`, `ppid`, `snapshot` |
-| `fileless_exec` | on | critical | exec from `/memfd:` or a deleted binary not matched by `stale_binary` | | `path`, `uid`, `ppid`, `snapshot` |
+| `fileless_exec` | on | critical | exec from `/memfd:` or a deleted or unlinked binary not matched by `stale_binary` (also when the process exits before the helper reads it) | | `path`, `uid`, `ppid`, `snapshot` |
 | `writable_dir_exec` | on | high | exec from `dirs` (`/tmp /var/tmp /dev/shm`) | `dirs`, `allow_paths`, `allow_parents` | `path`, `uid`, `ppid`, `parent_comm` |
 | `service_shell` | on | high | a `services` process starts a `shells` program | `shells`, `services` | `parent_comm`, `ppid`, `path`, `uid` |
 | `privilege_change` | off | high | root process whose parent ran non-root, parent not in `allow_parents` | `allow_parents` | `parent_comm`, `parent_uid`, `ppid`, `path` |

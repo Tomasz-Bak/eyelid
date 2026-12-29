@@ -20,6 +20,8 @@ pub(crate) fn proc_event(pid: u32, ppid: u32, comm: &str, path: &str, ts: u64) -
         exe_hash: None,
         exe_path: None,
         snapshot: false,
+        unlinked: false,
+        exe_name: String::new(),
         timestamp_ns: ts,
     }
 }

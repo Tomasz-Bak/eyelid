@@ -209,6 +209,8 @@ fn exec(pid: u32, filename: &Path, timestamp_ns: u64) -> TelemetryRecord {
         exe_hash: None,
         exe_path: None,
         snapshot: false,
+        unlinked: false,
+        exe_name: String::new(),
         timestamp_ns,
     })
 }

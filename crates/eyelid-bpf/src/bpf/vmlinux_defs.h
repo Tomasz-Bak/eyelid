@@ -43,6 +43,10 @@ typedef __u64 size_t;
 
 #define TASK_COMM_LEN            16
 #define MAX_FILENAME_LEN         256
+#define EXE_NAME_LEN             64
+
+/* process_event_t.flags */
+#define PROCESS_FLAG_UNLINKED    1  /* the exe file's inode had i_nlink == 0 at exec */
 
 /* Network constants */
 #define AF_INET                  2
@@ -67,10 +71,11 @@ struct process_event_t {
     __u32 ppid;                    /* Parent Thread Group ID */
     __u32 uid;                     /* User ID */
     __u32 gid;                     /* Group ID */
-    __u32 pad;                     /* Explicit 32-bit alignment padding */
+    __u32 flags;                   /* PROCESS_FLAG_* */
     __u64 timestamp_ns;            /* Boot-time timestamp incl. suspend (bpf_ktime_get_boot_ns) */
     char  comm[TASK_COMM_LEN];     /* Process short name (16 bytes) */
     char  filename[MAX_FILENAME_LEN]; /* Executable binary path (256 bytes) */
+    char  exe_name[EXE_NAME_LEN];  /* Dentry name of the exe file; set only with PROCESS_FLAG_UNLINKED */
 } __attribute__((packed));
 
 /* Ring buffer event for process exit (sched:sched_process_exit) */
@@ -107,11 +112,18 @@ struct sock_tuple_t {
     __u8 daddr[16];
 };
 
+/* Kernel struct member offsets, resolved from vmlinux BTF by the loader. */
 struct task_offsets_t {
-    __u32 real_parent;
-    __u32 tgid;
-    __u32 exit_code;
-    __u32 pad;
+    __u32 real_parent;   /* task_struct.real_parent */
+    __u32 tgid;          /* task_struct.tgid */
+    __u32 exit_code;     /* task_struct.exit_code */
+    __u32 exe_check;     /* 1 when the offsets below are valid */
+    __u32 mm;            /* task_struct.mm */
+    __u32 mm_exe_file;   /* mm_struct.exe_file */
+    __u32 file_inode;    /* file.f_inode */
+    __u32 file_dentry;   /* file.f_path.dentry */
+    __u32 inode_nlink;   /* inode.i_nlink (anonymous union member) */
+    __u32 dentry_name;   /* dentry.d_name.name */
 };
 
 /* Kernel tracepoint raw context layouts */

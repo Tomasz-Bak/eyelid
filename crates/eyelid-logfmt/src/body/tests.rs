@@ -20,6 +20,8 @@ fn exec(full: bool, comm: &str, filename: &str) -> Body {
         exe_hash: full.then_some([0xA5; 32]),
         exe_path: full.then(|| "/usr/bin/real".to_string()),
         snapshot: full,
+        unlinked: full,
+        exe_name: String::new(),
         timestamp_ns: TS,
     }))
 }
@@ -648,6 +650,18 @@ fn unknown_flag_and_enum_values_are_errors() {
     let body = exec(true, "a", "b");
     let mut p = wire(&body, SealTrailer::Unsealed);
     p[16] |= 0x80;
+    assert_eq!(
+        decode_payload(FrameKind::ProcessExec, TS, &p),
+        Err(DecodeError::BadFlags)
+    );
+    // Bit 3 (unlinked) is defined; bit 4 is not.
+    let mut p = wire(&exec(false, "a", "b"), SealTrailer::Unsealed);
+    p[16] |= 0x08;
+    assert!(matches!(
+        decode_payload(FrameKind::ProcessExec, TS, &p),
+        Ok((Body::Record(TelemetryRecord::ProcessExec(e)), _)) if e.unlinked
+    ));
+    p[16] |= 0x10;
     assert_eq!(
         decode_payload(FrameKind::ProcessExec, TS, &p),
         Err(DecodeError::BadFlags)

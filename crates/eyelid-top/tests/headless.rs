@@ -133,6 +133,8 @@ fn fixture(dir: &Path) -> PathBuf {
                 exe_hash: None,
                 exe_path: None,
                 snapshot: false,
+                unlinked: false,
+                exe_name: String::new(),
                 timestamp_ns: (T0 + 105) * SEC,
             })),
             alert(106, "late_rule", Severity::Critical, None),

@@ -154,6 +154,15 @@ under **Changed** with the migration path.
 
 ### Fixed
 
+- `fileless_exec` no longer misses a short-lived memfd binary: the exec probe now flags an
+  executable whose inode has no links, so the alert (and the logged `exe_path`
+  `/memfd:NAME (deleted)`) no longer depends on the exe helper reading `/proc/PID/exe` before the
+  process exits. Kernels whose BTF lacks the needed fields keep the old behaviour and write a
+  `taps` notice `exe link check unavailable: ...`. Pinned taps from an older build are replaced
+  at the next start (one `taps` notice).
+- Log format: `process_exec` flag bit 3 (`unlinked`; `[unlinked: PATH]` in text output). The
+  format version stays 1; readers of earlier releases (`eyelid-log`, `eyelid-top`,
+  `eyelid-notify`) reject a `process_exec` with the bit set, so upgrade them with the daemon.
 - `hash_mismatch` compares only the host's own files: a container's own `/usr/bin/tr` no longer
   raises a critical alert against the host manifest. Without the exe helper (`--no-bpf`) it compares
   by path as before.

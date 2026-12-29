@@ -37,6 +37,8 @@ fn exec(filename: &str, ts: u64, snapshot: bool) -> TelemetryRecord {
         exe_hash: None,
         exe_path: None,
         snapshot,
+        unlinked: false,
+        exe_name: String::new(),
         timestamp_ns: ts,
     })
 }
@@ -193,6 +195,8 @@ fn run(
         exe_hash: None,
         exe_path: None,
         snapshot,
+        unlinked: false,
+        exe_name: String::new(),
         timestamp_ns: ts,
     })
 }
@@ -1305,4 +1309,86 @@ fn a_disabled_image_rule_leaves_foreign_exec_as_it_was() {
     assert_eq!(alerts.len(), 1);
     assert_eq!(alerts[0].rule, "foreign_exec");
     assert_eq!(p.take_container_notices().len(), 1);
+}
+
+/// An exec the probe flagged unlinked, with the dentry name it read.
+fn unlinked_run(pid: u32, filename: &str, exe_name: &str) -> TelemetryRecord {
+    let mut rec = run(pid, 1, 0, "evil", filename, 5, false);
+    if let TelemetryRecord::ProcessExec(e) = &mut rec {
+        e.unlinked = true;
+        e.exe_name = exe_name.into();
+    }
+    rec
+}
+
+fn logged_exe_path(rec: &TelemetryRecord) -> Option<&str> {
+    match rec {
+        TelemetryRecord::ProcessExec(e) => e.exe_path.as_deref(),
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn unlinked_exec_is_fileless_without_the_helper_and_names_the_memfd() {
+    let mut p = tap(|r| r.fileless_exec.enabled = true);
+    let mut rec = unlinked_run(10, "/dev/fd/3", "memfd:evil");
+    p.process(&mut rec);
+    assert_eq!(logged_exe_path(&rec), Some("/memfd:evil (deleted)"));
+    let alerts = taken(&mut p);
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].rule, "fileless_exec");
+    assert_eq!(alerts[0].detail("path"), Some("/memfd:evil (deleted)"));
+    assert_eq!(
+        alerts[0].summary,
+        "process evil runs from a fileless or deleted binary /memfd:evil (deleted)"
+    );
+}
+
+#[test]
+fn unlinked_exec_path_form_depends_on_how_it_was_executed() {
+    for (filename, name, want) in [
+        ("/tmp/payload", "payload", "/tmp/payload (deleted)"),
+        ("/dev/fd/3", "payload", "/dev/fd/3 (deleted, payload)"),
+        (
+            "/proc/self/fd/7",
+            "payload",
+            "/proc/self/fd/7 (deleted, payload)",
+        ),
+        ("/proc/123/fd/7", "", "/proc/123/fd/7 (deleted)"),
+        ("/dev/fd/3", "memfd:a b", "/memfd:a b (deleted)"),
+    ] {
+        let mut p = tap(|r| r.fileless_exec.enabled = true);
+        let mut rec = unlinked_run(10, filename, name);
+        p.process(&mut rec);
+        assert_eq!(logged_exe_path(&rec), Some(want), "{filename} {name}");
+        let alerts = taken(&mut p);
+        assert_eq!(alerts.len(), 1, "{filename} {name}");
+        assert_eq!(alerts[0].detail("path"), Some(want));
+    }
+}
+
+#[test]
+fn unlinked_exec_keeps_the_helpers_path_when_it_resolved() {
+    let mut p = tap(|r| r.fileless_exec.enabled = true);
+    let TelemetryRecord::ProcessExec(mut e) = unlinked_run(10, "/dev/fd/3", "memfd:evil") else {
+        unreachable!()
+    };
+    let r = ResolvedExe {
+        path: "/memfd:resolved (deleted)".into(),
+        ..resolved([9; 32], FileKind::Host, "")
+    };
+    p.on_exec_resolved(&mut e, Some(r));
+    assert_eq!(e.exe_path.as_deref(), Some("/memfd:resolved (deleted)"));
+    let alerts = taken(&mut p);
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].detail("path"), Some("/memfd:resolved (deleted)"));
+}
+
+#[test]
+fn descriptor_exec_without_the_unlinked_flag_is_not_fileless() {
+    let mut p = tap(|r| r.fileless_exec.enabled = true);
+    let mut rec = run(10, 1, 0, "prog", "/dev/fd/3", 5, false);
+    p.process(&mut rec);
+    assert_eq!(logged_exe_path(&rec), None);
+    assert!(taken(&mut p).is_empty(), "no guess from the filename");
 }

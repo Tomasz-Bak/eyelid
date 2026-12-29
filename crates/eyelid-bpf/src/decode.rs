@@ -11,8 +11,11 @@ pub const EVENT_TYPE_PROCESS_EXIT: u32 = 2;
 /// BPF ring buffer event type: socket state transition (mirrors `vmlinux_defs.h`).
 pub const EVENT_TYPE_SOCKET_STATE: u32 = 3;
 
+/// `process_event_t.flags` bit: the exe file's inode had `i_nlink == 0` at exec.
+const PROCESS_FLAG_UNLINKED: u32 = 1;
+
 /// Wire length in bytes of a process execution event struct.
-pub const PROCESS_EXEC_EVENT_LEN: usize = 304;
+pub const PROCESS_EXEC_EVENT_LEN: usize = 368;
 /// Wire length in bytes of a process exit event struct.
 pub const PROCESS_EXIT_EVENT_LEN: usize = 24;
 /// Wire length in bytes of a socket state event struct.
@@ -54,10 +57,17 @@ pub fn decode_event(sample: &[u8], realtime_offset_ns: u64) -> Option<TelemetryR
             let ppid = le_u32(sample, 8);
             let uid = le_u32(sample, 12);
             let gid = le_u32(sample, 16);
+            let flags = le_u32(sample, 20);
             let ts = le_u64(sample, 24);
 
             let comm = cstr_lossy(&sample[32..48]);
             let filename = cstr_lossy(&sample[48..304]);
+            let unlinked = flags & PROCESS_FLAG_UNLINKED != 0;
+            let exe_name = if unlinked {
+                cstr_lossy(&sample[304..368])
+            } else {
+                String::new()
+            };
 
             let timestamp_ns = ts.wrapping_add(realtime_offset_ns);
 
@@ -71,6 +81,8 @@ pub fn decode_event(sample: &[u8], realtime_offset_ns: u64) -> Option<TelemetryR
                 exe_hash: None,
                 exe_path: None,
                 snapshot: false,
+                unlinked,
+                exe_name,
                 timestamp_ns,
             }))
         }

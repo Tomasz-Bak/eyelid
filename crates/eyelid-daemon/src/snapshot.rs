@@ -185,6 +185,8 @@ fn read_process(
         exe_hash: None,
         exe_path: None,
         snapshot: true,
+        unlinked: false,
+        exe_name: String::new(),
         timestamp_ns: clock.start_time_ns(stat.starttime_ticks),
     })
 }

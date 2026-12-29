@@ -84,6 +84,10 @@ impl Builder {
     }
 }
 
+fn member_byte_offset(btf: &[u8], struct_name: &str, path: &str) -> std::io::Result<u32> {
+    Btf::parse(btf)?.offset(struct_name, path)
+}
+
 fn err(r: std::io::Result<u32>) -> (ErrorKind, String) {
     let e = r.unwrap_err();
     (e.kind(), e.to_string())
@@ -115,7 +119,9 @@ fn real_object_btf_resolves_kernel_struct_offsets() {
     assert_eq!(off("task_offsets_t", "real_parent"), 0);
     assert_eq!(off("task_offsets_t", "tgid"), 4);
     assert_eq!(off("task_offsets_t", "exit_code"), 8);
-    assert_eq!(off("task_offsets_t", "pad"), 12);
+    assert_eq!(off("task_offsets_t", "exe_check"), 12);
+    assert_eq!(off("task_offsets_t", "mm"), 16);
+    assert_eq!(off("task_offsets_t", "dentry_name"), 36);
     assert_eq!(off("trace_event_raw_sched_process_exec", "filename_loc"), 8);
     assert_eq!(off("trace_event_raw_sched_process_exec", "pid"), 12);
     assert_eq!(off("trace_event_raw_sched_process_exec", "old_pid"), 16);
@@ -548,4 +554,64 @@ fn struct_name_offset_outside_strings_is_error() {
     assert!(err(member_byte_offset(&btf, "s", "m"))
         .1
         .contains("string offset out of bounds"));
+}
+
+#[test]
+fn nested_paths_cross_struct_members_typedefs_and_anonymous_unions() {
+    let mut b = Builder::new();
+    let int = b.int("int");
+    let ptr = b.raw(0, 2 << 24, int, &[]);
+    // struct path { int mnt; int *dentry @ 8 bytes }
+    let path = b.agg(
+        BTF_KIND_STRUCT,
+        "path",
+        false,
+        &[("mnt", int, 0), ("dentry", ptr, 64)],
+    );
+    // typedef const struct path cpath;
+    let cnst = b.raw(0, 10 << 24, path, &[]);
+    let cpath = b.raw(0, 8 << 24, cnst, &[]);
+    // struct file { union { int a; struct path f_path @ 16 bytes; } }
+    let anon = b.agg(
+        BTF_KIND_UNION,
+        "",
+        false,
+        &[("a", int, 0), ("f_path", cpath, 128)],
+    );
+    b.agg(
+        BTF_KIND_STRUCT,
+        "file",
+        false,
+        &[("first", int, 0), ("", anon, 64)],
+    );
+    let btf = b.build();
+    let parsed = Btf::parse(&btf).unwrap();
+    // 8 (anon union) + 16 (f_path) + 8 (dentry)
+    assert_eq!(parsed.offset("file", "f_path.dentry").unwrap(), 32);
+    assert_eq!(parsed.offset("file", "f_path").unwrap(), 24);
+    assert_eq!(parsed.offset("file", "a").unwrap(), 8);
+    // The same parse serves every later lookup.
+    assert_eq!(parsed.offset("path", "dentry").unwrap(), 8);
+}
+
+#[test]
+fn nested_path_with_a_missing_or_non_aggregate_step_is_not_found() {
+    let mut b = Builder::new();
+    let int = b.int("int");
+    let ptr = b.raw(0, 2 << 24, int, &[]);
+    let inner = b.agg(BTF_KIND_STRUCT, "inner", false, &[("x", int, 0)]);
+    b.agg(
+        BTF_KIND_STRUCT,
+        "outer",
+        false,
+        &[("n", int, 0), ("p", ptr, 32), ("i", inner, 64)],
+    );
+    let btf = b.build();
+    let parsed = Btf::parse(&btf).unwrap();
+    assert_eq!(parsed.offset("outer", "i.x").unwrap(), 8);
+    for path in ["i.nope", "n.x", "p.x", "nope.x"] {
+        let e = parsed.offset("outer", path).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound, "{path}");
+        assert_eq!(e.to_string(), format!("BTF: outer.{path} not found"));
+    }
 }

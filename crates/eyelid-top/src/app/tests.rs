@@ -685,6 +685,8 @@ fn process_selection_follows_its_pid_and_enter_asks_for_a_report() {
             exe_hash: None,
             exe_path: None,
             snapshot: false,
+            unlinked: false,
+            exe_name: String::new(),
             timestamp_ns: (T0 + 500) * SEC,
         }),
     )));

@@ -64,6 +64,8 @@ fn snapshot_exec(ts: u64) -> Body {
         exe_hash: None,
         exe_path: None,
         snapshot: true,
+        unlinked: false,
+        exe_name: String::new(),
         timestamp_ns: ts,
     }))
 }

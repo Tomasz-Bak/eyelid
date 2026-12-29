@@ -43,6 +43,8 @@ pub(crate) fn exec_ev(pid: u32, ppid: u32, ts: u64, snapshot: bool) -> eyelid_co
         exe_hash: None,
         exe_path: None,
         snapshot,
+        unlinked: false,
+        exe_name: String::new(),
         timestamp_ns: ts,
     }
 }

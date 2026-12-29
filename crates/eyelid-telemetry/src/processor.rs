@@ -546,7 +546,8 @@ impl TapProcessor {
         let r = &rules.fileless_exec;
         if stale.is_none()
             && r.enabled
-            && (path.starts_with("/memfd:")
+            && (e.unlinked
+                || path.starts_with("/memfd:")
                 || path.starts_with("memfd:")
                 || path.ends_with(" (deleted)"))
             && dedup_allows(
@@ -885,6 +886,8 @@ impl TapProcessor {
             if path != e.filename {
                 e.exe_path = Some(path);
             }
+        } else if e.unlinked {
+            e.exe_path = Some(unlinked_exe_path(&e.filename, &e.exe_name));
         }
         // Trusted binaries are still evaluated: an attacker may abuse one.
         self.check_exec_rules(e, host_digest.as_ref());
@@ -968,6 +971,25 @@ fn evict_oldest(live: &mut HashMap<u32, LiveProc>) {
 /// Returns true if `path` names a file the daemon can hash by path. Relative paths and
 /// `/proc/self/*`, `/dev/fd/*` pseudo-paths are excluded: opened from the daemon they
 /// resolve against the daemon's own cwd and fd table, not the exec'ing process.
+/// Path of an unlinked executable the helper could not resolve, in the form of the kernel's
+/// `/proc/<pid>/exe` link: `/memfd:<name> (deleted)`, or `<filename> (deleted)` for a path
+/// exec. An exec through a descriptor (`/dev/fd/N`, `/proc/<pid>/fd/N`) names the dentry:
+/// `/dev/fd/N (deleted, <name>)`.
+fn unlinked_exe_path(filename: &str, exe_name: &str) -> String {
+    if let Some(name) = exe_name.strip_prefix("memfd:") {
+        return format!("/memfd:{name} (deleted)");
+    }
+    let by_descriptor = filename.starts_with("/dev/fd/")
+        || filename
+            .strip_prefix("/proc/")
+            .is_some_and(|rest| rest.split_once("/fd/").is_some());
+    match (by_descriptor, exe_name.is_empty()) {
+        (false, _) => format!("{filename} (deleted)"),
+        (true, true) => format!("{filename} (deleted)"),
+        (true, false) => format!("{filename} (deleted, {exe_name})"),
+    }
+}
+
 fn is_hashable_path(path: &str) -> bool {
     path.starts_with('/') && !path.starts_with("/proc/") && !path.starts_with("/dev/fd/")
 }
