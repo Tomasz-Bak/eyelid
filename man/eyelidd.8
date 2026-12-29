@@ -833,7 +833,14 @@ The writer comes from a
 watch on the directories of the
 .B resolv_conf
 files and of every symlink target along their chains, opened at start while root
-and only when the rule is enabled; without it (reason in the notice
+and only when the rule is enabled.
+A directory that does not exist yet, one that is recreated, a retargeted symlink and a
+.B resolv_conf
+list changed by
+.B SIGHUP
+are followed without a restart (the nearest existing ancestor is watched and the paths are marked again,
+at most once per second); the first write right after a directory appears may go unattributed.
+Without the watch (reason in the notice
 .BR "resolver writer watch disabled: REASON" )
 the writer is unknown and
 .B writers
@@ -1771,8 +1778,8 @@ With
 .B WatchdogSec=30s
 the main loop sends
 .B WATCHDOG=1
-about every half interval, only while the tap and DNS observer threads have
-made progress since the last ping.
+about every half interval, only while the tap, DNS observer, device, log tamper tap and resolver tap threads
+(those that run) have made progress since the last ping.
 A hung main loop, blocked log writer or stuck worker stops the pings and
 systemd restarts the service
 .RB ( Restart=on-failure ,

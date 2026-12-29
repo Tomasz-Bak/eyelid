@@ -96,6 +96,12 @@ under **Changed** with the migration path.
 
 ### Changed
 
+- The systemd watchdog also requires the log tamper tap and resolver tap threads to make progress
+  (`STATUS=` adds `log tap: on` and `resolver tap: on`).
+- The resolver writer watch follows resolver files in directories created after start (or
+  recreated, as `/run/systemd/resolve` is when systemd-resolved restarts), retargeted symlinks and
+  a `resolv_conf` list changed by `SIGHUP`, without a restart. The first write right after a
+  directory appears may still go unattributed.
 - The start-time manifest and hardware baseline comparison reads older log segments, newest
   first, when the newest has no notice for the path (only the newest before).
 - Seal state: slot version 2 (160 bytes) adds the baseline fingerprints; `seal.key` keeps its

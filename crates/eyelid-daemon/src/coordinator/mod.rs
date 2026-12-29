@@ -277,7 +277,9 @@ impl Coordinator {
         let snapshot_gate = self.taps.is_some().then_some(snapshot_done_rx);
 
         let resolver_helper = self.exe_helper.as_ref().map(|(c, _)| c.clone());
-        let resolver_tap_handle = self.spawn_resolver_tap(&shutdown, &stream, resolver_helper);
+        let resolver_live = Arc::new(AtomicU64::new(0));
+        let resolver_tap_handle =
+            self.spawn_resolver_tap(&shutdown, &stream, resolver_helper, &resolver_live);
         let observer_live = Arc::new(AtomicU64::new(0));
         let tap_live = Arc::new(AtomicU64::new(0));
         let observer_handle = self.capture.take().map(|socket| {
@@ -293,21 +295,21 @@ impl Coordinator {
         let skip_pids: Vec<u32> = std::iter::once(std::process::id())
             .chain(keeper_proc.as_ref().map(KeeperProcess::pid))
             .collect();
-        let log_tap_handle = self.spawn_log_tap(&shutdown, &stream, skip_pids);
+        let log_live = Arc::new(AtomicU64::new(0));
+        let log_tap_handle = self.spawn_log_tap(&shutdown, &stream, skip_pids, &log_live);
         let device_live = Arc::new(AtomicU64::new(0));
         let device_handle = device_setup.and_then(|(monitor, socket)| {
             self.spawn_device_thread(monitor, socket, &shutdown, &stream, &device_live)
         });
 
         // Workers that actually run must keep advancing their counters for the watchdog.
-        let live: Vec<Arc<AtomicU64>> = [
-            observer_handle.is_some().then_some(observer_live),
-            tap_handle.is_some().then_some(tap_live),
-            device_handle.is_some().then_some(device_live),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let live = sd_notify::started([
+            (observer_handle.is_some(), observer_live),
+            (tap_handle.is_some(), tap_live),
+            (device_handle.is_some(), device_live),
+            (log_tap_handle.is_some(), log_live),
+            (resolver_tap_handle.is_some(), resolver_live),
+        ]);
         let mut watchdog = Watchdog::from_env(Instant::now(), live.len());
         let mut status = sd_notify::status_line(
             self.config.bpf,
@@ -316,6 +318,12 @@ impl Coordinator {
         );
         if device_handle.is_some() {
             status.push_str("; devices: on");
+        }
+        if log_tap_handle.is_some() {
+            status.push_str("; log tap: on");
+        }
+        if resolver_tap_handle.is_some() {
+            status.push_str("; resolver tap: on");
         }
         self.notifier.ready(&status);
 
@@ -658,17 +666,23 @@ impl Coordinator {
         shutdown: &Arc<AtomicBool>,
         stream: &Arc<Stream>,
         skip_pids: Vec<u32>,
+        liveness: &Arc<AtomicU64>,
     ) -> Option<JoinHandle<()>> {
         let tap = self.log_tap.take()?;
         let lineage = self.lineage.clone();
         let shutdown = Arc::clone(shutdown);
         let stream = Arc::clone(stream);
+        let liveness = Arc::clone(liveness);
         thread::Builder::new()
             .name("log-tap".into())
             .spawn(move || {
-                tap.run(&shutdown, &skip_pids, lineage.as_deref(), |ts, t| {
-                    stream.tamper(ts, t)
-                });
+                tap.run(
+                    &shutdown,
+                    &liveness,
+                    &skip_pids,
+                    lineage.as_deref(),
+                    |ts, t| stream.tamper(ts, t),
+                );
             })
             .map_err(|err| {
                 eyelid_common::warn!("eyelidd: log tap disabled: cannot start thread: {err}")
@@ -683,13 +697,16 @@ impl Coordinator {
         shutdown: &Arc<AtomicBool>,
         stream: &Arc<Stream>,
         helper: Option<HelperClient>,
+        liveness: &Arc<AtomicU64>,
     ) -> Option<JoinHandle<()>> {
-        let tap = self.resolver_tap.take()?;
+        let mut tap = self.resolver_tap.take()?;
         let lineage = self.lineage.clone()?;
         let queue = Arc::clone(&self.resolver_writers);
         let shutdown = Arc::clone(shutdown);
         let thread_queue = Arc::clone(&queue);
         let stream = Arc::clone(stream);
+        let rules = Arc::clone(&self.rules);
+        let liveness = Arc::clone(liveness);
         thread::Builder::new()
             .name("resolver-tap".into())
             .spawn(move || {
@@ -697,11 +714,13 @@ impl Coordinator {
                 tap.run(
                     &shutdown,
                     &resolver_tap::Sink {
+                        files: &|| rules.read().dns_resolvers.resolv_conf.clone(),
                         queue: &thread_queue,
                         lineage: &lineage,
                         procs: &procs,
                         notice: &|message| stream.notice(NoticeCategory::Rules, message),
                     },
+                    &liveness,
                 );
             })
             .map_err(|err| {

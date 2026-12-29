@@ -749,7 +749,7 @@ ignore_loopback = false
 blocklist = "$work/blocklist.txt"
 [dns_conflicting_response]
 [dns_unlisted_resolver]
-resolv_conf = "$work/resolv.conf"
+resolv_conf = "$work/resolv.conf $work/later/resolv.conf"
 allow = "127.0.0.4"
 ignore_loopback = false
 [dns_resolver_change]
@@ -856,6 +856,32 @@ EOF
     chmod 0644 "$work/resolv.conf.new"
     mv -f "$work/resolv.conf.new" "$work/resolv.conf"
     dig @127.0.0.2 ok.example +tries=1 +time=2 >/dev/null || fail "second mock resolver did not answer"
+    # A resolver file in a directory that did not exist at start (configured as
+    # $work/later/resolv.conf): the tap watched the nearest existing ancestor, marks the new
+    # directory once it appears, and still names the writer. The file's first content repeats a
+    # listed resolver, so its creation is not a change; perl then adds the allowed 127.0.0.4.
+    mkdir "$work/later"
+    sleep 2
+    printf 'nameserver 127.0.0.1\n' >"$work/later/resolv.conf"
+    chmod 0644 "$work/later/resolv.conf"
+    sleep 4
+    perl -e 'open(my $f, ">", "$ARGV[0].new") or die; print $f "nameserver 127.0.0.1\nnameserver 127.0.0.4\n"; close($f);
+        chmod(0644, "$ARGV[0].new"); rename("$ARGV[0].new", $ARGV[0]) or die' "$work/later/resolv.conf"
+    sleep 4
+    # SIGHUP reload with a longer resolv_conf list: the tap follows it without a restart. mv (not
+    # a listed writer) then adds 127.0.0.6 to the new file.
+    mkdir "$work/viahup"
+    printf 'nameserver 127.0.0.1\n' >"$work/viahup/resolv.conf"
+    chmod 0644 "$work/viahup/resolv.conf"
+    cp "$work/rules.toml" "$work/rules.toml.run1"
+    sed -i "s|^resolv_conf = .*|resolv_conf = \"$work/resolv.conf $work/later/resolv.conf $work/viahup/resolv.conf\"|" "$work/rules.toml"
+    kill -HUP "$DAEMON"
+    sleep 4
+    printf 'nameserver 127.0.0.1\nnameserver 127.0.0.6\n' >"$work/viahup/resolv.conf.new"
+    chmod 0644 "$work/viahup/resolv.conf.new"
+    mv -f "$work/viahup/resolv.conf.new" "$work/viahup/resolv.conf"
+    sleep 4
+    cp "$work/rules.toml.run1" "$work/rules.toml"
     # The tap reads the actor's comm when the event arrives, so the actor must outlive it.
     perl -e 'open(my $f, ">", $ARGV[0]) or die; close($f); unlink($ARGV[0]) or die; sleep 2' "$LOG/intruder"
 
@@ -955,11 +981,17 @@ EOF
     grep -F "  HIGH  dns_resolver_change  " "$work/alerts.txt" \
         | grep -qF "DNS resolvers changed: 127.0.0.1 127.0.0.4 -> 127.0.0.1 127.0.0.2 (written by mv (pid " \
         || { cat "$work/alerts.txt" >&2; fail "dns_resolver_change: want a high alert for the rewrite by mv (not in writers)"; }
+    grep -F "  LOW  dns_resolver_change  " "$work/alerts.txt" \
+        | grep -qF "DNS resolvers changed: 127.0.0.1 127.0.0.2 -> 127.0.0.1 127.0.0.2 127.0.0.4 (written by perl (pid " \
+        || { cat "$work/alerts.txt" >&2; fail "dns_resolver_change: want a low alert naming perl for the file in the directory created after start"; }
+    grep -F "  HIGH  dns_resolver_change  " "$work/alerts.txt" \
+        | grep -qF "127.0.0.1 127.0.0.2 127.0.0.4 -> 127.0.0.1 127.0.0.2 127.0.0.4 127.0.0.6 (written by mv (pid " \
+        || { cat "$work/alerts.txt" >&2; fail "dns_resolver_change: want a high alert naming mv for the file added by the SIGHUP reload"; }
     [ "$(grep -cF "  dns_unlisted_resolver  " "$work/alerts.txt")" -eq 1 ] || {
         cat "$work/alerts.txt" >&2
         fail "dns_unlisted_resolver: want exactly one alert (127.0.0.2 before it was listed; 127.0.0.4 is allowed)"
     }
-    grep -qF "DNS resolvers: 127.0.0.1 (from $work/resolv.conf)" "$work/summary.txt" \
+    grep -qF "DNS resolvers: 127.0.0.1 (from $work/resolv.conf $work/later/resolv.conf)" "$work/summary.txt" \
         || { sed -n '/^Notices$/,/^$/p' "$work/summary.txt" >&2; fail "resolver notice missing"; }
     # The late answer is a second event of its query: no response at the timeout, then NOERROR
     # with the real latency (over 5 s), flagged late, attributed to dig, never unsolicited.
@@ -967,7 +999,7 @@ EOF
     grep -- '-> NO-RESPONSE' "$work/late.txt" | grep -qvF '[late]' && ! grep -qF '[unsolicited]' "$work/late.txt" \
         && grep -- '-> NOERROR' "$work/late.txt" | grep -E '\(([5-9][0-9]{6}|[0-9]{8,})µs\) \[late\]$' | grep -qF 'COMM: dig' \
         || { cat "$work/late.txt" >&2; fail "late.example: want an unflagged NO-RESPONSE event and a late-flagged NOERROR one (latency > 5 s) attributed to dig, none unsolicited"; }
-    ok "DNS security: conflicting responses, an unlisted resolver (once), resolver changes attributed to their writers (allowed: low, not allowed: high), a late answer paired with its query"
+    ok "DNS security: conflicting responses, an unlisted resolver (once), resolver changes attributed to their writers (allowed: low, not allowed: high; also in a directory created after start and in a file added by SIGHUP), a late answer paired with its query"
     "$L" filter --type process_exec --comm wd-ok "$LOG" | grep -q . || fail "allowlisted exec was not logged"
     if grep -qF "$work/allowed" "$work/alerts.txt"; then cat "$work/alerts.txt" >&2; fail "writable_dir_exec alerted on an allow_paths binary"; fi
     ok "all seven detection rules alert; allow_paths exec stays silent"

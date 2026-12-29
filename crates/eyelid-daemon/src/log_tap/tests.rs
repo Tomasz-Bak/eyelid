@@ -328,8 +328,23 @@ fn open_either_works_or_fails_as_unavailable() {
             // Privileged: nothing happened in the directory yet, so a poll times out empty.
             assert!(tap.poll(0).unwrap().is_empty());
             let shutdown = AtomicBool::new(true);
-            let stats = tap.run(&shutdown, &[], None, |_, _| panic!("no tamper expected"));
+            let live = AtomicU64::new(0);
+            let stats = tap.run(&shutdown, &live, &[], None, |_, _| {
+                panic!("no tamper expected")
+            });
             assert_eq!(stats, TapStats::default());
+            // Not shut down: every pass advances the counter the watchdog reads.
+            let shutdown = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    tap.run(&shutdown, &live, &[], None, |_, _| {
+                        panic!("no tamper expected")
+                    })
+                });
+                std::thread::sleep(Duration::from_millis(500));
+                shutdown.store(true, Ordering::Relaxed);
+            });
+            assert!(live.load(Ordering::Relaxed) >= 2);
         }
         Err(err) => {
             // Unprivileged or unsupported: the failure must be one the daemon treats quietly.

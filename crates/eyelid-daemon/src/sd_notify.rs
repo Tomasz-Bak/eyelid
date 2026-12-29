@@ -153,6 +153,15 @@ impl Watchdog {
     }
 }
 
+/// The liveness counters of the workers that actually started, in order: only those take part
+/// in the watchdog, a worker that never ran would stall every ping.
+pub fn started(workers: impl IntoIterator<Item = (bool, Arc<AtomicU64>)>) -> Vec<Arc<AtomicU64>> {
+    workers
+        .into_iter()
+        .filter_map(|(running, counter)| running.then_some(counter))
+        .collect()
+}
+
 /// `STATUS=` text naming the active taps and whether the log is sealed.
 pub fn status_line(bpf: bool, dns: bool, sealed: bool) -> String {
     let taps: Vec<&str> = [(bpf, "bpf"), (dns, "dns")]
@@ -270,6 +279,45 @@ mod tests {
         // Next period: first worker stalled at 6.
         assert!(!wd.due(t0 + Duration::from_secs(31), &[6, 10]));
         assert!(wd.due(t0 + Duration::from_secs(32), &[7, 11]));
+    }
+
+    #[test]
+    fn watchdog_withholds_for_stalled_tamper_or_resolver_tap() {
+        let counter = || Arc::new(AtomicU64::new(0));
+        let (observer, log_tap, resolver, absent) = (counter(), counter(), counter(), counter());
+        let live = started([
+            (true, Arc::clone(&observer)),
+            (true, Arc::clone(&log_tap)),
+            (true, Arc::clone(&resolver)),
+            // Never started: must not hold the pings back.
+            (false, absent),
+        ]);
+        assert_eq!(live.len(), 3);
+        let t0 = Instant::now();
+        let mut wd = Watchdog::from_values(Some("2000000"), None, 1, t0, live.len()).unwrap();
+        let bump = |cs: &[&Arc<AtomicU64>]| {
+            for c in cs {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let read = || {
+            live.iter()
+                .map(|c| c.load(Ordering::Relaxed))
+                .collect::<Vec<_>>()
+        };
+        bump(&[&observer, &log_tap, &resolver]);
+        assert!(wd.due(t0 + Duration::from_secs(1), &read()));
+        // The log tamper tap thread hung: the others advance, no ping.
+        bump(&[&observer, &resolver]);
+        assert!(!wd.due(t0 + Duration::from_secs(2), &read()));
+        // It recovered: all three advanced since the last ping.
+        bump(&[&log_tap]);
+        assert!(wd.due(t0 + Duration::from_secs(3), &read()));
+        // The resolver tap thread hung.
+        bump(&[&observer, &log_tap]);
+        assert!(!wd.due(t0 + Duration::from_secs(4), &read()));
+        bump(&[&resolver]);
+        assert!(wd.due(t0 + Duration::from_secs(5), &read()));
     }
 
     #[test]

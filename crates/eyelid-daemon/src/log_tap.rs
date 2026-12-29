@@ -32,7 +32,7 @@
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use eyelid_logfmt::body::TamperOps;
@@ -571,10 +571,13 @@ impl LogTap {
     /// Reads events until `shutdown` is set, handing each report to `emit` (with its
     /// `now_epoch_ns` timestamp) and a `Warning: log tamper: ...` line to stderr. Events from
     /// `skip_pids` (the keeper's own writes) are ignored. A read error ends the loop (the daemon
-    /// keeps running without the tap). Returns the counters, also printed to stderr.
+    /// keeps running without the tap). `liveness` advances on every pass, at most
+    /// [`POLL_TIMEOUT_MS`] apart (the poll has a timeout and nothing else here blocks but the
+    /// emit callback). Returns the counters, also printed to stderr.
     pub fn run(
         &self,
         shutdown: &AtomicBool,
+        liveness: &AtomicU64,
         skip_pids: &[u32],
         lineage: Option<&Lineage>,
         mut emit: impl FnMut(u64, &Tamper),
@@ -595,6 +598,7 @@ impl LogTap {
             }
         };
         while !shutdown.load(Ordering::Relaxed) {
+            liveness.fetch_add(1, Ordering::Relaxed);
             match self.poll(POLL_TIMEOUT_MS) {
                 Ok(events) => handle(events, &mut pipeline),
                 Err(err) => {
