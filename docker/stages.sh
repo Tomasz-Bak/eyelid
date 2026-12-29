@@ -1092,7 +1092,81 @@ EOF
     ok "a log emptied while no daemon ran raises a critical log_history_missing alert at the next start"
     chattr -a "$work/wiped"/eyelidd-*.elog
 
+    # --- Run 10: a fake container. An overlay root (minimal lower layer, writable upper layer)
+    # entered with chroot from its own cgroup: its /usr/bin/true is not the host's file.
+    check_foreign_exec
+
     echo "PASS: e2e"
+}
+
+# ctr_exec PATH ARG: runs PATH ARG as a container runtime would: own cgroup, own mount namespace,
+# the overlay pivoted to / and the old root detached, so the file is not reachable from the host root.
+ctr_exec() {
+    sh -c 'echo $$ >/sys/fs/cgroup/e2e-ctr.scope/cgroup.procs && exec unshare -m --propagation private sh -c '\''
+        cd "$1" && mkdir -p .old && pivot_root . .old \
+            && exec /usr/bin/perl -e "my \$old = q(/.old); syscall(166, \$old, 2) == 0 or die qq(umount2: \$!\n); exec(@ARGV) or die qq(exec: \$!\n)" "$2" "$3"'\'' _ "$0" "$1" "$2"' \
+        "$work/ctr/merged" "$1" "$2"
+}
+
+# check_foreign_exec: hash_mismatch judges only the host's own files; a container's own file at a
+# manifest path is foreign_exec (image layer) or foreign_exec_dropped (writable layer).
+check_foreign_exec() {
+    local ctr="$work/ctr" lib f
+    mkdir -p "$ctr/lower/usr/bin" "$ctr/upper/usr/bin" "$ctr/work" "$ctr/merged"
+    # The container's /usr/bin/true is a copy of sleep (alive long enough for the exe helper to
+    # resolve it); perl detaches the old root and execs. Both come with their libraries.
+    cp /usr/bin/sleep "$ctr/lower/usr/bin/true"
+    cp "$(readlink -f "$(command -v perl)")" "$ctr/lower/usr/bin/perl"
+    for lib in $( { ldd /usr/bin/sleep; ldd "$(command -v perl)"; } | awk '$2 == "=>" && $3 ~ /^\// {print $3} $1 ~ /^\// {print $1}' | sort -u); do
+        mkdir -p "$ctr/lower$(dirname "$lib")"
+        cp -L "$lib" "$ctr/lower$lib"
+    done
+    mkdir -p "$ctr/lower/dev" && mknod -m 0666 "$ctr/lower/dev/null" c 1 3
+    # Written after the "container" started: lives in the upper layer
+    cp /usr/bin/sleep "$ctr/upper/usr/bin/dropped"
+    printf 'dropped\n' >>"$ctr/upper/usr/bin/dropped" # its own digest: dedup is per (container, digest)
+    modprobe overlay 2>/dev/null || true
+    if ! mount -t overlay overlay -o "lowerdir=$ctr/lower,upperdir=$ctr/upper,workdir=$ctr/work" "$ctr/merged" 2>"$work/overlay.err"; then
+        # An upper layer on overlayfs (the --no-vm container's /tmp) is refused by the kernel
+        skip "fake container" "cannot mount an overlay here: $(head -n1 "$work/overlay.err")"
+        return 0
+    fi
+    mkdir -p /sys/fs/cgroup/e2e-ctr.scope
+    # The host's /usr/bin/true is listed with its real digest: the container's own file must not
+    # raise hash_mismatch against it. /usr/bin/false is listed wrong as the positive control.
+    printf '%s\n%s  /usr/bin/false\n' "$("$BIN/eyelidd" --hash /usr/bin/true)" "$(printf 'ab%.0s' $(seq 1 32))" >"$work/manifest10.b3"
+    chmod 0644 "$work/manifest10.b3"
+    cp "$work/rules.toml" "$work/rules.toml.keep"
+    printf '[hash_mismatch]\nmanifest = "%s"\n[foreign_exec]\n[foreign_exec_dropped]\n' "$work/manifest10.b3" >"$work/rules.toml"
+    start_daemon run10
+    /usr/bin/false || true
+    ctr_exec /usr/bin/true 1 || true
+    ctr_exec /usr/bin/dropped 1 || true
+    for _ in $(seq 1 40); do
+        [ -n "$(mf_alerts foreign_exec_dropped)" ] && [ -n "$(mf_alerts foreign_exec)" ] && [ -n "$(mf_alerts hash_mismatch)" ] && break
+        sleep 0.5
+    done
+    sleep 1
+    stop_daemon run10
+    cp "$work/rules.toml.keep" "$work/rules.toml"
+    umount "$ctr/merged"
+    rmdir /sys/fs/cgroup/e2e-ctr.scope 2>/dev/null || true
+
+    mf_alerts foreign_exec '"severity":"medium"' '"path":"/usr/bin/true"' '"cgroup":"e2e-ctr.scope"' | grep -q . \
+        || { mf_alerts foreign_exec >&2; fail "container /usr/bin/true: no medium foreign_exec alert"; }
+    mf_alerts foreign_exec_dropped '"severity":"high"' '"path":"/usr/bin/dropped"' '"cgroup":"e2e-ctr.scope"' "\"upperdir\":\"$ctr/upper\"" | grep -q . \
+        || { mf_alerts foreign_exec_dropped >&2; fail "container /usr/bin/dropped: no high foreign_exec_dropped alert with its upperdir"; }
+    if mf_alerts hash_mismatch '"path":"/usr/bin/true"' | grep -q .; then
+        mf_alerts hash_mismatch >&2; fail "the container's own /usr/bin/true raised hash_mismatch"
+    fi
+    mf_alerts hash_mismatch '"path":"/usr/bin/false"' | grep -q . \
+        || { mf_alerts hash_mismatch >&2; fail "control: the host's /usr/bin/false with a wrong manifest digest raised no hash_mismatch"; }
+    "$L" summary "$LOG" | grep -qF 'container e2e-ctr.scope: executables not covered by a manifest' \
+        || fail "no containers notice for e2e-ctr.scope"
+    for f in foreign_exec foreign_exec_dropped; do
+        if mf_alerts "$f" '/usr/bin/false' | grep -q .; then mf_alerts "$f" >&2; fail "the host's own /usr/bin/false raised $f"; fi
+    done
+    ok "fake container: own /usr/bin/true is foreign_exec (medium), an upper-layer binary foreign_exec_dropped (high), neither hash_mismatch; the host's file still is; one containers notice"
 }
 
 # --- install: scripts/install.sh and scripts/uninstall.sh under OpenRC ---------------------
