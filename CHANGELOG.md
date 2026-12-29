@@ -10,6 +10,12 @@ under **Changed** with the migration path.
 
 ### Added
 
+- With a seal key, a start that finds fewer log segments than the seal state has seen (log
+  wiped while `eyelidd` was stopped) raises a critical `log_history_missing` alert (details
+  `last_segment`, `newest_present`).
+- The seal state keeps the last manifest and hardware baseline fingerprints (tagged with the
+  configured path); when no log segment holds a notice for the path, a start compares against them
+  and raises the critical `... changed while eyelidd was not running` alerts.
 - `install.sh --default-config`: replaces `eyelid.toml`, `rules.toml`, `notify.toml` and, under
   OpenRC, `/etc/conf.d/eyelidd` and `/etc/conf.d/eyelid-notify` with the shipped defaults; each
   previous file is kept as `<file>.<UTC timestamp>` (owner and mode preserved). A failed
@@ -58,6 +64,12 @@ under **Changed** with the migration path.
 
 ### Changed
 
+- The start-time manifest and hardware baseline comparison reads older log segments, newest
+  first, when the newest has no notice for the path (only the newest before).
+- Seal state: slot version 2 (160 bytes) adds the baseline fingerprints; `seal.key` keeps its
+  8192-byte size and slot offsets. New builds read version 1 and 2 and write 2 at the next save;
+  an older `eyelidd` or `eyelid-log` cannot read a version 2 slot, so a downgrade needs
+  `eyelid-log setup-keys --force`.
 - Log format: `Boot` flag bit 5 (`taps_loaded`) says the run loaded a new eBPF tap set, so its
   `/proc` snapshot lists every process started before the taps attached (`taps_loaded=` on the
   `[BOOT]` stream line). The format version stays 1; 0.2.x readers reject a `Boot` with the bit

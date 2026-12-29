@@ -1,6 +1,6 @@
 //! Persistent forward-secure seal state (`/var/lib/eyelid/seal.key`, plan section 4.3).
 //!
-//! The file holds two 128-byte slots. Every persist writes the inactive slot, syncs, zeroes the
+//! The file holds two slots of `SLOT_LEN` bytes. Every persist writes the inactive slot, syncs, zeroes the
 //! old slot and syncs again, so a crash leaves exactly one valid slot and a superseded epoch key
 //! is overwritten rather than left behind. The file is opened as root before the privilege drop
 //! and the descriptor stays open for the life of the process.
@@ -13,7 +13,8 @@ use std::path::Path;
 
 use eyelid_logfmt::body::SealInfo;
 use eyelid_logfmt::seal::{
-    encode_slot, epoch_at, select_active, wipe, SealKey, SealState, FILE_LEN, SLOT_LEN, SLOT_STRIDE,
+    encode_slot, epoch_at, select_active, wipe, BaselineFp, SealKey, SealState, FILE_LEN, SLOT_LEN,
+    SLOT_STRIDE,
 };
 
 /// What `begin_run` hands back for a new run.
@@ -116,6 +117,31 @@ impl SealStore {
     /// Epoch number that covers `now_ns`.
     pub fn epoch_at(&self, now_ns: u64) -> u64 {
         epoch_at(self.state.epoch_start_ns, self.state.epoch_len_s, now_ns)
+    }
+
+    /// Highest segment index any run ever started.
+    pub fn last_segment(&self) -> u64 {
+        self.state.last_segment
+    }
+
+    /// Manifest fingerprint the last run logged.
+    pub fn manifest_fp(&self) -> Option<BaselineFp> {
+        self.state.manifest_fp
+    }
+
+    /// Hardware baseline fingerprint the last run logged.
+    pub fn hardware_fp(&self) -> Option<BaselineFp> {
+        self.state.hardware_fp
+    }
+
+    /// Sets the manifest fingerprint; saved with the next [`persist`](Self::persist).
+    pub fn set_manifest_fp(&mut self, fp: BaselineFp) {
+        self.state.manifest_fp = Some(fp);
+    }
+
+    /// Sets the hardware baseline fingerprint; saved with the next [`persist`](Self::persist).
+    pub fn set_hardware_fp(&mut self, fp: BaselineFp) {
+        self.state.hardware_fp = Some(fp);
     }
 
     /// Starts a run: increments the run counter, ratchets to the current epoch (never

@@ -1066,6 +1066,25 @@ EOF
     done
     verify_expect "verify after the adopted-taps runs" 0 "result ok" --key-file "$work/seed1.hex" --key-file "$work/seed2.hex" "$LOG"
 
+    # --- Run 9: the log is gone while no daemon runs (an empty directory stands in for a wiped
+    # one; the real segments are append-only). The seal state remembers the highest segment.
+    install -d -o tester -g tester -m 0750 "$work/wiped"
+    sed "s#^dir = \"$LOG\"\$#dir = \"$work/wiped\"#" "$work/eyelid.toml" >"$work/wiped.toml"
+    grep -qF "dir = \"$work/wiped\"" "$work/wiped.toml" || fail "could not point the config at $work/wiped"
+    cp "$work/eyelid.toml" "$work/eyelid.toml.keep"
+    cp "$work/wiped.toml" "$work/eyelid.toml"
+    LOG_KEEP="$LOG" LOG="$work/wiped"
+    start_daemon run9
+    stop_daemon run9
+    LOG="$LOG_KEEP"
+    cp "$work/eyelid.toml.keep" "$work/eyelid.toml"
+    "$BIN/eyelid-log" alerts --rule log_history_missing "$work/wiped" >"$work/wiped-alerts.txt" 2>&1 || true
+    grep -F '"severity":"critical"' "$work/wiped-alerts.txt" \
+        | grep -F '"summary":"log history missing while eyelidd was not running"' | grep -qF '"newest_present":"0"' \
+        || { cat "$work/wiped-alerts.txt" >&2; fail "run9: no critical log_history_missing alert for the emptied log"; }
+    ok "a log emptied while no daemon ran raises a critical log_history_missing alert at the next start"
+    chattr -a "$work/wiped"/eyelidd-*.elog
+
     echo "PASS: e2e"
 }
 

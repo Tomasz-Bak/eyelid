@@ -757,3 +757,46 @@ fn boot_reports_taps_loaded_only_for_a_freshly_loaded_set() {
     assert!(!BootInfo::capture(true, false, Some(&Origin::Adopted)).taps_loaded);
     assert!(!BootInfo::capture(false, true, None).taps_loaded);
 }
+
+#[test]
+fn notices_save_their_fingerprints_in_the_seal_state() {
+    let rig = rig("baseline-fps", vec![], u64::MAX);
+    let saved = |rig: &Rig| {
+        select_active(&std::fs::read(&rig.key_path).unwrap())
+            .unwrap()
+            .1
+    };
+    assert_eq!(saved(&rig).manifest_fp, None);
+
+    rig.stream
+        .manifest_notice("manifest /srv/m.b3: 1 entries, fingerprint 0123456789abcdef");
+    let state = saved(&rig);
+    let manifest = state.manifest_fp.expect("manifest fingerprint saved");
+    assert_eq!(manifest.hex(), "0123456789abcdef");
+    assert!(manifest.is_for("/srv/m.b3"));
+    assert_eq!(state.hardware_fp, None);
+
+    rig.stream
+        .hardware_notice("hardware baseline /srv/hw.toml: 2 entries, fingerprint fedcba9876543210");
+    // A rotation saves the state again and keeps both.
+    rig.stream.rotate_now();
+    let state = saved(&rig);
+    assert_eq!(state.manifest_fp, Some(manifest));
+    let hardware = state.hardware_fp.expect("hardware fingerprint saved");
+    assert_eq!(hardware.hex(), "fedcba9876543210");
+    assert!(hardware.is_for("/srv/hw.toml"));
+}
+
+#[test]
+fn startup_saves_the_remembered_fingerprints() {
+    let rig = rig("baseline-fps-start", vec![], u64::MAX);
+    rig.stream.remember_manifest_notice(
+        "manifest /srv/m.b3: 1 entries, fingerprint 0123456789abcdef".to_owned(),
+    );
+    rig.stream
+        .startup(&boot_info(), None, Vec::new(), Vec::new(), Vec::new());
+    let state = select_active(&std::fs::read(&rig.key_path).unwrap())
+        .unwrap()
+        .1;
+    assert_eq!(state.manifest_fp.unwrap().hex(), "0123456789abcdef");
+}

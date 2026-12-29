@@ -1032,6 +1032,10 @@ alerts.
 A manifest changed while the daemon was stopped is reported at start as
 described under
 .BR Alerts .
+The previous fingerprint is the last
+.B manifest
+notice of the newest log segment that has one for the path; without any, the
+one saved in the seal state, if that was recorded for the same path.
 .SS Hooks
 .B install.sh
 installs
@@ -1205,7 +1209,7 @@ for basis
 .BR forced ,
 a hand edit without a new annotation, or any unrecognised change.
 A baseline that changed while the daemon was stopped raises a critical alert at
-the next start.
+the next start; the previous fingerprint is found as for the manifest.
 At every start, reload and log rotation the daemon writes the notice
 .RB \(lq "hardware baseline <path>: <N> entries, fingerprint <16 hex>" \(rq .
 .SS "eyelidd hardware"
@@ -1394,6 +1398,24 @@ The daemon holds an exclusive lock on the seal state for its lifetime, so only
 one
 .B eyelidd
 may use a given seal state.
+The seal state also records the highest segment index ever started and the last
+manifest and hardware baseline fingerprints.
+.PP
+The alert
+.B log_history_missing
+is not a configurable rule.
+With a usable seal key, a start whose seal state has seen a higher segment
+index than the newest segment in the log directory (none counts as 0) raises
+one
+.B critical
+alert, summary
+.RB \(lq "log history missing while eyelidd was not running" \(rq ,
+with details
+.B last_segment
+and
+.BR newest_present .
+It is raised before the run opens its own segment.
+Stdout mode and unsealed runs make no check.
 .PP
 Notices (ring buffer overflow, dropped packets, helper death, failed seal key
 save, retention overruns) are written to the log as
@@ -1653,7 +1675,8 @@ Log segments (0640, append\-only unless disabled).
 Symlink to the newest segment.
 .TP
 .I /var/lib/eyelid/seal.key
-Forward\-secure seal state, created by
+Forward\-secure seal state (epoch key, highest segment index, last manifest and
+hardware baseline fingerprints), created by
 .BR "eyelid\-log setup\-keys" .
 The daemon requires a root\-owned regular file with no group or other access
 (0600); otherwise the run is unsealed.

@@ -23,6 +23,7 @@ use eyelid_logfmt::body::{Body, Retire, SealInfo};
 use eyelid_logfmt::decoder::StreamDecoder;
 use eyelid_logfmt::notice::NoticeCategory;
 use eyelid_logfmt::reader::{FrameReader, Item};
+use eyelid_logfmt::seal::BaselineFp;
 use eyelid_logfmt::segment::list_segments;
 use eyelid_telemetry::helper::HelperClient;
 use eyelid_telemetry::lineage::{self, Lineage, ProcFs};
@@ -144,27 +145,12 @@ impl Coordinator {
         let mut startup_notices = Vec::new();
         let identity = SelfIdentity::running();
         let (rules, loaded_manifest, hardware) = load_rules(&config, &mut startup_notices)?;
-        // Read the previous run's newest segment before this run opens its own.
-        let mut startup_alerts = match (&loaded_manifest, config.format, config.log.dir.as_deref())
-        {
-            (Some(loaded), OutputFormat::Binary, Some(dir)) => {
-                baseline_alerts(dir, loaded, Path::new("/"), &identity, 0)
-            }
-            _ => Vec::new(),
-        };
-        if let (Some(source), OutputFormat::Binary, Some(dir)) =
-            (&hardware.source, config.format, config.log.dir.as_deref())
-        {
-            startup_alerts.extend(hardware_baseline_alerts(dir, source));
-        }
         let hardware_notice = hardware.source.as_ref().map(BaselineSource::notice);
-        let hardware = Arc::new(SharedHardware::new(hardware));
         let device_boot = config
             .devices
             .monitor
             .then(|| open_devices(&mut startup_notices));
         let manifest_notice = loaded_manifest.as_ref().map(LoadedManifest::notice);
-        let last_manifest = Mutex::new(loaded_manifest.map(LastManifest::from));
         let (taps, exe_helper) = if config.bpf {
             let (taps, helper) = load_taps(&config, &mut startup_notices)?;
             (Some(taps), Some(helper))
@@ -172,6 +158,16 @@ impl Coordinator {
             (None, None)
         };
         let (keeper, log_tap, seal_store) = open_log_services(&config, &mut startup_notices)?;
+        // The previous runs' log and seal state are read before this run opens its own segment.
+        let startup_alerts = startup_alerts(
+            &config,
+            loaded_manifest.as_ref(),
+            hardware.source.as_ref(),
+            seal_store.as_ref(),
+            &identity,
+        );
+        let hardware = Arc::new(SharedHardware::new(hardware));
+        let last_manifest = Mutex::new(loaded_manifest.map(LastManifest::from));
         let resolver_tap = open_resolver_tap(capture.is_some(), &rules, &mut startup_notices);
         let lineage = (resolver_tap.is_some() || (log_tap.is_some() && taps.is_some()))
             .then(|| Arc::new(Lineage::new(lineage::DEFAULT_CAPACITY)));
@@ -1111,10 +1107,73 @@ impl SelfIdentity {
     }
 }
 
-/// Alerts when the newest existing log segment last recorded a different fingerprint for this
-/// manifest: it was edited while the daemon was not running. No segment or no notice for this
-/// path means no baseline and no alert; only the newest segment is read (every segment starts
-/// with the notice, so it holds the latest one).
+/// Rule of the alert for a seal state that has seen a newer segment than the log directory holds.
+const RULE_LOG_HISTORY_MISSING: &str = "log_history_missing";
+
+/// Alerts raised before the run starts its own segment, from the previous runs' log and, with
+/// a seal key, the seal state. Nothing in stdout mode.
+fn startup_alerts(
+    config: &DaemonConfig,
+    manifest: Option<&LoadedManifest>,
+    hardware: Option<&BaselineSource>,
+    store: Option<&SealStore>,
+    identity: &SelfIdentity,
+) -> Vec<eyelid_common::Alert> {
+    let (OutputFormat::Binary, Some(dir)) = (config.format, config.log.dir.as_deref()) else {
+        return Vec::new();
+    };
+    let mut alerts = Vec::new();
+    if let Some(store) = store {
+        alerts.extend(history_alerts(dir, store.last_segment()));
+    }
+    if let Some(loaded) = manifest {
+        let sealed = store.and_then(SealStore::manifest_fp);
+        alerts.extend(baseline_alerts(
+            dir,
+            loaded,
+            Path::new("/"),
+            identity,
+            0,
+            sealed,
+        ));
+    }
+    if let Some(source) = hardware {
+        let sealed = store.and_then(SealStore::hardware_fp);
+        alerts.extend(hardware_baseline_alerts(dir, source, sealed));
+    }
+    alerts
+}
+
+/// Critical alert when the seal state has started a segment (`last_segment`) newer than any
+/// the log directory holds: the log was removed while the daemon was not running. A directory
+/// without segments counts as index 0 (segments start at 1, a fresh seal state says 0).
+fn history_alerts(dir: &Path, last_segment: u64) -> Vec<eyelid_common::Alert> {
+    let newest = list_segments(dir)
+        .ok()
+        .and_then(|segments| segments.last().map(|(index, _)| *index))
+        .unwrap_or(0);
+    if last_segment <= newest {
+        return Vec::new();
+    }
+    vec![eyelid_common::Alert {
+        timestamp_ns: eyelid_common::util::now_epoch_ns(),
+        rule: RULE_LOG_HISTORY_MISSING.to_owned(),
+        severity: eyelid_common::Severity::Critical,
+        pid: None,
+        comm: None,
+        summary: "log history missing while eyelidd was not running".to_owned(),
+        details: vec![
+            ("last_segment".to_owned(), last_segment.to_string()),
+            ("newest_present".to_owned(), newest.to_string()),
+        ],
+    }]
+}
+
+/// Alerts when the last fingerprint recorded for this manifest differs from the loaded one: it
+/// was edited while the daemon was not running. The baseline is the last `manifest <path>`
+/// notice of the newest log segment holding one; with none (log wiped or empty) it is the
+/// seal state's fingerprint (`sealed`, used only for the path it was recorded for: a changed
+/// configured path starts without a baseline). Neither means no baseline and no alert.
 ///
 /// When `<manifest>.prev` (trusted like the manifest: regular file owned by `owner_uid`, not
 /// group/other-writable) is the logged version, the change is the one `eyelidd manifest` made
@@ -1125,9 +1184,10 @@ fn baseline_alerts(
     pkg_root: &Path,
     identity: &SelfIdentity,
     owner_uid: u32,
+    sealed: Option<BaselineFp>,
 ) -> Vec<eyelid_common::Alert> {
     let path = loaded.path.to_string_lossy();
-    match last_fingerprint(dir, "manifest ", &path) {
+    match recorded_fingerprint(dir, "manifest ", &path, sealed) {
         Some(old) if old != loaded.fingerprint => {
             if let Some(alerts) = alerts_since_prev(loaded, &old, pkg_root, identity, owner_uid) {
                 return alerts;
@@ -1193,10 +1253,30 @@ fn read_trusted(path: &Path, owner_uid: u32) -> Option<String> {
     Some(content)
 }
 
-/// The fingerprint the newest log segment last recorded in a `<prefix><path>: ...` notice.
+/// The fingerprint a `<prefix><path>: ...` notice last recorded: in the newest log segment
+/// holding one for `path`, else the seal state's.
+fn recorded_fingerprint(
+    dir: &Path,
+    prefix: &str,
+    path: &str,
+    sealed: Option<BaselineFp>,
+) -> Option<String> {
+    last_fingerprint(dir, prefix, path)
+        .or_else(|| sealed.filter(|fp| fp.is_for(path)).map(|fp| fp.hex()))
+}
+
+/// The fingerprint of the last `<prefix><path>: ...` notice in the newest segment that has one.
 fn last_fingerprint(dir: &Path, prefix: &str, path: &str) -> Option<String> {
-    let (_, newest) = list_segments(dir).ok().and_then(|mut s| s.pop())?;
-    let file = std::fs::File::open(newest).ok()?;
+    let segments = list_segments(dir).ok()?;
+    segments
+        .iter()
+        .rev()
+        .find_map(|(_, segment)| segment_fingerprint(segment, prefix, path))
+}
+
+/// The fingerprint of the last matching notice in one segment (up to the first unreadable frame).
+fn segment_fingerprint(segment: &Path, prefix: &str, path: &str) -> Option<String> {
+    let file = std::fs::File::open(segment).ok()?;
     let mut found = None;
     for item in FrameReader::from_decoder(file, StreamDecoder::new()) {
         let Ok(item) = item else { break };
@@ -1212,11 +1292,16 @@ fn last_fingerprint(dir: &Path, prefix: &str, path: &str) -> Option<String> {
     found
 }
 
-/// Critical alert when the newest log segment last recorded a different fingerprint for the
-/// hardware baseline: it was edited while the daemon was not running.
-fn hardware_baseline_alerts(dir: &Path, source: &BaselineSource) -> Vec<eyelid_common::Alert> {
+/// Critical alert when the last fingerprint recorded for the hardware baseline (log, else seal
+/// state; see [`baseline_alerts`]) differs from the loaded one: it was edited while the daemon
+/// was not running.
+fn hardware_baseline_alerts(
+    dir: &Path,
+    source: &BaselineSource,
+    sealed: Option<BaselineFp>,
+) -> Vec<eyelid_common::Alert> {
     let path = source.path.to_string_lossy();
-    match last_fingerprint(dir, "hardware baseline ", &path) {
+    match recorded_fingerprint(dir, "hardware baseline ", &path, sealed) {
         Some(old) if old != source.fingerprint => vec![eyelid_common::Alert {
             timestamp_ns: eyelid_common::util::now_epoch_ns(),
             rule: RULE_HARDWARE_BASELINE_CHANGE.to_owned(),

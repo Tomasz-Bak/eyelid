@@ -1,6 +1,6 @@
 use super::*;
 use eyelid_logfmt::chain::ChainState;
-use eyelid_logfmt::seal::{epoch_key, Seed};
+use eyelid_logfmt::seal::{epoch_key, BaselineFp, Seed};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -194,4 +194,28 @@ fn failed_slot_clearing_still_commits_the_new_state() {
     // The next start counts on from the committed run: no gap.
     let mut reloaded = reloaded;
     assert_eq!(reloaded.begin_run(epoch_ns(0), 5).unwrap().info.run, 2);
+}
+
+#[test]
+fn persist_writes_the_baseline_fingerprints_and_a_later_run_keeps_them() {
+    let dir = temp_dir("baselines");
+    let path = dir.join("seal.key");
+    let mut store = SealStore::create_for_test(&path, &seed(), EPOCH_S, START_NS);
+    assert_eq!(store.manifest_fp(), None);
+    let manifest = BaselineFp::from_notice("/srv/m.b3", "0123456789abcdef").unwrap();
+    let hardware = BaselineFp::from_notice("/srv/hw.toml", "fedcba9876543210").unwrap();
+    store.set_manifest_fp(manifest);
+    store.set_hardware_fp(hardware);
+    let key = store.begin_run(epoch_ns(0), 1).unwrap().key;
+    drop(store);
+
+    let mut reloaded = SealStore::open_with(&path, false).unwrap().unwrap();
+    assert_eq!(reloaded.manifest_fp(), Some(manifest));
+    assert_eq!(reloaded.hardware_fp(), Some(hardware));
+    assert_eq!(reloaded.last_segment(), 1);
+    reloaded.persist(&key, 2).unwrap();
+    drop(reloaded);
+    let again = SealStore::open_with(&path, false).unwrap().unwrap();
+    assert_eq!(again.manifest_fp(), Some(manifest));
+    assert_eq!(again.hardware_fp(), Some(hardware));
 }

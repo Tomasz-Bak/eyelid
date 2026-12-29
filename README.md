@@ -353,7 +353,7 @@ eyelid-log verify --strict /var/log/eyelid   # also fails unclean stops, torn ta
 - The seed is read from a file or stdin, never argv. A seed not matching a run's fingerprint is an error.
 - Verify the directory: a single segment reports its predecessor as unaccounted for.
 - Long unsealed tail: error in older runs, warning in the newest (also with `--strict`).
-- `/var/lib/eyelid/seal.key`: 8192 bytes, two 128-byte slots at offsets 0 and 4096. Threat model: ARCHITECTURE.md section 10.
+- `/var/lib/eyelid/seal.key`: 8192 bytes, two 160-byte slots at offsets 0 and 4096. Threat model: ARCHITECTURE.md section 10.
 
 </details>
 
@@ -613,7 +613,7 @@ Each reload diffs old and new manifest: one `manifest_change` alert per entry wi
 | `--force`, hand edit, reused annotation, removal without tombstone, failed re-verification | critical |
 | changed while the daemon was stopped (caught at next start) | critical; per entry as above when `manifest.b3.prev` matches the logged fingerprint |
 
-The daemon logs `manifest <path>: <N> entries, fingerprint <16 hex>` at start, reload and rotation, and compares with the newest segment at start.
+The daemon logs `manifest <path>: <N> entries, fingerprint <16 hex>` at start, reload and rotation, and at start compares with the last one logged: the newest segment holding a notice for the path, else the seal key's saved fingerprint.
 
 ### Limits
 
@@ -776,7 +776,7 @@ The seal key is symmetric. The **seed** verifies and forges seals for any epoch;
    - Exclude `/var/lib/eyelid/` from backups, VM and filesystem snapshots, images: an old slot forges from its epoch on.
    - Prefer non-CoW storage without snapshots (ext4, XFS). Overwritten slots can persist on CoW filesystems and SSDs.
    - Disable or encrypt swap (key memory is not locked); keep core dumps off (the daemon is non-dumpable).
-5. **Monitor seal health.** Alert on seal notices (`seal key could not be saved`, missing or unusable key) and on `log_tamper`, via an off-host adapter. A failed save weakens forward security until the next save; a missing key means an unsealed run. One `eyelidd` per seal state; a second is refused the key.
+5. **Monitor seal health.** Alert on seal notices (`seal key could not be saved`, missing or unusable key) and on `log_tamper`, via an off-host adapter. A failed save weakens forward security until the next save; a missing key means an unsealed run. With a seal key, a start that finds fewer segments than the seal state has seen (log wiped while stopped) raises a critical `log_history_missing` alert. One `eyelidd` per seal state; a second is refused the key.
 6. **Re-key** (`setup-keys --force`, restart) after a root compromise (once rebuilt), a seed leak, or a change of seed holders. Keep retired seeds while their segments are retained; `verify` takes one `--key-file` per lineage.
 7. **On compromise at *t*:** trust only frames covered by seals from epochs before *t*. Copy the log off-host first, then re-key. Sealing is tamper evidence, not prevention; ship the stream off-host for prevention.
 

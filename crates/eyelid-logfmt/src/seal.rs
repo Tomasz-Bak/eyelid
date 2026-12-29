@@ -16,16 +16,22 @@ pub const SEAL_FINGERPRINT_CONTEXT: &str = "eyelid-logfmt v1 seal fingerprint";
 /// Context of the slot check value.
 pub const SEAL_STATE_CONTEXT: &str = "eyelid-logfmt v1 seal state";
 
-/// Size of one slot of the seal state file.
-pub const SLOT_LEN: usize = 128;
+/// Size of one slot of the seal state file (version 2; version 1 slots use the first 128 bytes).
+pub const SLOT_LEN: usize = 160;
 /// Distance between the slots of the seal state file: each slot lives in its own 4 KiB
 /// block, so rewriting one never touches the other's sector.
 pub const SLOT_STRIDE: usize = 4096;
 /// Size of the whole seal state file.
 pub const FILE_LEN: usize = 2 * SLOT_STRIDE;
 const SLOT_MAGIC: &[u8; 4] = b"EYSK";
-const SLOT_VERSION: u8 = 1;
-const CHECKED_LEN: usize = 104;
+const SLOT_VERSION: u8 = 2;
+/// Version 1: no baseline fingerprints, check value at 104..120 over 0..104.
+const SLOT_VERSION_V1: u8 = 1;
+const CHECKED_LEN_V1: usize = 104;
+/// Version 2: check value at 144..160 over 0..144.
+const CHECKED_LEN: usize = 144;
+const FLAG_MANIFEST: u8 = 1;
+const FLAG_HARDWARE: u8 = 2;
 
 /// Overwrite `buf` with zeros in a way the optimizer may not elide.
 pub fn wipe(buf: &mut [u8]) {
@@ -352,6 +358,52 @@ pub fn epoch_at(epoch_start_ns: u64, epoch_len_s: u32, t_ns: u64) -> u64 {
     (t_ns - epoch_start_ns) / (epoch_len_s as u64 * 1_000_000_000)
 }
 
+/// The fingerprint a `manifest <path>: ...` or `hardware baseline <path>: ...` notice printed,
+/// bound to the configured path by a tag so a changed path is not compared against the old
+/// file's fingerprint.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BaselineFp {
+    /// First 8 bytes of the BLAKE3 hash of the path.
+    pub path_tag: [u8; 8],
+    /// The 16-hex-digit fingerprint of the notice, as 8 bytes.
+    pub fp: [u8; 8],
+}
+
+impl BaselineFp {
+    /// From the path and the 16-hex-digit fingerprint as the notice prints them; `None` for
+    /// any other fingerprint text.
+    pub fn from_notice(path: &str, fingerprint_hex: &str) -> Option<Self> {
+        let b = fingerprint_hex.as_bytes();
+        if b.len() != 16 {
+            return None;
+        }
+        let mut fp = [0u8; 8];
+        for (i, pair) in b.as_chunks::<2>().0.iter().enumerate() {
+            fp[i] = hex_val(pair[0])? << 4 | hex_val(pair[1])?;
+        }
+        Some(Self {
+            path_tag: path_tag(path),
+            fp,
+        })
+    }
+
+    /// True when this fingerprint was recorded for `path`.
+    pub fn is_for(&self, path: &str) -> bool {
+        self.path_tag == path_tag(path)
+    }
+
+    /// The fingerprint as the notices print it (16 lowercase hex digits).
+    pub fn hex(&self) -> String {
+        self.fp.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+fn path_tag(path: &str) -> [u8; 8] {
+    let mut tag = [0u8; 8];
+    tag.copy_from_slice(&blake3::hash(path.as_bytes()).as_bytes()[..8]);
+    tag
+}
+
 /// Decoded contents of one seal state slot.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SealState {
@@ -371,6 +423,10 @@ pub struct SealState {
     pub key: [u8; 32],
     /// Seed fingerprint.
     pub fingerprint: [u8; 16],
+    /// Fingerprint of the manifest the daemon last logged (version 2 slots; `None` in version 1).
+    pub manifest_fp: Option<BaselineFp>,
+    /// Fingerprint of the hardware baseline the daemon last logged (version 2 slots).
+    pub hardware_fp: Option<BaselineFp>,
 }
 
 impl fmt::Debug for SealState {
@@ -430,8 +486,8 @@ impl fmt::Display for SealStateError {
 
 impl std::error::Error for SealStateError {}
 
-fn check_value(slot: &[u8]) -> [u8; 16] {
-    let mut full = blake3::derive_key(SEAL_STATE_CONTEXT, &slot[..CHECKED_LEN]);
+fn check_value(slot: &[u8], checked_len: usize) -> [u8; 16] {
+    let mut full = blake3::derive_key(SEAL_STATE_CONTEXT, &slot[..checked_len]);
     let mut c = [0u8; 16];
     c.copy_from_slice(&full[..16]);
     wipe(&mut full);
@@ -444,7 +500,7 @@ fn rd_u64(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(a)
 }
 
-/// Serialize `s` into a 128-byte slot (little-endian integers).
+/// Serialize `s` into a version 2 slot (little-endian integers).
 pub fn encode_slot(s: &SealState) -> [u8; SLOT_LEN] {
     let mut b = [0u8; SLOT_LEN];
     b[0..4].copy_from_slice(SLOT_MAGIC);
@@ -457,21 +513,54 @@ pub fn encode_slot(s: &SealState) -> [u8; SLOT_LEN] {
     b[48..56].copy_from_slice(&s.last_segment.to_le_bytes());
     b[56..88].copy_from_slice(&s.key);
     b[88..104].copy_from_slice(&s.fingerprint);
-    let c = check_value(&b);
-    b[104..120].copy_from_slice(&c);
+    if let Some(m) = &s.manifest_fp {
+        b[104..112].copy_from_slice(&m.fp);
+        b[112..120].copy_from_slice(&m.path_tag);
+        b[136] |= FLAG_MANIFEST;
+    }
+    if let Some(h) = &s.hardware_fp {
+        b[120..128].copy_from_slice(&h.fp);
+        b[128..136].copy_from_slice(&h.path_tag);
+        b[136] |= FLAG_HARDWARE;
+    }
+    let c = check_value(&b, CHECKED_LEN);
+    b[144..160].copy_from_slice(&c);
     b
 }
 
-/// Parse a slot; `None` when magic, version or check value is wrong (an
-/// all-zero slot is therefore invalid).
+fn baseline_at(b: &[u8], at: usize) -> BaselineFp {
+    let mut fp = [0u8; 8];
+    fp.copy_from_slice(&b[at..at + 8]);
+    let mut path_tag = [0u8; 8];
+    path_tag.copy_from_slice(&b[at + 8..at + 16]);
+    BaselineFp { path_tag, fp }
+}
+
+/// Parse a slot of version 1 or 2; `None` when magic, version or check value is wrong (an
+/// all-zero slot is therefore invalid). Version 1 slots carry no baseline fingerprints.
 pub fn decode_slot(b: &[u8; SLOT_LEN]) -> Option<SealState> {
     // Locals holding key bytes are wiped before returning.
-    if &b[0..4] != SLOT_MAGIC || b[4] != SLOT_VERSION {
+    if &b[0..4] != SLOT_MAGIC {
         return None;
     }
-    if check_value(b)[..] != b[104..120] {
-        return None;
-    }
+    let (manifest_fp, hardware_fp) = match b[4] {
+        SLOT_VERSION_V1 => {
+            if check_value(b, CHECKED_LEN_V1)[..] != b[104..120] {
+                return None;
+            }
+            (None, None)
+        }
+        SLOT_VERSION => {
+            if check_value(b, CHECKED_LEN)[..] != b[144..160] {
+                return None;
+            }
+            (
+                (b[136] & FLAG_MANIFEST != 0).then(|| baseline_at(b, 104)),
+                (b[136] & FLAG_HARDWARE != 0).then(|| baseline_at(b, 120)),
+            )
+        }
+        _ => return None,
+    };
     let mut epoch_len = [0u8; 4];
     epoch_len.copy_from_slice(&b[16..20]);
     let mut key = [0u8; 32];
@@ -487,6 +576,8 @@ pub fn decode_slot(b: &[u8; SLOT_LEN]) -> Option<SealState> {
         last_segment: rd_u64(b, 48),
         key,
         fingerprint,
+        manifest_fp,
+        hardware_fp,
     };
     wipe(&mut key);
     Some(st)
@@ -530,6 +621,8 @@ pub fn initial_file(seed: &Seed, epoch_len_s: u32, now_ns: u64) -> Vec<u8> {
         last_segment: 0,
         key: *k0.key_bytes(),
         fingerprint: seed.fingerprint(),
+        manifest_fp: None,
+        hardware_fp: None,
     };
     let mut file = vec![0u8; FILE_LEN];
     let mut slot = encode_slot(&st);

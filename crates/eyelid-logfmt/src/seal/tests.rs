@@ -18,7 +18,13 @@ fn state(gen: u64) -> SealState {
         last_segment: 6,
         key: [9; 32],
         fingerprint: [8; 16],
+        manifest_fp: None,
+        hardware_fp: None,
     }
+}
+
+fn baseline(path: &str, hex: &str) -> BaselineFp {
+    BaselineFp::from_notice(path, hex).unwrap()
 }
 
 fn file_of(a: &SealState, b: &SealState) -> Vec<u8> {
@@ -173,9 +179,17 @@ fn ratchet_never_moves_backwards() {
 
 #[test]
 fn slot_layout_is_pinned_and_round_trips() {
-    let st = state(7);
+    let mut st = state(7);
+    st.manifest_fp = Some(BaselineFp {
+        path_tag: [3; 8],
+        fp: [1; 8],
+    });
+    st.hardware_fp = Some(BaselineFp {
+        path_tag: [4; 8],
+        fp: [2; 8],
+    });
     let slot = encode_slot(&st);
-    assert_eq!(slot[0..5], *b"EYSK\x01");
+    assert_eq!(slot[0..5], *b"EYSK\x02");
     assert_eq!(slot[5..8], [0; 3]);
     assert_eq!(slot[8..16], 7u64.to_le_bytes());
     assert_eq!(slot[16..20], 900u32.to_le_bytes());
@@ -186,10 +200,59 @@ fn slot_layout_is_pinned_and_round_trips() {
     assert_eq!(slot[48..56], 6u64.to_le_bytes());
     assert_eq!(slot[56..88], [9; 32]);
     assert_eq!(slot[88..104], [8; 16]);
-    // Check value over bytes 0..104, computed once from the current implementation.
-    assert_eq!(hex(&slot[104..120]), "aa2cb4bff04e97b3b6dc30ca42bbea9f");
-    assert_eq!(slot[120..], [0; 8]);
+    assert_eq!(slot[104..112], [1; 8]);
+    assert_eq!(slot[112..120], [3; 8]);
+    assert_eq!(slot[120..128], [2; 8]);
+    assert_eq!(slot[128..136], [4; 8]);
+    assert_eq!(slot[136], 3);
+    assert_eq!(slot[137..144], [0; 7]);
     assert_eq!(decode_slot(&slot).unwrap(), st);
+    assert_eq!(decode_slot(&encode_slot(&state(1))).unwrap(), state(1));
+}
+
+#[test]
+fn version_1_slot_decodes_without_baselines() {
+    // A slot as the previous release wrote it: 128 bytes, check value over 0..104.
+    let st = state(7);
+    let mut slot = [0u8; SLOT_LEN];
+    slot[0..5].copy_from_slice(b"EYSK\x01");
+    slot[8..16].copy_from_slice(&7u64.to_le_bytes());
+    slot[16..20].copy_from_slice(&900u32.to_le_bytes());
+    slot[24..32].copy_from_slice(&123u64.to_le_bytes());
+    slot[32..40].copy_from_slice(&4u64.to_le_bytes());
+    slot[40..48].copy_from_slice(&5u64.to_le_bytes());
+    slot[48..56].copy_from_slice(&6u64.to_le_bytes());
+    slot[56..88].copy_from_slice(&[9; 32]);
+    slot[88..104].copy_from_slice(&[8; 16]);
+    assert_eq!(decode_slot(&slot), None, "check value still missing");
+    let check = check_value(&slot, 104);
+    slot[104..120].copy_from_slice(&check);
+    assert_eq!(hex(&slot[104..120]), "aa2cb4bff04e97b3b6dc30ca42bbea9f");
+    assert_eq!(decode_slot(&slot).unwrap(), st);
+}
+
+#[test]
+fn check_value_covers_the_baseline_fingerprints() {
+    let mut st = state(1);
+    st.manifest_fp = Some(baseline("/etc/eyelid/manifest.toml", "0123456789abcdef"));
+    st.hardware_fp = Some(baseline("/etc/eyelid/hw.toml", "fedcba9876543210"));
+    let slot = encode_slot(&st);
+    assert_eq!(decode_slot(&slot).unwrap(), st);
+    for at in [104, 112, 120, 128, 136] {
+        let mut bad = slot;
+        bad[at] ^= 1;
+        assert!(decode_slot(&bad).is_none(), "byte {at} is not covered");
+    }
+}
+
+#[test]
+fn baseline_fp_binds_the_path_and_the_notice_text() {
+    let fp = baseline("/etc/eyelid/manifest.toml", "0123456789abcdef");
+    assert!(fp.is_for("/etc/eyelid/manifest.toml"));
+    assert!(!fp.is_for("/etc/eyelid/other.toml"));
+    assert_eq!(fp.hex(), "0123456789abcdef");
+    assert!(BaselineFp::from_notice("/m", "0123").is_none());
+    assert!(BaselineFp::from_notice("/m", "0123456789abcdeg").is_none());
 }
 
 #[test]

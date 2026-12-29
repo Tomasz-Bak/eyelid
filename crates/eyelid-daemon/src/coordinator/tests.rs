@@ -1530,7 +1530,9 @@ fn startup_compares_the_manifest_with_the_newest_segments_last_notice() {
 
     // No log directory contents, no baseline.
     std::fs::create_dir_all(&logs).unwrap();
-    assert!(baseline_alerts(&logs, &loaded, Path::new("/"), &test_identity(), me()).is_empty());
+    assert!(
+        baseline_alerts(&logs, &loaded, Path::new("/"), &test_identity(), me(), None).is_empty()
+    );
 
     let (stream, _) = binary_stream(&s);
     // A segment with no notice for this manifest, or one for another file: no baseline.
@@ -1539,7 +1541,9 @@ fn startup_compares_the_manifest_with_the_newest_segments_last_notice() {
         NoticeCategory::Manifest,
         "manifest /other/manifest.b3: 1 entries, fingerprint 0123456789abcdef",
     );
-    assert!(baseline_alerts(&logs, &loaded, Path::new("/"), &test_identity(), me()).is_empty());
+    assert!(
+        baseline_alerts(&logs, &loaded, Path::new("/"), &test_identity(), me(), None).is_empty()
+    );
 
     // The last notice for this path wins; an unchanged file raises nothing.
     stream.notice(
@@ -1550,14 +1554,16 @@ fn startup_compares_the_manifest_with_the_newest_segments_last_notice() {
         ),
     );
     stream.notice(NoticeCategory::Manifest, &loaded.notice());
-    assert!(baseline_alerts(&logs, &loaded, Path::new("/"), &test_identity(), me()).is_empty());
+    assert!(
+        baseline_alerts(&logs, &loaded, Path::new("/"), &test_identity(), me(), None).is_empty()
+    );
 
     // A different fingerprint means the file changed while the daemon was down.
     s.file("manifest.b3", &format!("{}  /usr/bin/ssh\n", hex("22")));
     let mut notices = Vec::new();
     let (_, now, _) = load_rules(&quiet_config(Some(&rules), None), &mut notices).unwrap();
     let now = now.unwrap();
-    let alerts = baseline_alerts(&logs, &now, Path::new("/"), &test_identity(), me());
+    let alerts = baseline_alerts(&logs, &now, Path::new("/"), &test_identity(), me(), None);
     assert_eq!(alerts.len(), 1);
     assert_eq!(alerts[0].rule, "manifest_change");
     assert_eq!(alerts[0].severity, Severity::Critical);
@@ -1571,8 +1577,8 @@ fn startup_compares_the_manifest_with_the_newest_segments_last_notice() {
 }
 
 #[test]
-fn only_the_newest_segment_is_the_baseline() {
-    let s = Scratch::new("mc-newest");
+fn startup_walks_back_to_the_newest_segment_that_has_the_notice() {
+    let s = Scratch::new("mc-walk-back");
     let manifest = s.file("manifest.b3", &format!("{}  /usr/bin/ssh\n", hex("11")));
     let rules = rules_toml(&s, &manifest);
     let mut notices = Vec::new();
@@ -1586,11 +1592,148 @@ fn only_the_newest_segment_is_the_baseline() {
             manifest.display()
         ),
     );
-    // A newer segment that holds no notice hides the older one's.
+    // Newer segments without a notice for this manifest do not hide the older one's.
     let logs = s.path("log");
-    let newer = std::fs::File::create(logs.join(segment_name(2))).unwrap();
-    drop(newer);
-    assert!(baseline_alerts(&logs, &loaded, Path::new("/"), &test_identity(), me()).is_empty());
+    std::fs::File::create(logs.join(segment_name(2))).unwrap();
+    std::fs::write(logs.join(segment_name(3)), b"not frames").unwrap();
+    let alerts = baseline_alerts(&logs, &loaded, Path::new("/"), &test_identity(), me(), None);
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].detail("old"), Some("0123456789abcdef"));
+    assert_eq!(alerts[0].detail("new"), Some(loaded.fingerprint.as_str()));
+}
+
+fn sealed_fp(path: &Path, fingerprint: &str) -> Option<BaselineFp> {
+    BaselineFp::from_notice(&path.to_string_lossy(), fingerprint)
+}
+
+#[test]
+fn seal_state_fingerprint_is_the_baseline_when_the_log_has_none() {
+    let s = Scratch::new("mc-sealed");
+    let manifest = s.file("manifest.b3", &format!("{}  /usr/bin/ssh\n", hex("11")));
+    let rules = rules_toml(&s, &manifest);
+    let mut notices = Vec::new();
+    let (_, loaded, _) = load_rules(&quiet_config(Some(&rules), None), &mut notices).unwrap();
+    let loaded = loaded.unwrap();
+    let logs = s.path("log");
+    std::fs::create_dir_all(&logs).unwrap();
+    let run = |sealed| {
+        baseline_alerts(
+            &logs,
+            &loaded,
+            Path::new("/"),
+            &test_identity(),
+            me(),
+            sealed,
+        )
+    };
+
+    assert!(run(sealed_fp(&manifest, &loaded.fingerprint)).is_empty());
+    // The configured path changed: the old file's fingerprint is not this one's baseline.
+    assert!(run(sealed_fp(&s.path("other.b3"), "0123456789abcdef")).is_empty());
+    let alerts = run(sealed_fp(&manifest, "0123456789abcdef"));
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].rule, "manifest_change");
+    assert_eq!(alerts[0].severity, Severity::Critical);
+    assert_eq!(
+        alerts[0].summary,
+        "manifest changed while eyelidd was not running"
+    );
+    assert_eq!(alerts[0].detail("old"), Some("0123456789abcdef"));
+
+    // A notice in the log is the baseline; the seal state is only the fallback.
+    let (stream, _) = binary_stream(&s);
+    stream.notice(NoticeCategory::Manifest, &loaded.notice());
+    assert!(run(sealed_fp(&manifest, "0123456789abcdef")).is_empty());
+}
+
+#[test]
+fn seal_state_fingerprint_is_the_hardware_baseline_when_the_log_has_none() {
+    let s = Scratch::new("hw-sealed");
+    let baseline = s.path("hardware.toml");
+    let rules = hardware_rules_toml(&s, &baseline);
+    write_baseline(&baseline, &[pci_item("0000:00:1f.3")], "alice");
+    let mut notices = Vec::new();
+    let (_, _, hw) = load_rules(&hw_config(&rules), &mut notices).unwrap();
+    let source = hw.source.unwrap();
+    let logs = s.path("log");
+    std::fs::create_dir_all(&logs).unwrap();
+
+    assert!(
+        hardware_baseline_alerts(&logs, &source, sealed_fp(&baseline, &source.fingerprint))
+            .is_empty()
+    );
+    let alerts = hardware_baseline_alerts(&logs, &source, sealed_fp(&baseline, "0123456789abcdef"));
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].rule, "hardware_baseline_change");
+    assert_eq!(alerts[0].severity, Severity::Critical);
+    assert_eq!(alerts[0].detail("old"), Some("0123456789abcdef"));
+}
+
+/// A seal state that has started segments up to `last_segment`.
+fn store_at(s: &Scratch, last_segment: u64) -> SealStore {
+    let seed = eyelid_logfmt::seal::Seed::from_hex(&"cd".repeat(32)).unwrap();
+    let mut store = SealStore::create_for_test(&s.path("seal.key"), &seed, 900, 0);
+    store.begin_run(0, last_segment).unwrap();
+    store
+}
+
+#[test]
+fn startup_alerts_when_the_log_lost_segments_the_seal_state_has_seen() {
+    let s = Scratch::new("history");
+    let logs = s.path("log");
+    std::fs::create_dir_all(&logs).unwrap();
+    let mut config = quiet_config(None, None);
+    config.format = OutputFormat::Binary;
+    config.log.dir = Some(logs.clone());
+    let store = store_at(&s, 5);
+    let identity = test_identity();
+    let alerts = |config: &DaemonConfig, store: Option<&SealStore>| {
+        startup_alerts(config, None, None, store, &identity)
+    };
+
+    // The directory was emptied.
+    let found = alerts(&config, Some(&store));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].rule, "log_history_missing");
+    assert_eq!(found[0].severity, Severity::Critical);
+    assert_eq!(
+        found[0].summary,
+        "log history missing while eyelidd was not running"
+    );
+    assert_eq!(found[0].detail("last_segment"), Some("5"));
+    assert_eq!(found[0].detail("newest_present"), Some("0"));
+
+    // Only older segments are left.
+    std::fs::write(logs.join(segment_name(3)), b"").unwrap();
+    let found = alerts(&config, Some(&store));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].detail("newest_present"), Some("3"));
+
+    // The newest segment is there; a newer one than the state knows is no loss either.
+    std::fs::write(logs.join(segment_name(5)), b"").unwrap();
+    assert!(alerts(&config, Some(&store)).is_empty());
+    std::fs::write(logs.join(segment_name(6)), b"").unwrap();
+    assert!(alerts(&config, Some(&store)).is_empty());
+
+    // Without a seal key (or in stdout mode) nothing is known to be missing.
+    std::fs::remove_file(logs.join(segment_name(6))).unwrap();
+    std::fs::remove_file(logs.join(segment_name(5))).unwrap();
+    assert!(alerts(&config, None).is_empty());
+    config.log.dir = None;
+    assert!(alerts(&config, Some(&store)).is_empty());
+}
+
+#[test]
+fn a_fresh_seal_state_over_an_empty_log_is_not_a_loss() {
+    let s = Scratch::new("history-fresh");
+    let logs = s.path("log");
+    std::fs::create_dir_all(&logs).unwrap();
+    let mut config = quiet_config(None, None);
+    config.format = OutputFormat::Binary;
+    config.log.dir = Some(logs);
+    let seed = eyelid_logfmt::seal::Seed::from_hex(&"cd".repeat(32)).unwrap();
+    let store = SealStore::create_for_test(&s.path("seal.key"), &seed, 900, 0);
+    assert!(startup_alerts(&config, None, None, Some(&store), &test_identity()).is_empty());
 }
 
 #[test]
@@ -1766,7 +1909,7 @@ fn startup_reports_a_refresh_made_while_stopped_per_entry_when_prev_is_the_logge
                 .unwrap();
         }
         let logs = s.path("log");
-        let alerts = baseline_alerts(&logs, &loaded, &root, &test_identity(), me());
+        let alerts = baseline_alerts(&logs, &loaded, &root, &test_identity(), me(), None);
         assert_eq!(loaded.path, manifest);
         let mut found: Vec<_> = alerts
             .into_iter()
@@ -1797,7 +1940,14 @@ fn startup_reports_a_refresh_made_while_stopped_per_entry_when_prev_is_the_logge
     let root = host_with(&s, &[(TOP, a), (LOG, b)]);
     let (loaded, _) = restart_over(&s, &before, &after);
     std::fs::write(s.path("manifest.b3.prev"), &before).unwrap();
-    let alerts = baseline_alerts(&s.path("log"), &loaded, &root, &test_identity(), me() + 1);
+    let alerts = baseline_alerts(
+        &s.path("log"),
+        &loaded,
+        &root,
+        &test_identity(),
+        me() + 1,
+        None,
+    );
     assert_eq!(alerts.len(), 1);
     assert_eq!(alerts[0].severity, Severity::Critical);
 }
@@ -1918,16 +2068,16 @@ fn startup_compares_the_hardware_baseline_with_the_newest_segments_last_notice()
     let before = before.source.unwrap();
     let logs = s.path("log");
     std::fs::create_dir_all(&logs).unwrap();
-    assert!(hardware_baseline_alerts(&logs, &before).is_empty());
+    assert!(hardware_baseline_alerts(&logs, &before, None).is_empty());
 
     let (stream, _) = binary_stream(&s);
     stream.notice(
         NoticeCategory::HardwareBaseline,
         "hardware baseline /other/hardware.toml: 1 entries, fingerprint 0123456789abcdef",
     );
-    assert!(hardware_baseline_alerts(&logs, &before).is_empty());
+    assert!(hardware_baseline_alerts(&logs, &before, None).is_empty());
     stream.notice(NoticeCategory::HardwareBaseline, &before.notice());
-    assert!(hardware_baseline_alerts(&logs, &before).is_empty());
+    assert!(hardware_baseline_alerts(&logs, &before, None).is_empty());
 
     // Edited while the daemon was stopped.
     write_baseline(
@@ -1938,7 +2088,7 @@ fn startup_compares_the_hardware_baseline_with_the_newest_segments_last_notice()
     let mut notices = Vec::new();
     let (_, _, after) = load_rules(&hw_config(&rules), &mut notices).unwrap();
     let after = after.source.unwrap();
-    let alerts = hardware_baseline_alerts(&logs, &after);
+    let alerts = hardware_baseline_alerts(&logs, &after, None);
     assert_eq!(alerts.len(), 1);
     assert_eq!(alerts[0].rule, "hardware_baseline_change");
     assert_eq!(alerts[0].severity, Severity::Critical);
@@ -1959,7 +2109,7 @@ fn startup_compares_the_hardware_baseline_with_the_newest_segments_last_notice()
             baseline.display()
         ),
     );
-    assert!(hardware_baseline_alerts(&logs, &after).is_empty());
+    assert!(hardware_baseline_alerts(&logs, &after, None).is_empty());
 }
 
 #[test]

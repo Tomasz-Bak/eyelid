@@ -256,6 +256,12 @@ pub(crate) struct BinarySink {
     notices: NoticePolicy,
 }
 
+/// The fingerprint a `<prefix><path>: <N> entries, fingerprint <hex>` notice prints.
+fn notice_baseline(prefix: &str, message: &str) -> Option<eyelid_logfmt::seal::BaselineFp> {
+    let (path, fingerprint) = super::parse_fingerprint_notice(prefix, message)?;
+    eyelid_logfmt::seal::BaselineFp::from_notice(path, fingerprint)
+}
+
 fn saturating_u32(v: impl TryInto<u32>) -> u32 {
     v.try_into().unwrap_or(u32::MAX)
 }
@@ -684,7 +690,13 @@ impl Stream {
     /// (startup writes it with the other startup notices).
     pub(super) fn remember_manifest_notice(&self, message: String) {
         if let Stream::Binary(sink) = self {
-            Self::sink(sink).manifest_notice = Some(message);
+            let mut sink = Self::sink(sink);
+            if let (Some(store), Some(fp)) =
+                (&mut sink.store, notice_baseline("manifest ", &message))
+            {
+                store.set_manifest_fp(fp);
+            }
+            sink.manifest_notice = Some(message);
         }
     }
 
@@ -692,13 +704,28 @@ impl Stream {
     pub(super) fn manifest_notice(&self, message: &str) {
         self.remember_manifest_notice(message.to_owned());
         self.notice(NoticeCategory::Manifest, message);
+        self.persist_seal();
+    }
+
+    /// Saves the seal state now (binary only): the fingerprints a notice just logged.
+    fn persist_seal(&self) {
+        if let Stream::Binary(sink) = self {
+            Self::sink(sink).persist_seal();
+        }
     }
 
     /// Records the hardware baseline notice repeated at every segment rotation, without
     /// writing it now.
     pub(super) fn remember_hardware_notice(&self, message: String) {
         if let Stream::Binary(sink) = self {
-            Self::sink(sink).hardware_notice = Some(message);
+            let mut sink = Self::sink(sink);
+            if let (Some(store), Some(fp)) = (
+                &mut sink.store,
+                notice_baseline("hardware baseline ", &message),
+            ) {
+                store.set_hardware_fp(fp);
+            }
+            sink.hardware_notice = Some(message);
         }
     }
 
@@ -706,6 +733,7 @@ impl Stream {
     pub(super) fn hardware_notice(&self, message: &str) {
         self.remember_hardware_notice(message.to_owned());
         self.notice(NoticeCategory::HardwareBaseline, message);
+        self.persist_seal();
     }
 
     /// A kernel device event or rescan finding: a `device_event` frame, or a line in ANSI mode.
@@ -748,6 +776,8 @@ impl Stream {
         for (category, message) in startup_notices {
             self.notice(category, &message);
         }
+        // The startup notices carry the fingerprints the seal state keeps.
+        self.persist_seal();
         // `begin_run` already saved the new run counter, and the keeper already deleted the
         // retired files durably: the frames recording both go to disk now, not at the first
         // persist, so a power cut cannot leave a run-counter gap or unaccounted retirements.
