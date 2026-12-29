@@ -313,7 +313,7 @@ Default: 5000; must be greater than 0.
 How long after that an unanswered query is still remembered.
 A response to it arriving in this window, repeating its question, is logged as
 its late answer (a second event for the query, flagged late, with the real latency) instead
-of as an unsolicited response.
+of as an unsolicited response; the DNS rules do not judge it again.
 Default: 30000; 0 turns it off; at most 600000.
 .SS [devices]
 Hardware inventory and device monitoring (reads sysfs only; see
@@ -758,7 +758,9 @@ by
 (the entries owned by that package) or by
 .B \-\-all
 (every entry whose file differs).
-A path that is not listed is refused; use
+Without
+.BR \-\-installed ,
+a path that is not listed is refused; use
 .BR add .
 .TP
 .B add
@@ -875,7 +877,9 @@ Do not reload the daemon.
 Print usage.
 .PP
 Without
-.BR \-\-force ,
+.B \-\-force
+or
+.BR \-\-installed ,
 each file is checked against the package database: dpkg
 .RI ( *.md5sums ),
 portage
@@ -918,7 +922,7 @@ else the invoking user; the basis is
 .B forced
 (\fB\-\-force\fR) or
 .B initial
-(never written by the installer, which keeps the generated manifest plain).
+(never written by the installer, which generates the manifest plain).
 A removal appends
 .B "#@ removed path=\fIPATH\fB changed=\&... by=\&... basis=\&... reason=\&..."
 at the end of the file, with basis
@@ -960,7 +964,9 @@ the last two followed by a colon and the reason;
 always
 .B unavailable
 for rpm, which the daemon does not re\-verify).
-The daemon re\-checks the annotation against the package database at reload.
+The daemon re\-checks the annotation against the package database at reload, and at
+start for a change judged against
+.IR manifest.b3.prev .
 Severity is
 .B medium
 when the entry has a verified basis that the daemon confirmed or could not
@@ -1007,6 +1013,10 @@ Use
 .B \-\-force
 only for files no package owns, after checking them yourself, and expect a
 critical alert.
+eyelid's own binaries:
+.B install.sh
+refreshes them with
+.BR \-\-installed .
 Do not regenerate the whole manifest with
 .BR "eyelidd \-\-hash" :
 that records whatever is on disk, a trojaned binary included.
@@ -1601,6 +1611,9 @@ changes it.
 .I /etc/eyelid/manifest.b3.prev
 The manifest as it was before the last
 .BR "eyelidd manifest" " write."
+Read at start to judge a change made while the daemon was stopped; see
+.BR "MANIFEST MAINTENANCE" ,
+Alerts.
 .TP
 .I /usr/local/libexec/eyelid/manifest\-refresh
 Package\-manager hook (see

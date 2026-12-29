@@ -100,22 +100,22 @@ fi
 
 # 3. Pre-flight checks (no system changes yet)
 if [ ! -f "$RELEASE/eyelidd" ]; then
-    echo "install.sh: missing $RELEASE/eyelidd; build first: cargo build --release -p eyelid-daemon -p eyelid-top -p eyelid-log -p eyelid-notify" >&2
+    echo "install.sh: missing $RELEASE/eyelidd; build first: cargo build --release --locked -p eyelid-daemon -p eyelid-top -p eyelid-log -p eyelid-notify -p eyelid-init" >&2
     exit 1
 fi
 
 if [ ! -f "$RELEASE/eyelid-top" ]; then
-    echo "install.sh: missing $RELEASE/eyelid-top; build first: cargo build --release -p eyelid-daemon -p eyelid-top -p eyelid-log -p eyelid-notify" >&2
+    echo "install.sh: missing $RELEASE/eyelid-top; build first: cargo build --release --locked -p eyelid-daemon -p eyelid-top -p eyelid-log -p eyelid-notify -p eyelid-init" >&2
     exit 1
 fi
 
 if [ ! -f "$RELEASE/eyelid-log" ]; then
-    echo "install.sh: missing $RELEASE/eyelid-log; build first: cargo build --release -p eyelid-daemon -p eyelid-top -p eyelid-log -p eyelid-notify" >&2
+    echo "install.sh: missing $RELEASE/eyelid-log; build first: cargo build --release --locked -p eyelid-daemon -p eyelid-top -p eyelid-log -p eyelid-notify -p eyelid-init" >&2
     exit 1
 fi
 
 if [ ! -f "$RELEASE/eyelid-notify" ]; then
-    echo "install.sh: missing $RELEASE/eyelid-notify; build first: cargo build --release -p eyelid-daemon -p eyelid-top -p eyelid-log -p eyelid-notify" >&2
+    echo "install.sh: missing $RELEASE/eyelid-notify; build first: cargo build --release --locked -p eyelid-daemon -p eyelid-top -p eyelid-log -p eyelid-notify -p eyelid-init" >&2
     exit 1
 fi
 
@@ -131,7 +131,7 @@ for b in eyelidd eyelid-top eyelid-log eyelid-notify eyelid-init; do
     done
 done
 if [ -n "$STALE" ]; then
-    echo "install.sh: $RELEASE has binaries older than the sources:$STALE; rebuild first: cargo build --release -p eyelid-daemon -p eyelid-top -p eyelid-log -p eyelid-notify -p eyelid-init" >&2
+    echo "install.sh: $RELEASE has binaries older than the sources:$STALE; rebuild first: cargo build --release --locked -p eyelid-daemon -p eyelid-top -p eyelid-log -p eyelid-notify -p eyelid-init" >&2
     exit 1
 fi
 

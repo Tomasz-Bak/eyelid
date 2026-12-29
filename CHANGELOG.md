@@ -10,20 +10,10 @@ under **Changed** with the migration path.
 
 ### Added
 
-- `log_tamper`: an actor that already exited is named from the exec the eBPF taps recorded
-  (kept 30 s after its exit) instead of `pid N ?`.
-- Hardware: a USB network interface's `parent` carries the adapter's serial
-  (`usb:<vid>:<pid>:<serial>`, the USB item's key), so `eyelid-top` names each of two identical
-  adapters after its own device. Migration: accept the changed `net` entries once,
-  `eyelidd hardware accept --all --class net --reason "parent carries the USB serial"`.
 - `install.sh --default-config`: replaces `eyelid.toml`, `rules.toml`, `notify.toml` and, under
   OpenRC, `/etc/conf.d/eyelidd` and `/etc/conf.d/eyelid-notify` with the shipped defaults; each
   previous file is kept as `<file>.<UTC timestamp>` (owner and mode preserved). A failed
   validation restores the previous files.
-- Upgrades no longer raise `hash_mismatch` for eyelid's own binaries: with a kept manifest,
-  `install.sh` stops `eyelidd`, replaces the binaries, refreshes their entries with
-  `eyelidd manifest refresh --installed` and starts it again (one medium `manifest_change` per
-  changed binary).
 - `install.sh` builds the release binaries first (`cargo build --release --locked` as the
   repository's owner; cargo rebuilds only what changed). `--no-build` installs the existing build
   and refuses a binary older than one of its sources (cargo's `<bin>.d` dep-info).
@@ -34,9 +24,6 @@ under **Changed** with the migration path.
   executable): medium `manifest_change` when it holds, critical otherwise. A manifest changed while
   the daemon was stopped is judged per entry against `manifest.b3.prev` when that file has the last
   logged fingerprint, instead of one critical alert.
-- Sample configs `init/eyelid.toml`, `init/rules.toml`, `init/notify.toml`: comments cut to a line
-  or two per rule or key; rationale and procedures are in eyelidd(8) and eyelid-notify(1). No key
-  or default changed. Existing installs keep their files; `install.sh --default-config` swaps them.
 - `[notices]` in `eyelid.toml`: every daemon notice has a category (`taps`, `exe_helper`, `log`,
   `seal`, `devices`, `hardware_baseline`, `manifest`, `rules`, `dns_observer`, `dns_resolvers`;
   listed in eyelidd(8)) and the operator sets its severity per category (`low|medium|high|critical`,
@@ -78,10 +65,11 @@ under **Changed** with the migration path.
   older logs with it false and keep the previous snapshot rule.
 - Log format: `dns_query` flag bit 5 (`late`) marks the answer that arrives within
   `late_window_ms` after its query was logged unanswered (`[late]` in text output). The format
-  version stays 1; 0.2.x readers reject a frame with the bit set, as for kinds 15 and 16, and
-  current readers still read older logs. `eyelid-log summary` counts such an answer under
-  `late answers`, not as a second query; `eyelid-top` marks the row `LATE` and does not count it
-  again; the DNS rules do not judge it a second time.
+  version stays 1; 0.2.x readers reject a frame with the bit set (as for the new `notice` payload;
+  upgrade readers with the daemon), and current readers still read older logs.
+  `eyelid-log summary` counts such an answer under `late answers`, not as a second query;
+  `eyelid-top` marks the row `LATE` and does not count it again; the DNS rules do not judge it a
+  second time.
 - Log format: the `notice` frame carries a category and a severity after the message. The
   format version stays 1; readers of 0.2.x (`eyelid-log`, `eyelid-top`, `eyelid-notify`) reject
   the new frames, so upgrade them together with the daemon. Current readers still read 0.2.x
@@ -95,9 +83,11 @@ under **Changed** with the migration path.
   without exec: zygotes, `dhcpcd`, `supervise-daemon`). They were unknown to `eyelid-top` and
   `eyelid-log` before.
 - Hardware items record more of their identity: `pci` gains `driver` (the bound driver) and
-  `net` gains `parent` (`pci:<slot>`, `usb:<vid>:<pid>[:<serial>]`, else `<subsystem>:<name>`). A PCI
-  bind or unbind now rescans the class, so rebinding a device to another driver (`vfio-pci`)
-  raises `hardware_change` at once instead of at the next periodic rescan. **Migration:**
+  `net` gains `parent` (`pci:<slot>`; `usb:<vid>:<pid>:<serial>`, the USB item's key, or
+  `usb:<vid>:<pid>` without a serial, so `eyelid-top` names each of two identical adapters after
+  its own device; else `<subsystem>:<name>`). A PCI bind or unbind now rescans the class, so
+  rebinding a device to another driver (`vfio-pci`) raises `hardware_change` at once instead of at
+  the next periodic rescan. **Migration:**
   existing baselines lack these attributes, so every bound PCI device and every physical
   network interface reports `changed` after the upgrade; review `sudo eyelidd hardware diff`,
   then `sudo eyelidd hardware accept --all --class pci --class net --reason "new hardware attributes"`.
@@ -114,9 +104,18 @@ under **Changed** with the migration path.
   connections. DNS and event lists get the history's newest rows first; per-domain counts add up.
   The header counters `exec`, `exit`, `sock`, `dns` and `enc-dns` include the history too, so they
   match the tabs (they counted only what the log delivered since start).
+- Sample configs `init/eyelid.toml`, `init/rules.toml`, `init/notify.toml`: comments cut to a line
+  or two per rule or key; rationale and procedures are in eyelidd(8) and eyelid-notify(1). No key
+  or default changed. Existing installs keep their files; `install.sh --default-config` swaps them.
 
 ### Fixed
 
+- Upgrades no longer raise `hash_mismatch` for eyelid's own binaries: with a kept manifest,
+  `install.sh` stops `eyelidd`, replaces the binaries, refreshes their entries with
+  `eyelidd manifest refresh --installed` and starts it again (one medium `manifest_change` per
+  changed binary).
+- `log_tamper`: an actor that already exited is named from the exec the eBPF taps recorded
+  (kept 30 s after its exit) instead of `pid N ?`.
 - `eyelid-top`: a process that started after every surviving process and exited while no
   daemon ran no longer stays listed after a restart that loaded new taps.
 - DNS exchanges of short-lived clients (`dig`) are attributed to the client's PID: a process's

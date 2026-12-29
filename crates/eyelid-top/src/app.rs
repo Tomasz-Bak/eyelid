@@ -54,7 +54,7 @@ const HELP: &[&str] = &[
     "Processes, Connections",
     "  Enter report of the process   t timeline",
     "DNS",
-    "  LATE marks the answer to a query already listed unanswered (not counted again)",
+    "  Left/Right switch pane   LATE: answer to a query listed unanswered (not counted again)",
     "",
     "Anywhere",
     "  S log summary of the current system boot   p pause   ? this help   q or Ctrl-C quit",

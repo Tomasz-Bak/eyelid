@@ -266,6 +266,12 @@ Colour the output with ANSI badges.
 Stop after
 .I N
 records.
+.PP
+A DNS line ends in
+.B [unsolicited]
+(a response without a seen query) or
+.B [late]
+(the answer to a query already logged unanswered).
 .SS summary
 .TP
 .BI \-\-top " N"
@@ -276,6 +282,8 @@ The Notices section lists each daemon notice as
 .RI [ category
 .IR severity ]
 followed by the message.
+DNS anomalies counts malformed datagrams, unsolicited responses, late answers (not
+counted as queries) and truncated responses.
 .SS timeline
 .TP
 .BI \-\-exe " SUBSTR"

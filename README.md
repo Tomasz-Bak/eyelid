@@ -7,7 +7,7 @@ Linux host telemetry daemon: eBPF process and socket tracing, passive DNS observ
 
 Requires the tools under Prerequisites. `install.sh` picks systemd when `/run/systemd/system` exists, else OpenRC; `--init openrc|systemd` overrides.
 
-**1. Build** (unprivileged):
+**1. Build** (optional; `install.sh` builds first):
 
 ```bash
 cargo build --release -p eyelid-daemon -p eyelid-init -p eyelid-top -p eyelid-log -p eyelid-notify
@@ -126,11 +126,10 @@ sudo ./scripts/uninstall.sh [--init openrc|systemd] [--purge] [--force]
 | Action | Result |
 |---|---|
 | Install | accounts `eyelid`, `eyelid-notify`; binaries; `notify-file` and `notify-mako` adapters; man pages; init scripts or units; configs `eyelid.toml`, `rules.toml`, `notify.toml`, `whitelist.txt`, comments-only `blocklist.txt` (each only when absent). Generates `/etc/eyelid/manifest.b3` and `/etc/eyelid/hardware.toml` when absent. Enables and starts both services. |
-| Re-install / upgrade | keeps configs, manifest and baseline; stops `eyelidd` while the binaries are replaced and refreshes their entries in a kept manifest (`eyelidd manifest refresh --installed`, basis `install:eyelid-<version>`, one medium `manifest_change` per binary); restarts both services. |
+| Re-install / upgrade | keeps configs, manifest and baseline; with a kept manifest, stops `eyelidd` while the binaries are replaced and refreshes their entries (`eyelidd manifest refresh --installed`, basis `install:eyelid-<version>`, one medium `manifest_change` per changed binary); updates an installed `eyelid-init` with or without `--early-boot` (with `--no-build`: refuses before any change if `eyelid-init` was not built); warns when `init=` names the loader but it is missing; restarts both services. |
 | `--default-config` | replaces `eyelid.toml`, `rules.toml`, `notify.toml` (and the OpenRC `conf.d` files) with the shipped ones; each previous file is kept as `<file>.<UTC timestamp>`. Manifest, baseline and seal key are kept. |
 | `--viewer USER` | adds USER to group `eyelid` |
 | `--early-boot` | installs `/usr/local/sbin/eyelid-init` (test-run, then atomic rename). Never touches the kernel command line. |
-| Re-install | keeps configs, restarts services. Updates an installed `eyelid-init` with or without `--early-boot`; refuses before any change if `eyelid-init` was not built. Warns when `init=` names the loader but it is missing. |
 | Kept `rules.toml` without device rules | not rewritten; prints a hint to copy `[hardware_change]` and `[usb_*]` from `init/rules.toml` |
 | Kept `notify.toml` without `[adapter.file]` | not rewritten; prints a hint |
 | Uninstall | stops services, removes code including `eyelid-init`. Keeps configs, rules, manifest, hardware baseline (`hardware.toml`, `.prev`), seal key, log, accounts. Refuses while `/proc/cmdline` has `init=/usr/local/sbin/eyelid-init`; `--force` overrides. |
@@ -578,6 +577,7 @@ sudo eyelidd manifest remove --reason "package removed" /usr/bin/oldtool
 - Writes need root, `--reason` (1-200 chars, no control/bidi/invisible chars), and a root-owned, non-group/other-writable manifest. Atomic under a lock, previous kept as `.prev`, daemon reloaded (`--no-reload` skips). Nothing to change: exit 0, no write.
 - Verification (default): the file must match its package database digest (dpkg `*.md5sums`, portage `CONTENTS`, rpm). Basis recorded: `dpkg:<pkg>`, `portage:<cat>/<pf>`, `rpm:<nvr>`. Unverifiable: refused; `--verified-only` skips with a note instead.
 - `--force`: no verification, basis `forced`, always a critical alert. For unpackaged files you checked yourself.
+- `--installed`: eyelid's own five binaries, basis `install:eyelid-<version>`, re-verified by the daemon (medium); run by `install.sh`.
 - Each entry gets `#@ changed=… by=… basis=… reason=…` (`by` = login uid, survives sudo); removals leave a `#@ removed` tombstone.
 - Exit: 0 success, 1 refused or failed (incl. failed reload; the write stays), 2 usage. Full option matrix: `eyelidd(8)`.
 
@@ -596,9 +596,9 @@ Unverifiable entries stay and keep alerting. The hook never fails the package ma
 1. Upgrade; the hook refreshes package-verified entries.
 2. `eyelidd manifest diff` (sudo if files are unreadable). Remaining `changed` lines are unvouched.
 3. Explain each (local build, unowned file, broken install, tampering) before touching the manifest; `hash_mismatch` alerts give when and by whom it ran.
-4. Refresh with a specific `--reason`; `--force` only for unowned files.
+4. Refresh with a specific `--reason`; `--force` only for unowned files. eyelid's own binaries: `install.sh` refreshes them with `--installed`.
 5. Confirm the `manifest_change` alerts arrived off-host with matching `by`, `basis`, `reason`. An unexplained one is an incident.
-6. No hand edits, no stopping the daemon to change it: both alert critical.
+6. No hand edits. While the daemon is stopped, at most one `eyelidd manifest` write: any other change is critical at next start.
 
 ### What gets recorded
 
@@ -829,8 +829,8 @@ Needs a running Docker daemon and group `docker`; nothing else runs as root on t
 |---|---|---|
 | `unit` | unprivileged | all targets with `-D warnings`, test suite including `#[ignore]`d environment tests |
 | `daemon` | `--privileged --pid=host`, root | seal key handling, privilege drop and helper capabilities, append-only and rotation, retention, tamper tap, every detection rule, `verify` across re-keys and damage, hardware inventory, USB/disk/NIC hotplug (SKIP without modules), `eyelid-top` snapshot and export, `eyelid-log alerts`, `verify-json` |
-| `install` | privileged, OpenRC | install, re-install, refused installs, `--viewer`, `--early-boot` against a fake `/proc/cmdline`, sealing and reload, notifier and adapters, manifest and hardware baseline workflows, uninstall, `--purge` |
-| `systemd` | privileged, systemd PID 1 | unit and tmpfiles content, `systemd-analyze verify`, capabilities, journal priorities, readiness, watchdog restart, manifest and baseline workflows, `log_tamper` delivery, re-install, refused install, uninstall, `--purge` |
+| `install` | privileged, OpenRC | install, re-install, upgrade (self-refresh of eyelid's manifest entries), `--default-config`, refused installs, `--viewer`, `--early-boot` against a fake `/proc/cmdline`, sealing and reload, notifier and adapters, manifest and hardware baseline workflows, uninstall, `--purge` |
+| `systemd` | privileged, systemd PID 1 | unit and tmpfiles content, `systemd-analyze verify`, capabilities, journal priorities, readiness, watchdog restart, manifest and baseline workflows, `log_tamper` delivery, re-install, upgrade (self-refresh of eyelid's manifest entries), `--default-config`, refused install, uninstall, `--purge` |
 
 - Log directory: tmpfs, or an ext4 loop image when tmpfs lacks the append-only flag.
 - No BPF filesystem in the container, so no pins outlive a test.
