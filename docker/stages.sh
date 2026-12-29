@@ -810,8 +810,8 @@ EOF
         [ "$(proc_field "$KEEPER" CapBnd)" = "$KEEPER_CAPS" ] && [ "$(proc_field "$KEEPER" CapAmb)" = "$DAEMON_CAPS_NONE" ] && \
         [ "$(proc_field "$KEEPER" NoNewPrivs)" = "1" ] || { cat "/proc/$KEEPER/status" >&2; fail "log keeper not confined to uid 1000 + CAP_LINUX_IMMUTABLE"; }
     ok "log keeper confined to uid 1000 and CAP_LINUX_IMMUTABLE"
-    ls -l "/proc/$DAEMON/fd" | grep -qF "$KEY" || fail "daemon does not hold the seal key open"
-    if ls -l "/proc/$KEEPER/fd" "/proc/$HELPER/fd" | grep -qF "$KEY"; then fail "a helper process holds the seal key"; fi
+    fd_targets "$DAEMON" | grep -qF "$KEY" || fail "daemon does not hold the seal key open"
+    if fd_targets "$KEEPER" "$HELPER" | grep -qF "$KEY"; then fail "a helper process holds the seal key"; fi
     ok "only the daemon holds the seal key"
 
     seg1="$(segment 1)"
@@ -893,7 +893,7 @@ EOF
     "$BIN/eyelid-log" setup-keys --epoch 1m --force >"$work/seed2.out" 2>/dev/null
     seed_of "$work/seed2.out" >"$work/seed2.hex"
     [ "$(stat -c %i "$KEY")" != "$old_inode" ] || fail "setup-keys --force rewrote the key in place"
-    ls -l "/proc/$DAEMON/fd" | grep -q "seal.key (deleted)" || fail "running daemon lost its own seal state on re-key"
+    fd_targets "$DAEMON" | grep -q "seal.key (deleted)" || fail "running daemon lost its own seal state on re-key"
     ok "setup-keys --force replaces the file; the running daemon keeps its own state"
     sleep 6
     stop_daemon run1
@@ -1080,6 +1080,15 @@ case "$STAGE" in
         ;;
 esac
 UNINSTALL=/src/scripts/uninstall.sh
+
+# fd_targets PID...: what each open descriptor of the PIDs points to. Descriptors that close
+# while being listed are skipped (the daemon opens short-lived files, e.g. /proc/<pid>/comm).
+fd_targets() {
+    local p fd
+    for p in "$@"; do
+        for fd in /proc/"$p"/fd/*; do readlink "$fd" 2>/dev/null || true; done
+    done
+}
 
 # run_script LABEL RC SCRIPT ARGS...: SCRIPT must exit RC; its output is kept in $work/LABEL.log.
 run_script() {
