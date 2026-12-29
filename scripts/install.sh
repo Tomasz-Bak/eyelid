@@ -547,6 +547,10 @@ fi
 if ! grep -qE '^[[:space:]]*\[(dns_conflicting_response|dns_unlisted_resolver|dns_resolver_change)\][[:space:]]*(#.*)?$' /etc/eyelid/rules.toml; then
     echo "install.sh: /etc/eyelid/rules.toml has no DNS security rules; copy the [dns_conflicting_response], [dns_unlisted_resolver] and [dns_resolver_change] sections from $REPO/init/rules.toml (list your VPN and home resolvers in allow), then: $RELOAD_CMD"
 fi
+# ...nor the container rules
+if ! grep -qE '^[[:space:]]*\[(foreign_exec|foreign_exec_dropped)\][[:space:]]*(#.*)?$' /etc/eyelid/rules.toml; then
+    echo "install.sh: /etc/eyelid/rules.toml has no container rules; copy the [foreign_exec] and [foreign_exec_dropped] sections from $REPO/init/rules.toml, then: $RELOAD_CMD"
+fi
 
 # 8c. Package-manager integration for manifest refresh (code-owned, idempotent). The hooks only refresh
 # digests the package database confirms (eyelidd manifest refresh --verified-only); every change is

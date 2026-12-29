@@ -10,6 +10,21 @@ under **Changed** with the migration path.
 
 ### Added
 
+- Rules `foreign_exec` (medium) and `foreign_exec_dropped` (high): an executed file that is not
+  the host's own file at that path (a container's own binary), from the image layers or from the
+  overlayfs writable layer (written or modified after the container started). `foreign_exec`
+  takes `allow` globs on the cgroup leaf (`docker-*.scope`); `foreign_exec_dropped` has no allow
+  list. Both need the exe helper. Add the `[foreign_exec]` and `[foreign_exec_dropped]` sections
+  from `init/rules.toml` to a kept `rules.toml` (`install.sh` says so).
+- Notice category `containers` (low): one notice per container id on its first executable not
+  covered by a manifest.
+- `scripts/docker-test.sh daemon|install|systemd` run in a qemu VM booting the host's own kernel
+  (needs KVM, qemu and mke2fs), so an eyelidd installed on the host no longer logs their devices,
+  execs and alerts; `--no-vm` keeps the privileged-container mode. The kernel image and modules of
+  the release are copied into the VM cache (`~/.cache/eyelid-vm`) on first use; later runs boot the
+  copies when `/boot` is unavailable (`EYELID_VM_RELEASE` picks another cached release). The VM has
+  an emulated USB keyboard for the uevent checks. The daemon stage gains a fake-container check
+  (overlay root, own mount namespace).
 - With a seal key, a start that finds fewer log segments than the seal state has seen (log
   wiped while `eyelidd` was stopped) raises a critical `log_history_missing` alert (details
   `last_segment`, `newest_present`).
@@ -122,6 +137,9 @@ under **Changed** with the migration path.
 
 ### Fixed
 
+- `hash_mismatch` compares only the host's own files: a container's own `/usr/bin/tr` no longer
+  raises a critical alert against the host manifest. Without the exe helper (`--no-bpf`) it compares
+  by path as before.
 - Upgrades no longer raise `hash_mismatch` for eyelid's own binaries: with a kept manifest,
   `install.sh` stops `eyelidd`, replaces the binaries, refreshes their entries with
   `eyelidd manifest refresh --installed` and starts it again (one medium `manifest_change` per

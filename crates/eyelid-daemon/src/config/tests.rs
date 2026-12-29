@@ -914,6 +914,49 @@ severity = "critical"
 }
 
 #[test]
+fn foreign_exec_sections_default_and_parse_their_keys() {
+    let d = RulesConfig::parse("[foreign_exec]\n[foreign_exec_dropped]\n").unwrap();
+    assert_eq!(
+        d.foreign_exec,
+        Some(ForeignExecConfig {
+            enabled: true,
+            severity: Severity::Medium,
+            allow: vec![]
+        })
+    );
+    assert_eq!(
+        d.foreign_exec_dropped,
+        Some(ForeignExecDroppedConfig {
+            enabled: true,
+            severity: Severity::High
+        })
+    );
+    let r = RulesConfig::parse(
+        "[foreign_exec]\nenabled = false\nseverity = \"low\"\nallow = \"docker-*.scope libpod-?.scope\"\n\
+         [foreign_exec_dropped]\nseverity = \"critical\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        r.foreign_exec,
+        Some(ForeignExecConfig {
+            enabled: false,
+            severity: Severity::Low,
+            allow: vec!["docker-*.scope".into(), "libpod-?.scope".into()]
+        })
+    );
+    assert_eq!(r.foreign_exec_dropped.unwrap().severity, Severity::Critical);
+    // The dropped rule has no allow list.
+    let err = RulesConfig::parse("[foreign_exec_dropped]\nallow = \"docker-*\"\n").unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("unknown key 'allow' in [foreign_exec_dropped]"));
+    let err = RulesConfig::parse("[foreign_exec]\nallowed = \"x\"\n").unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("unknown key 'allowed' in [foreign_exec]"));
+}
+
+#[test]
 fn new_rule_bad_values_name_their_key() {
     for (body, key) in [
         (
@@ -1313,6 +1356,13 @@ fn notices_default_to_built_in_severities() {
     assert_eq!(p.severity(NoticeCategory::DnsResolvers), Severity::Low);
     assert_eq!(p.severity(NoticeCategory::ExeHelper), Severity::High);
     assert_eq!(p.severity(NoticeCategory::DnsObserver), Severity::Medium);
+    assert_eq!(p.severity(NoticeCategory::Containers), Severity::Low);
+}
+
+#[test]
+fn notices_section_accepts_the_containers_category() {
+    let p = toml("[notices]\ncontainers = \"high\"\n").unwrap().notices;
+    assert_eq!(p.severity(NoticeCategory::Containers), Severity::High);
 }
 
 #[test]

@@ -50,6 +50,7 @@ fn resolve_ok() -> Vec<u8> {
         status: Status::Ok,
         hash: [3; 32],
         path: "/bin/x".into(),
+        origin: Origin::default(),
     }
     .encode()
 }

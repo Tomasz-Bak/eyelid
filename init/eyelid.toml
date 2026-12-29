@@ -88,3 +88,4 @@ bpf = true
 # rules = "medium"            # rule disabled at start, device rules disabled, failed reload
 # dns_observer = "medium"     # kernel packet drops, suppressed malformed datagrams
 # dns_resolvers = "low"       # resolver announcements
+# containers = "low"          # first foreign executable of a container

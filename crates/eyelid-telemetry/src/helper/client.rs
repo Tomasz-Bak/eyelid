@@ -10,7 +10,7 @@ use std::time::Duration;
 use eyelid_hw::sysfs::PrivReader;
 
 use super::wire::{
-    AttrResponse, AttrStatus, Message, Request, Response, Status, MAX_ATTR_RESPONSE_LEN,
+    AttrResponse, AttrStatus, Message, Origin, Request, Response, Status, MAX_ATTR_RESPONSE_LEN,
     MAX_RESPONSE_LEN,
 };
 use super::{recv_retry, send_retry};
@@ -24,11 +24,12 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// caller feeds a watchdog, so this is much shorter than [`REPLY_TIMEOUT`].
 const ATTR_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// A resolved executable: digest of the open file and its absolute path.
+/// A resolved executable: digest of the open file, its absolute path and where the file comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedExe {
     pub hash: [u8; 32],
     pub path: String,
+    pub origin: Origin,
 }
 
 /// Result of asking the helper about a PID.
@@ -146,6 +147,7 @@ impl HelperClient {
             Ok(resp) if resp.status == Status::Ok => Resolution::Resolved(ResolvedExe {
                 hash: resp.hash,
                 path: resp.path,
+                origin: resp.origin,
             }),
             Ok(_) => Resolution::Unavailable,
             Err(_) => {

@@ -17,6 +17,10 @@ use crate::manifest::Manifest;
 pub const RULE_HASH_MISMATCH: &str = "hash_mismatch";
 /// Change of a manifest entry between two loads (part of `hash_mismatch`, not configurable).
 pub const RULE_MANIFEST_CHANGE: &str = "manifest_change";
+/// Exec of a container's own file that no manifest covers.
+pub const RULE_FOREIGN_EXEC: &str = "foreign_exec";
+/// Exec of a container file written or copied up after the container started.
+pub const RULE_FOREIGN_EXEC_DROPPED: &str = "foreign_exec_dropped";
 /// Exec of a `memfd:` or deleted binary.
 pub const RULE_FILELESS_EXEC: &str = "fileless_exec";
 /// Exec of a binary under a world-writable directory.
@@ -66,6 +70,67 @@ pub const DEFAULT_BLOCKLIST_PATH: &str = "/etc/eyelid/blocklist.txt";
 /// Splits a space-separated list setting into owned items (empty string: empty list).
 pub fn list_items(s: &str) -> impl Iterator<Item = String> + '_ {
     s.split_whitespace().map(str::to_owned)
+}
+
+/// Whether `text` matches `pattern`, where `*` stands for any run of characters (also none)
+/// and `?` for exactly one; everything else matches itself.
+pub fn glob_match(pattern: &str, text: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
+    let (mut pi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) && p[pi] != '*' {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
+}
+
+/// `foreign_exec`: exec of a file from a container's image (a file the host's path does not
+/// name, not in an overlayfs writable layer), unless the container's cgroup leaf matches one
+/// of the `allow` glob patterns.
+#[derive(Debug, Clone)]
+pub struct ForeignExecRule {
+    pub enabled: bool,
+    pub severity: Severity,
+    pub allow: Vec<String>,
+}
+
+impl Default for ForeignExecRule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            severity: Severity::Medium,
+            allow: Vec::new(),
+        }
+    }
+}
+
+/// `foreign_exec_dropped`: exec of a container file that exists in the overlayfs upper layer.
+/// No allow list.
+#[derive(Debug, Clone)]
+pub struct ForeignExecDroppedRule {
+    pub enabled: bool,
+    pub severity: Severity,
+}
+
+impl Default for ForeignExecDroppedRule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            severity: Severity::High,
+        }
+    }
 }
 
 /// `fileless_exec`: the exec'd path starts with `/memfd:` or `memfd:` or ends with ` (deleted)`.
@@ -331,6 +396,8 @@ impl Default for HashMismatchRule {
 pub struct Ruleset {
     /// The manifest digest check.
     pub hash_mismatch: HashMismatchRule,
+    pub foreign_exec: ForeignExecRule,
+    pub foreign_exec_dropped: ForeignExecDroppedRule,
     pub fileless_exec: FilelessExecRule,
     pub writable_dir_exec: WritableDirExecRule,
     pub service_shell: ServiceShellRule,
@@ -349,6 +416,8 @@ impl Ruleset {
     pub fn enabled_count(&self) -> usize {
         [
             self.hash_mismatch.enabled,
+            self.foreign_exec.enabled,
+            self.foreign_exec_dropped.enabled,
             self.fileless_exec.enabled,
             self.writable_dir_exec.enabled,
             self.service_shell.enabled,
@@ -389,5 +458,27 @@ impl Rules {
     /// Read access to the active ruleset.
     pub fn read(&self) -> RwLockReadGuard<'_, Ruleset> {
         self.inner.read().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::glob_match;
+
+    #[test]
+    fn glob_has_star_and_question_mark_only() {
+        assert!(glob_match("docker-*.scope", "docker-0123abcd.scope"));
+        assert!(glob_match("docker-*.scope", "docker-.scope"));
+        assert!(!glob_match("docker-*.scope", "libpod-0123.scope"));
+        assert!(!glob_match("docker-*.scope", "docker-0123.service"));
+        assert!(glob_match("a?c", "abc"));
+        assert!(!glob_match("a?c", "ac"));
+        assert!(glob_match("*a*b*", "xxaYYbzz"));
+        assert!(!glob_match("*a*b*", "xxbYYazz"));
+        assert!(glob_match("*", ""));
+        assert!(!glob_match("", "x"));
+        assert!(!glob_match("[ab]", "a"), "no character classes");
+        assert!(!glob_match("a\\*", "ab"), "no escapes");
+        assert!(glob_match("é?", "éa"));
     }
 }

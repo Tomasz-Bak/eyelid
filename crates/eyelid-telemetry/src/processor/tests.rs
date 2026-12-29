@@ -827,3 +827,228 @@ fn exited_dns_client_still_resolves_for_the_observer() {
     );
     assert!(table.get(proto::IPPROTO_UDP, 2, 41000).is_none());
 }
+
+const HOST_BIN: &str = "/srv/bin/prog";
+
+fn resolved(hash: [u8; 32], kind: FileKind, cgroup: &str) -> ResolvedExe {
+    ResolvedExe {
+        hash,
+        path: HOST_BIN.into(),
+        origin: Origin {
+            kind,
+            mntns: if kind.is_foreign() { 4026532001 } else { 0 },
+            cgroup: cgroup.into(),
+            upperdir: if kind == FileKind::ForeignDropped {
+                "/srv/overlay/c1/diff".into()
+            } else {
+                String::new()
+            },
+        },
+    }
+}
+
+/// Runs an exec the helper resolved as `r` and returns the alerts it raised.
+fn go_resolved(p: &mut TapProcessor, pid: u32, ts: u64, r: ResolvedExe) -> Vec<Alert> {
+    let TelemetryRecord::ProcessExec(mut e) = run(pid, 1, 0, "prog", HOST_BIN, ts, false) else {
+        unreachable!()
+    };
+    p.on_exec_resolved(&mut e, Some(r));
+    taken(p)
+}
+
+fn container_tap(configure: impl FnOnce(&mut Ruleset)) -> TapProcessor {
+    tap(|r| {
+        r.hash_mismatch.enabled = true;
+        r.hash_mismatch.manifest =
+            Manifest::parse(&format!("{}  {HOST_BIN}\n", util::hex_encode_32(&[1; 32])));
+        r.foreign_exec.enabled = true;
+        r.foreign_exec_dropped.enabled = true;
+        configure(r);
+    })
+}
+
+const CONTAINER: &str = "docker-0123abcd.scope";
+
+#[test]
+fn host_file_with_another_digest_is_a_hash_mismatch() {
+    let mut p = container_tap(|_| {});
+    let alerts = go_resolved(&mut p, 10, 5, resolved([2; 32], FileKind::Host, ""));
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].rule, "hash_mismatch");
+    assert!(p.take_container_notices().is_empty());
+}
+
+#[test]
+fn foreign_image_file_is_medium_and_never_compared_with_the_manifest() {
+    let mut p = container_tap(|_| {});
+    let alerts = go_resolved(
+        &mut p,
+        10,
+        5,
+        resolved([2; 32], FileKind::Foreign, CONTAINER),
+    );
+    assert_eq!(alerts.len(), 1, "no hash_mismatch next to foreign_exec");
+    let a = &alerts[0];
+    assert_eq!(
+        (a.rule.as_str(), a.severity, a.pid),
+        ("foreign_exec", Severity::Medium, Some(10))
+    );
+    assert_eq!(a.comm.as_deref(), Some("prog"));
+    assert_eq!(
+        details(a),
+        [
+            ("path", HOST_BIN),
+            ("hash", util::hex_encode_32(&[2; 32]).as_str()),
+            ("cgroup", CONTAINER),
+            ("mntns", "4026532001"),
+        ]
+    );
+}
+
+#[test]
+fn foreign_file_with_the_manifest_digest_still_is_not_a_host_file() {
+    let mut p = container_tap(|_| {});
+    let alerts = go_resolved(
+        &mut p,
+        10,
+        5,
+        resolved([1; 32], FileKind::Foreign, CONTAINER),
+    );
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].rule, "foreign_exec");
+}
+
+#[test]
+fn dropped_file_is_high_and_has_no_allow_list() {
+    let mut p = container_tap(|r| r.foreign_exec.allow = vec!["docker-*.scope".into()]);
+    let alerts = go_resolved(
+        &mut p,
+        10,
+        5,
+        resolved([2; 32], FileKind::ForeignDropped, CONTAINER),
+    );
+    assert_eq!(alerts.len(), 1);
+    let a = &alerts[0];
+    assert_eq!(
+        (a.rule.as_str(), a.severity),
+        ("foreign_exec_dropped", Severity::High)
+    );
+    assert_eq!(a.detail("upperdir"), Some("/srv/overlay/c1/diff"));
+    assert_eq!(a.detail("cgroup"), Some(CONTAINER));
+}
+
+#[test]
+fn allow_globs_silence_only_foreign_exec_of_matching_containers() {
+    let mut p = container_tap(|r| {
+        r.foreign_exec.allow = vec!["libpod-*.scope".into(), "docker-0123abc?.scope".into()];
+    });
+    let image = |h| resolved(h, FileKind::Foreign, CONTAINER);
+    assert!(go_resolved(&mut p, 10, 5, image([2; 32])).is_empty());
+    let other = resolved([2; 32], FileKind::Foreign, "docker-ffff.scope");
+    assert_eq!(go_resolved(&mut p, 11, 6, other).len(), 1);
+}
+
+#[test]
+fn foreign_alerts_are_deduplicated_per_container_and_digest() {
+    let mut p = container_tap(|_| {});
+    let image = |h: u8, c: &str| resolved([h; 32], FileKind::Foreign, c);
+    assert_eq!(go_resolved(&mut p, 10, 1_000, image(2, CONTAINER)).len(), 1);
+    assert!(go_resolved(&mut p, 11, 1_000 + ALERT_DEDUP_NS - 1, image(2, CONTAINER)).is_empty());
+    assert_eq!(
+        go_resolved(&mut p, 12, 2_000, image(3, CONTAINER)).len(),
+        1,
+        "other digest"
+    );
+    assert_eq!(
+        go_resolved(&mut p, 13, 2_000, image(2, "docker-other.scope")).len(),
+        1,
+        "other container"
+    );
+    assert_eq!(
+        go_resolved(&mut p, 14, 1_000 + ALERT_DEDUP_NS, image(2, CONTAINER)).len(),
+        1,
+        "after the window"
+    );
+    // The dropped rule keeps its own window for the same container and digest.
+    let dropped = resolved([2; 32], FileKind::ForeignDropped, CONTAINER);
+    assert_eq!(
+        go_resolved(&mut p, 15, 1_000 + ALERT_DEDUP_NS, dropped).len(),
+        1
+    );
+}
+
+#[test]
+fn a_container_is_announced_once_and_only_when_a_foreign_rule_is_on() {
+    let mut p = container_tap(|_| {});
+    go_resolved(
+        &mut p,
+        10,
+        1,
+        resolved([2; 32], FileKind::Foreign, CONTAINER),
+    );
+    go_resolved(
+        &mut p,
+        11,
+        2,
+        resolved([3; 32], FileKind::ForeignDropped, CONTAINER),
+    );
+    go_resolved(
+        &mut p,
+        12,
+        3,
+        resolved([2; 32], FileKind::Foreign, "docker-ffff.scope"),
+    );
+    assert_eq!(
+        p.take_container_notices(),
+        [
+            format!("container {CONTAINER}: executables not covered by a manifest"),
+            "container docker-ffff.scope: executables not covered by a manifest".to_string(),
+        ]
+    );
+    go_resolved(
+        &mut p,
+        13,
+        4,
+        resolved([9; 32], FileKind::Foreign, CONTAINER),
+    );
+    assert!(p.take_container_notices().is_empty());
+
+    let mut off = container_tap(|r| {
+        r.foreign_exec.enabled = false;
+        r.foreign_exec_dropped.enabled = false;
+    });
+    assert!(go_resolved(
+        &mut off,
+        10,
+        1,
+        resolved([2; 32], FileKind::Foreign, CONTAINER)
+    )
+    .is_empty());
+    assert!(off.take_container_notices().is_empty());
+}
+
+#[test]
+fn allow_listed_containers_are_still_announced() {
+    let mut p = container_tap(|r| r.foreign_exec.allow = vec!["docker-*".into()]);
+    assert!(go_resolved(
+        &mut p,
+        10,
+        1,
+        resolved([2; 32], FileKind::Foreign, CONTAINER)
+    )
+    .is_empty());
+    assert_eq!(p.take_container_notices().len(), 1);
+}
+
+#[test]
+fn announced_container_ids_are_bounded_oldest_first() {
+    let mut seen = SeenContainers::default();
+    for i in 0..MAX_SEEN_CONTAINERS {
+        assert!(seen.insert(&format!("c{i}")));
+    }
+    assert!(!seen.insert("c0"));
+    assert!(seen.insert("fresh"), "evicts c0");
+    assert_eq!(seen.ids.len(), MAX_SEEN_CONTAINERS);
+    assert!(seen.insert("c0"), "the oldest was dropped");
+    assert!(!seen.insert("fresh"));
+}

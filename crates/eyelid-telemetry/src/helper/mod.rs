@@ -10,10 +10,12 @@
 //! actually ran, not whatever the path names later.
 //!
 //! - [`wire`]: fixed-layout request/response messages.
+//! - [`origin`]: whether the executed file is the host's own or a container's.
 //! - [`serve`]: the helper side (runs in the forked child).
 //! - [`client`]: the daemon side (runs in the tap thread).
 
 pub mod client;
+pub mod origin;
 pub mod serve;
 pub mod wire;
 

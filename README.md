@@ -383,7 +383,9 @@ flowchart LR
 
 | Rule | Default | Severity | Fires when | Keys | Alert details |
 |---|---|---|---|---|---|
-| `hash_mismatch` | on | critical | a manifest-listed binary runs with another BLAKE3 (unlisted or unhashable: never) | `manifest` | `path`, `expected`, `actual`, `filename` (if differs), `uid`, `ppid`, `snapshot` |
+| `hash_mismatch` | on | critical | a manifest-listed host binary runs with another BLAKE3 (unlisted, unhashable or a container's own file: never) | `manifest` | `path`, `expected`, `actual`, `filename` (if differs), `uid`, `ppid`, `snapshot` |
+| `foreign_exec` | on | medium | exec of a container's own file (not the host's file at that path) from the image layers; needs the exe helper | `allow` (glob patterns on the cgroup leaf) | `path`, `hash`, `cgroup`, `mntns`, `snapshot` |
+| `foreign_exec_dropped` | on | high | exec of a container file from the overlayfs writable layer; no allowlist | | `path`, `hash`, `cgroup`, `mntns`, `upperdir`, `snapshot` |
 | `fileless_exec` | on | critical | exec from `/memfd:` or a deleted binary | | `path`, `uid`, `ppid` |
 | `writable_dir_exec` | on | high | exec from `dirs` (`/tmp /var/tmp /dev/shm`) | `dirs`, `allow_paths`, `allow_parents` | `path`, `uid`, `ppid`, `parent_comm` |
 | `service_shell` | on | high | a `services` process starts a `shells` program | `shells`, `services` | `parent_comm`, `ppid`, `path`, `uid` |
@@ -401,6 +403,7 @@ Common false positives:
 
 | Rule | Typical cause | Tune |
 |---|---|---|
+| `foreign_exec` | every container image binary | `allow` |
 | `fileless_exec` | process outliving a package upgrade; JIT or sandbox launchers | |
 | `writable_dir_exec` | builds, tests, installers in `/tmp` | `allow_paths`, `allow_parents` |
 | `service_shell` | services shelling out (PHP mail, node, java tooling) | trim `shells`/`services` |

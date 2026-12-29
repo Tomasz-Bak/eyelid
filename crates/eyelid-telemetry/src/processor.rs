@@ -1,11 +1,13 @@
 use crate::domain_cache::DomainCache;
 use crate::encrypted_dns::{classify, ENCRYPTED_DNS_PORT};
 use crate::hasher::Blake3Hasher;
-use crate::helper::{HelperClient, Resolution};
+use crate::helper::wire::{FileKind, Origin};
+use crate::helper::{HelperClient, Resolution, ResolvedExe};
 use crate::lineage::{Lineage, ProcInfo};
 use crate::rules::{
-    Rules, RULE_FILELESS_EXEC, RULE_HASH_MISMATCH, RULE_NEW_LISTENER, RULE_PRIVILEGE_CHANGE,
-    RULE_SERVICE_SHELL, RULE_SHELL_CONNECT, RULE_WRITABLE_DIR_EXEC,
+    glob_match, Rules, RULE_FILELESS_EXEC, RULE_FOREIGN_EXEC, RULE_FOREIGN_EXEC_DROPPED,
+    RULE_HASH_MISMATCH, RULE_NEW_LISTENER, RULE_PRIVILEGE_CHANGE, RULE_SERVICE_SHELL,
+    RULE_SHELL_CONNECT, RULE_WRITABLE_DIR_EXEC,
 };
 use crate::socket_table::SocketTable;
 use crate::whitelist::Whitelist;
@@ -13,7 +15,7 @@ use eyelid_common::{
     proto, util, Alert, EncryptedDnsEvent, ProcessEvent, ProcessExitEvent, SocketEvent,
     TelemetryRecord,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -44,6 +46,36 @@ const ALERT_DEDUP_NS: u64 = 600 * util::NANOS_PER_SEC;
 
 /// Bound on the shared dedup table of the exec/socket rules; it is simply reset when full.
 const MAX_RECENT_ALERTS: usize = 4096;
+
+/// Bound on the container ids remembered for the first-sighting notice; the oldest is dropped.
+const MAX_SEEN_CONTAINERS: usize = 4096;
+
+/// Container id used when the helper could not read the cgroup.
+const UNKNOWN_CONTAINER: &str = "unknown";
+
+/// Bounded set of container ids already announced.
+#[derive(Default)]
+struct SeenContainers {
+    ids: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl SeenContainers {
+    /// Records `id`; true when it was not present.
+    fn insert(&mut self, id: &str) -> bool {
+        if self.ids.contains(id) {
+            return false;
+        }
+        if self.order.len() >= MAX_SEEN_CONTAINERS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.ids.remove(&oldest);
+            }
+        }
+        self.ids.insert(id.to_owned());
+        self.order.push_back(id.to_owned());
+        true
+    }
+}
 
 /// Per-PID state: exec start time (if the exec was observed), command name, real uid (from
 /// the exec/snapshot record), and whether the executable matched the whitelist (its
@@ -98,6 +130,10 @@ pub struct TapProcessor {
     recent_mismatches: HashMap<(String, [u8; 32]), u64>,
     /// Last alert time per (rule, key) for the exec and socket rules.
     recent_alerts: HashMap<(&'static str, String), u64>,
+    /// Containers whose first foreign exec was already announced.
+    seen_containers: SeenContainers,
+    /// First-sighting notices raised since the last `take_container_notices`.
+    container_notices: Vec<String>,
     /// Execs and exits recorded for process attribution outside the processor.
     lineage: Option<Arc<Lineage>>,
 }
@@ -123,6 +159,8 @@ impl TapProcessor {
             alerts: Vec::new(),
             recent_mismatches: HashMap::new(),
             recent_alerts: HashMap::new(),
+            seen_containers: SeenContainers::default(),
+            container_notices: Vec::new(),
             lineage: None,
         }
     }
@@ -150,6 +188,12 @@ impl TapProcessor {
     /// Returns and clears a pending operator-visible notice (e.g. the helper was lost).
     pub fn take_notice(&mut self) -> Option<String> {
         self.pending_notice.take()
+    }
+
+    /// Returns and clears the notices about containers seen executing files no manifest covers
+    /// (one per container id); the caller writes them as `containers` notices.
+    pub fn take_container_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.container_notices)
     }
 
     /// Returns and clears records derived from processed events (currently encrypted-DNS
@@ -236,6 +280,93 @@ impl TapProcessor {
             pid: Some(e.pid),
             comm: Some(e.comm.clone()),
             summary: format!("binary {path} does not match the manifest"),
+            details,
+        });
+    }
+
+    /// `foreign_exec` and `foreign_exec_dropped`: the helper reported a file that is not the
+    /// host's own. Also announces each container id once.
+    fn check_foreign_exec(
+        &mut self,
+        e: &ProcessEvent,
+        hash: &[u8; 32],
+        path: &str,
+        origin: &Origin,
+    ) {
+        if !origin.kind.is_foreign() {
+            return;
+        }
+        let dropped = origin.kind == FileKind::ForeignDropped;
+        let container = if origin.cgroup.is_empty() {
+            UNKNOWN_CONTAINER
+        } else {
+            origin.cgroup.as_str()
+        };
+        let rules = self.rules.read();
+        let (rule, severity, active) = if dropped {
+            let r = &rules.foreign_exec_dropped;
+            (RULE_FOREIGN_EXEC_DROPPED, r.severity, r.enabled)
+        } else {
+            let r = &rules.foreign_exec;
+            let allowed = r.allow.iter().any(|p| glob_match(p, &origin.cgroup));
+            (RULE_FOREIGN_EXEC, r.severity, r.enabled && !allowed)
+        };
+        if (rules.foreign_exec.enabled || rules.foreign_exec_dropped.enabled)
+            && self.seen_containers.insert(container)
+        {
+            self.container_notices.push(format!(
+                "container {container}: executables not covered by a manifest"
+            ));
+        }
+        if !active {
+            return;
+        }
+        let timestamp_ns = if e.snapshot {
+            util::now_epoch_ns()
+        } else {
+            e.timestamp_ns
+        };
+        let digest = util::hex_encode_32(hash);
+        if !dedup_allows(
+            &mut self.recent_alerts,
+            rule,
+            format!("{container}\0{digest}"),
+            timestamp_ns,
+        ) {
+            return;
+        }
+        let mut details = vec![
+            ("path".to_string(), path.to_string()),
+            ("hash".to_string(), digest),
+            ("cgroup".to_string(), container.to_string()),
+        ];
+        if origin.mntns != 0 {
+            details.push(("mntns".to_string(), origin.mntns.to_string()));
+        }
+        if dropped {
+            details.push(("upperdir".to_string(), origin.upperdir.clone()));
+        }
+        if e.snapshot {
+            details.push(("snapshot".to_string(), "true".to_string()));
+        }
+        let summary = if dropped {
+            format!(
+                "{} runs {path}, written in the writable layer of container {container}",
+                e.comm
+            )
+        } else {
+            format!(
+                "{} runs {path} from container {container}, not covered by a manifest",
+                e.comm
+            )
+        };
+        self.alerts.push(Alert {
+            timestamp_ns,
+            rule: rule.to_string(),
+            severity,
+            pid: Some(e.pid),
+            comm: Some(e.comm.clone()),
+            summary,
             details,
         });
     }
@@ -551,21 +682,30 @@ impl TapProcessor {
 
     /// Hashes and whitelist-checks an exec, then starts tracking the process.
     fn on_exec(&mut self, e: &mut ProcessEvent) -> bool {
-        let mut hash_bytes = None;
-        let mut resolved_path = None;
+        let mut resolved = None;
         if let Some(helper) = &mut self.helper {
             match helper.resolve(e.pid, &e.comm) {
-                Resolution::Resolved(r) => {
-                    e.exe_hash = Some(r.hash);
-                    hash_bytes = Some(r.hash);
-                    resolved_path = Some(r.path);
-                }
+                Resolution::Resolved(r) => resolved = Some(r),
                 Resolution::Unavailable => {}
                 Resolution::Disconnected => {
                     self.helper = None;
                     self.pending_notice = Some(HELPER_LOST_NOTICE.to_string());
                 }
             }
+        }
+        self.on_exec_resolved(e, resolved)
+    }
+
+    /// [`on_exec`](Self::on_exec) after the helper's answer (`None`: no helper, or no answer).
+    fn on_exec_resolved(&mut self, e: &mut ProcessEvent, resolved: Option<ResolvedExe>) -> bool {
+        let mut hash_bytes = None;
+        let mut resolved_path = None;
+        let mut origin = Origin::default();
+        if let Some(r) = resolved {
+            e.exe_hash = Some(r.hash);
+            hash_bytes = Some(r.hash);
+            resolved_path = Some(r.path);
+            origin = r.origin;
         }
         // Fallback (no helper, or process already gone): hash by path as the daemon
         // sees it. Only meaningful for absolute, non-pseudo paths.
@@ -577,7 +717,13 @@ impl TapProcessor {
             }
         }
         if let Some(h) = &hash_bytes {
-            self.check_hash_mismatch(e, h, resolved_path.as_deref(), hashable);
+            // A container's own file is never compared with the host manifest.
+            if origin.kind.is_foreign() {
+                let path = resolved_path.as_deref().unwrap_or(&e.filename);
+                self.check_foreign_exec(e, h, path, &origin);
+            } else {
+                self.check_hash_mismatch(e, h, resolved_path.as_deref(), hashable);
+            }
         }
         let is_trusted = if let Some(h) = &hash_bytes {
             // The digest authenticates the content; the path must match a rule too.

@@ -945,6 +945,8 @@ fn build_ruleset_fills_every_rule_from_the_config() {
          [dns_blocklist]\nblocklist = \"{}\"\nseverity = \"critical\"\n\
          [dns_conflicting_response]\nseverity = \"high\"\n\
          [dns_unlisted_resolver]\nallow = \"100.64.0.0/10\"\nresolv_conf = \"/srv/resolv.conf\"\nignore_loopback = false\n\
+         [foreign_exec]\nseverity = \"low\"\nallow = \"docker-*.scope\"\n\
+         [foreign_exec_dropped]\nseverity = \"critical\"\n\
          [dns_resolver_change]\nenabled = false\nseverity = \"low\"\n\
          allowed_severity = \"medium\"\nwriters = \"/usr/bin/perl\"\nwriter_severity = \"critical\"\n",
         blocklist.display()
@@ -953,8 +955,15 @@ fn build_ruleset_fills_every_rule_from_the_config() {
     let rs = build_ruleset(&cfg).unwrap().ruleset;
     assert_eq!(
         rs.enabled_count(),
-        8,
+        10,
         "hash_mismatch absent, new_listener and dns_resolver_change disabled"
+    );
+    assert!(rs.foreign_exec.enabled && rs.foreign_exec_dropped.enabled);
+    assert_eq!(rs.foreign_exec.severity, eyelid_common::Severity::Low);
+    assert_eq!(rs.foreign_exec.allow, ["docker-*.scope"]);
+    assert_eq!(
+        rs.foreign_exec_dropped.severity,
+        eyelid_common::Severity::Critical
     );
     assert!(rs.dns_conflicting_response.enabled);
     assert_eq!(

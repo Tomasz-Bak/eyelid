@@ -1628,6 +1628,15 @@ fn build_ruleset_lenient(cfg: &RulesConfig) -> (BuiltRules, Vec<(&'static str, S
             }
         }
     }
+    if let Some(rule) = &cfg.foreign_exec {
+        rs.foreign_exec.enabled = rule.enabled;
+        rs.foreign_exec.severity = rule.severity;
+        rs.foreign_exec.allow = rule.allow.clone();
+    }
+    if let Some(rule) = &cfg.foreign_exec_dropped {
+        rs.foreign_exec_dropped.enabled = rule.enabled;
+        rs.foreign_exec_dropped.severity = rule.severity;
+    }
     if let Some(rule) = &cfg.fileless_exec {
         rs.fileless_exec.enabled = rule.enabled;
         rs.fileless_exec.severity = rule.severity;
@@ -1880,6 +1889,9 @@ fn handle_tap_record(processor: &mut TapProcessor, stream: &Stream, mut rec: Tel
     }
     if let Some(message) = processor.take_notice() {
         stream.notice(NoticeCategory::ExeHelper, &message);
+    }
+    for message in processor.take_container_notices() {
+        stream.notice(NoticeCategory::Containers, &message);
     }
 }
 

@@ -28,13 +28,15 @@ pub enum NoticeCategory {
     DnsObserver,
     /// Resolver announcements.
     DnsResolvers,
+    /// A container seen executing files no manifest covers (first sighting per container).
+    Containers,
     /// Frames written before categories existed, and notices without a more specific one.
     General,
 }
 
 impl NoticeCategory {
     /// Every category, in documentation order.
-    pub const ALL: [NoticeCategory; 11] = [
+    pub const ALL: [NoticeCategory; 12] = [
         Self::Taps,
         Self::ExeHelper,
         Self::Log,
@@ -45,6 +47,7 @@ impl NoticeCategory {
         Self::Rules,
         Self::DnsObserver,
         Self::DnsResolvers,
+        Self::Containers,
         Self::General,
     ];
 
@@ -61,6 +64,7 @@ impl NoticeCategory {
             Self::Rules => "rules",
             Self::DnsObserver => "dns_observer",
             Self::DnsResolvers => "dns_resolvers",
+            Self::Containers => "containers",
             Self::General => "general",
         }
     }
@@ -74,7 +78,9 @@ impl NoticeCategory {
     /// high, the rest medium.
     pub const fn default_severity(self) -> Severity {
         match self {
-            Self::HardwareBaseline | Self::Manifest | Self::DnsResolvers => Severity::Low,
+            Self::HardwareBaseline | Self::Manifest | Self::DnsResolvers | Self::Containers => {
+                Severity::Low
+            }
             Self::Taps | Self::ExeHelper | Self::Log | Self::Seal | Self::Devices => Severity::High,
             Self::Rules | Self::DnsObserver | Self::General => Severity::Medium,
         }
@@ -137,6 +143,7 @@ mod tests {
         assert_eq!(p.severity(NoticeCategory::Manifest), Severity::Low);
         assert_eq!(p.severity(NoticeCategory::Seal), Severity::High);
         assert_eq!(p.severity(NoticeCategory::Rules), Severity::Medium);
+        assert_eq!(p.severity(NoticeCategory::Containers), Severity::Low);
         p.set_default(Severity::Critical);
         assert_eq!(p.severity(NoticeCategory::Manifest), Severity::Critical);
         p.set(NoticeCategory::Manifest, Severity::Low);

@@ -56,11 +56,13 @@ impl Resolver {
             Ok(p) => String::from_utf8_lossy(p.as_os_str().as_bytes()).into_owned(),
             Err(_) => return Response::failed(Status::Unreadable),
         };
+        let origin = super::origin::classify(req.pid, &file, &path);
         match self.hasher.hash_open_file(file) {
             Ok(hash) => Response {
                 status: Status::Ok,
                 hash,
                 path,
+                origin,
             },
             Err(_) => Response::failed(Status::Unreadable),
         }

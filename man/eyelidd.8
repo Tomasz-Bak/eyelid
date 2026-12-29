@@ -405,6 +405,7 @@ manifest	low	manifest fingerprint announcement
 rules	medium	rule disabled at start, device rules disabled, failed reload, resolver writer watch unavailable or lost events
 dns_observer	medium	kernel packet drops, suppressed malformed datagrams
 dns_resolvers	low	resolver announcements
+containers	low	first executable of a container that no manifest covers
 general	medium	notices of logs written before categories existed
 .TE
 .SH DETECTION RULES
@@ -456,6 +457,14 @@ The rules, with their defaults in the shipped template:
 (on, critical)
 An executed binary whose BLAKE3 digest differs from the one the manifest lists
 for its path.
+Only the host's own files are compared: a file the exe helper finds to be
+another mount namespace's file at that path (a container's
+.IR /usr/bin/tr )
+is never compared; see
+.BR foreign_exec .
+Without the exe helper
+.RB ( \-\-no\-bpf )
+the binary is hashed by path and compared as before.
 Binaries not in the manifest and binaries that could not be hashed are never
 reported.
 The same path and digest is reported at most once per 10 minutes.
@@ -481,6 +490,57 @@ Every change to it is alerted as
 which is part of
 .B hash_mismatch
 and has no settings of its own.
+.TP
+.B foreign_exec
+(on, medium)
+A process executed from a file of a container's filesystem: the exe helper
+finds the executed file is not the one the host's own path names (device and
+inode differ) and, on an overlayfs, it is not in the writable upper layer.
+No manifest covers it; it is not verified against an image.
+The same container and digest is reported at most once per 10 minutes.
+Details:
+.BR path ,
+.B hash
+(BLAKE3),
+.B cgroup
+(last component of the cgroup v2 path, e.g.
+.IR docker\-<id>.scope ),
+.B mntns
+(inode of the mount namespace, when readable).
+Needs the exe helper: with
+.B \-\-no\-bpf
+or after the helper is lost the rule is silent.
+Host binaries seen through a sandbox (systemd
+.BR ProtectSystem= ,
+flatpak or bwrap binds) are the same files and not reported.
+Key
+.B allow
+(default empty): space\-separated glob patterns
+.RB ( *
+and
+.BR ? )
+matched against the cgroup leaf, e.g.
+.IR "docker\-*.scope" .
+The first foreign executable of each container also writes a
+.B containers
+notice
+.RB ( "container <id>: executables not covered by a manifest" ).
+.TP
+.B foreign_exec_dropped
+(on, high)
+Like
+.BR foreign_exec ,
+but the file exists in the container's overlayfs upper layer: it was written
+or copied up after the container started.
+Extra detail
+.B upperdir
+(the layer's directory on the host).
+Other storage drivers never count as dropped.
+No
+.B allow
+key: every such exec is reported.
+Same dedup and requirements as
+.BR foreign_exec .
 .TP
 .B fileless_exec
 (on, critical)

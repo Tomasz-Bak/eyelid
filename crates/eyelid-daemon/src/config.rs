@@ -752,6 +752,41 @@ impl Default for HashMismatchConfig {
 /// Default manifest location for the `hash_mismatch` rule.
 pub const DEFAULT_MANIFEST_PATH: &str = "/etc/eyelid/manifest.b3";
 
+/// Settings of the `[foreign_exec]` section of `rules.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignExecConfig {
+    pub enabled: bool,
+    pub severity: Severity,
+    /// Glob patterns (`*`, `?`) matched against the container's cgroup leaf.
+    pub allow: Vec<String>,
+}
+
+impl Default for ForeignExecConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            severity: Severity::Medium,
+            allow: Vec::new(),
+        }
+    }
+}
+
+/// Settings of the `[foreign_exec_dropped]` section of `rules.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignExecDroppedConfig {
+    pub enabled: bool,
+    pub severity: Severity,
+}
+
+impl Default for ForeignExecDroppedConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            severity: Severity::High,
+        }
+    }
+}
+
 /// Settings of the `[fileless_exec]` section of `rules.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilelessExecConfig {
@@ -1025,6 +1060,10 @@ const MAX_USB_ALLOW: usize = 1024;
 pub struct RulesConfig {
     /// The `[hash_mismatch]` section, if present.
     pub hash_mismatch: Option<HashMismatchConfig>,
+    /// The `[foreign_exec]` section, if present.
+    pub foreign_exec: Option<ForeignExecConfig>,
+    /// The `[foreign_exec_dropped]` section, if present.
+    pub foreign_exec_dropped: Option<ForeignExecDroppedConfig>,
     /// The `[fileless_exec]` section, if present.
     pub fileless_exec: Option<FilelessExecConfig>,
     /// The `[writable_dir_exec]` section, if present.
@@ -1129,6 +1168,14 @@ impl RulesConfig {
                     "hash_mismatch" => {
                         rules.hash_mismatch.get_or_insert_with(Default::default);
                     }
+                    "foreign_exec" => {
+                        rules.foreign_exec.get_or_insert_with(Default::default);
+                    }
+                    "foreign_exec_dropped" => {
+                        rules
+                            .foreign_exec_dropped
+                            .get_or_insert_with(Default::default);
+                    }
                     "fileless_exec" => {
                         rules.fileless_exec.get_or_insert_with(Default::default);
                     }
@@ -1209,6 +1256,23 @@ impl RulesConfig {
                             return Err(unknown());
                         }
                         rule.manifest = non_empty_path(&qualified, val)?;
+                    }
+                }
+                "foreign_exec" => {
+                    let rule = rules.foreign_exec.get_or_insert_with(Default::default);
+                    if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
+                        if key != "allow" {
+                            return Err(unknown());
+                        }
+                        rule.allow = list_items(val).collect();
+                    }
+                }
+                "foreign_exec_dropped" => {
+                    let rule = rules
+                        .foreign_exec_dropped
+                        .get_or_insert_with(Default::default);
+                    if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
+                        return Err(unknown());
                     }
                 }
                 "fileless_exec" => {

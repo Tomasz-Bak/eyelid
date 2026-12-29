@@ -4,11 +4,24 @@
 # Unknown sections or keys are errors. Each rule reports a key at most once per 10 minutes.
 
 # hash_mismatch: executed binary whose BLAKE3 differs from its manifest entry. Includes manifest_change alerts.
+# Host files only: a container's own binary is never compared (see foreign_exec). Without the exe helper (--no-bpf) it compares by path.
 [hash_mismatch]
 enabled = true
 severity = "critical"
 # b3sum format "<64 hex>  <absolute path>"; missing or empty: rule disabled. Maintain with `eyelidd manifest`.
 manifest = "/etc/eyelid/manifest.b3"
+
+# foreign_exec: exec of a container's own file (not the host's file at that path) from the image layers.
+# Needs the exe helper. FP: any container. allow: glob patterns (* ?) on the cgroup leaf, e.g. "docker-*.scope".
+[foreign_exec]
+enabled = true
+severity = "medium"
+allow = ""
+
+# foreign_exec_dropped: exec of a container file that sits in the overlayfs writable layer (written after start). No allowlist.
+[foreign_exec_dropped]
+enabled = true
+severity = "high"
 
 # fileless_exec: exec from /memfd:... or a deleted binary. FP: JIT launchers, updated-while-running software. No allowlist.
 [fileless_exec]
