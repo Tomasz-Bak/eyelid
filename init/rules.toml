@@ -1,64 +1,22 @@
-# Eyelid detection rules (/etc/eyelid/rules.toml), referenced by [telemetry] rules in eyelid.toml.
-#
-# Findings are written to the log as alert frames (view with `eyelid-log` / `eyelid-top`; delivered
-# by eyelid-notify). Unknown sections or keys, bad values and unreadable files are errors: a typo
-# in security configuration must fail loudly rather than disable a rule. A rule whose section is
-# absent is off; inside a section `enabled` defaults to true. Lists are one quoted string of
-# space-separated items. Every rule reports the same key at most once per 10 minutes. Reload with
-# `rc-service eyelidd reload` or `systemctl reload eyelidd` (SIGHUP); a failed reload keeps the previous rules and logs a notice.
+# /etc/eyelid/rules.toml: detection rules, set by [telemetry] rules in eyelid.toml. See eyelidd(8).
+# Reload: SIGHUP (rc-service eyelidd reload | systemctl reload eyelidd); a failed reload keeps the previous rules.
+# No section = rule off; `enabled` defaults to true. Lists: one quoted string, space-separated.
+# Unknown sections or keys are errors. Each rule reports a key at most once per 10 minutes.
 
-# hash_mismatch: an executed binary whose BLAKE3 digest differs from the one the manifest lists for
-# its path (a modified or replaced system binary). Binaries not in the manifest are never reported.
-# The same path and digest is reported at most once per 10 minutes. Processes already running when
-# eyelidd starts are checked too (their alerts carry snapshot = true).
+# hash_mismatch: executed binary whose BLAKE3 differs from its manifest entry. Includes manifest_change alerts.
 [hash_mismatch]
-# Set to false to turn the rule off.
 enabled = true
-
-# Alert severity: "low", "medium", "high" or "critical".
 severity = "critical"
-
-# Manifest of expected digests, in b3sum format: "<64 hex digits>  <absolute path>" per line, '#'
-# comments allowed (same format as the whitelist). If it is missing or empty at startup the rule is
-# disabled and a notice says why.
-#
-# Generate it once from binaries you trust (install.sh does this when the file is absent):
-#   sudo sh -c 'find /usr/bin /usr/sbin /bin /sbin -maxdepth 1 -type f -print0 | sort -z | xargs -0 -n1 eyelidd --hash > /etc/eyelid/manifest.b3'
-#   rc-service eyelidd reload   # or: systemctl reload eyelidd
-# Package upgrades change digests. Do NOT regenerate the whole file; refresh the changed entries as
-# root, which checks each file against the package database (dpkg, rpm, portage) and records who
-# changed it, when, why and on what basis (the apt and portage hooks installed by install.sh do this
-# automatically):
-#   eyelidd manifest diff
-#   eyelidd manifest refresh --reason "apt upgrade openssh" /usr/bin/ssh
-# --force skips the package check (basis "forced") and raises a critical alert.
-#
-# manifest_change: not a configurable rule, part of hash_mismatch. Whenever a reload finds the
-# manifest entries different from the previous ones, one alert per added, removed or changed entry
-# is logged (details: path, old, new, basis, by, reason, changed, reverified). Severity is medium
-# for a change the daemon re-verified against the package database at reload, high for a removal,
-# and critical for anything it cannot confirm: a forced change, an entry edited by hand (no
-# annotation), a reused annotation, a removal without a new tombstone or a failed re-verification.
-# Disabling hash_mismatch raises a high alert; the next enable diffs against the last loaded
-# manifest. A manifest changed while the daemon was stopped raises a critical alert at the next
-# start. The log records "manifest <path>: <N> entries, fingerprint <16 hex>" at every start,
-# reload and log rotation. The write commands only touch this manifest, which must be a root-owned
-# regular file not writable by group or other.
+# b3sum format "<64 hex>  <absolute path>"; missing or empty: rule disabled. Maintain with `eyelidd manifest`.
 manifest = "/etc/eyelid/manifest.b3"
 
-
-# fileless_exec: a process executed from an anonymous memory file (/memfd:...) or from a binary that
-# was deleted after it started ("... (deleted)"). Typical of in-memory malware loaders. False
-# positives: some JIT/sandbox launchers and software updated while running (a deleted binary that
-# is still running after a package upgrade). There is no allowlist; set enabled = false if noisy.
+# fileless_exec: exec from /memfd:... or a deleted binary. FP: JIT launchers, updated-while-running software. No allowlist.
 [fileless_exec]
 enabled = true
 severity = "critical"
 
-# writable_dir_exec: a binary executed from a world-writable directory, where droppers usually
-# stage payloads. False positives: build/test runs, installers, package scripts. Allowlist by
-# binary location (allow_paths, absolute directories or files; a directory covers everything below
-# it) or by parent process name (allow_parents, kernel comm, max 15 bytes). All entries absolute.
+# writable_dir_exec: exec from a world-writable directory. FP: builds, installers, package scripts.
+# allow_paths: absolute dirs or files; allow_parents: parent comm (max 15 bytes).
 [writable_dir_exec]
 enabled = true
 severity = "high"
@@ -66,29 +24,22 @@ dirs = "/tmp /var/tmp /dev/shm"
 allow_paths = ""
 allow_parents = ""
 
-# service_shell: a shell, interpreter or network tool (shells) started directly by a network
-# service (services): the classic result of a web shell or remote code execution. False positives:
-# services that legitimately spawn helpers (PHP mail via sh, node/java build tooling, cron-like
-# jobs). Remove the shell or service name from the lists to allowlist; names are kernel comm.
+# service_shell: a shell/interpreter/network tool (shells) started by a network service (services).
+# FP: services that spawn helpers. Allowlist by removing names (kernel comm).
 [service_shell]
 enabled = true
 severity = "high"
 shells = "sh bash dash zsh ksh mksh csh tcsh fish busybox python python3 perl ruby php lua nc ncat netcat socat"
 services = "nginx apache2 httpd lighttpd caddy php-fpm php-fpm8.2 php-fpm8.3 node java tomcat postgres mysqld mariadbd redis-server mongod named dnsmasq vsftpd proftpd smbd exim4 postfix dovecot"
 
-# privilege_change: a root process started by a parent that ran as a non-root user, outside the
-# usual escalation tools. Off by default because it is noisy until allow_parents fits your system.
-# False positives: setuid helpers, desktop session components, anything not in allow_parents.
-# Allowlist by adding the parent's comm to allow_parents.
+# privilege_change: root process whose parent ran as non-root. Off: noisy until allow_parents fits the host.
 [privilege_change]
 enabled = false
 severity = "high"
 allow_parents = "sudo sudo-rs su doas pkexec login sshd cron crond atd systemd polkitd"
 
-# shell_connect: a shell or network tool (comms) that makes an outgoing TCP connection: a reverse
-# shell. ports restricts the remote ports (space-separated, empty = any port). Loopback targets
-# are ignored while ignore_loopback = true. False positives: admins using nc/telnet, scripts using
-# bash /dev/tcp. Allowlist by removing the comm from comms or narrowing ports.
+# shell_connect: shell/network tool (comms) making an outgoing TCP connection. FP: admins using nc/telnet, bash /dev/tcp.
+# ports: remote ports, empty = any.
 [shell_connect]
 enabled = true
 severity = "high"
@@ -96,9 +47,7 @@ comms = "sh bash dash zsh ksh mksh nc ncat netcat socat telnet"
 ports = ""
 ignore_loopback = true
 
-# new_listener: a process that starts listening on a TCP port that is not expected. Off by default
-# because every host has its own set of services. False positives: any new daemon or dev server.
-# Allowlist with allow_ports (space-separated numbers) and allow_comms (kernel comm names).
+# new_listener: process starts listening on an unexpected TCP port. Off: every host differs.
 [new_listener]
 enabled = false
 severity = "medium"
@@ -106,38 +55,19 @@ allow_ports = "22 53 80 443"
 allow_comms = "sshd systemd systemd-resolve dnsmasq named nginx apache2 httpd cupsd"
 ignore_loopback = true
 
-# dns_blocklist: a DNS query for a domain (or any subdomain) listed in the blocklist file. The file
-# has one domain per line, '#' comments allowed (see /etc/eyelid/blocklist.txt). If it is missing or
-# unreadable at startup the rule is disabled and a notice says why; at reload it makes the reload
-# fail and the previous rules stay active. An empty file is valid and matches nothing. False
-# positives: a listed domain that is also legitimately used;
-# remove it from the file and reload.
+# dns_blocklist: DNS query for a listed domain or subdomain. File: one domain per line, '#' comments.
 [dns_blocklist]
 enabled = true
 severity = "high"
 blocklist = "/etc/eyelid/blocklist.txt"
 
-# dns_conflicting_response: a second response to a DNS query (same client, server, port, query id
-# and question) that answers differently from the first: different addresses or a different
-# response code. A resolver answers a query once; two different answers mean one of them was forged,
-# the signature of an off-path cache poisoning attempt that won or lost the race. Copies of one
-# response (seen on two interfaces, resent) are not conflicts. Responses are compared for
-# [dns] response_timeout_ms after the first. False positives: a client resending a query with the
-# same id to a resolver that answers the resend from a different, rotating upstream set (rare).
+# dns_conflicting_response: a second response to one query that differs from the first (forged-response signature).
 [dns_conflicting_response]
 enabled = true
 severity = "critical"
 
-# dns_unlisted_resolver: a DNS query sent to a server that is not a configured resolver. The
-# configured resolvers are the nameserver lines of the resolv_conf files, re-read whenever one of
-# them changes (a VPN reconnecting rewrites /etc/resolv.conf; the previous resolvers stay
-# acceptable for 60 s after a change, for queries in flight). Catches software with a hard-coded
-# resolver (malware, some apps) and a resolver handed out by a rogue DHCP server. Loopback servers
-# (a local stub) are skipped with ignore_loopback; a stub's upstream servers are read from
-# systemd-resolved's file, other stubs (dnsmasq, unbound) need theirs in allow. When no file lists
-# a resolver the rule stays quiet. allow: addresses or networks always acceptable, e.g. your VPN
-# and home resolvers; also used by dns_resolver_change. False positives: `dig @server`, containers
-# and VMs whose traffic passes this host (a router sees its clients' queries).
+# dns_unlisted_resolver: DNS query to a server not in the resolv_conf files. FP: `dig @server`, routed clients.
+# allow: addresses or networks always acceptable (also for dns_resolver_change).
 [dns_unlisted_resolver]
 enabled = true
 severity = "high"
@@ -145,19 +75,11 @@ resolv_conf = "/etc/resolv.conf /run/systemd/resolve/resolv.conf"
 allow = ""
 ignore_loopback = true
 
-# dns_resolver_change: the resolvers of the resolv_conf files (see dns_unlisted_resolver) changed.
-# Something rewriting resolv.conf to its own server is how DNS gets hijacked on a host; a VPN or
-# DHCP client reconnecting does the same, so every change is an alert and the severity tells them
-# apart (the highest applies):
-#   severity          the change adds a resolver outside [dns_unlisted_resolver] allow
+# dns_resolver_change: the resolvers of the resolv_conf files changed; highest applicable severity wins.
+#   severity          adds a resolver outside [dns_unlisted_resolver] allow
 #   allowed_severity  any other change
-#   writer_severity   writers is set and a process that wrote the files, with none of its
-#                     ancestors, runs one of the executables in writers (or no writer was seen)
-# The writer comes from a fanotify watch on the directories of the resolv_conf files and of their
-# symlink targets (needs root at start; without it the writer is unknown and writers is not
-# checked; also unchecked without the exe helper (--no-bpf) and for 60 s after the kernel queue
-# overflowed). writers: space-separated absolute executable paths, empty = not checked. Allowed
-# resolvers: list the VPN's and the home network's in [dns_unlisted_resolver] allow.
+#   writer_severity   writers set and no writer (nor ancestor) runs one of them, or none seen
+# writers: absolute executable paths, empty = not checked.
 [dns_resolver_change]
 enabled = true
 severity = "medium"
@@ -165,71 +87,43 @@ allowed_severity = "low"
 writer_severity = "high"
 # writers = "/usr/sbin/NetworkManager /usr/lib/systemd/systemd-resolved /usr/sbin/dhclient"
 
-# ---- hardware and USB ----------------------------------------------------------------------
-# These rules compare the machine's hardware with the audited baseline /etc/eyelid/hardware.toml
-# (generated by install.sh when absent, never regenerated; change it only with `eyelidd hardware
-# accept|remove --reason ...`). Kernel device events (uevents) are watched live and the whole
-# inventory is rescanned every [devices] rescan_secs. Eyelid only logs and alerts: it never blocks
-# a device (blocking is planned for a future release). If the baseline is missing or invalid at
-# startup the device rules are disabled and a notice says why; at reload it makes the reload fail
-# and the previous rules stay active. Set [devices] monitor = false in eyelid.toml (or pass
-# --no-devices) to turn all of this off.
+# ---- hardware and USB: compared with the baseline (hardware.toml; see `eyelidd hardware`). Alert only, never block. ----
 
-# hardware_change: hardware that differs from the baseline in the listed classes (pci dmi block
-# net cpu): a new, missing or altered PCI device, disk, network interface, DMI identity (serials,
-# UUID, BIOS: always critical) or CPU. usb is not a valid class here: USB devices are judged by
-# the usb_* rules below. Removal of removable hardware (USB disks, USB network adapters) is never
-# reported. The root-only attributes (DMI serials and UUID, disk serials from SCSI VPD pages) are
-# read at startup; later rescans keep those values when they cannot be read again (no exe helper,
-# e.g. with --no-bpf), and DMI is not rescanned after startup. False positives: hardware you add
-# or replace on purpose; accept it with `eyelidd hardware accept class:key --reason ...`.
+# hardware_change: new, missing or altered hardware in classes (pci dmi block net cpu; not usb); dmi is critical.
+# FP: intentional changes; `eyelidd hardware accept`.
 [hardware_change]
 enabled = true
 severity = "high"
 classes = "pci dmi block net cpu"
 baseline = "/etc/eyelid/hardware.toml"
 
-# hardware_baseline_change: not a configurable rule, part of hardware_change. Whenever a reload
-# finds the baseline file different from the previous one, one alert per added, removed or changed
-# item is logged: medium for a change made with `eyelidd hardware` (annotated: who, when, why),
-# critical for a forced change or a hand edit without a new annotation. A baseline changed while
-# the daemon was stopped raises a critical alert at the next start. The log records "hardware
-# baseline <path>: <N> entries, fingerprint <16 hex>" at every start, reload and log rotation.
+# usb_*: judged per USB device. allow: "vid:pid" or "vid:pid:serial" entries; an allowed device never fires.
 
-# The usb_* rules look at one USB device when it is bound (and when its interfaces appear). An
-# allow list is one quoted string of space-separated "vid:pid" or "vid:pid:serial" entries (4 hex
-# digits each); an allowed device never fires that rule. A device is "known" when the baseline has
-# it (same vendor, product and serial, or the same port when it has no serial).
-
-# usb_unknown_device: a USB device that is not in the baseline and not allowed.
+# usb_unknown_device: USB device not in the baseline.
 [usb_unknown_device]
 enabled = true
 severity = "medium"
 allow = ""
 
-# usb_new_hid: an unknown USB keyboard/mouse/other HID interface (class 03): the BadUSB and
-# "rubber ducky" pattern, a device that types.
+# usb_new_hid: unknown HID interface (class 03), the BadUSB pattern.
 [usb_new_hid]
 enabled = true
 severity = "high"
 allow = ""
 
-# usb_identity_mismatch: a USB device with a known vendor/product/serial that now presents other
-# interfaces than the baseline recorded (a keyboard that grew a storage or network interface).
+# usb_identity_mismatch: known device with different interfaces than the baseline.
 [usb_identity_mismatch]
 enabled = true
 severity = "critical"
 allow = ""
 
-# usb_suspicious_composite: one device that is both HID and storage or network: a typical attack
-# tool, alerted even when the device is known. Allow a specific device with allow.
+# usb_suspicious_composite: HID plus storage or network on one device, even if known.
 [usb_suspicious_composite]
 enabled = true
 severity = "high"
 allow = ""
 
-# usb_mass_storage: any USB mass storage interface (class 08). Off by default: USB sticks are
-# common. Turn it on to see every stick that is plugged in.
+# usb_mass_storage: any USB mass storage interface. Off: sticks are common.
 [usb_mass_storage]
 enabled = false
 severity = "low"

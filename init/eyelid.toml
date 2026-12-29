@@ -1,104 +1,82 @@
-# Eyelid Daemon Configuration File (/etc/eyelid/eyelid.toml)
+# /etc/eyelid/eyelid.toml: read by eyelidd at start (rules and manifest reload on SIGHUP). See eyelidd(8).
+# Sizes: bytes or "<n>KiB|MiB|GiB". Ages: seconds or "<n>s|m|h|d".
 
 [daemon]
-# Output format: "binary" (default for background services; sealed binary log) or "ansi" (interactive or
-# piped runs only; under OpenRC stdout is /dev/null, so ansi output is discarded)
+# "binary" (sealed log) or "ansi" (interactive runs only; discarded under OpenRC)
 format = "binary"
 
-# Path to write daemon PID file (acquired via flock; optional, omit if running under supervise-daemon)
+# PID file (flock; omit under supervise-daemon)
 # pidfile = "/run/eyelidd/eyelidd.pid"
 
-# Target unprivileged user and group for automated privilege dropping when started as root
+# Account for the privilege drop when started as root
 user = "eyelid"
 group = "eyelid"
 
-# Forward-secure seal state, created by `eyelid-log setup-keys` (root:root, mode 0600, directory 0700).
-# When the file is missing the daemon runs unsealed and says so in a notice; frames are still chained.
+# Seal state from `eyelid-log setup-keys`; missing: unsealed, chained only
 seal_key = "/var/lib/eyelid/seal.key"
 
-# Seconds between heartbeat frames in the log (0 disables). `eyelid-log summary` uses them to report
-# coverage gaps; they also carry the seals. 0 with a seal key present is a startup error; with sealing on,
-# it must be non-zero and no longer than the seal epoch.
+# Heartbeat frames: 0 = off; with a seal key non-zero and at most the seal epoch
 heartbeat_secs = 60
 
 [log]
-# Every key is optional; the values below are the defaults. Sizes take bytes or "<n>KiB|MiB|GiB"; ages take seconds or "<n>s|m|h|d".
-# Segment directory; segments are eyelidd-<index>.elog and current.elog points to the newest.
-# A directory other than the default must exist and be eyelid:eyelid 0750 (the init script only creates
-# /var/log/eyelid).
-# "" writes the binary log to stdout instead (no rotation, no log keeper, never sealed); for interactive
-# or piped runs only: under OpenRC stdout is /dev/null, so the log would be discarded.
+# All keys optional; values shown are the defaults.
+# Segment directory; a non-default one must exist, eyelid:eyelid 0750. "" = stdout (interactive only).
 dir = "/var/log/eyelid"
 
-# Rotate when the current segment reaches this size (1 MiB - 1 GiB)
+# Rotate at this size (1 MiB - 1 GiB)
 segment_max_bytes = "64MiB"
 
-# Rotate when the current segment is older than this (1 min - 30 days)
+# Rotate at this age (1 min - 30 days)
 segment_max_age = "1d"
 
-# Total size budget for all segments (at least 2 x segment_max_bytes); oldest are retired first
+# Total budget (at least 2 x segment_max_bytes); oldest segments retire first
 retain_bytes = "2GiB"
 
-# Also retire segments whose last frame is older than this (0 = off; when set it must be at least retain_min_age)
+# Also retire segments older than this (0 = off; else at least retain_min_age)
 retain_age = 0
 
-# Never retire a segment younger than this, even over budget (a notice is written instead); at most 365d
+# Never retire a segment younger than this, even over budget (at most 365d)
 retain_min_age = "7d"
 
-# Set the append-only flag (chattr +a) on segments, via the log keeper
+# chattr +a on segments, via the log keeper
 append_only = true
 
 [dns]
-# Passively observe plaintext DNS (UDP port 53) on every interface: each query is paired with its
-# response and logged with the resolver it went to, the answer code, the latency and the process
-# that sent it. Nothing is forwarded or answered, so no resolver setting is changed.
-# Needs CAP_NET_RAW (the service starts as root and drops privileges after opening the capture).
+# Passive plaintext DNS (UDP 53) capture; needs CAP_NET_RAW at start
 observe = true
 
-# How long a query waits for its response before it is logged as unanswered, in milliseconds
+# Milliseconds before a query is logged as unanswered
 response_timeout_ms = 5000
 
-# How long after that an unanswered query is still remembered, in milliseconds (0 = not at all,
-# at most 600000): a response arriving in this window is logged as the late answer to its query
-# (a second event for it, with the real latency) instead of as an unsolicited response
+# Milliseconds an unanswered query is still matched to a late response (0 = off, at most 600000)
 late_window_ms = 30000
 
 [devices]
-# Inventory the hardware (USB, PCI, DMI, disks, network interfaces, CPU) at startup, watch kernel
-# device events (USB plug and unplug, PCI hotplug, ...) and rescan periodically. Writes device_event
-# and hw_inventory frames; the hardware_change and usb_* rules in rules.toml raise the alerts.
-# Reads sysfs only; needs no capability. The root-only attributes (DMI serials and UUID, disk
-# serials from SCSI VPD pages) are read at startup while root; afterwards only the exe helper (it
-# runs with the eBPF taps, so not with --no-bpf) can read them. Without it the startup values are
-# kept: DMI is never rescanned, and a disk keeps the serial it had. `--no-devices` turns it off.
+# Hardware inventory, device events and rescans; feeds hardware_change and usb_* rules. `--no-devices` = off.
 monitor = true
 
-# Seconds between full inventory rescans (0 = off; otherwise 60 - 86400). A rescan catches what a
-# lost device event missed and rewrites an inventory only when it changed.
+# Seconds between full rescans (0 = off; else 60 - 86400)
 rescan_secs = 600
 
 [telemetry]
-# Capacity of BLAKE3 inode cache for process binary hashing
+# BLAKE3 inode cache entries
 hash_cache_capacity = 4096
 
-# Timeout in seconds before stale socket entries are evicted from SocketTable
+# Seconds before a stale socket entry is evicted
 stale_socket_timeout_secs = 120
 
-# Path to trusted binary checksum whitelist (suppresses high-frequency background utilities)
+# Trusted binary checksum whitelist
 whitelist = "/etc/eyelid/whitelist.txt"
 
-# Path to the detection ruleset (see rules.toml). Optional; without it no detection rules run.
-# An unreadable or invalid rules file is a startup error. SIGHUP (rc-service eyelidd reload) re-reads it.
+# Detection ruleset (optional; none = no rules; invalid = startup error)
 rules = "/etc/eyelid/rules.toml"
 
-# Load eBPF process/socket taps (requires starting as root; privileges drop to [daemon] user/group after loading)
+# Load the eBPF taps (start as root; privileges drop after loading)
 bpf = true
 
 [notices]
-# Severity of the daemon's notices (low|medium|high|critical), per category. eyelid-notify forwards it
-# (adapters filter with min_severity); eyelid-top raises its header notice for medium and above.
-# Read at start, not on SIGHUP. Every key is optional; the values below are the built-in defaults.
-# `default` replaces the built-in severity of every category not listed.
+# Notice severity per category: low|medium|high|critical. Read at start. All keys optional;
+# values shown are the built-in defaults. `default` replaces the built-in severity of unlisted categories.
 # default = "medium"
 # taps = "high"               # pinned taps discarded, eBPF ring buffer full
 # exe_helper = "high"         # exe helper lost

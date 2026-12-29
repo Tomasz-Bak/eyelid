@@ -488,6 +488,10 @@ A process executed from an anonymous memory file
 .RI ( /memfd:... )
 or from a binary deleted after it started
 .RI ( "(deleted)" ).
+False positives: JIT and sandbox launchers, software updated while running.
+There is no allowlist; set
+.B enabled = false
+if noisy.
 No other keys.
 .TP
 .B writable_dir_exec
@@ -632,6 +636,12 @@ Key
 skip queries to a loopback server (a local stub).
 Unsolicited responses are not queries.
 The rule stays quiet while no file lists a resolver.
+It catches software with a hard\-coded resolver and a resolver handed out by a rogue DHCP server.
+False positives:
+.BR "dig @server" ,
+and containers or VMs whose traffic crosses this host.
+A local stub's upstream servers are read from systemd\-resolved's file; other stubs (dnsmasq, unbound) need theirs in
+.BR allow .
 One alert per client process and server every 10 minutes; details
 .BR domain ,
 .BR qtype ,

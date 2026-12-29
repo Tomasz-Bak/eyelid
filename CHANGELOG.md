@@ -10,6 +10,9 @@ under **Changed** with the migration path.
 
 ### Added
 
+- Sample configs `init/eyelid.toml`, `init/rules.toml`, `init/notify.toml`: comments cut to a line
+  or two per rule or key; rationale and procedures are in eyelidd(8) and eyelid-notify(1). No key
+  or default changed. Existing installs keep their files; `install.sh --default-config` swaps them.
 - `[notices]` in `eyelid.toml`: every daemon notice has a category (`taps`, `exe_helper`, `log`,
   `seal`, `devices`, `hardware_baseline`, `manifest`, `rules`, `dns_observer`, `dns_resolvers`;
   listed in eyelidd(8)) and the operator sets its severity per category (`low|medium|high|critical`,
