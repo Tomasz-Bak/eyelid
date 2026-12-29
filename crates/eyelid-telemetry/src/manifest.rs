@@ -19,6 +19,36 @@ use crate::checksum::parse_checksum_line;
 const ANNOTATION_PREFIX: &str = "#@ ";
 const TOMBSTONE_PREFIX: &str = "#@ removed path=";
 
+/// Prefix of the basis `eyelidd manifest refresh --installed` records: `install:eyelid-<version>`.
+pub const INSTALL_BASIS_PREFIX: &str = "install:";
+
+/// The only paths an `install:` basis can vouch for: eyelid's own binaries. They belong to no
+/// package, so no package database can attest them.
+pub const EYELID_INSTALL_PATHS: [&str; 5] = [
+    "/usr/local/bin/eyelidd",
+    "/usr/local/bin/eyelid-top",
+    "/usr/local/bin/eyelid-log",
+    "/usr/local/bin/eyelid-notify",
+    "/usr/local/sbin/eyelid-init",
+];
+
+/// The path of the daemon binary within [`EYELID_INSTALL_PATHS`].
+pub const EYELID_DAEMON_PATH: &str = EYELID_INSTALL_PATHS[0];
+
+/// The basis recorded for an attested install of eyelid `version`.
+pub fn install_basis(version: &str) -> String {
+    format!("{INSTALL_BASIS_PREFIX}eyelid-{version}")
+}
+
+/// The eyelid version an `install:eyelid-<version>` basis names; `None` for any other basis,
+/// including a malformed `install:` one.
+pub fn install_basis_version(basis: &str) -> Option<&str> {
+    basis
+        .strip_prefix(INSTALL_BASIS_PREFIX)?
+        .strip_prefix("eyelid-")
+        .filter(|v| !v.is_empty())
+}
+
 /// Audit record attached to a manifest entry: `#@ changed=… by=… basis=… reason=…`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Annotation {
@@ -26,7 +56,8 @@ pub struct Annotation {
     pub changed: String,
     /// Operator who made the change (no spaces).
     pub by: String,
-    /// `dpkg:<pkg>`, `rpm:<nvr>`, `portage:<cat>/<pf>`, `forced` or `initial` (no spaces).
+    /// `dpkg:<pkg>`, `rpm:<nvr>`, `portage:<cat>/<pf>`, `install:eyelid-<version>`, `forced` or
+    /// `initial` (no spaces).
     pub basis: String,
     /// Free text, at most 200 characters, no control characters.
     pub reason: String,

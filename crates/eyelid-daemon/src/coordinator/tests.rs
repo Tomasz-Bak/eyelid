@@ -1530,7 +1530,7 @@ fn startup_compares_the_manifest_with_the_newest_segments_last_notice() {
 
     // No log directory contents, no baseline.
     std::fs::create_dir_all(&logs).unwrap();
-    assert!(baseline_alerts(&logs, &loaded).is_empty());
+    assert!(baseline_alerts(&logs, &loaded, Path::new("/"), &test_identity(), me()).is_empty());
 
     let (stream, _) = binary_stream(&s);
     // A segment with no notice for this manifest, or one for another file: no baseline.
@@ -1539,7 +1539,7 @@ fn startup_compares_the_manifest_with_the_newest_segments_last_notice() {
         NoticeCategory::Manifest,
         "manifest /other/manifest.b3: 1 entries, fingerprint 0123456789abcdef",
     );
-    assert!(baseline_alerts(&logs, &loaded).is_empty());
+    assert!(baseline_alerts(&logs, &loaded, Path::new("/"), &test_identity(), me()).is_empty());
 
     // The last notice for this path wins; an unchanged file raises nothing.
     stream.notice(
@@ -1550,14 +1550,14 @@ fn startup_compares_the_manifest_with_the_newest_segments_last_notice() {
         ),
     );
     stream.notice(NoticeCategory::Manifest, &loaded.notice());
-    assert!(baseline_alerts(&logs, &loaded).is_empty());
+    assert!(baseline_alerts(&logs, &loaded, Path::new("/"), &test_identity(), me()).is_empty());
 
     // A different fingerprint means the file changed while the daemon was down.
     s.file("manifest.b3", &format!("{}  /usr/bin/ssh\n", hex("22")));
     let mut notices = Vec::new();
     let (_, now, _) = load_rules(&quiet_config(Some(&rules), None), &mut notices).unwrap();
     let now = now.unwrap();
-    let alerts = baseline_alerts(&logs, &now);
+    let alerts = baseline_alerts(&logs, &now, Path::new("/"), &test_identity(), me());
     assert_eq!(alerts.len(), 1);
     assert_eq!(alerts[0].rule, "manifest_change");
     assert_eq!(alerts[0].severity, Severity::Critical);
@@ -1590,7 +1590,7 @@ fn only_the_newest_segment_is_the_baseline() {
     let logs = s.path("log");
     let newer = std::fs::File::create(logs.join(segment_name(2))).unwrap();
     drop(newer);
-    assert!(baseline_alerts(&logs, &loaded).is_empty());
+    assert!(baseline_alerts(&logs, &loaded, Path::new("/"), &test_identity(), me()).is_empty());
 }
 
 #[test]
@@ -1613,6 +1613,193 @@ fn a_stale_tombstone_does_not_cover_a_removal() {
         found[0].detail("note"),
         Some("removed without a new tombstone")
     );
+}
+
+// ---- install: basis ------------------------------------------------------------------------
+
+/// A daemon that is version `9.9.9` and runs the binary with digest `exe`.
+fn identity(version: &str, exe: [u8; 32]) -> SelfIdentity {
+    SelfIdentity {
+        version: version.to_owned(),
+        exe_digest: Box::new(move || Ok(exe)),
+    }
+}
+
+fn test_identity() -> SelfIdentity {
+    identity("9.9.9", [0; 32])
+}
+
+fn me() -> u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+fn blake3_of(bytes: &[u8]) -> [u8; 32] {
+    eyelid_telemetry::Blake3Hasher::new(0).hash_bytes(bytes)
+}
+
+/// A host root holding `files` (absolute path, content); returns the root.
+fn host_with(s: &Scratch, files: &[(&str, &[u8])]) -> PathBuf {
+    let root = s.path("hostroot");
+    for (path, bytes) in files {
+        let p = root.join(path.trim_start_matches('/'));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, bytes).unwrap();
+    }
+    root
+}
+
+fn hex32(d: &[u8; 32]) -> String {
+    eyelid_common::util::hex_encode_32(d)
+}
+
+const TOP: &str = "/usr/local/bin/eyelid-top";
+const LOG: &str = "/usr/local/bin/eyelid-log";
+const DAEMON: &str = "/usr/local/bin/eyelidd";
+
+#[test]
+fn an_install_basis_is_reverified_against_the_running_daemon() {
+    let new_bin = b"new binary";
+    let digest = blake3_of(new_bin);
+    // (path, basis, digest listed, identity version, running exe digest) -> (severity, reverified)
+    let run =
+        |name: &str, path: &str, basis: &str, listed: [u8; 32], version: &str, exe: [u8; 32]| {
+            let s = Scratch::new(name);
+            let root = host_with(&s, &[(path, new_bin)]);
+            let before = format!("{}  {path}\n", hex("11"));
+            let after = format!(
+                "{}{}  {path}\n",
+                ann("2026-12-24T15:04:05Z", basis),
+                hex32(&listed)
+            );
+            let manifest = s.file("manifest.b3", &before);
+            let rules = rules_toml(&s, &manifest);
+            let mut c = coordinator(Some(&rules), None);
+            c.pkg_root = root;
+            c.identity = identity(version, exe);
+            let (stream, segment) = binary_stream(&s);
+            std::fs::write(&manifest, after).unwrap();
+            c.reload(&stream);
+            let frames = frames_of(&segment);
+            let found = change_alerts(&frames);
+            assert_eq!(found.len(), 1);
+            (
+                found[0].severity,
+                found[0].detail("reverified").unwrap_or("").to_owned(),
+            )
+        };
+    let basis = "install:eyelid-9.9.9";
+
+    let (sev, why) = run("ib-ok", TOP, basis, digest, "9.9.9", [0; 32]);
+    assert_eq!((sev, why.as_str()), (Severity::Medium, "ok"));
+
+    // The daemon binary must also be the running executable.
+    let (sev, why) = run("ib-daemon", DAEMON, basis, digest, "9.9.9", digest);
+    assert_eq!((sev, why.as_str()), (Severity::Medium, "ok"));
+    let (sev, why) = run("ib-daemon-other", DAEMON, basis, digest, "9.9.9", [7; 32]);
+    assert_eq!(sev, Severity::Critical);
+    assert!(why.contains("running eyelidd binary differs"), "{why}");
+
+    let (sev, why) = run(
+        "ib-version",
+        TOP,
+        "install:eyelid-9.9.8",
+        digest,
+        "9.9.9",
+        [0; 32],
+    );
+    assert_eq!(sev, Severity::Critical);
+    assert!(why.contains("9.9.8") && why.contains("9.9.9"), "{why}");
+
+    let (sev, why) = run("ib-digest", TOP, basis, [5; 32], "9.9.9", [0; 32]);
+    assert_eq!(sev, Severity::Critical);
+    assert!(why.starts_with("failed: the file's BLAKE3"), "{why}");
+
+    let (sev, why) = run("ib-path", "/usr/bin/ssh", basis, digest, "9.9.9", [0; 32]);
+    assert_eq!(sev, Severity::Critical);
+    assert!(why.contains("only covers eyelid's own binaries"), "{why}");
+
+    let (sev, _) = run(
+        "ib-malformed",
+        TOP,
+        "install:other",
+        digest,
+        "9.9.9",
+        [0; 32],
+    );
+    assert_eq!(sev, Severity::Critical);
+}
+
+/// Logs the fingerprint of `before` as the previous run's manifest, then loads `after`.
+fn restart_over(s: &Scratch, before: &str, after: &str) -> (LoadedManifest, PathBuf) {
+    let manifest = s.file("manifest.b3", before);
+    let rules = rules_toml(s, &manifest);
+    let mut notices = Vec::new();
+    let (_, loaded, _) = load_rules(&quiet_config(Some(&rules), None), &mut notices).unwrap();
+    let (stream, _) = binary_stream(s);
+    stream.notice(NoticeCategory::Manifest, &loaded.unwrap().notice());
+    std::fs::write(&manifest, after).unwrap();
+    let (_, now, _) = load_rules(&quiet_config(Some(&rules), None), &mut notices).unwrap();
+    (now.unwrap(), manifest)
+}
+
+#[test]
+fn startup_reports_a_refresh_made_while_stopped_per_entry_when_prev_is_the_logged_version() {
+    let a = b"binary a";
+    let b = b"binary b";
+    let before = format!("{}  {TOP}\n{}  {LOG}\n", hex("11"), hex("22"));
+    let basis = "install:eyelid-9.9.9";
+    let after = format!(
+        "{0}{1}  {TOP}\n{0}{2}  {LOG}\n",
+        ann("2026-12-24T15:04:05Z", basis),
+        hex32(&blake3_of(a)),
+        hex32(&blake3_of(b))
+    );
+    let check = |name: &str, prev: Option<(&str, u32)>| {
+        let s = Scratch::new(name);
+        let root = host_with(&s, &[(TOP, a), (LOG, b)]);
+        let (loaded, manifest) = restart_over(&s, &before, &after);
+        if let Some((content, mode)) = prev {
+            let p = s.path("manifest.b3.prev");
+            std::fs::write(&p, content).unwrap();
+            std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(mode))
+                .unwrap();
+        }
+        let logs = s.path("log");
+        let alerts = baseline_alerts(&logs, &loaded, &root, &test_identity(), me());
+        assert_eq!(loaded.path, manifest);
+        let mut found: Vec<_> = alerts
+            .into_iter()
+            .map(|a| (a.severity, a.summary))
+            .collect();
+        found.sort_by(|x, y| x.1.cmp(&y.1));
+        found
+    };
+    let single = vec![(
+        Severity::Critical,
+        "manifest changed while eyelidd was not running".to_owned(),
+    )];
+
+    let per_entry = check("sp-ok", Some((&before, 0o644)));
+    assert_eq!(
+        per_entry,
+        [
+            (Severity::Medium, format!("manifest entry changed: {LOG}")),
+            (Severity::Medium, format!("manifest entry changed: {TOP}")),
+        ]
+    );
+    // No .prev, a .prev that is not the logged version, or one anyone else could have written.
+    assert_eq!(check("sp-none", None), single);
+    assert_eq!(check("sp-other", Some((&after, 0o644))), single);
+    assert_eq!(check("sp-writable", Some((&before, 0o664))), single);
+    // Owned by someone else than the expected owner.
+    let s = Scratch::new("sp-owner");
+    let root = host_with(&s, &[(TOP, a), (LOG, b)]);
+    let (loaded, _) = restart_over(&s, &before, &after);
+    std::fs::write(s.path("manifest.b3.prev"), &before).unwrap();
+    let alerts = baseline_alerts(&s.path("log"), &loaded, &root, &test_identity(), me() + 1);
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].severity, Severity::Critical);
 }
 
 // ---- hardware baseline and device startup -----------------------------------------------

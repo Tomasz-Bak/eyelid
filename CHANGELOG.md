@@ -10,6 +10,13 @@ under **Changed** with the migration path.
 
 ### Added
 
+- `eyelidd manifest refresh --installed`: attests eyelid's own binaries
+  (`/usr/local/bin/{eyelidd,eyelid-top,eyelid-log,eyelid-notify}`, `/usr/local/sbin/eyelid-init`)
+  with basis `install:eyelid-<version>`, without a package database; other paths are refused. The
+  daemon re-verifies the basis (its own version, the live digest and, for `eyelidd`, its running
+  executable): medium `manifest_change` when it holds, critical otherwise. A manifest changed while
+  the daemon was stopped is judged per entry against `manifest.b3.prev` when that file has the last
+  logged fingerprint, instead of one critical alert.
 - Sample configs `init/eyelid.toml`, `init/rules.toml`, `init/notify.toml`: comments cut to a line
   or two per rule or key; rationale and procedures are in eyelidd(8) and eyelid-notify(1). No key
   or default changed. Existing installs keep their files; `install.sh --default-config` swaps them.

@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 
 use eyelid_common::conf::{is_reason, MAX_REASON_CHARS};
 use eyelid_common::util::hex_encode_32;
-use eyelid_telemetry::{Annotation, Blake3Hasher, ManifestDoc, Tombstone};
+use eyelid_telemetry::{
+    install_basis, Annotation, Blake3Hasher, ManifestDoc, Tombstone, EYELID_INSTALL_PATHS,
+};
 
 use crate::admin_common::{
     configured_rules, host_path, invoking_user, now_timestamp, open_locked, system_reload,
@@ -44,6 +46,8 @@ Options:
                           configured manifest
       --reason <TEXT>     Why (required for refresh, add, remove; at most 200 characters)
       --force             Skip package verification (basis 'forced', raises a critical alert)
+      --installed         refresh: attest eyelid's own binaries (basis 'install:eyelid-<version>',
+                          medium alert); only the five paths eyelid installs are accepted
       --all               refresh: every entry whose file differs from the manifest
       --package <PKG>     refresh: entries owned by the package (repeatable)
       --verified-only     refresh, add: skip paths that cannot be verified instead of failing
@@ -86,6 +90,7 @@ struct Options {
     manifest: Option<PathBuf>,
     reason: Option<String>,
     force: bool,
+    installed: bool,
     all: bool,
     packages: Vec<String>,
     verified_only: bool,
@@ -259,6 +264,7 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
         manifest: None,
         reason: None,
         force: false,
+        installed: false,
         all: false,
         packages: Vec::new(),
         verified_only: false,
@@ -293,12 +299,18 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 o.packages.push(value("a package name")?);
                 seen.push("--package");
             }
-            "--force" | "--all" | "--verified-only" | "--no-reload" if inline.is_some() => {
+            "--force" | "--installed" | "--all" | "--verified-only" | "--no-reload"
+                if inline.is_some() =>
+            {
                 return Err(format!("{name} takes no value"));
             }
             "--force" => {
                 o.force = true;
                 seen.push("--force");
+            }
+            "--installed" => {
+                o.installed = true;
+                seen.push("--installed");
             }
             "--all" => {
                 o.all = true;
@@ -321,6 +333,7 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
         Cmd::Refresh => &[
             "--reason",
             "--force",
+            "--installed",
             "--all",
             "--package",
             "--verified-only",
@@ -334,6 +347,18 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
     }
     if o.force && o.verified_only {
         return Err("--force and --verified-only are incompatible".to_string());
+    }
+    if o.installed {
+        for (flag, set) in [
+            ("--force", o.force),
+            ("--verified-only", o.verified_only),
+            ("--all", o.all),
+            ("--package", !o.packages.is_empty()),
+        ] {
+            if set {
+                return Err(format!("--installed and {flag} are incompatible"));
+            }
+        }
     }
     if cmd != Cmd::Diff {
         let reason = o.reason.as_deref().ok_or("--reason is required")?;
@@ -699,7 +724,17 @@ fn plan_refresh(
     let mut candidates: Vec<(String, bool)> = Vec::new();
 
     for p in &opts.paths {
-        if !listed_set.contains(p.as_str()) {
+        if opts.installed {
+            if !EYELID_INSTALL_PATHS.contains(&p.as_str()) {
+                plan.refuse(
+                    err,
+                    p,
+                    "--installed only attests eyelid's own binaries (use a package or --force)",
+                );
+            } else if seen.insert(p.clone()) {
+                candidates.push((p.clone(), true));
+            }
+        } else if !listed_set.contains(p.as_str()) {
             plan.refuse(
                 err,
                 p,
@@ -736,6 +771,10 @@ fn plan_refresh(
     }
 
     for (path, explicit) in candidates {
+        if opts.installed {
+            plan_installed(&mut plan, doc, env, err, &path);
+            continue;
+        }
         let Some(old) = doc.get(&path) else { continue };
         let live = match read_live(&env.root, &path) {
             Ok(l) => l,
@@ -771,6 +810,37 @@ fn plan_refresh(
         });
     }
     plan
+}
+
+/// `--installed`: re-lists one of eyelid's own binaries under the running version's basis.
+/// An unlisted path is skipped (this never adds), an unchanged file is a no-op.
+fn plan_installed(plan: &mut Plan, doc: &ManifestDoc, env: &Env, err: &mut dyn Write, path: &str) {
+    let Some(old) = doc.get(path) else {
+        plan.skip(path, "not listed in the manifest");
+        return;
+    };
+    let live = match read_live(&env.root, path) {
+        Ok(l) => l,
+        Err(e) => {
+            plan.refuse(err, path, &describe_io(&e));
+            return;
+        }
+    };
+    if live.digest == old {
+        plan.skip(path, "already current");
+        return;
+    }
+    let basis = install_basis(env!("CARGO_PKG_VERSION"));
+    plan.lines.push(format!(
+        "refreshed {path} {}…→{}… ({basis})",
+        short(&old),
+        short(&live.digest)
+    ));
+    plan.actions.push(Action::Set {
+        path: path.to_string(),
+        digest: live.digest,
+        basis,
+    });
 }
 
 fn plan_add(

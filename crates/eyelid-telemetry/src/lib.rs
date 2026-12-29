@@ -27,7 +27,10 @@ pub use dns_rules::{DnsFinding, DnsRuleChecker};
 pub use domain_cache::{DomainCache, DEFAULT_DOMAIN_CACHE_CAPACITY};
 pub use hasher::{Blake3Hasher, DEFAULT_HASH_CACHE_CAPACITY};
 pub use ipnet::IpNet;
-pub use manifest::{Annotation, Manifest, ManifestChange, ManifestDoc, Tombstone};
+pub use manifest::{
+    install_basis, install_basis_version, Annotation, Manifest, ManifestChange, ManifestDoc,
+    Tombstone, EYELID_DAEMON_PATH, EYELID_INSTALL_PATHS, INSTALL_BASIS_PREFIX,
+};
 pub use processor::TapProcessor;
 pub use rules::{HashMismatchRule, Rules, Ruleset, RULE_HASH_MISMATCH};
 pub use socket_table::{SocketEntry, SocketTable};

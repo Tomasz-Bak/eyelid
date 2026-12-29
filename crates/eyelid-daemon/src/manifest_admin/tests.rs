@@ -898,3 +898,135 @@ fn option_without_its_value_is_a_usage_error() {
         Some("--reason needs a text")
     );
 }
+
+const TOP: &str = "/usr/local/bin/eyelid-top";
+const LOGGER: &str = "/usr/local/bin/eyelid-log";
+const NOTIFY: &str = "/usr/local/bin/eyelid-notify";
+
+/// Manifest listing eyelid-top and eyelid-log (stale) and eyelid-notify (current); the live
+/// files hold "hello\n".
+fn installed_fx() -> (Fx, String) {
+    let manifest = format!(
+        "{}  {TOP}\n{}  {LOGGER}\n{}  {NOTIFY}\n",
+        old(),
+        old(),
+        cur()
+    );
+    let fx = Fx::new(&manifest);
+    for p in [TOP, LOGGER, NOTIFY] {
+        fx.write(p.trim_start_matches('/'), "hello\n");
+    }
+    (fx, manifest)
+}
+
+#[test]
+fn installed_refresh_records_the_install_basis_without_a_package_database() {
+    let (fx, original) = installed_fx();
+    let ran = fx.run(&["refresh", "--installed", "--reason", "upgrade", TOP, NOTIFY]);
+    assert_eq!(ran.code, 0, "{}", ran.err);
+    let basis = format!("install:eyelid-{}", env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        ran.out,
+        format!(
+            "refreshed {TOP} {}…→{}… ({basis})\nskipped {NOTIFY} (already current)\nreloaded eyelidd (systemctl)\n",
+            &old()[..16],
+            &cur()[..16]
+        )
+    );
+    assert_eq!(
+        fx.manifest(),
+        format!(
+            "#@ changed={NOW} by=alice basis={basis} reason=upgrade\n{}  {TOP}\n{}  {LOGGER}\n{}  {NOTIFY}\n",
+            cur(),
+            old(),
+            cur()
+        )
+    );
+    assert_eq!(fs::read_to_string(fx.prev_path()).unwrap(), original);
+    assert_eq!(ran.reloads, 1);
+}
+
+#[test]
+fn installed_refresh_refuses_other_paths_and_writes_nothing() {
+    let (fx, original) = installed_fx();
+    let ran = fx.run(&[
+        "refresh",
+        "--installed",
+        "--reason",
+        "r",
+        TOP,
+        "/usr/bin/ssh",
+    ]);
+    assert_eq!(ran.code, 1);
+    assert!(
+        ran.err
+            .contains("refusing /usr/bin/ssh: --installed only attests eyelid's own binaries"),
+        "{}",
+        ran.err
+    );
+    fx.assert_untouched(&original, &ran);
+}
+
+#[test]
+fn installed_refresh_skips_unchanged_and_unlisted_without_writing() {
+    let (fx, original) = installed_fx();
+    let unlisted = "/usr/local/sbin/eyelid-init";
+    fx.write("usr/local/sbin/eyelid-init", "hello\n");
+    let ran = fx.run(&["refresh", "--installed", "--reason", "r", NOTIFY, unlisted]);
+    assert_eq!(ran.code, 0, "{}", ran.err);
+    assert!(ran
+        .out
+        .contains(&format!("skipped {NOTIFY} (already current)")));
+    assert!(ran
+        .out
+        .contains(&format!("skipped {unlisted} (not listed in the manifest)")));
+    assert!(ran.out.ends_with("nothing to change\n"), "{}", ran.out);
+    fx.assert_untouched(&original, &ran);
+}
+
+#[test]
+fn installed_honors_no_reload() {
+    let (fx, _) = installed_fx();
+    let ran = fx.run(&[
+        "refresh",
+        "--installed",
+        "--no-reload",
+        "--reason",
+        "r",
+        TOP,
+    ]);
+    assert_eq!(ran.code, 0, "{}", ran.err);
+    assert_eq!(ran.reloads, 0);
+    assert!(fx.prev_path().exists());
+}
+
+#[test]
+fn installed_conflicts_are_usage_errors() {
+    let (fx, original) = installed_fx();
+    for (flag, extra) in [
+        ("--force", None),
+        ("--verified-only", None),
+        ("--all", None),
+        ("--package", Some("tool")),
+    ] {
+        let mut args = vec!["refresh", "--installed", "--reason", "r", flag];
+        args.extend(extra);
+        args.push(TOP);
+        let ran = fx.run(&args);
+        assert_eq!(ran.code, 2, "{flag}");
+        assert!(
+            ran.err
+                .contains(&format!("--installed and {flag} are incompatible")),
+            "{}",
+            ran.err
+        );
+        fx.assert_untouched(&original, &ran);
+    }
+    let ran = fx.run(&["refresh", "--installed", TOP]);
+    assert_eq!(
+        (ran.code, ran.err.contains("--reason is required")),
+        (2, true)
+    );
+    let ran = fx.run(&["add", "--installed", "--reason", "r", TOP]);
+    assert_eq!(ran.code, 2);
+}

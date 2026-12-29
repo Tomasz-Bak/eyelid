@@ -748,6 +748,9 @@ Needs
 .B \-\-package
 or
 .BR \-\-all .
+.B \-\-installed
+selects eyelid's own binaries by
+.IR PATH .
 Select entries by
 .IR PATH ,
 by
@@ -813,6 +816,41 @@ The entry gets the basis
 .BR forced ,
 a warning is printed and the change raises a critical alert.
 .TP
+.B \-\-installed
+.B refresh
+only.
+Attest eyelid's own binaries after an upgrade, without a package database.
+Each
+.I PATH
+must be one of
+.IR /usr/local/bin/eyelidd ,
+.IR /usr/local/bin/eyelid\-top ,
+.IR /usr/local/bin/eyelid\-log ,
+.IR /usr/local/bin/eyelid\-notify
+and
+.IR /usr/local/sbin/eyelid\-init ;
+any other path is refused and nothing is written.
+An unchanged file is skipped
+.RB ( "already current" ) ;
+a path not listed in the manifest is skipped
+.RB ( "not listed in the manifest" ) ;
+this never adds.
+Nothing to change exits 0 without writing.
+The entry gets the basis
+.BI install:eyelid\- version
+(the version of the running
+.BR eyelidd ),
+which raises a medium alert when the daemon confirms it; see
+.BR Alerts .
+Needs
+.BR \-\-reason ;
+incompatible with
+.BR \-\-force ,
+.BR \-\-verified\-only ,
+.B \-\-all
+and
+.BR \-\-package .
+.TP
 .B \-\-all
 .B refresh
 only; see above.
@@ -875,6 +913,8 @@ else the invoking user; the basis is
 .BR rpm:\fIname\-version\-release\fR ,
 .BR portage:\fIcategory/pf\fR
 (verified against that package database),
+.BI install:eyelid\- version
+(\fB\-\-installed\fR),
 .B forced
 (\fB\-\-force\fR) or
 .B initial
@@ -910,7 +950,7 @@ Details:
 .B changed
 (from the annotation or tombstone,
 .B \-
-when absent) and, for dpkg, rpm and portage bases,
+when absent) and, for dpkg, rpm, portage and install bases,
 .B reverified
 .RB ( ok ,
 .B failed
@@ -932,11 +972,30 @@ for a removal (never medium), and
 for anything the daemon cannot confirm: a forced change, an entry modified by
 hand, an annotation reused from an earlier change, a removal without a new
 tombstone, or a failed re\-verification.
+The basis
+.BI install:eyelid\- version
+is medium only on one of the five
+.B \-\-installed
+paths, when
+.I version
+is the running daemon's, the file's BLAKE3 digest equals the listed one and, for
+.IR /usr/local/bin/eyelidd ,
+so does the digest of the running executable; otherwise it is critical with
+.B reverified=failed: <reason>
+(never
+.BR unavailable ).
 Disabling
 .B hash_mismatch
 raises a
 .B high
 alert, and the next enable diffs against the last loaded manifest.
+At start, a manifest whose fingerprint differs from the newest log segment's
+raises one critical alert, unless
+.I manifest.b3.prev
+(a root\-owned regular file, not writable by group or other) has the logged
+fingerprint: the daemon then raises the per\-entry alerts for the difference
+between it and the manifest, with the severities above.
+.PP
 At every start, reload and log rotation the daemon also writes the notice
 .RB \(lq "manifest <path>: <N> entries, fingerprint <16 hex>" \(rq .
 .SS Procedure
@@ -960,10 +1019,9 @@ It catches mistakes and unsophisticated tampering.
 The safeguard is the sealed log of
 .B manifest_change
 alerts.
-At start the daemon compares the manifest fingerprint with the one in the
-newest log segment; a manifest changed while the daemon was stopped raises a
-.B critical
-alert.
+A manifest changed while the daemon was stopped is reported at start as
+described under
+.BR Alerts .
 .SS Hooks
 .B install.sh
 installs

@@ -605,10 +605,11 @@ Each reload diffs old and new manifest: one `manifest_change` alert per entry wi
 | Change | Severity |
 |---|---|
 | package-verified refresh or add, re-verified or `unavailable` | medium |
+| `refresh --installed` (eyelid's own binaries, by `install.sh`), re-verified | medium |
 | removal with a new tombstone | high |
 | `hash_mismatch` disabled by reload | high |
 | `--force`, hand edit, reused annotation, removal without tombstone, failed re-verification | critical |
-| changed while the daemon was stopped (caught at next start) | critical |
+| changed while the daemon was stopped (caught at next start) | critical; per entry as above when `manifest.b3.prev` matches the logged fingerprint |
 
 The daemon logs `manifest <path>: <N> entries, fingerprint <16 hex>` at start, reload and rotation, and compares with the newest segment at start.
 

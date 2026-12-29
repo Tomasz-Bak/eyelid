@@ -6,7 +6,7 @@ pub(crate) mod stream;
 use std::io;
 use std::net::IpAddr;
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -29,8 +29,9 @@ use eyelid_telemetry::lineage::{self, Lineage, ProcFs};
 use eyelid_telemetry::resolver_writers::WriterQueue;
 use eyelid_telemetry::rules::{RULE_DNS_BLOCKLIST, RULE_HASH_MISMATCH, RULE_MANIFEST_CHANGE};
 use eyelid_telemetry::{
-    Blocklist, DnsFinding, DnsRuleChecker, DomainCache, Manifest, ManifestChange, Rules, Ruleset,
-    SocketTable, TapProcessor, Whitelist, DEFAULT_DOMAIN_CACHE_CAPACITY,
+    install_basis_version, Blocklist, DnsFinding, DnsRuleChecker, DomainCache, Manifest,
+    ManifestChange, Rules, Ruleset, SocketTable, TapProcessor, Whitelist,
+    DEFAULT_DOMAIN_CACHE_CAPACITY, EYELID_DAEMON_PATH, EYELID_INSTALL_PATHS, INSTALL_BASIS_PREFIX,
 };
 
 use crate::config::{DaemonConfig, OutputFormat, RulesConfig};
@@ -102,6 +103,8 @@ pub struct Coordinator {
     last_manifest: Mutex<Option<LastManifest>>,
     /// Root the package database is read from when re-verifying annotated manifest changes.
     pkg_root: PathBuf,
+    /// The running daemon, against which `install:` annotations are re-verified.
+    identity: SelfIdentity,
     /// The manifest notice written at startup, handed to the stream for every segment rotation.
     manifest_notice: Option<String>,
     /// Alerts raised while starting up (manifest changed while the daemon was stopped).
@@ -134,11 +137,14 @@ impl Coordinator {
         let domain_cache = Arc::new(DomainCache::new(DEFAULT_DOMAIN_CACHE_CAPACITY));
         let whitelist = load_whitelist(&config);
         let mut startup_notices = Vec::new();
+        let identity = SelfIdentity::running();
         let (rules, loaded_manifest, hardware) = load_rules(&config, &mut startup_notices)?;
         // Read the previous run's newest segment before this run opens its own.
         let mut startup_alerts = match (&loaded_manifest, config.format, config.log.dir.as_deref())
         {
-            (Some(loaded), OutputFormat::Binary, Some(dir)) => baseline_alerts(dir, loaded),
+            (Some(loaded), OutputFormat::Binary, Some(dir)) => {
+                baseline_alerts(dir, loaded, Path::new("/"), &identity, 0)
+            }
             _ => Vec::new(),
         };
         if let (Some(source), OutputFormat::Binary, Some(dir)) =
@@ -193,6 +199,7 @@ impl Coordinator {
             keeper_events: None,
             last_manifest,
             pkg_root: PathBuf::from("/"),
+            identity,
             manifest_notice,
             startup_alerts,
             hardware,
@@ -745,9 +752,12 @@ impl Coordinator {
                 let was_enabled = self.rules.read().hash_mismatch.enabled;
                 let mut last = self.last_manifest.lock().unwrap_or_else(|e| e.into_inner());
                 let alerts = match (&built.manifest, last.as_ref()) {
-                    (Some(loaded), Some(prev)) => {
-                        manifest_change_alerts(&prev.manifest, &loaded.parsed, &self.pkg_root)
-                    }
+                    (Some(loaded), Some(prev)) => manifest_change_alerts(
+                        &prev.manifest,
+                        &loaded.parsed,
+                        &self.pkg_root,
+                        &self.identity,
+                    ),
                     (None, Some(prev)) if was_enabled => vec![hash_mismatch_disabled_alert(prev)],
                     _ => Vec::new(),
                 };
@@ -1072,28 +1082,105 @@ fn parse_fingerprint_notice<'a>(prefix: &str, message: &'a str) -> Option<(&'a s
     count.ends_with(" entries").then_some((path, fingerprint))
 }
 
-/// Critical alert when the newest existing log segment last recorded a different fingerprint
-/// for this manifest: it was edited while the daemon was not running. No segment or no
-/// notice for this path means no baseline and no alert; only the newest segment is read (every
-/// segment starts with the notice, so it holds the latest one).
-fn baseline_alerts(dir: &Path, loaded: &LoadedManifest) -> Vec<eyelid_common::Alert> {
+/// The running daemon: what `install:` annotations are re-verified against.
+struct SelfIdentity {
+    /// Version of this daemon (`CARGO_PKG_VERSION`).
+    version: String,
+    /// BLAKE3 digest of the binary this process runs.
+    exe_digest: Box<dyn Fn() -> io::Result<[u8; 32]> + Send + Sync>,
+}
+
+impl SelfIdentity {
+    fn running() -> Self {
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            exe_digest: Box::new(|| {
+                eyelid_telemetry::Blake3Hasher::new(0).hash_file("/proc/self/exe")
+            }),
+        }
+    }
+}
+
+/// Alerts when the newest existing log segment last recorded a different fingerprint for this
+/// manifest: it was edited while the daemon was not running. No segment or no notice for this
+/// path means no baseline and no alert; only the newest segment is read (every segment starts
+/// with the notice, so it holds the latest one).
+///
+/// When `<manifest>.prev` (trusted like the manifest: regular file owned by `owner_uid`, not
+/// group/other-writable) is the logged version, the change is the one `eyelidd manifest` made
+/// and is reported per entry as on a reload. Anything else is one Critical alert.
+fn baseline_alerts(
+    dir: &Path,
+    loaded: &LoadedManifest,
+    pkg_root: &Path,
+    identity: &SelfIdentity,
+    owner_uid: u32,
+) -> Vec<eyelid_common::Alert> {
     let path = loaded.path.to_string_lossy();
     match last_fingerprint(dir, "manifest ", &path) {
-        Some(old) if old != loaded.fingerprint => vec![eyelid_common::Alert {
-            timestamp_ns: eyelid_common::util::now_epoch_ns(),
-            rule: RULE_MANIFEST_CHANGE.to_owned(),
-            severity: eyelid_common::Severity::Critical,
-            pid: None,
-            comm: None,
-            summary: "manifest changed while eyelidd was not running".to_owned(),
-            details: vec![
-                ("path".to_owned(), path.into_owned()),
-                ("old".to_owned(), old),
-                ("new".to_owned(), loaded.fingerprint.clone()),
-            ],
-        }],
+        Some(old) if old != loaded.fingerprint => {
+            if let Some(alerts) = alerts_since_prev(loaded, &old, pkg_root, identity, owner_uid) {
+                return alerts;
+            }
+            vec![eyelid_common::Alert {
+                timestamp_ns: eyelid_common::util::now_epoch_ns(),
+                rule: RULE_MANIFEST_CHANGE.to_owned(),
+                severity: eyelid_common::Severity::Critical,
+                pid: None,
+                comm: None,
+                summary: "manifest changed while eyelidd was not running".to_owned(),
+                details: vec![
+                    ("path".to_owned(), path.into_owned()),
+                    ("old".to_owned(), old),
+                    ("new".to_owned(), loaded.fingerprint.clone()),
+                ],
+            }]
+        }
         _ => Vec::new(),
     }
+}
+
+/// Per-entry alerts for the difference between `<manifest>.prev` and the loaded manifest, when
+/// `.prev` is trusted and is the version whose fingerprint (`old`) the log recorded. `None`
+/// when it is not, or when no entry differs (the change is then unexplained).
+fn alerts_since_prev(
+    loaded: &LoadedManifest,
+    old: &str,
+    pkg_root: &Path,
+    identity: &SelfIdentity,
+    owner_uid: u32,
+) -> Option<Vec<eyelid_common::Alert>> {
+    let mut prev_path = loaded.path.clone().into_os_string();
+    prev_path.push(".prev");
+    let content = read_trusted(Path::new(&prev_path), owner_uid)?;
+    if Manifest::fingerprint_hex(&content) != old {
+        return None;
+    }
+    let alerts = manifest_change_alerts(
+        &Manifest::parse(&content),
+        &loaded.parsed,
+        pkg_root,
+        identity,
+    );
+    (!alerts.is_empty()).then_some(alerts)
+}
+
+/// Reads a regular file (never a symlink) owned by `owner_uid` and not writable by group or
+/// others; the checks are made on the opened file.
+fn read_trusted(path: &Path, owner_uid: u32) -> Option<String> {
+    use io::Read as _;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != owner_uid || meta.permissions().mode() & 0o022 != 0 {
+        return None;
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content).ok()?;
+    Some(content)
 }
 
 /// The fingerprint the newest log segment last recorded in a `<prefix><path>: ...` notice.
@@ -1215,6 +1302,52 @@ fn reverify(root: &Path, path: &Path, basis: &str, listed: &[u8; 32]) -> Reverif
     }
 }
 
+/// Re-verifies an `install:eyelid-<version>` annotation: the path is one of eyelid's own
+/// binaries, the version is the running daemon's, the live file is the listed digest and, for
+/// the daemon binary, so is the running executable. `Err` is the reason it does not hold.
+fn reverify_install(
+    root: &Path,
+    path: &Path,
+    basis: &str,
+    listed: &[u8; 32],
+    identity: &SelfIdentity,
+) -> Result<(), String> {
+    let path_str = path.to_str().unwrap_or_default();
+    if !EYELID_INSTALL_PATHS.contains(&path_str) {
+        return Err("an install basis only covers eyelid's own binaries".into());
+    }
+    let Some(version) = install_basis_version(basis) else {
+        return Err(format!("basis '{basis}' names no eyelid version"));
+    };
+    if version != identity.version {
+        return Err(format!(
+            "the annotation names eyelid {version}, the running daemon is {}",
+            identity.version
+        ));
+    }
+    let live = root.join(path.strip_prefix("/").unwrap_or(path));
+    let hash = || eyelid_telemetry::Blake3Hasher::new(0).hash_file(&live);
+    match hash() {
+        Ok(d) if &d == listed => {}
+        Ok(_) => return Err("the file's BLAKE3 digest differs from the manifest entry".into()),
+        Err(err) => return Err(format!("cannot read {}: {err}", live.display())),
+    }
+    if path_str == EYELID_DAEMON_PATH {
+        match (identity.exe_digest)() {
+            Ok(d) if &d == listed => {}
+            Ok(_) => {
+                return Err("the running eyelidd binary differs from the manifest entry".into())
+            }
+            Err(err) => return Err(format!("cannot hash the running eyelidd binary: {err}")),
+        }
+    }
+    // The file must not have been swapped while it was being checked.
+    match hash() {
+        Ok(d) if &d == listed => Ok(()),
+        _ => Err("the file changed while it was being verified".into()),
+    }
+}
+
 impl LoadedManifest {
     /// Log notice that makes manifest changes made while the daemon was stopped visible.
     fn notice(&self) -> String {
@@ -1239,17 +1372,19 @@ struct BuiltRules {
 /// An annotation or tombstone counts only when it is new for this change (absent from `old`,
 /// and for annotations stamped later than `old`'s). A new annotation naming a package database
 /// is re-verified against `pkg_root`: Medium when it holds or cannot be checked, Critical when
-/// the database contradicts it. Forced annotations, hand edits and reused annotations are
+/// the database contradicts it. An `install:eyelid-<version>` annotation is Medium when
+/// `reverify_install` holds, else Critical. Forced annotations, hand edits and reused annotations are
 /// Critical. A removal with a new tombstone is High, any other removal Critical.
 fn manifest_change_alerts(
     old: &Manifest,
     new: &Manifest,
     pkg_root: &Path,
+    identity: &SelfIdentity,
 ) -> Vec<eyelid_common::Alert> {
     let timestamp_ns = eyelid_common::util::now_epoch_ns();
     Manifest::diff(old, new)
         .into_iter()
-        .map(|change| manifest_change_alert(old, new, pkg_root, change, timestamp_ns))
+        .map(|change| manifest_change_alert(old, new, pkg_root, identity, change, timestamp_ns))
         .collect()
 }
 
@@ -1257,6 +1392,7 @@ fn manifest_change_alert(
     old: &Manifest,
     new: &Manifest,
     pkg_root: &Path,
+    identity: &SelfIdentity,
     change: ManifestChange,
     timestamp_ns: u64,
 ) -> eyelid_common::Alert {
@@ -1275,6 +1411,18 @@ fn manifest_change_alert(
                 Some(*a) != old_annotation && old_annotation.is_none_or(|o| a.changed > o.changed)
             });
             let severity = match fresh {
+                Some(a) if a.basis.starts_with(INSTALL_BASIS_PREFIX) => {
+                    let (severity, text) =
+                        match reverify_install(pkg_root, &change.path, &a.basis, &listed, identity)
+                        {
+                            Ok(()) => (eyelid_common::Severity::Medium, "ok".to_owned()),
+                            Err(why) => {
+                                (eyelid_common::Severity::Critical, format!("failed: {why}"))
+                            }
+                        };
+                    extra.push(("reverified".to_owned(), text));
+                    severity
+                }
                 Some(a) if a.is_verified() => {
                     let (severity, text) = match reverify(pkg_root, &change.path, &a.basis, &listed)
                     {

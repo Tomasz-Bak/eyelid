@@ -362,3 +362,19 @@ fn literal_entry_beats_canonical_alias_in_either_line_order() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn install_basis_names_the_version_and_only_that() {
+    let b = install_basis("1.2.3");
+    assert_eq!(b, "install:eyelid-1.2.3");
+    assert_eq!(install_basis_version(&b), Some("1.2.3"));
+    for other in [
+        "install:eyelid-",
+        "install:other-1",
+        "dpkg:eyelid-1",
+        "forced",
+    ] {
+        assert_eq!(install_basis_version(other), None, "{other}");
+    }
+    assert!(EYELID_INSTALL_PATHS.contains(&EYELID_DAEMON_PATH));
+}
