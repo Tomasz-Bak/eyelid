@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Test stages run inside the eyelid-test image (see scripts/docker-test.sh).
 #   unit  non-root: warning-free build of every target and the whole test suite.
-#   e2e   root in a privileged container: the checks that need real root on a host.
+#   e2e   root in a VM (or a privileged container): the checks that need real root on a host.
 #   install  root under OpenRC: install.sh / uninstall.sh.
-#   systemd  root in a container booted by systemd: install.sh --init systemd, units, sandbox.
+#   systemd  root under systemd as PID 1 (VM or booted container): install.sh --init systemd, units, sandbox.
 set -euo pipefail
 
 STAGE="${1:-}"
@@ -145,8 +145,9 @@ verify_expect() {
 }
 
 # Log directory on a filesystem that supports the append-only flag and fanotify FID reporting
-# (the container's overlay root supports neither): tmpfs, else an ext4 image on a loop device.
-# mount_appendable DIR: a tmpfs at DIR, or an ext4 loop image when tmpfs lacks the append-only flag.
+# (the container's overlay root supports neither): tmpfs, else ext4 on $EYELID_APPEND_DEV (the
+# VM's scratch disk) or an image on a loop device.
+# mount_appendable DIR: a tmpfs at DIR, or ext4 when tmpfs lacks the append-only flag.
 mount_appendable() {
     local dir="$1"
     mkdir -p "$dir"
@@ -155,11 +156,17 @@ mount_appendable() {
     if ! chattr +a "$dir/.probe" 2>/dev/null; then
         rm -f "$dir/.probe"
         umount "$dir"
-        truncate -s 64M "$work/log.img"
-        mkfs.ext4 -q "$work/log.img"
-        mount -o loop "$work/log.img" "$dir"
+        if [ -b "${EYELID_APPEND_DEV:-}" ]; then
+            mkfs.ext4 -q -F "$EYELID_APPEND_DEV"
+            mount "$EYELID_APPEND_DEV" "$dir"
+            echo "e2e: tmpfs lacks the append-only flag; using ext4 on $EYELID_APPEND_DEV"
+        else
+            truncate -s 64M "$work/log.img"
+            mkfs.ext4 -q "$work/log.img"
+            mount -o loop "$work/log.img" "$dir"
+            echo "e2e: tmpfs lacks the append-only flag; using an ext4 loop image"
+        fi
         rm -rf "$dir/lost+found"
-        echo "e2e: tmpfs lacks the append-only flag; using an ext4 loop image"
     else
         chattr -a "$dir/.probe"
         rm -f "$dir/.probe"
@@ -199,8 +206,8 @@ cleanup() {
 #   scsi_debug         a SCSI disk that appears and disappears (block class)
 #   netdevsim          a network interface that appears and disappears (net class)
 #   forged uevent      a userspace-sent message to the kernel group must be ignored
-# The three module based mechanisms need /lib/modules of the running kernel in the container
-# (scripts/docker-test.sh mounts it read-only when the host has it).
+# The three module based mechanisms need /lib/modules of the running kernel in the VM or container
+# (scripts/docker-test.sh provides it read-only).
 HW_GADGET=/sys/kernel/config/usb_gadget/eyelid_e2e
 HW_T0=0
 # Modules this stage loaded (not those already loaded on the host), unloaded again by hw_cleanup.
@@ -253,7 +260,7 @@ hw_log_keys() { awk -v c="$1" '/^== /{f = ($2 == c)} f && /^  [^ ]/{print $1}' "
 hw_load_modules() {
     local m
     command -v modprobe >/dev/null || { HW_WHY="modprobe is not installed in the image"; return 1; }
-    [ -d "/lib/modules/$(uname -r)" ] || { HW_WHY="/lib/modules/$(uname -r) is not available in the container (the host has none for its running kernel)"; return 1; }
+    [ -d "/lib/modules/$(uname -r)" ] || { HW_WHY="/lib/modules/$(uname -r) is not available in the test environment (the host has none for its running kernel)"; return 1; }
     for m in "$@"; do
         [ -d "/sys/module/$m" ] && continue
         modprobe "$m" 2>"$work/modprobe.err" || { HW_WHY="modprobe $m failed: $(head -n1 "$work/modprobe.err")"; return 1; }

@@ -93,7 +93,7 @@ eBPF taps trace exec, exit and TCP state; a passive `AF_PACKET` observer pairs p
 | Clang 16+ with BPF target | probe build; `CLANG=/path/to/clang` selects one |
 | Rust 1.88+ | `rust-version` in `Cargo.toml` |
 
-Test-only: the `daemon` Docker stage's hotplug checks load modules from `/lib/modules/$(uname -r)`. A missing module makes its check `SKIP`; `scripts/docker-test.sh` lists them before starting. Eyelid itself needs none. Modules the stage loaded are unloaded at the end. The stage runs privileged on the host kernel, so the eyelidd installed on the host sees its devices too: the gadget (`1209:0e2e`), `dummy_hcd`, `scsi_debug` and `netdevsim` show up in the host's log, alerts and eyelid-top Hardware tab (as removed once the stage ends).
+Test-only: the privileged stages of `scripts/docker-test.sh` (`daemon`, `install`, `systemd`) run in a qemu VM that boots the host's own kernel, so an eyelidd installed on the host sees nothing of them. The VM needs qemu with KVM (read/write access to `/dev/kvm`) and a kernel image with its modules: the first run copies a readable `/boot/vmlinuz-$(uname -r)` and `/lib/modules/$(uname -r)` into the VM cache, later runs boot the cached copies when `/boot` or the modules are gone; without either the script fails and names `--no-vm`. `--no-vm` runs the stages in privileged containers on the host kernel instead: the host's eyelidd then logs and alerts on their devices (the gadget `1209:0e2e`, `dummy_hcd`, `scsi_debug`, `netdevsim`), execs and file events, and its eyelid-top Hardware tab shows the devices (as removed once the stage ends). The `daemon` stage's hotplug checks load modules from `/lib/modules/$(uname -r)` (offered to the VM read-only). The VM has an emulated USB keyboard (`qemu-xhci`, `usb-kbd`) for the synthetic and forged uevent checks. A missing module makes its check `SKIP`; `scripts/docker-test.sh` lists them before starting. Eyelid itself needs none. Modules the stage loaded are unloaded at the end.
 
 | Check | Modules | Kernel options |
 |---|---|---|
@@ -818,22 +818,24 @@ scripts/    docker-test.sh, install.sh, uninstall.sh
 ```bash
 cargo test --workspace          # unit tests, unprivileged
 scripts/docker-test.sh          # all stages: unit, daemon, install, systemd
-scripts/docker-test.sh e2e      # privileged stages only (daemon, install, systemd)
+scripts/docker-test.sh e2e      # privileged stages only (daemon, install, systemd), in a VM
+scripts/docker-test.sh --no-vm e2e   # the same in privileged containers on the host kernel
 scripts/docker-test.sh install  # install.sh / uninstall.sh under OpenRC
 scripts/docker-test.sh systemd  # install.sh / uninstall.sh under systemd (PID 1)
 ```
 
-Needs a running Docker daemon and group `docker`; nothing else runs as root on the host.
+Needs a running Docker daemon and group `docker`; nothing runs as root on the host. The privileged stages also need qemu, `/dev/kvm` access and a kernel image, read from `/boot` once and then cached (see Prerequisites).
 
-| Stage | Container | Covers |
+| Stage | Environment | Covers |
 |---|---|---|
-| `unit` | unprivileged | all targets with `-D warnings`, test suite including `#[ignore]`d environment tests |
-| `daemon` | `--privileged --pid=host`, root | seal key handling, privilege drop and helper capabilities, append-only and rotation, retention, tamper tap, every detection rule, `verify` across re-keys and damage, hardware inventory, USB/disk/NIC hotplug (SKIP without modules), `eyelid-top` snapshot and export, `eyelid-log alerts`, `verify-json` |
-| `install` | privileged, OpenRC | install, re-install, upgrade (self-refresh of eyelid's manifest entries), `--default-config`, refused installs, `--viewer`, `--early-boot` against a fake `/proc/cmdline`, sealing and reload, notifier and adapters, manifest and hardware baseline workflows, uninstall, `--purge` |
-| `systemd` | privileged, systemd PID 1 | unit and tmpfiles content, `systemd-analyze verify`, capabilities, journal priorities, readiness, watchdog restart, manifest and baseline workflows, `log_tamper` delivery, re-install, upgrade (self-refresh of eyelid's manifest entries), `--default-config`, refused install, uninstall, `--purge` |
+| `unit` | unprivileged container | all targets with `-D warnings`, test suite including `#[ignore]`d environment tests |
+| `daemon` | VM, root | seal key handling, privilege drop and helper capabilities, append-only and rotation, retention, tamper tap, every detection rule, `verify` across re-keys and damage, hardware inventory, USB/disk/NIC hotplug (SKIP without modules), `eyelid-top` snapshot and export, `eyelid-log alerts`, `verify-json` |
+| `install` | VM, OpenRC | install, re-install, upgrade (self-refresh of eyelid's manifest entries), `--default-config`, refused installs, `--viewer`, `--early-boot` against a fake `/proc/cmdline`, sealing and reload, notifier and adapters, manifest and hardware baseline workflows, uninstall, `--purge` |
+| `systemd` | VM, systemd PID 1 | unit and tmpfiles content, `systemd-analyze verify`, capabilities, journal priorities, readiness, watchdog restart, manifest and baseline workflows, `log_tamper` delivery, re-install, upgrade (self-refresh of eyelid's manifest entries), `--default-config`, refused install, uninstall, `--purge` |
 
-- Log directory: tmpfs, or an ext4 loop image when tmpfs lacks the append-only flag.
-- No BPF filesystem in the container, so no pins outlive a test.
+- VM: the host kernel, 4 GiB (`EYELID_VM_MEM`) and up to 8 CPUs, no network, root filesystem from the stage's Docker image, working tree (tracked and untracked, not ignored) read-only at `/src`, 40 min limit (`EYELID_VM_TIMEOUT`, seconds). Root images, the kernel image per release (`vmlinuz-<release>`, refreshed when `/boot`'s copy differs) with its modules image (`modules-<release>.img`, built once), and the persistent `/target` build cache (the first run builds everything) live in `${XDG_CACHE_HOME:-~/.cache}/eyelid-vm` (`EYELID_VM_CACHE`), outside the repository. `EYELID_VM_RELEASE` boots another cached release. Deleting the cache starts over and needs `/boot` again. Building a root image runs the Docker image's tools in a container once, which a host eyelidd reports (`foreign_exec`; `hash_mismatch` before this release); stage runs add nothing.
+- Log directory: tmpfs, or ext4 on a scratch disk (VM) or a loop image (`--no-vm`) when tmpfs lacks the append-only flag.
+- No BPF filesystem at start, so no pins outlive a test.
 - Image build and `cargo fetch` use the host network; stages run offline.
 - `daemon` takes ~3 min (rotation and epoch waits).
 - On failure, logs, output and configs are copied to `$EYELID_E2E_OUT/e2e` (default `/tmp/eyelid-e2e/e2e`).
