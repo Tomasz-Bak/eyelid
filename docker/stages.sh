@@ -950,11 +950,11 @@ EOF
     grep -qF "DNS resolvers: 127.0.0.1 (from $work/resolv.conf)" "$work/summary.txt" \
         || { sed -n '/^Notices$/,/^$/p' "$work/summary.txt" >&2; fail "resolver notice missing"; }
     # The late answer is a second event of its query: no response at the timeout, then NOERROR
-    # with the real latency (over 5 s), never unsolicited.
+    # with the real latency (over 5 s), flagged late, attributed to dig, never unsolicited.
     "$L" filter --type dns_query --domain late.example "$LOG" >"$work/late.txt"
-    grep -q -- '-> NO-RESPONSE' "$work/late.txt" && ! grep -qF '[unsolicited]' "$work/late.txt" \
-        && grep -- '-> NOERROR' "$work/late.txt" | grep -qE '\(([5-9][0-9]{6}|[0-9]{8,})µs\)' \
-        || { cat "$work/late.txt" >&2; fail "late.example: want a NO-RESPONSE event and a late NOERROR one (latency > 5 s), none unsolicited"; }
+    grep -- '-> NO-RESPONSE' "$work/late.txt" | grep -qvF '[late]' && ! grep -qF '[unsolicited]' "$work/late.txt" \
+        && grep -- '-> NOERROR' "$work/late.txt" | grep -E '\(([5-9][0-9]{6}|[0-9]{8,})µs\) \[late\]$' | grep -qF 'COMM: dig' \
+        || { cat "$work/late.txt" >&2; fail "late.example: want an unflagged NO-RESPONSE event and a late-flagged NOERROR one (latency > 5 s) attributed to dig, none unsolicited"; }
     ok "DNS security: conflicting responses, an unlisted resolver (once), resolver changes attributed to their writers (allowed: low, not allowed: high), a late answer paired with its query"
     "$L" filter --type process_exec --comm wd-ok "$LOG" | grep -q . || fail "allowlisted exec was not logged"
     if grep -qF "$work/allowed" "$work/alerts.txt"; then cat "$work/alerts.txt" >&2; fail "writable_dir_exec alerted on an allow_paths binary"; fi

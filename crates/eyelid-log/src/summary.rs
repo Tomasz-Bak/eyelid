@@ -178,6 +178,7 @@ pub struct Summary {
     /// Decoded records whose `action` is `malformed` (a bad DNS datagram).
     pub dns_malformed: u64,
     pub dns_unsolicited: u64,
+    pub dns_late: u64,
     pub dns_truncated: u64,
     pub dns_latency_us: Option<Latency>,
     pub top_remote_endpoints: Vec<Count>,
@@ -245,6 +246,7 @@ pub struct SummaryBuilder {
     rcodes: Tally,
     dns_malformed: u64,
     dns_unsolicited: u64,
+    dns_late: u64,
     dns_truncated: u64,
     latencies: Vec<u64>,
     remote_endpoints: Tally,
@@ -285,6 +287,7 @@ impl SummaryBuilder {
             rcodes: Tally::default(),
             dns_malformed: 0,
             dns_unsolicited: 0,
+            dns_late: 0,
             dns_truncated: 0,
             latencies: Vec::new(),
             remote_endpoints: Tally::default(),
@@ -423,6 +426,11 @@ impl SummaryBuilder {
                 }
             }
             TelemetryRecord::DnsQuery(e) => {
+                // A late answer is a second event of a query already tallied (as unanswered).
+                if e.late {
+                    self.dns_late += 1;
+                    return;
+                }
                 self.domains.add(&e.domain);
                 let client = e
                     .client_comm
@@ -535,6 +543,7 @@ impl SummaryBuilder {
             rcodes: self.rcodes.into_sorted(top),
             dns_malformed: self.dns_malformed,
             dns_unsolicited: self.dns_unsolicited,
+            dns_late: self.dns_late,
             dns_truncated: self.dns_truncated,
             dns_latency_us,
             top_remote_endpoints: self.remote_endpoints.into_sorted(top),
@@ -754,6 +763,7 @@ impl fmt::Display for Summary {
         writeln!(f, "\nDNS anomalies")?;
         count_row(f, self.dns_malformed, "malformed datagrams")?;
         count_row(f, self.dns_unsolicited, "unsolicited responses")?;
+        count_row(f, self.dns_late, "late answers")?;
         count_row(f, self.dns_truncated, "truncated responses")?;
         writeln!(f, "\nDNS latency (us)")?;
         match &self.dns_latency_us {

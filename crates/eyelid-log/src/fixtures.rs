@@ -98,6 +98,7 @@ pub(crate) fn dns(pid: Option<u32>, comm: Option<&str>, domain: &str, ts: u64) -
         answers: Vec::new(),
         truncated: false,
         unsolicited: false,
+        late: false,
     })
 }
 

@@ -338,7 +338,8 @@ const DNS_COMM: u8 = 1 << 1;
 const DNS_RCODE: u8 = 1 << 2;
 const DNS_TRUNCATED: u8 = 1 << 3;
 const DNS_UNSOLICITED: u8 = 1 << 4;
-const DNS_FLAGS: u8 = DNS_PID | DNS_COMM | DNS_RCODE | DNS_TRUNCATED | DNS_UNSOLICITED;
+const DNS_LATE: u8 = 1 << 5;
+const DNS_FLAGS: u8 = DNS_PID | DNS_COMM | DNS_RCODE | DNS_TRUNCATED | DNS_UNSOLICITED | DNS_LATE;
 
 const ENC_COMM: u8 = 1 << 0;
 const ENC_DOMAIN: u8 = 1 << 1;
@@ -735,7 +736,8 @@ fn encode_record(r: &TelemetryRecord, e: &mut Enc<'_>) {
                     | flag(d.client_comm.is_some(), DNS_COMM)
                     | flag(d.rcode.is_some(), DNS_RCODE)
                     | flag(d.truncated, DNS_TRUNCATED)
-                    | flag(d.unsolicited, DNS_UNSOLICITED),
+                    | flag(d.unsolicited, DNS_UNSOLICITED)
+                    | flag(d.late, DNS_LATE),
             );
             if let Some(pid) = d.client_pid {
                 e.put_u32(pid);
@@ -1191,6 +1193,7 @@ fn decode_record(
                 answers,
                 truncated: flags & DNS_TRUNCATED != 0,
                 unsolicited: flags & DNS_UNSOLICITED != 0,
+                late: flags & DNS_LATE != 0,
             })
         }
         FrameKind::EncryptedDns => {

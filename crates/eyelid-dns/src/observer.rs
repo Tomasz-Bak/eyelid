@@ -88,6 +88,7 @@ struct Exchange {
     answers: Vec<IpAddr>,
     truncated: bool,
     unsolicited: bool,
+    late: bool,
 }
 
 /// What a response says, to tell a copy of it from a different response to the same query.
@@ -202,8 +203,8 @@ impl<R: PidResolver> Observer<R> {
     }
 
     /// Keeps unanswered queries for `window` after their timeout: a response arriving then
-    /// still pairs with its query (reported as a second, answered event of it, its latency
-    /// beyond the timeout) instead of counting as unsolicited. Zero turns it off.
+    /// still pairs with its query (reported as a second, answered event of it with `late` set,
+    /// its latency beyond the timeout) instead of counting as unsolicited. Zero turns it off.
     pub fn with_late_window(mut self, window: Duration) -> Self {
         self.late_window = window;
         self
@@ -342,6 +343,7 @@ impl<R: PidResolver> Observer<R> {
                     answers,
                     truncated: header.tc,
                     unsolicited,
+                    late: false,
                 }
             };
         let x = match self.match_response(d, header.id, now, &sig) {
@@ -385,16 +387,19 @@ impl<R: PidResolver> Observer<R> {
                 }
                 let QuestionKey { domain, qtype, .. } = pending.question;
                 let latency_us = now_ns.saturating_sub(pending.timestamp_ns) / 1000;
-                exchange(
-                    key.client,
-                    key.server,
-                    domain,
-                    qtype,
-                    latency_us,
-                    pending.timestamp_ns,
-                    answers,
-                    false,
-                )
+                Exchange {
+                    late: true,
+                    ..exchange(
+                        key.client,
+                        key.server,
+                        domain,
+                        qtype,
+                        latency_us,
+                        pending.timestamp_ns,
+                        answers,
+                        false,
+                    )
+                }
             }
             // Query not seen (started before capture, lost, or forged): the response repeats the
             // question, so it still yields an event. Latency is unknown.
@@ -670,6 +675,7 @@ impl<R: PidResolver> Observer<R> {
                 timestamp_ns,
                 answers: Vec::new(),
                 truncated: false,
+                late: false,
                 unsolicited: false,
             },
             now,
@@ -708,6 +714,7 @@ impl<R: PidResolver> Observer<R> {
             answers: x.answers,
             truncated: x.truncated,
             unsolicited: x.unsolicited,
+            late: x.late,
         };
         if !self.attribute(&mut ev)
             && !self.attribution_grace.is_zero()
@@ -755,6 +762,7 @@ impl<R: PidResolver> Observer<R> {
             answers: Vec::new(),
             truncated: false,
             unsolicited: false,
+            late: false,
         };
         self.attribute(&mut ev);
         Some(ev)

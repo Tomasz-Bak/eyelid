@@ -51,6 +51,7 @@ fn dns_event() -> DnsEvent {
         answers: vec![],
         truncated: false,
         unsolicited: false,
+        late: false,
     }
 }
 
@@ -249,6 +250,10 @@ fn dns_line_variants() {
         line.ends_with("-> NO-RESPONSE+TC (1234µs) [unsolicited]"),
         "{line}"
     );
+    let mut d = dns_event();
+    d.late = true;
+    let line = TelemetryRecord::from(d).format_plain();
+    assert!(line.ends_with("(1234µs) [late]"), "{line}");
 }
 
 #[test]

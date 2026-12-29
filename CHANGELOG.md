@@ -71,6 +71,12 @@ under **Changed** with the migration path.
 
 ### Changed
 
+- Log format: `dns_query` flag bit 5 (`late`) marks the answer that arrives within
+  `late_window_ms` after its query was logged unanswered (`[late]` in text output). The format
+  version stays 1; 0.2.x readers reject a frame with the bit set, as for kinds 15 and 16, and
+  current readers still read older logs. `eyelid-log summary` counts such an answer under
+  `late answers`, not as a second query; `eyelid-top` marks the row `LATE` and does not count it
+  again; the DNS rules do not judge it a second time.
 - Log format: the `notice` frame carries a category and a severity after the message. The
   format version stays 1; readers of 0.2.x (`eyelid-log`, `eyelid-top`, `eyelid-notify`) reject
   the new frames, so upgrade them together with the daemon. Current readers still read 0.2.x

@@ -805,6 +805,8 @@ fn a_late_response_pairs_with_its_unanswered_query_within_the_window() {
     assert_eq!(evs.len(), 1);
     let ev = &evs[0];
     assert!(!ev.unsolicited, "a late response is not unsolicited");
+    assert!(ev.late, "the second event is flagged late");
+    assert!(!unanswered[0].late, "the unanswered event is not");
     assert_eq!(ev.rcode, Some(0));
     assert_eq!(ev.timestamp_ns, 1_000, "timestamp is the query's");
     assert_eq!(ev.latency_us, 10_000_000);

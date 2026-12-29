@@ -51,6 +51,7 @@ fn dns(full: bool, answers: usize) -> Body {
             .collect(),
         truncated: full,
         unsolicited: full,
+        late: full,
     }))
 }
 
@@ -649,6 +650,30 @@ fn unknown_flag_and_enum_values_are_errors() {
             field: "dns action"
         })
     );
+}
+
+#[test]
+fn dns_late_flag_is_its_own_bit() {
+    let roundtrip = |late: bool, unsolicited: bool| {
+        let Body::Record(TelemetryRecord::DnsQuery(mut d)) = dns(false, 1) else {
+            unreachable!()
+        };
+        d.late = late;
+        d.unsolicited = unsolicited;
+        let p = wire(
+            &Body::Record(TelemetryRecord::DnsQuery(d)),
+            SealTrailer::Unsealed,
+        );
+        let (b, _) = decode_payload(FrameKind::DnsQuery, TS, &p).unwrap();
+        let Body::Record(TelemetryRecord::DnsQuery(d)) = b else {
+            unreachable!()
+        };
+        (d.late, d.unsolicited)
+    };
+    assert_eq!(roundtrip(true, false), (true, false));
+    assert_eq!(roundtrip(false, true), (false, true));
+    // A frame written before the bit existed has it clear: not late.
+    assert_eq!(roundtrip(false, false), (false, false));
 }
 
 #[test]

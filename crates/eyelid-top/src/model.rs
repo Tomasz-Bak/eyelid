@@ -385,23 +385,26 @@ impl Model {
                 }
             }
             TelemetryRecord::DnsQuery(d) => {
-                self.counters.dns += 1;
                 self.dns_recent.push_back(d.clone());
                 if self.dns_recent.len() > MAX_DNS_RECENT {
                     self.dns_recent.pop_front();
                     self.dns_first_seq += 1;
                 }
-                evict_oldest(&mut self.domains, &d.domain, MAX_DOMAINS, |ds| ds.last_ns);
-                let entry = self
-                    .domains
-                    .entry(d.domain.clone())
-                    .or_insert_with(|| DomainStat {
-                        domain: d.domain.clone(),
-                        queries: 0,
-                        last_ns: d.timestamp_ns,
-                    });
-                entry.queries += 1;
-                entry.last_ns = d.timestamp_ns;
+                // A late answer is a second event of a query already counted.
+                if !d.late {
+                    self.counters.dns += 1;
+                    evict_oldest(&mut self.domains, &d.domain, MAX_DOMAINS, |ds| ds.last_ns);
+                    let entry =
+                        self.domains
+                            .entry(d.domain.clone())
+                            .or_insert_with(|| DomainStat {
+                                domain: d.domain.clone(),
+                                queries: 0,
+                                last_ns: d.timestamp_ns,
+                            });
+                    entry.queries += 1;
+                    entry.last_ns = d.timestamp_ns;
+                }
             }
             TelemetryRecord::EncryptedDns(_) => {
                 self.counters.encrypted_dns += 1;

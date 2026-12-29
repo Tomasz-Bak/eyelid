@@ -240,6 +240,21 @@ fn dns_aggregates_per_domain_and_keeps_recent() {
 }
 
 #[test]
+fn a_late_dns_answer_is_listed_but_not_counted_as_a_query() {
+    let mut m = Model::new();
+    m.apply(dns("a.test", 10));
+    let mut late = dns("a.test", 10);
+    if let TelemetryRecord::DnsQuery(d) = &mut late {
+        d.late = true;
+    }
+    m.apply(late);
+    assert_eq!(m.counters.dns, 1);
+    assert_eq!(m.domains["a.test"].queries, 1);
+    assert_eq!(m.dns_recent.len(), 2);
+    assert!(m.dns_recent[1].late);
+}
+
+#[test]
 fn dns_recent_ring_drops_oldest() {
     let mut m = Model::new();
     for i in 0..MAX_DNS_RECENT as u64 + 5 {

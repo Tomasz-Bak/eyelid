@@ -115,6 +115,7 @@ pub fn fixture_model() -> Model {
         answers: Vec::new(),
         truncated: false,
         unsolicited: false,
+        late: false,
     }))));
     let items = vec![usb(USB_A, "Receiver"), usb(USB_B, "Stick")];
     m.ingest(frame(Body::HwInventory(HwInventory {

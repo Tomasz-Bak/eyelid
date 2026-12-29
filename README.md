@@ -268,7 +268,7 @@ eyelidd --check-caps   # exit 0 with CAP_NET_RAW or as root, else 1 with remedia
 
 Passive: an `AF_PACKET` socket on all interfaces with a locked (`SO_LOCK_FILTER`) UDP/53 filter. Not in the resolution path; `/etc/resolv.conf` untouched; a stopped or crashed daemon cannot break DNS. One `dns_query` record per exchange: client, `server_addr`, name, type, `rcode`, latency, answers, and the sending process (with taps).
 
-- Sees queries to any server, including ones bypassing the configured resolver. No response within `response_timeout_ms`: logged without `rcode`. A response that still arrives within `late_window_ms` (default 30 s) after that is logged as the late answer to its query (a second event with the real latency), not as unsolicited.
+- Sees queries to any server, including ones bypassing the configured resolver. No response within `response_timeout_ms`: logged without `rcode`. A response that still arrives within `late_window_ms` (default 30 s) after that is logged as the late answer to its query (a second event flagged `late`, with the real latency; summaries and `eyelid-top` count the query once), not as unsolicited.
 - Spoofing and hijacking: a second, different response to one query raises `dns_conflicting_response` (critical); a query to a server that is not a configured resolver raises `dns_unlisted_resolver` (high). The configured resolvers are the `nameserver` lines of `/etc/resolv.conf` (and systemd-resolved's upstream list), re-read when the file changes: every change raises `dns_resolver_change` (low, medium when it adds a resolver outside `allow`) naming the process that wrote the file and its ancestors, found by a `fanotify` watch; with `writers` set, a change made by a process none of whose ancestry runs one of those executables is high. List your VPN and home resolvers in `[dns_unlisted_resolver] allow` so a VPN reconnecting is only a low alert, and set `min_severity = "medium"` on the notifier adapters to keep low ones out of your notifications.
 - Blind to DNS over TCP, fragmented datagrams, IPv6 with extension headers.
 - Kernel packet drops are reported as a `notice`.
@@ -727,7 +727,7 @@ Replays the last 16 MiB (`--replay-mb`), then follows. A background pass reads t
 | `2` Hardware | six classes, per-item baseline status, devices removed this boot kept as `REMOVED`, how each was first seen, PCI and USB names from `pci.ids`/`usb.ids`, recent device events |
 | `3` Processes | live processes: parent, age, hash, path |
 | `4` Connections | sockets with owning process |
-| `5` DNS | recent queries, domains seen |
+| `5` DNS | recent queries (`LATE` marks a late answer), domains seen |
 | `6` Events | raw event lines |
 
 | Keys | Action |

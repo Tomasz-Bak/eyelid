@@ -112,6 +112,7 @@ pub(crate) fn dns(domain: &str, ts: u64) -> eyelid_common::TelemetryRecord {
         answers: Vec::new(),
         truncated: false,
         unsolicited: false,
+        late: false,
     })
 }
 

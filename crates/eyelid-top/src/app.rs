@@ -53,6 +53,8 @@ const HELP: &[&str] = &[
     "  Left/Right switch pane   Enter details   a command to accept the device",
     "Processes, Connections",
     "  Enter report of the process   t timeline",
+    "DNS",
+    "  LATE marks the answer to a query already listed unanswered (not counted again)",
     "",
     "Anywhere",
     "  S log summary of the current system boot   p pause   ? this help   q or Ctrl-C quit",

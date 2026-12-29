@@ -172,6 +172,8 @@ pub struct DnsEvent {
     pub truncated: bool,
     /// A response whose query was never seen (capture started late, query lost, or a forged answer). Latency is unknown.
     pub unsolicited: bool,
+    /// The response to a query already reported unanswered, arriving within `late_window_ms`: a second event of that query, with its real latency.
+    pub late: bool,
 }
 
 /// Human-readable DNS query type name (e.g. "A", "AAAA", "CNAME").
@@ -393,8 +395,9 @@ impl TelemetryRecord {
                     d.rcode_name().to_string()
                 };
                 let unsolicited = if d.unsolicited { " [unsolicited]" } else { "" };
+                let late = if d.late { " [late]" } else { "" };
                 format!(
-                    "[{}] {:<11} PID: {:<6} COMM: {:<5} SRV: {} Q: {} ({}) -> {} ({}µs){}",
+                    "[{}] {:<11} PID: {:<6} COMM: {:<5} SRV: {} Q: {} ({}) -> {} ({}µs){}{}",
                     ts,
                     badge,
                     pid_str,
@@ -404,7 +407,8 @@ impl TelemetryRecord {
                     d.qtype_name(),
                     outcome,
                     d.latency_us,
-                    unsolicited
+                    unsolicited,
+                    late
                 )
             }
             Self::EncryptedDns(e) => {

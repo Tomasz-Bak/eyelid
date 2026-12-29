@@ -82,6 +82,7 @@ fn dns(ts: u64) -> Body {
         answers: Vec::new(),
         truncated: false,
         unsolicited: false,
+        late: false,
     }))
 }
 

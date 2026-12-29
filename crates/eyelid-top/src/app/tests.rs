@@ -655,6 +655,21 @@ fn process_connection_dns_and_event_tabs() {
 }
 
 #[test]
+fn dns_tab_marks_a_late_answer() {
+    let mut model = fixture_model();
+    let mut late = crate::model::support::dns("example.test", 70 * 1_000_000_000);
+    if let eyelid_common::TelemetryRecord::DnsQuery(d) = &mut late {
+        d.late = true;
+    }
+    model.apply(late);
+    let mut t = top(model, &write_baseline("late"));
+    t.set_active(TabId::Dns);
+    let s = screen(&mut t, 120, 30);
+    assert_eq!(lines_with(&s, "LATE").len(), 1, "{s}");
+    assert_eq!(lines_with(&s, "SEEN").len(), 1, "{s}");
+}
+
+#[test]
 fn process_selection_follows_its_pid_and_enter_asks_for_a_report() {
     let mut t = fixture("procsel");
     t.set_active(TabId::Processes);

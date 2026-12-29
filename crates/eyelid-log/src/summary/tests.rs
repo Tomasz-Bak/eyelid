@@ -469,8 +469,36 @@ mod more {
         );
         let text = s.to_string();
         assert!(text.contains(
-            "\nDNS anomalies\n           1  malformed datagrams\n           1  unsolicited responses\n           1  truncated responses\n"
+            "\nDNS anomalies\n           1  malformed datagrams\n           1  unsolicited responses\n           0  late answers\n           1  truncated responses\n"
         ), "{text}");
+    }
+
+    #[test]
+    fn a_late_answer_is_not_a_second_query() {
+        let mut b = SummaryBuilder::new(5);
+        let mut procs = ProcIndex::default();
+        feed(
+            &mut b,
+            &mut procs,
+            &dns_with(|e| {
+                e.rcode = None;
+                e.latency_us = 0;
+            }),
+        );
+        feed(
+            &mut b,
+            &mut procs,
+            &dns_with(|e| {
+                e.late = true;
+                e.latency_us = 7_000_000;
+            }),
+        );
+        let s = b.finish();
+        assert_eq!(s.dns_late, 1);
+        assert_eq!(keys(&s.rcodes), [("NO-RESPONSE", 1)]);
+        assert_eq!(s.top_domains.iter().map(|c| c.count).sum::<u64>(), 1);
+        assert_eq!(s.dns_latency_us, None);
+        assert!(s.to_string().contains("           1  late answers\n"));
     }
 
     #[test]
@@ -610,6 +638,7 @@ DNS response codes
 DNS anomalies
            0  malformed datagrams
            0  unsolicited responses
+           0  late answers
            0  truncated responses
 
 DNS latency (us)

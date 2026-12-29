@@ -41,9 +41,10 @@ impl DnsTab {
         ]);
         table.filter = self.filter.clone();
         for (i, d) in model.dns_recent.iter().enumerate().rev() {
-            let action = match d.action {
-                DnsAction::Observed => "SEEN",
-                DnsAction::Malformed => "MALFORMED",
+            let action = match (d.action, d.late) {
+                (DnsAction::Malformed, _) => "MALFORMED",
+                (DnsAction::Observed, true) => "LATE",
+                (DnsAction::Observed, false) => "SEEN",
             };
             let pid = match d.client_pid {
                 Some(0) | None => "-".to_string(),

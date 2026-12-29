@@ -385,6 +385,16 @@ A connection with no known process only shows a message.
 .BR Left / Right
 Move between the queries and the domains.
 .PP
+The action
+.B LATE
+marks the answer to a query already listed without response (see
+.B late_window_ms
+in
+.BR eyelidd (8)).
+It is not counted again in the
+.B dns
+header counter or the per\-domain counts.
+.PP
 Reports, timelines and summaries are computed from the current system boot in the background, within the
 .B \-\-history\-mb
 budget; the popup shows

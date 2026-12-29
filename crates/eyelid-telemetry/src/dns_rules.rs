@@ -196,9 +196,9 @@ impl DnsRuleChecker {
 
     /// Rules on one finished exchange: `dns_blocklist` and `dns_unlisted_resolver`. Only
     /// observed queries count: malformed datagrams and unsolicited responses (no query seen)
-    /// never alert. `now_ns` is the current time (epoch ns).
+    /// never alert, and a late answer is not judged again (its query was). `now_ns` is the current time (epoch ns).
     pub fn check(&mut self, e: &DnsEvent, now_ns: u64, out: &mut Vec<DnsFinding>) {
-        if e.action != DnsAction::Observed || e.unsolicited {
+        if e.action != DnsAction::Observed || e.unsolicited || e.late {
             return;
         }
         if let Some(alert) = self.blocklist(e) {
@@ -559,6 +559,7 @@ mod tests {
             answers: vec![],
             truncated: false,
             unsolicited: false,
+            late: false,
         }
     }
 
@@ -648,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_and_unsolicited_never_alert() {
+    fn malformed_unsolicited_and_late_never_alert() {
         let mut c = DnsRuleChecker::new(rules(true, "example.com"));
         let check = |c: &mut DnsRuleChecker, e: &DnsEvent| {
             let mut out = Vec::new();
@@ -660,6 +661,9 @@ mod tests {
         assert!(check(&mut c, &e).is_empty());
         let mut e = event("example.com", Some(1), 1);
         e.unsolicited = true;
+        assert!(check(&mut c, &e).is_empty());
+        let mut e = event("example.com", Some(1), 1);
+        e.late = true;
         assert!(check(&mut c, &e).is_empty());
         assert_eq!(check(&mut c, &event("example.com", Some(1), 1)).len(), 1);
     }
@@ -739,6 +743,7 @@ mod resolver_tests {
             answers: vec![],
             truncated: false,
             unsolicited: false,
+            late: false,
         }
     }
 

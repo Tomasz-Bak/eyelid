@@ -312,7 +312,7 @@ Default: 5000; must be greater than 0.
 .B late_window_ms
 How long after that an unanswered query is still remembered.
 A response to it arriving in this window, repeating its question, is logged as
-its late answer (a second event for the query, with the real latency) instead
+its late answer (a second event for the query, flagged late, with the real latency) instead
 of as an unsolicited response.
 Default: 30000; 0 turns it off; at most 600000.
 .SS [devices]
