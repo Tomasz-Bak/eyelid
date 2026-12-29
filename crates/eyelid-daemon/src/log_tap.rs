@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use eyelid_logfmt::body::TamperOps;
+use eyelid_telemetry::lineage::Lineage;
 
 /// Poll timeout, so a shutdown request is noticed within this long.
 pub const POLL_TIMEOUT_MS: i32 = 200;
@@ -248,6 +249,17 @@ pub fn sanitize_comm(raw: &[u8]) -> Option<String> {
 /// Best-effort `/proc/<pid>/comm`; `None` when the process is gone or unreadable.
 fn read_comm(pid: u32) -> Option<String> {
     sanitize_comm(&std::fs::read(format!("/proc/{pid}/comm")).ok()?)
+}
+
+/// The actor's name: `/proc` while the process lives, else the comm of its last exec in
+/// `lineage` (kept for [`eyelid_telemetry::lineage::EXITED_KEEP_NS`] after its exit).
+pub fn actor_comm(
+    pid: u32,
+    proc_comm: impl FnOnce(u32) -> Option<String>,
+    lineage: Option<&Lineage>,
+    now_ns: u64,
+) -> Option<String> {
+    proc_comm(pid).or_else(|| sanitize_comm(lineage?.get(pid, now_ns)?.comm.as_bytes()))
 }
 
 /// De-duplicates and rate-limits tamper reports.
@@ -564,12 +576,15 @@ impl LogTap {
         &self,
         shutdown: &AtomicBool,
         skip_pids: &[u32],
+        lineage: Option<&Lineage>,
         mut emit: impl FnMut(u64, &Tamper),
     ) -> TapStats {
         let mut pipeline = Pipeline::new(skip_pids, &self.dir);
+        let comm_of =
+            |pid| actor_comm(pid, read_comm, lineage, eyelid_common::util::now_epoch_ns());
         let mut handle = |events: Vec<RawEvent>, pipeline: &mut Pipeline| {
             for ev in &events {
-                if let Some(t) = pipeline.admit(ev, Instant::now(), read_comm) {
+                if let Some(t) = pipeline.admit(ev, Instant::now(), comm_of) {
                     eyelid_common::warn!(
                         "Warning: log tamper: {} (path '{}')",
                         describe(&t),

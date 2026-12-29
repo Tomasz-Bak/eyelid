@@ -10,6 +10,8 @@ under **Changed** with the migration path.
 
 ### Added
 
+- `log_tamper`: an actor that already exited is named from the exec the eBPF taps recorded
+  (kept 30 s after its exit) instead of `pid N ?`.
 - `install.sh --default-config`: replaces `eyelid.toml`, `rules.toml`, `notify.toml` and, under
   OpenRC, `/etc/conf.d/eyelidd` and `/etc/conf.d/eyelid-notify` with the shipped defaults; each
   previous file is kept as `<file>.<UTC timestamp>` (owner and mode preserved). A failed

@@ -1,4 +1,5 @@
 use super::*;
+use eyelid_telemetry::lineage;
 
 /// Builds one event record: metadata, then `info` bytes.
 fn record(mask: u64, pid: i32, info: &[u8]) -> Vec<u8> {
@@ -327,7 +328,7 @@ fn open_either_works_or_fails_as_unavailable() {
             // Privileged: nothing happened in the directory yet, so a poll times out empty.
             assert!(tap.poll(0).unwrap().is_empty());
             let shutdown = AtomicBool::new(true);
-            let stats = tap.run(&shutdown, &[], |_, _| panic!("no tamper expected"));
+            let stats = tap.run(&shutdown, &[], None, |_, _| panic!("no tamper expected"));
             assert_eq!(stats, TapStats::default());
         }
         Err(err) => {
@@ -371,4 +372,39 @@ fn the_marked_directory_has_the_identity_its_events_carry() {
     assert_eq!(dir_key(other.as_fd()).map(|k| k == key).ok(), Some(false));
     // Two descriptors of one inode agree (checked while it is gone too: the handle is by inode).
     let _ = b;
+}
+
+fn exec(lineage: &Lineage, pid: u32, comm: &str, now_ns: u64) {
+    lineage.record_exec(
+        pid,
+        lineage::ProcInfo {
+            comm: comm.into(),
+            ppid: 1,
+            exe: None,
+            started_ns: None,
+        },
+        now_ns,
+    );
+}
+
+#[test]
+fn actor_comm_names_an_exited_actor_from_its_exec() {
+    let lineage = Lineage::new(16);
+    exec(&lineage, 4242, "rm", 1_000);
+    lineage.record_exit(4242, 2_000);
+    // Gone from /proc: the exec record names it while it is kept
+    assert_eq!(
+        actor_comm(4242, |_| None, Some(&lineage), 3_000).as_deref(),
+        Some("rm")
+    );
+    // A live process keeps its /proc name (a prctl rename wins over the exec's comm)
+    assert_eq!(
+        actor_comm(4242, |_| Some("renamed".into()), Some(&lineage), 3_000).as_deref(),
+        Some("renamed")
+    );
+    // Past the keep window, or never exec'd while the daemon watched: unknown
+    let later = 2_000 + lineage::EXITED_KEEP_NS;
+    assert_eq!(actor_comm(4242, |_| None, Some(&lineage), later), None);
+    assert_eq!(actor_comm(7, |_| None, Some(&lineage), 3_000), None);
+    assert_eq!(actor_comm(4242, |_| None, None, 3_000), None);
 }

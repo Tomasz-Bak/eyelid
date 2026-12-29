@@ -86,7 +86,8 @@ pub struct Coordinator {
     pub resolver_tap: Option<ResolverTap>,
     /// Writers the resolver tap found, read by the DNS rule checker; inactive without the tap.
     pub resolver_writers: Arc<WriterQueue>,
-    /// Execs and exits seen by the tap processor, for the resolver tap's writer lineage.
+    /// Execs and exits seen by the tap processor: the resolver tap's writer lineage and the name
+    /// of a log tamper actor that already exited.
     lineage: Option<Arc<Lineage>>,
     /// Log keeper (forked while root; rotates and retires segments for `run`).
     pub keeper: Option<(KeeperClient, KeeperProcess)>,
@@ -168,8 +169,7 @@ impl Coordinator {
         };
         let (keeper, log_tap, seal_store) = open_log_services(&config, &mut startup_notices)?;
         let resolver_tap = open_resolver_tap(capture.is_some(), &rules, &mut startup_notices);
-        let lineage = resolver_tap
-            .is_some()
+        let lineage = (resolver_tap.is_some() || (log_tap.is_some() && taps.is_some()))
             .then(|| Arc::new(Lineage::new(lineage::DEFAULT_CAPACITY)));
         // Executables resolve through the exe helper only: without it (`--no-bpf`) a lineage
         // has no paths and `writers` cannot be checked.
@@ -654,12 +654,15 @@ impl Coordinator {
         skip_pids: Vec<u32>,
     ) -> Option<JoinHandle<()>> {
         let tap = self.log_tap.take()?;
+        let lineage = self.lineage.clone();
         let shutdown = Arc::clone(shutdown);
         let stream = Arc::clone(stream);
         thread::Builder::new()
             .name("log-tap".into())
             .spawn(move || {
-                tap.run(&shutdown, &skip_pids, |ts, t| stream.tamper(ts, t));
+                tap.run(&shutdown, &skip_pids, lineage.as_deref(), |ts, t| {
+                    stream.tamper(ts, t)
+                });
             })
             .map_err(|err| {
                 eyelid_common::warn!("eyelidd: log tap disabled: cannot start thread: {err}")
