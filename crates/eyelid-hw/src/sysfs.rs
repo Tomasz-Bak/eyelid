@@ -492,14 +492,18 @@ fn usb_interfaces(dir: &Path, port: &str) -> Option<String> {
 }
 
 /// The `parent` of a network interface whose `device` link is `device` on bus `subsystem`:
-/// `usb:<vid>:<pid>` of the USB device owning the interface, else `<subsystem>:<name>`.
+/// `usb:<key>` of the USB device owning the interface (`<vid>:<pid>:<serial>`, the USB item's
+/// key, or `<vid>:<pid>` without a serial), else `<subsystem>:<name>`.
 fn net_parent(device: &Path, subsystem: &str) -> Option<String> {
     let dev = fs::canonicalize(device).ok()?;
     if subsystem == "usb" {
         let owner = dev.parent()?;
         let vid = read_hex(&owner.join("idVendor"), 4)?;
         let pid = read_hex(&owner.join("idProduct"), 4)?;
-        return Some(format!("usb:{vid}:{pid}"));
+        return match read_text(&owner.join("serial")) {
+            Some(serial) => bounded(&format!("usb:{vid}:{pid}:{serial}")),
+            None => Some(format!("usb:{vid}:{pid}")),
+        };
     }
     bounded(&format!("{subsystem}:{}", dev.file_name()?.to_str()?))
 }

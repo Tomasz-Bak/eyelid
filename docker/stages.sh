@@ -489,9 +489,13 @@ hotplug_netdevsim() {
     key="$(hw_event_key add net "/netdevsim77/")"
     [ -n "$key" ] || fail "netdevsim: the add frame carries no item key"
     hw_assert_alert "netdevsim" hardware_change "added: net $key"
+    # The interface names the device it was registered on: parent=<subsystem>:<device>
+    "$BIN/eyelid-log" alerts --rule hardware_change "$LOG" 2>/dev/null | grep -F "\"key\":\"$key\"" \
+        | grep -qF 'parent=netdevsim:netdevsim77' \
+        || { "$BIN/eyelid-log" alerts --rule hardware_change "$LOG" >&2; fail "netdevsim: the added interface lacks parent=netdevsim:netdevsim77"; }
     echo 77 >/sys/bus/netdevsim/del_device
     hw_assert_device "netdevsim" remove net "/netdevsim77/"
-    ok "netdevsim hotplug: net add and remove frames, hardware_change for the added interface ($key)"
+    ok "netdevsim hotplug: net add and remove frames, hardware_change for the added interface ($key, parent netdevsim:netdevsim77)"
 }
 
 # Sends "bind" for a usb_device from userspace to the kernel uevent group (needs CAP_NET_BROADCAST):

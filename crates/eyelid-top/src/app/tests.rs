@@ -318,6 +318,70 @@ fn removed_devices_stay_listed_after_a_new_inventory() {
 }
 
 #[test]
+fn usb_interfaces_are_named_after_their_own_adapter() {
+    let mut t = fixture("hwusbtwins");
+    let attrs = |v: &[(&str, &str)]| {
+        v.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect::<Vec<_>>()
+    };
+    // Two adapters with the same ids (one rebranded) and their interfaces
+    for (i, (serial, product)) in [("S1", "Alpha LAN"), ("S2", "Beta LAN")].iter().enumerate() {
+        let port = format!("1-{}", i + 1);
+        t.model.ingest(device_event(
+            DeviceAction::Add,
+            &format!("/devices/pci0000:00/0000:00:14.0/usb1/{port}"),
+            DeviceItem::new(
+                DeviceClass::Usb,
+                format!("0bda:8153:{serial}"),
+                attrs(&[
+                    ("vendor_id", "0bda"),
+                    ("product_id", "8153"),
+                    ("serial", serial),
+                    ("product", product),
+                ]),
+            ),
+            10 + i as u64,
+        ));
+    }
+    for (mac, serial) in [
+        ("mac:00:e0:4c:68:00:01", "S1"),
+        ("mac:00:e0:4c:68:00:02", "S2"),
+    ] {
+        t.model.ingest(device_event(
+            DeviceAction::Add,
+            "/devices/virtual/none",
+            DeviceItem::new(
+                DeviceClass::Net,
+                mac,
+                attrs(&[
+                    ("bus", "usb"),
+                    ("parent", &format!("usb:0bda:8153:{serial}")),
+                ]),
+            ),
+            20,
+        ));
+    }
+    t.set_active(TabId::Hardware);
+    t.tabs
+        .hardware
+        .select(DeviceClass::Net, "mac:00:e0:4c:68:00:02");
+    let s = screen(&mut t, 220, 35);
+    assert!(
+        item_rows(&s, "68:00:01")
+            .iter()
+            .any(|l| l.contains("Alpha LAN")),
+        "{s}"
+    );
+    assert!(
+        item_rows(&s, "68:00:02")
+            .iter()
+            .any(|l| l.contains("Beta LAN")),
+        "{s}"
+    );
+}
+
+#[test]
 fn pci_and_net_items_are_named_with_driver_and_parent() {
     let mut t = fixture("hwnames");
     t.set_ids(crate::ids::Ids {

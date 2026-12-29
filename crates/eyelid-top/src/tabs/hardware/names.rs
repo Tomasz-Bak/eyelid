@@ -190,11 +190,23 @@ impl<'a> Namer<'a> {
                 })
             }
             "usb" => {
-                let (vid, pid) = id.split_once(':')?;
-                let known = self.hw.items(DeviceClass::Usb).find(|h| {
-                    h.item.attr(attr::VENDOR_ID) == Some(vid)
-                        && h.item.attr(attr::PRODUCT_ID) == Some(pid)
-                });
+                let (vid, rest) = id.split_once(':')?;
+                let (pid, serial) = rest
+                    .split_once(':')
+                    .map_or((rest, None), |(p, s)| (p, Some(s)));
+                // With a serial the parent is the USB item's key; without one, the first
+                // device with the ids (identical serial-less adapters are indistinguishable).
+                let known = match serial {
+                    Some(_) => self
+                        .hw
+                        .get(DeviceClass::Usb, id)
+                        .map(|h| &h.item)
+                        .or_else(|| self.baseline.item(DeviceClass::Usb, id)),
+                    None => self.hw.items(DeviceClass::Usb).map(|h| &h.item).find(|i| {
+                        i.attr(attr::VENDOR_ID) == Some(vid)
+                            && i.attr(attr::PRODUCT_ID) == Some(pid)
+                    }),
+                };
                 let probe = DeviceItem::new(
                     DeviceClass::Usb,
                     String::new(),
@@ -204,7 +216,7 @@ impl<'a> Namer<'a> {
                     ],
                 );
                 known
-                    .and_then(|h| self.usb(&h.item))
+                    .and_then(|i| self.usb(i))
                     .or_else(|| self.usb(&probe))
                     .or_else(|| Some(format!("USB device {id}")))
             }

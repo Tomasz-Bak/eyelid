@@ -12,6 +12,10 @@ under **Changed** with the migration path.
 
 - `log_tamper`: an actor that already exited is named from the exec the eBPF taps recorded
   (kept 30 s after its exit) instead of `pid N ?`.
+- Hardware: a USB network interface's `parent` carries the adapter's serial
+  (`usb:<vid>:<pid>:<serial>`, the USB item's key), so `eyelid-top` names each of two identical
+  adapters after its own device. Migration: accept the changed `net` entries once,
+  `eyelidd hardware accept --all --class net --reason "parent carries the USB serial"`.
 - `install.sh --default-config`: replaces `eyelid.toml`, `rules.toml`, `notify.toml` and, under
   OpenRC, `/etc/conf.d/eyelidd` and `/etc/conf.d/eyelid-notify` with the shipped defaults; each
   previous file is kept as `<file>.<UTC timestamp>` (owner and mode preserved). A failed
@@ -80,7 +84,7 @@ under **Changed** with the migration path.
   without exec: zygotes, `dhcpcd`, `supervise-daemon`). They were unknown to `eyelid-top` and
   `eyelid-log` before.
 - Hardware items record more of their identity: `pci` gains `driver` (the bound driver) and
-  `net` gains `parent` (`pci:<slot>`, `usb:<vid>:<pid>`, else `<subsystem>:<name>`). A PCI
+  `net` gains `parent` (`pci:<slot>`, `usb:<vid>:<pid>[:<serial>]`, else `<subsystem>:<name>`). A PCI
   bind or unbind now rescans the class, so rebinding a device to another driver (`vfio-pci`)
   raises `hardware_change` at once instead of at the next periodic rescan. **Migration:**
   existing baselines lack these attributes, so every bound PCI device and every physical

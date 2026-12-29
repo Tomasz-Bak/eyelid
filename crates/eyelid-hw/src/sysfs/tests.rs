@@ -583,6 +583,7 @@ fn net_fixture() -> Fx {
         "devices/pci0000:00/0000:00:14.0/usb1/1-4/idProduct",
         "8153\n",
     );
+    fx.put("devices/pci0000:00/0000:00:14.0/usb1/1-4/serial", "S1\n");
     let usbn = "devices/pci0000:00/0000:00:14.0/usb1/1-4/1-4:1.0";
     fx.put(
         &format!("{usbn}/net/enx001122334455/addr_assign_type"),
@@ -623,7 +624,8 @@ fn net_scan_with_and_without_permanent_address() {
     assert_eq!(usb.attr("driver"), Some("cdc_ether"));
     assert_eq!(usb.attr("perm_addr"), None);
     assert_eq!(usb.attr("addr_assign_type"), Some("set"));
-    assert_eq!(usb.attr("parent"), Some("usb:0bda:8153"));
+    // The parent names the USB item by its key (vid:pid:serial)
+    assert_eq!(usb.attr("parent"), Some("usb:0bda:8153:S1"));
     let pci = &items[0];
     assert_eq!(pci.key, "mac:3c:52:82:ab:cd:01");
     assert_eq!(pci.attr("perm_addr"), Some("3c:52:82:ab:cd:01"));
