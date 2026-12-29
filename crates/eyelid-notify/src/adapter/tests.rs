@@ -52,8 +52,16 @@ pub(crate) fn script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
     p
 }
 
-fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("eyelid-notify-{name}-{}", std::process::id()));
+/// A fresh directory for scripts the tests execute, under the build directory
+/// (`target/<profile>/test-tmp`) rather than `/tmp`: an eyelidd on the developer's host alerts
+/// on executables run from `/tmp` (`writable_dir_exec`).
+pub(crate) fn tmp(name: &str) -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    // target/<profile>/deps/<test binary>
+    let profile = exe.parent().and_then(|deps| deps.parent()).unwrap();
+    let d = profile
+        .join("test-tmp")
+        .join(format!("eyelid-notify-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
