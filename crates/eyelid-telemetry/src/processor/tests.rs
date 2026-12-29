@@ -794,3 +794,36 @@ fn encrypted_dns_ignores_non_established_tcp_and_dedups_per_endpoint() {
         "other process"
     );
 }
+
+#[test]
+fn exited_dns_client_still_resolves_for_the_observer() {
+    use eyelid_dns::PidResolver;
+    let table = Arc::new(SocketTable::new());
+    let mut p = TapProcessor::new(
+        Arc::clone(&table),
+        Arc::new(DomainCache::new(16)),
+        Arc::new(Whitelist::new()),
+        16,
+    );
+    let mut fib = sock(
+        77,
+        proto::TCP_CLOSE,
+        proto::TCP_ESTABLISHED,
+        "9.9.9.9",
+        53,
+        1,
+    );
+    if let TelemetryRecord::SocketState(s) = &mut fib {
+        s.protocol = proto::IPPROTO_UDP;
+    }
+    p.process(&mut fib);
+    p.process(&mut TelemetryRecord::ProcessExit(ProcessExitEvent::new(
+        77, 0, 2,
+    )));
+    let server = "9.9.9.9".parse().unwrap();
+    assert_eq!(
+        table.resolve_udp_client(41000, server).map(|r| r.0),
+        Some(77)
+    );
+    assert!(table.get(proto::IPPROTO_UDP, 2, 41000).is_none());
+}

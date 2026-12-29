@@ -134,7 +134,11 @@ impl Coordinator {
         } else {
             None
         };
-        let socket_table = Arc::new(SocketTable::new());
+        let socket_table = Arc::new(SocketTable::with_exit_grace(
+            Duration::from_millis(config.response_timeout_ms)
+                + Duration::from_millis(config.late_window_ms)
+                + Duration::from_millis(eyelid_dns::ATTRIBUTION_GRACE_MS),
+        ));
         let domain_cache = Arc::new(DomainCache::new(DEFAULT_DOMAIN_CACHE_CAPACITY));
         let whitelist = load_whitelist(&config);
         let mut startup_notices = Vec::new();
@@ -805,16 +809,15 @@ impl Coordinator {
         }
     }
 
-    /// Drops sockets not refreshed within `stale_socket_timeout_secs`.
+    /// Drops sockets not refreshed within `stale_socket_timeout_secs` and exited processes' sockets past their grace.
     fn evict_stale_sockets(&self) {
         let now_ns = eyelid_common::util::now_epoch_ns();
         let timeout_ns = self
             .config
             .stale_socket_timeout_secs
             .saturating_mul(eyelid_common::util::NANOS_PER_SEC);
-        if now_ns > timeout_ns {
-            self.socket_table.cleanup_stale(now_ns - timeout_ns);
-        }
+        self.socket_table
+            .cleanup_stale(now_ns, now_ns.saturating_sub(timeout_ns));
     }
 }
 

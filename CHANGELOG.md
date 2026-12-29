@@ -112,6 +112,9 @@ under **Changed** with the migration path.
 
 ### Fixed
 
+- DNS exchanges of short-lived clients (`dig`) are attributed to the client's PID: a process's
+  UDP sockets stay resolvable for `response_timeout_ms` + `late_window_ms` + 250 ms after it exits;
+  a new socket on the same port replaces the exited entry at once.
 - `eyelid-top` keeps removed devices listed (`REMOVED`, greyed out) when the daemon writes a
   new inventory; before, a new inventory dropped every device it no longer listed. An inventory
   that lists an unchanged device no longer resets its last change time or device path.

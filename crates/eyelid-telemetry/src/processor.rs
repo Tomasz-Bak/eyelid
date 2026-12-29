@@ -637,7 +637,7 @@ impl TapProcessor {
                 e.duration_ms = Some((e.timestamp_ns - start) / util::NANOS_PER_MILLI);
             }
         }
-        self.socket_table.remove_pid(e.pid);
+        self.socket_table.mark_exited(e.pid, util::now_epoch_ns());
         !was_trusted
     }
 
