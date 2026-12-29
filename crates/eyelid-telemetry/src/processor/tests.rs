@@ -1,4 +1,5 @@
 use super::*;
+use crate::image_manifest::LayerManifest;
 use crate::manifest::Manifest;
 use crate::rules::Ruleset;
 use eyelid_common::{EncryptedDnsBasis, EncryptedDnsKind, Severity};
@@ -843,6 +844,7 @@ fn resolved(hash: [u8; 32], kind: FileKind, cgroup: &str) -> ResolvedExe {
             } else {
                 String::new()
             },
+            layer: String::new(),
         },
     }
 }
@@ -1161,4 +1163,146 @@ fn announced_container_ids_are_bounded_oldest_first() {
     assert_eq!(seen.ids.len(), MAX_SEEN_CONTAINERS);
     assert!(seen.insert("c0"), "the oldest was dropped");
     assert!(!seen.insert("fresh"));
+}
+
+const LAYER: &str = "/srv/overlay/l/abc/diff";
+
+/// A container exec of `path` from `layer`, with the helper's digest `hash`.
+fn layered(hash: u8, layer: &str, path: &str) -> ResolvedExe {
+    let mut r = resolved([hash; 32], FileKind::Foreign, CONTAINER);
+    r.path = path.into();
+    r.origin.layer = layer.into();
+    r
+}
+
+/// A processor with `image_mismatch` and the foreign rules on, `LAYER` audited with
+/// `/usr/bin/true` (digest `[1; 32]`).
+fn image_tap(image_enabled: bool) -> TapProcessor {
+    container_tap(|r| {
+        let text = LayerManifest::render(
+            LAYER,
+            Some("example.com/app:1"),
+            "2026-01-02T03:04:05Z",
+            &[("/usr/bin/true".to_string(), [1; 32])],
+        );
+        r.image_mismatch.enabled = image_enabled;
+        r.image_mismatch
+            .layers
+            .insert(LAYER.to_string(), LayerManifest::parse(&text).unwrap());
+    })
+}
+
+/// Runs a snapshot-free exec of `r.path`, returning the alerts.
+fn go_layered(p: &mut TapProcessor, pid: u32, ts: u64, r: ResolvedExe) -> Vec<Alert> {
+    let TelemetryRecord::ProcessExec(mut e) = run(pid, 1, 0, "prog", &r.path, ts, false) else {
+        unreachable!()
+    };
+    p.on_exec_resolved(&mut e, Some(r));
+    taken(p)
+}
+
+#[test]
+fn an_exec_matching_its_audited_layer_raises_nothing_and_announces_no_container() {
+    let mut p = image_tap(true);
+    assert!(go_layered(&mut p, 10, 5, layered(1, LAYER, "/usr/bin/true")).is_empty());
+    assert!(p.take_container_notices().is_empty());
+}
+
+#[test]
+fn a_changed_digest_in_an_audited_layer_is_critical_image_mismatch_not_foreign_exec() {
+    let mut p = image_tap(true);
+    let alerts = go_layered(&mut p, 10, 5, layered(9, LAYER, "/usr/bin/true"));
+    assert_eq!(alerts.len(), 1);
+    let a = &alerts[0];
+    assert_eq!(
+        (a.rule.as_str(), a.severity),
+        ("image_mismatch", Severity::Critical)
+    );
+    assert_eq!(
+        a.summary,
+        format!("container binary /usr/bin/true does not match the audited layer {LAYER}")
+    );
+    assert_eq!(a.detail("path"), Some("/usr/bin/true"));
+    assert_eq!(
+        a.detail("hash"),
+        Some(util::hex_encode_32(&[9; 32]).as_str())
+    );
+    assert_eq!(
+        a.detail("expected"),
+        Some(util::hex_encode_32(&[1; 32]).as_str())
+    );
+    assert_eq!(a.detail("layer"), Some(LAYER));
+    assert_eq!(a.detail("image"), Some("example.com/app:1"));
+    assert_eq!(a.detail("cgroup"), Some(CONTAINER));
+    assert_eq!(a.detail("mntns"), Some("4026532001"));
+    assert!(p.take_container_notices().is_empty());
+}
+
+#[test]
+fn an_unlisted_file_of_an_audited_layer_is_image_mismatch_without_expected() {
+    let mut p = image_tap(true);
+    let alerts = go_layered(&mut p, 10, 5, layered(1, LAYER, "/usr/bin/extra"));
+    assert_eq!(alerts.len(), 1);
+    let a = &alerts[0];
+    assert_eq!(a.rule, "image_mismatch");
+    assert_eq!(
+        a.summary,
+        format!("container binary /usr/bin/extra is not in the audited layer {LAYER}")
+    );
+    assert_eq!(a.detail("expected"), None);
+}
+
+#[test]
+fn image_mismatch_is_deduplicated_per_container_digest_and_path() {
+    let mut p = image_tap(true);
+    let go = |p: &mut TapProcessor, pid, ts, path: &str| {
+        go_layered(p, pid, ts, layered(9, LAYER, path)).len()
+    };
+    assert_eq!(go(&mut p, 10, 1_000, "/usr/bin/true"), 1);
+    assert_eq!(
+        go(&mut p, 11, 1_000 + ALERT_DEDUP_NS - 1, "/usr/bin/true"),
+        0
+    );
+    assert_eq!(go(&mut p, 12, 2_000, "/usr/bin/other"), 1, "other path");
+    assert_eq!(go(&mut p, 13, 1_000 + ALERT_DEDUP_NS, "/usr/bin/true"), 1);
+}
+
+#[test]
+fn layers_without_a_manifest_or_an_unknown_layer_stay_foreign_exec() {
+    let mut p = image_tap(true);
+    let alerts = go_layered(
+        &mut p,
+        10,
+        5,
+        layered(1, "/srv/overlay/l/other/diff", "/usr/bin/true"),
+    );
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].rule, "foreign_exec");
+    let alerts = go_layered(&mut p, 11, 6, layered(2, "", "/usr/bin/true"));
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(
+        alerts[0].rule, "foreign_exec",
+        "layer unknown to the helper"
+    );
+    assert_eq!(p.take_container_notices().len(), 1);
+}
+
+#[test]
+fn dropped_files_are_never_matched_against_layer_manifests() {
+    let mut p = image_tap(true);
+    let mut r = layered(1, LAYER, "/usr/bin/true");
+    r.origin.kind = FileKind::ForeignDropped;
+    r.origin.upperdir = "/srv/overlay/c1/diff".into();
+    let alerts = go_layered(&mut p, 10, 5, r);
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].rule, "foreign_exec_dropped");
+}
+
+#[test]
+fn a_disabled_image_rule_leaves_foreign_exec_as_it_was() {
+    let mut p = image_tap(false);
+    let alerts = go_layered(&mut p, 10, 5, layered(1, LAYER, "/usr/bin/true"));
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].rule, "foreign_exec");
+    assert_eq!(p.take_container_notices().len(), 1);
 }

@@ -33,12 +33,14 @@ const REMOVE_BASIS: &str = "manual";
 
 const USAGE: &str = "\
 Usage: eyelidd manifest <diff|refresh|add|remove> [OPTIONS] [PATH...]
+       eyelidd manifest image (--pid PID | --layers DIR[:DIR...] | --prune) [OPTIONS]
 
 Commands:
   diff      Compare listed entries (all when no PATH) with the files on disk
   refresh   Replace the digest of PATHs, of --package PKG, or of --all differing entries
   add       List new PATHs
   remove    Drop PATHs and leave a tombstone
+  image     Audit container image layers for image_mismatch (see: eyelidd manifest image --help)
 
 Options:
       --manifest <PATH>   Manifest file for diff [default: the daemon's configured manifest,
@@ -135,6 +137,9 @@ pub fn run(args: Vec<OsString>) -> i32 {
 
 /// Executes one invocation (`args` exclude `eyelidd manifest`), writing to `out`/`err`.
 pub fn execute(args: &[String], env: &mut Env, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if args.first().is_some_and(|a| a == "image") {
+        return crate::image_admin::execute(&args[1..], env, out, err);
+    }
     let opts = match parse_args(args) {
         Ok(Parsed::Help) => {
             let _ = out.write_all(USAGE.as_bytes());

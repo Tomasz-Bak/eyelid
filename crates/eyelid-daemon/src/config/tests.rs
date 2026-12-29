@@ -981,6 +981,33 @@ fn foreign_exec_sections_default_and_parse_their_keys() {
 }
 
 #[test]
+fn image_mismatch_section_defaults_and_takes_its_directory() {
+    let d = RulesConfig::parse("[image_mismatch]\n").unwrap();
+    assert_eq!(
+        d.image_mismatch,
+        Some(ImageMismatchConfig {
+            enabled: true,
+            severity: Severity::Critical,
+            image_manifests: PathBuf::from("/etc/eyelid/images"),
+        })
+    );
+    let r = RulesConfig::parse(
+        "[image_mismatch]\nseverity = \"high\"\nimage_manifests = \"/srv/images\"\n",
+    )
+    .unwrap();
+    let r = r.image_mismatch.unwrap();
+    assert_eq!(
+        (r.severity, r.image_manifests),
+        (Severity::High, PathBuf::from("/srv/images"))
+    );
+    let err = RulesConfig::parse("[image_mismatch]\nmanifest = \"/m\"\n").unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("unknown key 'manifest' in [image_mismatch]"));
+    assert!(RulesConfig::parse("[image_mismatch]\nimage_manifests = \"\"\n").is_err());
+}
+
+#[test]
 fn new_rule_bad_values_name_their_key() {
     for (body, key) in [
         (
@@ -1132,6 +1159,11 @@ fn shipped_rules_template_parses_with_the_intended_defaults() {
     let state = |enabled: Option<bool>| enabled.expect("section missing from init/rules.toml");
     assert!(state(cfg.hash_mismatch.as_ref().map(|r| r.enabled)));
     assert!(state(cfg.fileless_exec.as_ref().map(|r| r.enabled)));
+    assert_eq!(
+        cfg.image_mismatch,
+        Some(ImageMismatchConfig::default()),
+        "shipped section states the defaults"
+    );
     assert!(state(cfg.stale_binary.as_ref().map(|r| r.enabled)));
     assert!(state(cfg.writable_dir_exec.as_ref().map(|r| r.enabled)));
     assert!(state(cfg.service_shell.as_ref().map(|r| r.enabled)));

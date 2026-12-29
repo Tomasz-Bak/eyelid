@@ -14,6 +14,17 @@ eyelidd \- eBPF process, socket and DNS monitor with a sealed binary log
 .RB { diff | refresh | add | remove }
 .RI [ OPTIONS "] [" PATH ...]
 .br
+.B eyelidd manifest image
+.RB { \-\-pid
+.I PID
+.RB | \-\-layers
+.IR DIR [: DIR ...]
+.RB | \-\-prune }
+.RB [ \-\-name
+.IR REF ]
+.RB [ \-\-force ]
+.RB [ \-\-no\-reload ]
+.br
 .B eyelidd hardware
 .RB { show | diff | accept | remove }
 .RI [ OPTIONS "] [" ID ...]
@@ -401,7 +412,7 @@ log	high	log keeper, rotation, retention, append\-only flag, orphaned\-output ch
 seal	high	sealing disabled, seal key not saved
 devices	high	device event monitoring disabled or stopped, event buffer overflow
 hardware_baseline	low	hardware baseline fingerprint announcement
-manifest	low	manifest fingerprint announcement
+manifest	low	manifest fingerprint announcement, image layer manifest skipped
 rules	medium	rule disabled at start, device rules disabled, failed reload, resolver writer watch unavailable or lost events
 dns_observer	medium	kernel packet drops, suppressed malformed datagrams
 dns_resolvers	low	resolver announcements
@@ -496,7 +507,9 @@ and has no settings of its own.
 A process executed from a file of a container's filesystem: the exe helper
 finds the executed file is not the one the host's own path names (device and
 inode differ) and, on an overlayfs, it is not in the writable upper layer.
-No manifest covers it; it is not verified against an image.
+No manifest covers it: its layer is not audited (see
+.BR image_mismatch ),
+or the helper could not tell the layer.
 The same container and digest is reported at most once per 10 minutes.
 Details:
 .BR path ,
@@ -541,6 +554,58 @@ No
 key: every such exec is reported.
 Same dedup and requirements as
 .BR foreign_exec .
+.TP
+.B image_mismatch
+(on, critical)
+An executed file of a container whose overlayfs lower layer was audited with
+.B "eyelidd manifest image"
+and whose digest, taken by the exe helper, is not the one the layer manifest
+lists for that path
+.RB ( "container binary <path> does not match the audited layer <layer>" )
+or whose path the manifest does not list
+.RB ( "container binary <path> is not in the audited layer <layer>" ).
+The layer is the topmost lower layer of the container's root overlayfs mount that
+holds the file, by canonical path.
+It replaces
+.B foreign_exec
+for that exec.
+An exec that matches raises nothing and writes no
+.B containers
+notice.
+A layer without a manifest, a file the helper finds in no lower layer or on an
+overlayfs that is not the root, and a non\-overlayfs container stay
+.BR foreign_exec ;
+a file in the writable layer stays
+.BR foreign_exec_dropped ,
+never checked against layer manifests.
+Details:
+.BR path ,
+.B hash
+(BLAKE3),
+.B expected
+(only when the manifest lists the path),
+.BR layer ,
+.B image
+(when the manifest names one),
+.BR cgroup ,
+.BR mntns .
+Dedup is per container, digest and path, once per 10 minutes.
+Needs the exe helper.
+Key
+.B image_manifests
+(default
+.IR /etc/eyelid/images ):
+the directory of layer manifests, read at start and on reload.
+Each
+.I *.b3
+file must be a regular file owned by root and not writable by group or others,
+parse, and be named by the first 16 hex digits of the BLAKE3 digest of its
+.B #@ layer
+path (otherwise it is skipped with one
+.B manifest
+notice
+.RB \(lq "image manifest <file>: skipped, <reason>" \(rq ).
+A missing directory holds no layers.
 .TP
 .B stale_binary
 (on, low)
@@ -1152,6 +1217,73 @@ add instead.
 removes the hook, the drop\-in and the block.
 Entries the hooks cannot verify are left alone and still raise
 .BR hash_mismatch .
+.SS Image layers
+.B "eyelidd manifest image"
+audits the lower layers of container images for
+.BR image_mismatch .
+It must follow
+.BR manifest ,
+takes root, hashes every regular file with an execute bit in each layer
+(symbolic links are not followed, other file systems are not entered) and
+writes one manifest per layer into the directory of
+.B image_manifests
+(found like the
+.B hash_mismatch
+manifest; default
+.IR /etc/eyelid/images ,
+created 0755 if missing; it must be owned by root and not writable by group or
+others).
+A manifest is
+.IR <16 hex digits of BLAKE3 of the layer path>.b3 ,
+mode 0644, written atomically, in the manifest line format with paths as seen
+inside the container, preceded by
+.BR "#@ layer <path>" ,
+.B "#@ image <name>"
+(with
+.BR \-\-name )
+and
+.BR "#@ created <RFC 3339 time>" .
+Audit after every pull or build: a container started from an unaudited layer is
+only
+.BR foreign_exec .
+.TP
+.BI \-\-pid " PID"
+The lower layers of the overlayfs mount at the root of process
+.I PID
+(from its
+.IR mountinfo ),
+topmost first.
+The writable upper layer is never audited.
+.TP
+.BI \-\-layers " DIR" [: DIR ...]
+Layer directories, as printed by
+.BR "docker inspect \-f '{{.GraphDriver.Data.LowerDir}}'" .
+Each is resolved to its canonical path; a layer named twice is audited once.
+.TP
+.B \-\-prune
+Remove the manifests whose layer directory no longer exists and print one
+.RB \(lq "removed <file> (layer <path> no longer exists)" \(rq
+line for each; nothing else is touched.
+Files that are not valid layer manifests are left in place and named on standard error.
+Exactly one of the three is required.
+.TP
+.BI \-\-name " REF"
+Image name recorded in the manifests (1 to 200 characters, no whitespace).
+.TP
+.B \-\-force
+Replace the manifest of an already audited layer.
+Without it such a layer is refused, nothing is written for any layer, and the
+command exits 1.
+.TP
+.B \-\-no\-reload
+Do not reload the daemon afterwards.
+.PP
+Output is one line per layer:
+.RB \(lq "layer <path>: <N> executables -> <manifest file>" \(rq .
+After a write, or a prune that removed something, the daemon is reloaded as after
+.B "eyelidd manifest refresh"
+(same messages; a failed reload exits 1 but the manifests stay written).
+Exit status 0 is success, 1 refused or failed, 2 usage.
 .SH HARDWARE BASELINE
 Unless
 .B monitor = false
@@ -1714,6 +1846,12 @@ Expected digests for
 The installer generates it once if absent; afterwards only
 .B eyelidd manifest
 changes it.
+.TP
+.I /etc/eyelid/images/
+Layer manifests for
+.BR image_mismatch ,
+written by
+.BR "eyelidd manifest image" .
 .TP
 .I /etc/eyelid/manifest.b3.prev
 The manifest as it was before the last

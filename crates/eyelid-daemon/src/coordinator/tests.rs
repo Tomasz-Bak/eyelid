@@ -948,15 +948,17 @@ fn build_ruleset_fills_every_rule_from_the_config() {
          [dns_unlisted_resolver]\nallow = \"100.64.0.0/10\"\nresolv_conf = \"/srv/resolv.conf\"\nignore_loopback = false\n\
          [foreign_exec]\nseverity = \"low\"\nallow = \"docker-*.scope\"\n\
          [foreign_exec_dropped]\nseverity = \"critical\"\n\
+         [image_mismatch]\nseverity = \"high\"\nimage_manifests = \"{}\"\n\
          [dns_resolver_change]\nenabled = false\nseverity = \"low\"\n\
          allowed_severity = \"medium\"\nwriters = \"/usr/bin/perl\"\nwriter_severity = \"critical\"\n",
-        blocklist.display()
+        blocklist.display(),
+        s.path("images").display()
     ))
     .unwrap();
     let rs = build_ruleset(&cfg).unwrap().ruleset;
     assert_eq!(
         rs.enabled_count(),
-        11,
+        12,
         "hash_mismatch absent, new_listener and dns_resolver_change disabled"
     );
     assert!(rs.stale_binary.enabled);
@@ -968,6 +970,8 @@ fn build_ruleset_fills_every_rule_from_the_config() {
         rs.foreign_exec_dropped.severity,
         eyelid_common::Severity::Critical
     );
+    assert!(rs.image_mismatch.enabled && rs.image_mismatch.layers.is_empty());
+    assert_eq!(rs.image_mismatch.severity, eyelid_common::Severity::High);
     assert!(rs.dns_conflicting_response.enabled);
     assert_eq!(
         rs.dns_conflicting_response.severity,
@@ -2304,4 +2308,69 @@ fn reload_swaps_the_baseline_alerts_on_its_diff_and_keeps_the_old_one_on_failure
         .expect("failure notice");
     assert!(failure.ends_with("previous rules retained"));
     assert_eq!(alerts(&frames).len(), 1);
+}
+
+fn layer_file(layer: &str) -> (String, String) {
+    (
+        eyelid_telemetry::image_manifest::layer_file_name(layer),
+        LayerManifest::render(
+            layer,
+            Some("example.com/app:1"),
+            "2026-01-02T03:04:05Z",
+            &[("/usr/bin/true".to_string(), [1; 32])],
+        ),
+    )
+}
+
+#[test]
+fn image_layers_load_only_trusted_manifests_that_name_their_own_layer() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Scratch::new("images");
+    let uid = std::fs::metadata(dir.path("")).unwrap().uid();
+    let (good_name, good) = layer_file("/srv/l/a");
+    dir.file(&good_name, &good);
+    // Writable by others: untrusted.
+    let (loose_name, loose) = layer_file("/srv/l/b");
+    let loose_path = dir.file(&loose_name, &loose);
+    std::fs::set_permissions(&loose_path, std::fs::Permissions::from_mode(0o666)).unwrap();
+    // Another layer's manifest under this layer's name.
+    let (_, other) = layer_file("/srv/l/c");
+    let (swapped_name, _) = layer_file("/srv/l/d");
+    dir.file(&swapped_name, &other);
+    // Unparsable, a symlink, and files that are not manifests.
+    let broken = dir.file("broken.b3", "no annotations\n");
+    let link = dir.path("link.b3");
+    std::os::unix::fs::symlink(dir.path(&good_name), &link).unwrap();
+    dir.file("notes.txt", "ignored");
+    let (layers, notices) = load_image_layers(&dir.path(""), uid);
+    assert_eq!(
+        layers.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["/srv/l/a"]
+    );
+    assert_eq!(layers["/srv/l/a"].get("/usr/bin/true"), Some(&[1; 32]));
+    assert_eq!(notices.len(), 4, "{notices:?}");
+    for skipped in [&loose_path, &broken, &link, &dir.path(&swapped_name)] {
+        let name = skipped.display().to_string();
+        assert_eq!(
+            notices.iter().filter(|n| n.contains(&name)).count(),
+            1,
+            "one notice for {name}: {notices:?}"
+        );
+    }
+    let (layers, notices) = load_image_layers(&dir.path("absent"), uid);
+    assert!(
+        layers.is_empty() && notices.is_empty(),
+        "a missing directory holds no layers"
+    );
+}
+
+#[test]
+fn image_layers_owned_by_another_user_are_not_trusted() {
+    let dir = Scratch::new("images-owner");
+    let (name, text) = layer_file("/srv/l/a");
+    dir.file(&name, &text);
+    let uid = std::fs::metadata(dir.path("")).unwrap().uid();
+    let (layers, notices) = load_image_layers(&dir.path(""), uid.wrapping_add(1));
+    assert!(layers.is_empty());
+    assert_eq!(notices.len(), 1);
 }

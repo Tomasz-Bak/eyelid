@@ -9,6 +9,7 @@ pub mod coordinator;
 pub mod devices;
 pub mod exe_helper;
 pub mod hardware_admin;
+pub mod image_admin;
 pub mod log_guard;
 pub mod log_keeper;
 pub mod log_tap;

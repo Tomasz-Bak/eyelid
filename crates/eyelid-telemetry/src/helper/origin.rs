@@ -16,7 +16,8 @@ const MAX_PROC_READ: u64 = 1 << 20;
 ///
 /// Host file: `path` names the same (device, inode) here. `memfd:` and deleted executables
 /// stay unknown. For a foreign file the origin also carries the mount namespace inode, the
-/// cgroup leaf and, when an overlayfs upper layer holds the file, that layer's directory.
+/// cgroup leaf and, when an overlayfs upper layer holds the file, that layer's directory;
+/// otherwise the canonical path of the topmost overlayfs lower layer that holds it.
 pub(crate) fn classify(pid: u32, exe: &File, path: &str) -> Origin {
     if !path.starts_with('/') || path.starts_with("/memfd:") || path.ends_with(" (deleted)") {
         return Origin::default();
@@ -31,8 +32,21 @@ pub(crate) fn classify(pid: u32, exe: &File, path: &str) -> Origin {
     let cgroup = read_bounded(&format!("/proc/{pid}/cgroup"))
         .and_then(|t| cgroup_leaf(&t))
         .unwrap_or_default();
-    let upperdir = read_bounded(&format!("/proc/{pid}/mountinfo"))
-        .and_then(|t| dropped_upperdir(&t, path, |p| fs::symlink_metadata(p).is_ok()));
+    let mountinfo = read_bounded(&format!("/proc/{pid}/mountinfo"));
+    let exists = |p: &Path| fs::symlink_metadata(p).is_ok();
+    let upperdir = mountinfo
+        .as_deref()
+        .and_then(|t| dropped_upperdir(t, path, exists));
+    let layer = if upperdir.is_some() {
+        String::new()
+    } else {
+        mountinfo
+            .as_deref()
+            .and_then(|t| overlay_layer(t, path, exists))
+            .and_then(|dir| fs::canonicalize(dir).ok())
+            .and_then(|dir| dir.into_os_string().into_string().ok())
+            .unwrap_or_default()
+    };
     Origin {
         kind: if upperdir.is_some() {
             FileKind::ForeignDropped
@@ -42,6 +56,7 @@ pub(crate) fn classify(pid: u32, exe: &File, path: &str) -> Origin {
         mntns,
         cgroup,
         upperdir: upperdir.unwrap_or_default(),
+        layer,
     }
 }
 
@@ -104,11 +119,11 @@ fn unescape(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// `upperdir=` of the overlayfs mount that covers `exe_path`, with the path of the file
+/// Super options of the overlayfs mount that covers `exe_path`, with the path of the file
 /// relative to the mount point. The covering mount is the one with the longest mount point
 /// that is a prefix of `exe_path`; it must be of type `overlay`. `None` for any other file
 /// system or an unparseable line.
-pub(crate) fn overlay_upper(mountinfo: &str, exe_path: &str) -> Option<(String, PathBuf)> {
+fn covering_overlay<'a>(mountinfo: &'a str, exe_path: &str) -> Option<(&'a str, PathBuf)> {
     let mut best: Option<(usize, &str)> = None;
     for line in mountinfo.lines() {
         let mut fields = line.split(' ');
@@ -133,16 +148,89 @@ pub(crate) fn overlay_upper(mountinfo: &str, exe_path: &str) -> Option<(String, 
         return None;
     }
     let super_opts = rest.nth(1)?;
-    let upper = super_opts
-        .split(',')
-        .find_map(|o| o.strip_prefix("upperdir="))?;
     let relative = exe_path
         .strip_prefix(mount_point.trim_end_matches('/'))?
         .trim_start_matches('/');
     if relative.is_empty() {
         return None;
     }
-    Some((unescape(upper), PathBuf::from(relative)))
+    Some((super_opts, PathBuf::from(relative)))
+}
+
+/// `upperdir=` of the overlayfs mount that covers `exe_path`, with the path of the file
+/// relative to the mount point (see [`covering_overlay`]).
+pub(crate) fn overlay_upper(mountinfo: &str, exe_path: &str) -> Option<(String, PathBuf)> {
+    let (opts, relative) = covering_overlay(mountinfo, exe_path)?;
+    let upper = opts.split(',').find_map(|o| o.strip_prefix("upperdir="))?;
+    Some((unescape(upper), relative))
+}
+
+/// The visible lower layers named by the super options of an overlayfs mount, topmost first.
+///
+/// `lowerdir=` holds a colon-separated list in which a backslash escapes the next character;
+/// layers after an empty entry (`a::b`) are data-only and never hold a visible path.
+/// `lowerdir+=` (kernel 6.8 and later) adds one layer per option; `datadir+=` layers are
+/// data-only. Option values are mountinfo-escaped (`\040`, `\054` for a comma).
+pub fn overlay_lowerdirs(super_opts: &str) -> Vec<String> {
+    let mut layers = Vec::new();
+    for opt in super_opts.split(',') {
+        if let Some(list) = opt.strip_prefix("lowerdir=") {
+            layers = split_lowerdirs(&unescape(list));
+        } else if let Some(dir) = opt.strip_prefix("lowerdir+=") {
+            layers.push(unescape(dir));
+        }
+    }
+    layers
+}
+
+/// Splits an overlayfs `lowerdir=` value at unescaped colons, dropping the data-only tail.
+fn split_lowerdirs(list: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = list.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => cur.extend(chars.next()),
+            ':' => out.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    out.push(cur);
+    if let Some(data_only) = out.iter().position(String::is_empty) {
+        out.truncate(data_only);
+    }
+    out
+}
+
+/// The visible lower layers of the overlayfs mount at `/` of a `/proc/<pid>/mountinfo` text,
+/// topmost first (the last such mount wins when mounts are stacked). `None` when `/` is not an
+/// overlayfs mount.
+pub fn root_overlay_lowerdirs(mountinfo: &str) -> Option<Vec<String>> {
+    let root = mountinfo
+        .lines()
+        .rfind(|l| l.split(' ').nth(4).map(unescape).as_deref() == Some("/"))?;
+    // `covering_overlay` resolves the longest mount point; any file below `/` selects it.
+    let (opts, _) = covering_overlay(root, "/x")?;
+    Some(overlay_lowerdirs(opts))
+}
+
+/// The topmost lower layer of the overlayfs mount covering `exe_path` that holds the file
+/// (`exists` is asked about `<layer>/<relative path>`), as named in the mount options. Only
+/// the mount at `/` counts, so the path is the file's path within the layer. `None` for other
+/// file systems and mounts, relative layer paths and files in no lower layer.
+pub(crate) fn overlay_layer(
+    mountinfo: &str,
+    exe_path: &str,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    let (opts, relative) = covering_overlay(mountinfo, exe_path)?;
+    if relative != Path::new(exe_path.trim_start_matches('/')) {
+        return None;
+    }
+    overlay_lowerdirs(opts)
+        .into_iter()
+        .filter(|dir| dir.starts_with('/'))
+        .find(|dir| exists(&Path::new(dir).join(&relative)))
 }
 
 /// The upper directory when the file at `exe_path` exists in it (`exists` is asked about

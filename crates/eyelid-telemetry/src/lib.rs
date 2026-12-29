@@ -13,6 +13,7 @@ pub mod domain_cache;
 pub mod encrypted_dns;
 pub mod hasher;
 pub mod helper;
+pub mod image_manifest;
 pub mod ipnet;
 pub mod lineage;
 pub mod manifest;

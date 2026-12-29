@@ -787,6 +787,28 @@ impl Default for ForeignExecDroppedConfig {
     }
 }
 
+/// Settings of the `[image_mismatch]` section of `rules.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageMismatchConfig {
+    pub enabled: bool,
+    pub severity: Severity,
+    /// Directory of the audited layer manifests.
+    pub image_manifests: PathBuf,
+}
+
+impl Default for ImageMismatchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            severity: Severity::Critical,
+            image_manifests: PathBuf::from(DEFAULT_IMAGES_DIR),
+        }
+    }
+}
+
+/// Default directory of the `image_mismatch` layer manifests.
+pub const DEFAULT_IMAGES_DIR: &str = "/etc/eyelid/images";
+
 /// Settings of the `[fileless_exec]` section of `rules.toml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilelessExecConfig {
@@ -1080,6 +1102,8 @@ pub struct RulesConfig {
     pub foreign_exec: Option<ForeignExecConfig>,
     /// The `[foreign_exec_dropped]` section, if present.
     pub foreign_exec_dropped: Option<ForeignExecDroppedConfig>,
+    /// The `[image_mismatch]` section, if present.
+    pub image_mismatch: Option<ImageMismatchConfig>,
     /// The `[fileless_exec]` section, if present.
     pub fileless_exec: Option<FilelessExecConfig>,
     /// The `[stale_binary]` section, if present.
@@ -1194,6 +1218,9 @@ impl RulesConfig {
                             .foreign_exec_dropped
                             .get_or_insert_with(Default::default);
                     }
+                    "image_mismatch" => {
+                        rules.image_mismatch.get_or_insert_with(Default::default);
+                    }
                     "fileless_exec" => {
                         rules.fileless_exec.get_or_insert_with(Default::default);
                     }
@@ -1294,6 +1321,15 @@ impl RulesConfig {
                         .get_or_insert_with(Default::default);
                     if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
                         return Err(unknown());
+                    }
+                }
+                "image_mismatch" => {
+                    let rule = rules.image_mismatch.get_or_insert_with(Default::default);
+                    if !common_key(&qualified, key, val, &mut rule.enabled, &mut rule.severity)? {
+                        if key != "image_manifests" {
+                            return Err(unknown());
+                        }
+                        rule.image_manifests = non_empty_path(&qualified, val)?;
                     }
                 }
                 "fileless_exec" => {

@@ -4,9 +4,10 @@
 //! Every request starts with a tag byte ([`Message`]):
 //!
 //! - `1` resolve an executable (21 bytes): tag, then `pid: u32 LE`, `comm: [u8; 16]` (NUL padded,
-//!   at most 15 name bytes). Answered with a [`Response`] (47 + n + c + u bytes): `status: u8`,
+//!   at most 15 name bytes). Answered with a [`Response`] (49 + n + c + u + l bytes): `status: u8`,
 //!   `hash: [u8; 32]`, `kind: u8` ([`FileKind`]), `mntns: u64 LE`, `path_len: u16 LE`,
-//!   `cgroup_len: u8`, `upper_len: u16 LE`, then `path`, `cgroup`, `upperdir`.
+//!   `cgroup_len: u8`, `upper_len: u16 LE`, `layer_len: u16 LE`, then `path`, `cgroup`,
+//!   `upperdir`, `layer`.
 //! - `2` read a privileged sysfs attribute (3 + n bytes): tag, `path_len: u16 LE` (1..=4096),
 //!   `path: [u8; n]` (no NUL). Answered with an [`AttrResponse`] (3 + m bytes): `status: u8`,
 //!   `data_len: u16 LE` (0 unless the status is ok), `data: [u8; m]` (at most 4096).
@@ -36,10 +37,10 @@ pub const MAX_MESSAGE_LEN: usize = ATTR_HEADER_LEN + MAX_ATTR_PATH_LEN;
 pub const MAX_ATTR_RESPONSE_LEN: usize = ATTR_HEADER_LEN + MAX_ATTR_DATA_LEN;
 /// Longest cgroup leaf the helper reports.
 pub const MAX_CGROUP_LEN: usize = 128;
-const RESPONSE_HEADER_LEN: usize = 1 + 32 + 1 + 8 + 2 + 1 + 2;
+const RESPONSE_HEADER_LEN: usize = 1 + 32 + 1 + 8 + 2 + 1 + 2 + 2;
 /// Largest encoded response in bytes.
 pub const MAX_RESPONSE_LEN: usize =
-    RESPONSE_HEADER_LEN + MAX_PATH_LEN + MAX_CGROUP_LEN + MAX_PATH_LEN;
+    RESPONSE_HEADER_LEN + MAX_PATH_LEN + MAX_CGROUP_LEN + MAX_PATH_LEN + MAX_PATH_LEN;
 
 /// "Resolve the executable of `pid`, which exec'd with command name `comm`."
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,8 +269,8 @@ impl FileKind {
     }
 }
 
-/// Where the executed file comes from. `mntns`, `cgroup` and `upperdir` are only filled for
-/// foreign files.
+/// Where the executed file comes from. `mntns`, `cgroup`, `upperdir` and `layer` are only
+/// filled for foreign files.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Origin {
     pub kind: FileKind,
@@ -279,6 +280,9 @@ pub struct Origin {
     pub cgroup: String,
     /// Overlayfs upper directory holding the file; set for [`FileKind::ForeignDropped`].
     pub upperdir: String,
+    /// Canonical path of the topmost overlayfs lower layer holding the file; set for
+    /// [`FileKind::Foreign`] on overlayfs, at most [`MAX_PATH_LEN`] bytes (empty: unknown).
+    pub layer: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,8 +317,10 @@ impl Response {
         let path = clip(&self.path, MAX_PATH_LEN).as_bytes();
         let cgroup = clip(&self.origin.cgroup, MAX_CGROUP_LEN).as_bytes();
         let upper = clip(&self.origin.upperdir, MAX_PATH_LEN).as_bytes();
-        let mut out =
-            Vec::with_capacity(RESPONSE_HEADER_LEN + path.len() + cgroup.len() + upper.len());
+        let layer = clip(&self.origin.layer, MAX_PATH_LEN).as_bytes();
+        let mut out = Vec::with_capacity(
+            RESPONSE_HEADER_LEN + path.len() + cgroup.len() + upper.len() + layer.len(),
+        );
         out.push(self.status as u8);
         out.extend_from_slice(&self.hash);
         out.push(self.origin.kind as u8);
@@ -322,9 +328,11 @@ impl Response {
         out.extend_from_slice(&(path.len() as u16).to_le_bytes());
         out.push(cgroup.len() as u8);
         out.extend_from_slice(&(upper.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(layer.len() as u16).to_le_bytes());
         out.extend_from_slice(path);
         out.extend_from_slice(cgroup);
         out.extend_from_slice(upper);
+        out.extend_from_slice(layer);
         out
     }
 
@@ -339,16 +347,19 @@ impl Response {
         let path_len = u16::from_le_bytes(buf[42..44].try_into().ok()?) as usize;
         let cgroup_len = buf[44] as usize;
         let upper_len = u16::from_le_bytes(buf[45..47].try_into().ok()?) as usize;
+        let layer_len = u16::from_le_bytes(buf[47..49].try_into().ok()?) as usize;
         if path_len > MAX_PATH_LEN
             || cgroup_len > MAX_CGROUP_LEN
             || upper_len > MAX_PATH_LEN
-            || buf.len() != RESPONSE_HEADER_LEN + path_len + cgroup_len + upper_len
+            || layer_len > MAX_PATH_LEN
+            || buf.len() != RESPONSE_HEADER_LEN + path_len + cgroup_len + upper_len + layer_len
         {
             return None;
         }
         let body = &buf[RESPONSE_HEADER_LEN..];
         let (path, rest) = body.split_at(path_len);
-        let (cgroup, upper) = rest.split_at(cgroup_len);
+        let (cgroup, rest) = rest.split_at(cgroup_len);
+        let (upper, layer) = rest.split_at(upper_len);
         let text = |b: &[u8]| String::from_utf8(b.to_vec()).ok();
         Some(Self {
             status,
@@ -359,6 +370,7 @@ impl Response {
                 mntns,
                 cgroup: text(cgroup)?,
                 upperdir: text(upper)?,
+                layer: text(layer)?,
             },
         })
     }
@@ -529,6 +541,7 @@ mod tests {
                 mntns: 0x0102,
                 cgroup: "libpod-abc.scope".into(),
                 upperdir: "/srv/overlay/u/diff".into(),
+                layer: "/srv/overlay/l/diff".into(),
             },
         };
         let enc = r.encode();
@@ -539,27 +552,31 @@ mod tests {
             "mntns is little endian"
         );
         assert_eq!(enc[44] as usize, "libpod-abc.scope".len());
+        assert_eq!(&enc[45..47], &[19, 0], "upper_len is little endian");
+        assert_eq!(&enc[47..49], &[19, 0], "layer_len is little endian");
         assert_eq!(
             &enc[RESPONSE_HEADER_LEN..],
-            b"/usr/bin/trlibpod-abc.scope/srv/overlay/u/diff"
+            b"/usr/bin/trlibpod-abc.scope/srv/overlay/u/diff/srv/overlay/l/diff"
         );
         assert_eq!(Response::decode(&enc), Some(r));
     }
 
     #[test]
-    fn response_cgroup_and_upperdir_are_capped_and_kind_is_validated() {
+    fn response_cgroup_upperdir_and_layer_are_capped_and_kind_is_validated() {
         let mut r = ok_response("/a");
         r.origin.cgroup = "c".repeat(MAX_CGROUP_LEN + 50);
         r.origin.upperdir = "u".repeat(MAX_PATH_LEN + 50);
+        r.origin.layer = "l".repeat(MAX_PATH_LEN + 50);
         let enc = r.encode();
         assert_eq!(
             enc.len(),
-            RESPONSE_HEADER_LEN + 2 + MAX_CGROUP_LEN + MAX_PATH_LEN
+            RESPONSE_HEADER_LEN + 2 + MAX_CGROUP_LEN + 2 * MAX_PATH_LEN
         );
         assert!(enc.len() <= MAX_RESPONSE_LEN);
         let back = Response::decode(&enc).unwrap();
         assert_eq!(back.origin.cgroup.len(), MAX_CGROUP_LEN);
         assert_eq!(back.origin.upperdir.len(), MAX_PATH_LEN);
+        assert_eq!(back.origin.layer.len(), MAX_PATH_LEN);
         let mut bad = ok_response("/a").encode();
         bad[33] = 4;
         assert_eq!(Response::decode(&bad), None);
@@ -567,6 +584,13 @@ mod tests {
         over[44] = (MAX_CGROUP_LEN + 1) as u8;
         over.extend(std::iter::repeat_n(b'c', MAX_CGROUP_LEN + 1));
         assert_eq!(Response::decode(&over), None);
+        let mut long_layer = ok_response("/a").encode();
+        long_layer[47..49].copy_from_slice(&((MAX_PATH_LEN + 1) as u16).to_le_bytes());
+        long_layer.extend(std::iter::repeat_n(b'l', MAX_PATH_LEN + 1));
+        assert_eq!(Response::decode(&long_layer), None);
+        let mut short = ok_response("/a").encode();
+        short[47] = 1;
+        assert_eq!(Response::decode(&short), None, "declared layer is missing");
     }
 
     #[test]

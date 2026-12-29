@@ -263,6 +263,8 @@ fi
 # 5. Config files (install only if absent; kept ones are migrated). Kept files are backed up first so a
 # failed validation (step 7) restores them and leaves the installed daemon, binaries and scripts untouched.
 install -d -m 0755 /etc/eyelid
+# Audited container image layers (eyelidd manifest image); the daemon only reads it
+install -d -m 0755 -o root -g root /etc/eyelid/images
 
 BACKUP="$(mktemp -d)"
 restore_configs() {
@@ -550,6 +552,10 @@ fi
 # ...nor the container rules
 if ! grep -qE '^[[:space:]]*\[(foreign_exec|foreign_exec_dropped)\][[:space:]]*(#.*)?$' /etc/eyelid/rules.toml; then
     echo "install.sh: /etc/eyelid/rules.toml has no container rules; copy the [foreign_exec] and [foreign_exec_dropped] sections from $REPO/init/rules.toml, then: $RELOAD_CMD"
+fi
+# ...nor image_mismatch
+if ! grep -qE '^[[:space:]]*\[image_mismatch\][[:space:]]*(#.*)?$' /etc/eyelid/rules.toml; then
+    echo "install.sh: /etc/eyelid/rules.toml has no [image_mismatch] rule; copy the section from $REPO/init/rules.toml to check containers against audited image layers (audit with: eyelidd manifest image), then: $RELOAD_CMD"
 fi
 # ...nor stale_binary
 if ! grep -qE '^[[:space:]]*\[stale_binary\][[:space:]]*(#.*)?$' /etc/eyelid/rules.toml; then

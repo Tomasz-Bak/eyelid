@@ -125,3 +125,113 @@ fn cgroup_leaf_is_the_last_v2_component_sanitized_and_bounded() {
     assert_eq!(cgroup_leaf("0::/\n"), None);
     assert_eq!(cgroup_leaf("12:cpu:/x\n"), None);
 }
+
+#[test]
+fn lowerdirs_decode_escapes_and_keep_the_mount_order() {
+    assert_eq!(
+        overlay_lowerdirs("rw,lowerdir=/srv/l/a:/srv/l/b,upperdir=/u"),
+        ["/srv/l/a", "/srv/l/b"]
+    );
+    // mountinfo escapes: space as \040, comma as \054; overlayfs escapes a colon as `\:`
+    // (the backslash itself reaches mountinfo as \134).
+    assert_eq!(
+        overlay_lowerdirs("lowerdir=/srv/a\\040b:/srv/c\\054d:/srv/e\\134:f,upperdir=/u"),
+        ["/srv/a b", "/srv/c,d", "/srv/e:f"]
+    );
+    assert_eq!(overlay_lowerdirs("rw,upperdir=/u"), Vec::<String>::new());
+}
+
+#[test]
+fn data_only_layers_never_hold_a_visible_path() {
+    assert_eq!(
+        overlay_lowerdirs("lowerdir=/l/a:/l/b::/l/data1:/l/data2"),
+        ["/l/a", "/l/b"]
+    );
+    // New-style mount API options: `lowerdir+=` appends a layer, `datadir+=` is data-only.
+    assert_eq!(
+        overlay_lowerdirs("lowerdir+=/l/a,lowerdir+=/l/b\\040c,datadir+=/l/d,upperdir=/u"),
+        ["/l/a", "/l/b c"]
+    );
+}
+
+#[test]
+fn the_topmost_lower_layer_holding_the_file_is_the_layer() {
+    let info = "1 0 0:1 / / rw - overlay overlay rw,lowerdir=/l/top:/l/mid:/l/base,upperdir=/u\n";
+    let holds = |layers: &'static [&'static str]| {
+        move |p: &Path| layers.iter().any(|l| p == Path::new(l).join("usr/bin/tr"))
+    };
+    assert_eq!(
+        overlay_layer(info, "/usr/bin/tr", holds(&["/l/mid", "/l/base"])).as_deref(),
+        Some("/l/mid"),
+        "a copy in a deeper layer is shadowed"
+    );
+    assert_eq!(
+        overlay_layer(info, "/usr/bin/tr", holds(&["/l/base"])).as_deref(),
+        Some("/l/base")
+    );
+    assert_eq!(overlay_layer(info, "/usr/bin/tr", holds(&[])), None);
+    assert_eq!(
+        overlay_layer(ROOT_OVERLAY, "/data/app", |_| true),
+        None,
+        "not an overlay path"
+    );
+    let rel = "1 0 0:1 / / rw - overlay overlay rw,lowerdir=rel/a,upperdir=/u\n";
+    assert_eq!(overlay_layer(rel, "/usr/bin/tr", |_| true), None);
+}
+
+#[test]
+fn layer_lookup_asks_the_real_file_system() {
+    let root = scratch("layer");
+    let (top, base) = (root.join("top"), root.join("base"));
+    fs::create_dir_all(top.join("usr/bin")).unwrap();
+    fs::create_dir_all(base.join("usr/bin")).unwrap();
+    fs::write(base.join("usr/bin/tr"), b"x").unwrap();
+    fs::write(base.join("usr/bin/ls"), b"x").unwrap();
+    fs::write(top.join("usr/bin/ls"), b"y").unwrap();
+    let info = format!(
+        "1 0 0:1 / / rw - overlay overlay rw,lowerdir={}:{},upperdir=/u\n",
+        top.display(),
+        base.display()
+    );
+    let exists = |p: &Path| fs::symlink_metadata(p).is_ok();
+    assert_eq!(
+        overlay_layer(&info, "/usr/bin/tr", exists),
+        Some(base.display().to_string())
+    );
+    assert_eq!(
+        overlay_layer(&info, "/usr/bin/ls", exists),
+        Some(top.display().to_string())
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn only_the_overlay_at_the_container_root_names_a_layer() {
+    // /mnt/with space is a second overlay: its files are not at their layer path.
+    assert_eq!(
+        overlay_layer(ROOT_OVERLAY, "/mnt/with space/bin/x", |_| true),
+        None
+    );
+    assert_eq!(
+        overlay_layer(ROOT_OVERLAY, "/usr/bin/tr", |_| true).as_deref(),
+        Some("/srv/l/a")
+    );
+}
+
+#[test]
+fn root_lowerdirs_come_from_the_last_overlay_mounted_at_slash() {
+    assert_eq!(
+        root_overlay_lowerdirs(ROOT_OVERLAY),
+        Some(vec!["/srv/l/a".to_string(), "/srv/l/b".to_string()])
+    );
+    let stacked = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n\
+                   2 1 0:50 / / rw - overlay overlay rw,lowerdir=/l/x,upperdir=/u\n";
+    assert_eq!(
+        root_overlay_lowerdirs(stacked),
+        Some(vec!["/l/x".to_string()])
+    );
+    let plain =
+        "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n3 1 0:50 / /m rw - overlay overlay rw,lowerdir=/l\n";
+    assert_eq!(root_overlay_lowerdirs(plain), None);
+    assert_eq!(root_overlay_lowerdirs(""), None);
+}

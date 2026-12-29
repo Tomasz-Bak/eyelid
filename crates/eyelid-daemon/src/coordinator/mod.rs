@@ -3,6 +3,7 @@
 
 pub(crate) mod stream;
 
+use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 use std::os::fd::{AsFd, OwnedFd};
@@ -26,6 +27,7 @@ use eyelid_logfmt::reader::{FrameReader, Item};
 use eyelid_logfmt::seal::BaselineFp;
 use eyelid_logfmt::segment::list_segments;
 use eyelid_telemetry::helper::HelperClient;
+use eyelid_telemetry::image_manifest::LayerManifest;
 use eyelid_telemetry::lineage::{self, Lineage, ProcFs};
 use eyelid_telemetry::resolver_writers::WriterQueue;
 use eyelid_telemetry::rules::{RULE_DNS_BLOCKLIST, RULE_HASH_MISMATCH, RULE_MANIFEST_CHANGE};
@@ -773,6 +775,7 @@ impl Coordinator {
                 alerts.extend(devices::reload_alerts(&previous_hardware, &hardware));
                 let new_baseline = hardware.source.clone();
                 self.hardware.replace(hardware);
+                let image_notices = built.notices;
                 self.rules.replace(built.ruleset);
                 let elapsed_ms = start.elapsed().as_millis();
                 stream.reload("rules", "Rules", enabled, path, elapsed_ms);
@@ -796,6 +799,9 @@ impl Coordinator {
                     );
                     stream.manifest_notice(&loaded.notice());
                     *last = Some(LastManifest::from(loaded));
+                }
+                for notice in &image_notices {
+                    stream.notice(NoticeCategory::Manifest, notice);
                 }
                 drop(last);
                 for alert in &alerts {
@@ -1244,6 +1250,49 @@ fn load_previous_manifest(manifest: &Path, owner_uid: u32) -> Manifest {
         .map_or_else(Manifest::default, |c| Manifest::parse(&c))
 }
 
+/// The audited layers of `dir` (`*.b3` files, see [`LayerManifest`]), keyed by layer path. A
+/// file that is not trusted (see [`read_trusted`]), does not parse or names another layer than
+/// its file name hashes to is skipped with one notice; a missing directory holds no layers.
+fn load_image_layers(dir: &Path, owner_uid: u32) -> (HashMap<String, LayerManifest>, Vec<String>) {
+    let mut layers = HashMap::new();
+    let mut notices = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (layers, notices),
+        Err(e) => {
+            notices.push(format!(
+                "image manifests {}: cannot read: {e}",
+                dir.display()
+            ));
+            return (layers, notices);
+        }
+    };
+    let mut files: Vec<_> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".b3"))
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+    for path in files {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let parsed = read_trusted(&path, owner_uid)
+            .ok_or_else(|| {
+                "not a regular file owned by root and writable only by its owner".to_owned()
+            })
+            .and_then(|content| LayerManifest::parse_named(&name, &content));
+        match parsed {
+            Ok(manifest) => {
+                layers.insert(manifest.layer.clone(), manifest);
+            }
+            Err(why) => notices.push(format!("image manifest {}: skipped, {why}", path.display())),
+        }
+    }
+    (layers, notices)
+}
+
 /// Reads a regular file (never a symlink) owned by `owner_uid` and not writable by group or
 /// others; the checks are made on the opened file.
 fn read_trusted(path: &Path, owner_uid: u32) -> Option<String> {
@@ -1469,6 +1518,8 @@ impl LoadedManifest {
 struct BuiltRules {
     ruleset: Ruleset,
     manifest: Option<LoadedManifest>,
+    /// `manifest` notices about layer manifests that were skipped.
+    notices: Vec<String>,
 }
 
 /// One `manifest_change` alert per entry that differs between `old` and `new`.
@@ -1615,6 +1666,7 @@ fn build_ruleset_lenient(cfg: &RulesConfig) -> (BuiltRules, Vec<(&'static str, S
     let mut built = BuiltRules {
         ruleset: Ruleset::default(),
         manifest: None,
+        notices: Vec::new(),
     };
     let mut unusable = Vec::new();
     let rs = &mut built.ruleset;
@@ -1645,6 +1697,15 @@ fn build_ruleset_lenient(cfg: &RulesConfig) -> (BuiltRules, Vec<(&'static str, S
     if let Some(rule) = &cfg.foreign_exec_dropped {
         rs.foreign_exec_dropped.enabled = rule.enabled;
         rs.foreign_exec_dropped.severity = rule.severity;
+    }
+    if let Some(rule) = &cfg.image_mismatch {
+        rs.image_mismatch.enabled = rule.enabled;
+        rs.image_mismatch.severity = rule.severity;
+        if rule.enabled {
+            let (layers, notices) = load_image_layers(&rule.image_manifests, 0);
+            rs.image_mismatch.layers = layers;
+            built.notices = notices;
+        }
     }
     if let Some(rule) = &cfg.fileless_exec {
         rs.fileless_exec.enabled = rule.enabled;
@@ -1781,6 +1842,12 @@ fn load_rules(
             .manifest
             .as_ref()
             .map(|m| (NoticeCategory::Manifest, m.notice())),
+    );
+    notices.extend(
+        built
+            .notices
+            .iter()
+            .map(|n| (NoticeCategory::Manifest, n.clone())),
     );
     // An unusable baseline turns the device rules off, like an unusable manifest does.
     let hardware = if config.devices.monitor {

@@ -3,13 +3,14 @@
 //! The ruleset is built by the daemon from `rules.toml` and its manifest; this module only
 //! holds the configuration and the shared, hot-swappable handle.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{RwLock, RwLockReadGuard};
 
 use eyelid_common::Severity;
 
 use crate::blocklist::Blocklist;
+use crate::image_manifest::LayerManifest;
 use crate::ipnet::IpNet;
 use crate::manifest::Manifest;
 
@@ -21,6 +22,8 @@ pub const RULE_MANIFEST_CHANGE: &str = "manifest_change";
 pub const RULE_FOREIGN_EXEC: &str = "foreign_exec";
 /// Exec of a container file written or copied up after the container started.
 pub const RULE_FOREIGN_EXEC_DROPPED: &str = "foreign_exec_dropped";
+/// Exec of a container file that differs from, or is missing in, its audited image layer.
+pub const RULE_IMAGE_MISMATCH: &str = "image_mismatch";
 /// Exec of a `memfd:` or deleted binary.
 pub const RULE_FILELESS_EXEC: &str = "fileless_exec";
 /// Process still running a binary that an update replaced.
@@ -131,6 +134,27 @@ impl Default for ForeignExecDroppedRule {
         Self {
             enabled: false,
             severity: Severity::High,
+        }
+    }
+}
+
+/// `image_mismatch`: exec of a container file from an audited overlayfs layer whose digest the
+/// layer's manifest does not list for that path. Layers without a manifest are left to
+/// `foreign_exec`; execs from audited layers that match raise nothing.
+#[derive(Debug, Clone)]
+pub struct ImageMismatchRule {
+    pub enabled: bool,
+    pub severity: Severity,
+    /// Audited layers by canonical layer path.
+    pub layers: HashMap<String, LayerManifest>,
+}
+
+impl Default for ImageMismatchRule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            severity: Severity::Critical,
+            layers: HashMap::new(),
         }
     }
 }
@@ -420,6 +444,7 @@ pub struct Ruleset {
     pub hash_mismatch: HashMismatchRule,
     pub foreign_exec: ForeignExecRule,
     pub foreign_exec_dropped: ForeignExecDroppedRule,
+    pub image_mismatch: ImageMismatchRule,
     pub fileless_exec: FilelessExecRule,
     pub stale_binary: StaleBinaryRule,
     pub writable_dir_exec: WritableDirExecRule,
@@ -441,6 +466,7 @@ impl Ruleset {
             self.hash_mismatch.enabled,
             self.foreign_exec.enabled,
             self.foreign_exec_dropped.enabled,
+            self.image_mismatch.enabled,
             self.fileless_exec.enabled,
             self.stale_binary.enabled,
             self.writable_dir_exec.enabled,

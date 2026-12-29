@@ -7,13 +7,13 @@ use crate::lineage::{Lineage, ProcInfo};
 use crate::manifest::Manifest;
 use crate::rules::{
     glob_match, Rules, RULE_FILELESS_EXEC, RULE_FOREIGN_EXEC, RULE_FOREIGN_EXEC_DROPPED,
-    RULE_HASH_MISMATCH, RULE_NEW_LISTENER, RULE_PRIVILEGE_CHANGE, RULE_SERVICE_SHELL,
-    RULE_SHELL_CONNECT, RULE_STALE_BINARY, RULE_WRITABLE_DIR_EXEC,
+    RULE_HASH_MISMATCH, RULE_IMAGE_MISMATCH, RULE_NEW_LISTENER, RULE_PRIVILEGE_CHANGE,
+    RULE_SERVICE_SHELL, RULE_SHELL_CONNECT, RULE_STALE_BINARY, RULE_WRITABLE_DIR_EXEC,
 };
 use crate::socket_table::SocketTable;
 use crate::whitelist::Whitelist;
 use eyelid_common::{
-    proto, util, Alert, EncryptedDnsEvent, ProcessEvent, ProcessExitEvent, SocketEvent,
+    proto, util, Alert, EncryptedDnsEvent, ProcessEvent, ProcessExitEvent, Severity, SocketEvent,
     TelemetryRecord,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -111,6 +111,14 @@ fn dedup_allows(
 fn path_under(p: &str, dir: &str) -> bool {
     p.strip_prefix(dir)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// What an audited layer's manifest says about an exec'd file.
+struct ImageVerdict {
+    /// Digest the manifest lists for the path (`None`: not listed).
+    expected: Option<[u8; 32]>,
+    image: Option<String>,
+    severity: Severity,
 }
 
 pub struct TapProcessor {
@@ -285,8 +293,79 @@ impl TapProcessor {
         });
     }
 
+    /// `image_mismatch`: a container file from an audited layer that its manifest does not
+    /// list with this digest.
+    fn raise_image_mismatch(
+        &mut self,
+        e: &ProcessEvent,
+        hash: &[u8; 32],
+        path: &str,
+        origin: &Origin,
+        verdict: ImageVerdict,
+    ) {
+        let ImageVerdict {
+            expected,
+            image,
+            severity,
+        } = verdict;
+        let container = if origin.cgroup.is_empty() {
+            UNKNOWN_CONTAINER
+        } else {
+            origin.cgroup.as_str()
+        };
+        let timestamp_ns = if e.snapshot {
+            util::now_epoch_ns()
+        } else {
+            e.timestamp_ns
+        };
+        let digest = util::hex_encode_32(hash);
+        if !dedup_allows(
+            &mut self.recent_alerts,
+            RULE_IMAGE_MISMATCH,
+            format!("{container}\0{digest}\0{path}"),
+            timestamp_ns,
+        ) {
+            return;
+        }
+        let layer = &origin.layer;
+        let summary = if expected.is_some() {
+            format!("container binary {path} does not match the audited layer {layer}")
+        } else {
+            format!("container binary {path} is not in the audited layer {layer}")
+        };
+        let mut details = vec![
+            ("path".to_string(), path.to_string()),
+            ("hash".to_string(), digest),
+        ];
+        if let Some(expected) = expected {
+            details.push(("expected".to_string(), util::hex_encode_32(&expected)));
+        }
+        details.push(("layer".to_string(), layer.clone()));
+        if let Some(image) = image {
+            details.push(("image".to_string(), image));
+        }
+        details.push(("cgroup".to_string(), container.to_string()));
+        if origin.mntns != 0 {
+            details.push(("mntns".to_string(), origin.mntns.to_string()));
+        }
+        if e.snapshot {
+            details.push(("snapshot".to_string(), "true".to_string()));
+        }
+        self.alerts.push(Alert {
+            timestamp_ns,
+            rule: RULE_IMAGE_MISMATCH.to_string(),
+            severity,
+            pid: Some(e.pid),
+            comm: Some(e.comm.clone()),
+            summary,
+            details,
+        });
+    }
+
     /// `foreign_exec` and `foreign_exec_dropped`: the helper reported a file that is not the
-    /// host's own. Also announces each container id once.
+    /// host's own. Also announces each container id once. A file from an audited layer
+    /// (`image_mismatch`) is checked against its manifest first: a match raises nothing and
+    /// does not announce the container, a difference raises `image_mismatch` instead.
     fn check_foreign_exec(
         &mut self,
         e: &ProcessEvent,
@@ -296,6 +375,26 @@ impl TapProcessor {
     ) {
         if !origin.kind.is_foreign() {
             return;
+        }
+        if origin.kind == FileKind::Foreign && !origin.layer.is_empty() {
+            let audited = {
+                let rules = self.rules.read();
+                let r = &rules.image_mismatch;
+                r.enabled
+                    .then(|| r.layers.get(&origin.layer))
+                    .flatten()
+                    .map(|m| ImageVerdict {
+                        expected: m.get(path).copied(),
+                        image: m.image.clone(),
+                        severity: r.severity,
+                    })
+            };
+            if let Some(verdict) = audited {
+                if verdict.expected.as_ref() != Some(hash) {
+                    self.raise_image_mismatch(e, hash, path, origin, verdict);
+                }
+                return;
+            }
         }
         let dropped = origin.kind == FileKind::ForeignDropped;
         let container = if origin.cgroup.is_empty() {

@@ -1099,6 +1099,9 @@ EOF
     # --- Run 11: processes that outlive an upgrade of their binary
     check_stale_binary
 
+    # --- Run 12: the fake container's lower layer is audited; changes to it are image_mismatch
+    check_image_mismatch
+
     echo "PASS: e2e"
 }
 
@@ -1170,6 +1173,139 @@ check_foreign_exec() {
         if mf_alerts "$f" '/usr/bin/false' | grep -q .; then mf_alerts "$f" >&2; fail "the host's own /usr/bin/false raised $f"; fi
     done
     ok "fake container: own /usr/bin/true is foreign_exec (medium), an upper-layer binary foreign_exec_dropped (high), neither hash_mismatch; the host's file still is; one containers notice"
+}
+
+# ctr_mount: mounts the fake container's overlay (see check_foreign_exec) at $work/ctr/merged.
+ctr_mount() {
+    local ctr="$work/ctr"
+    mount -t overlay overlay -o "lowerdir=$ctr/lower,upperdir=$ctr/upper,workdir=$ctr/work" "$ctr/merged" 2>"$work/overlay.err"
+}
+
+# ia_alerts SINCE RULE [FRAGMENT...]: like mf_alerts, for alerts at or after SINCE (epoch seconds).
+ia_alerts() {
+    local out since="$1" frag
+    out="$("$BIN/eyelid-log" alerts --rule "$2" --since "$since" "$LOG" 2>/dev/null || true)"
+    shift 2
+    for frag in "$@"; do out="$(grep -F -- "$frag" <<<"$out" || true)"; done
+    [ -z "$out" ] || printf '%s\n' "$out"
+}
+
+# check_image_mismatch: `eyelidd manifest image` audits the fake container's lower layer. Executing
+# the audited files raises nothing (no foreign_exec, no containers notice). After the layer changes
+# (a file's content, a new executable) each exec is a critical image_mismatch instead of foreign_exec.
+# `--prune` drops the manifest of a layer directory that was deleted.
+check_image_mismatch() {
+    local ctr="$work/ctr" images="$work/images12" lower layer12 digest t1 t2 f
+    lower="$(readlink -f "$ctr/lower")"
+    layer12="$work/layer12"
+    if [ ! -e "$ctr/lower/usr/bin/true" ]; then
+        skip "image_mismatch" "no fake container layer (run 10 did not set it up)"
+        return 0
+    fi
+    if ! ctr_mount; then
+        skip "image_mismatch" "cannot mount an overlay here: $(head -n1 "$work/overlay.err")"
+        return 0
+    fi
+    umount "$ctr/merged"
+    # Run 10 left the container's true a plain copy of sleep: give it a digest of its own, so the
+    # control below cannot match the host's sleep. Run 10 also removed the container's cgroup.
+    printf 'run12\n' >>"$ctr/lower/usr/bin/true"
+    mkdir -p /sys/fs/cgroup/e2e-ctr.scope
+    # The CLI reads the images directory from the rules file named by the default config
+    [ ! -e /etc/eyelid/eyelid.toml ] || fail "/etc/eyelid/eyelid.toml exists; the stage would overwrite it"
+    mkdir -p /etc/eyelid
+    printf '[telemetry]\nrules = "%s"\n' "$work/rules.toml" >/etc/eyelid/eyelid.toml
+    chmod 0644 /etc/eyelid/eyelid.toml
+    cp "$work/rules.toml" "$work/rules.toml.keep"
+    printf '[image_mismatch]\nimage_manifests = "%s"\n[foreign_exec]\n' "$images" >"$work/rules.toml"
+    install -d -o root -g root -m 0755 "$images"
+
+    "$BIN/eyelidd" manifest image --layers "$ctr/lower" --name e2e/ctr --no-reload >"$work/image12.out" 2>"$work/image12.err" \
+        || { cat "$work/image12.err" >&2; fail "eyelidd manifest image --layers failed"; }
+    grep -qE "^layer $lower: [1-9][0-9]* executables -> $images/[0-9a-f]{16}\\.b3\$" "$work/image12.out" \
+        || { cat "$work/image12.out" >&2; fail "manifest image printed no per-layer line for $lower"; }
+    f="$(sed -n 's/.* -> //p' "$work/image12.out" | head -n1)"
+    assert_file "$images" "root:root 755"
+    assert_file "$f" "root:root 644"
+    grep -qxF "#@ layer $lower" "$f" && grep -qxF '#@ image e2e/ctr' "$f" || { cat "$f" >&2; fail "layer manifest lacks its layer or image annotation"; }
+    grep -qE '^[0-9a-f]{64}  /usr/bin/true$' "$f" || fail "layer manifest lacks /usr/bin/true"
+    e2e_reject "a second audit of the layer is refused without --force" "use --force to replace it" \
+        "$BIN/eyelidd" manifest image --layers "$ctr/lower"
+
+    # Unchanged layer: the container's executables raise nothing
+    digest="$("$BIN/eyelidd" --hash "$ctr/lower/usr/bin/true" | cut -c1-16)"
+    ctr_mount
+    sleep 1
+    t1=$(date +%s)
+    start_daemon run12a
+    ctr_exec /usr/bin/true 1 || fail "the audited container /usr/bin/true did not run"
+    for _ in $(seq 1 40); do
+        [ -n "$("$BIN/eyelid-log" filter --type process_exec --since "$t1" --exe-hash "$digest" --limit 1 "$LOG" 2>/dev/null)" ] && break
+        sleep 0.5
+    done
+    sleep 1
+    stop_daemon run12a
+    umount "$ctr/merged"
+    [ -n "$("$BIN/eyelid-log" filter --type process_exec --since "$t1" --exe-hash "$digest" --limit 1 "$LOG" 2>/dev/null)" ] \
+        || fail "control: the daemon never saw the container's /usr/bin/true exec"
+    for f in foreign_exec image_mismatch; do
+        if [ -n "$(ia_alerts "$t1" "$f" '/usr/bin/true')" ]; then ia_alerts "$t1" "$f" >&2; fail "the audited container /usr/bin/true raised $f"; fi
+    done
+    if "$BIN/eyelid-log" alerts --kind notice --since "$t1" "$LOG" 2>/dev/null | grep -qF 'container e2e-ctr.scope'; then
+        fail "an audited container exec raised a containers notice"
+    fi
+    ok "audited layer: the container's /usr/bin/true raises no foreign_exec, image_mismatch or containers notice"
+
+    # The layer changes: new content for a listed file, and an executable the manifest does not list
+    printf 'tampered\n' >>"$ctr/lower/usr/bin/true"
+    cp /usr/bin/sleep "$ctr/lower/usr/bin/extra"
+    printf 'extra\n' >>"$ctr/lower/usr/bin/extra"
+    ctr_mount
+    sleep 1
+    t2=$(date +%s)
+    start_daemon run12b
+    ctr_exec /usr/bin/true 1 || fail "the changed container /usr/bin/true did not run"
+    ctr_exec /usr/bin/extra 1 || fail "the container's unlisted /usr/bin/extra did not run"
+    for _ in $(seq 1 40); do
+        [ "$(ia_alerts "$t2" image_mismatch | grep -c .)" -ge 2 ] && break
+        sleep 0.5
+    done
+    sleep 1
+    stop_daemon run12b
+    umount "$ctr/merged"
+    rmdir /sys/fs/cgroup/e2e-ctr.scope 2>/dev/null || true
+
+    ia_alerts "$t2" image_mismatch '"severity":"critical"' '"path":"/usr/bin/true"' "\"layer\":\"$lower\"" '"image":"e2e/ctr"' \
+        '"expected":"' '"cgroup":"e2e-ctr.scope"' "does not match the audited layer $lower" | grep -q . \
+        || { ia_alerts "$t2" image_mismatch >&2; fail "changed container /usr/bin/true: no critical 'does not match' image_mismatch alert"; }
+    ia_alerts "$t2" image_mismatch '"severity":"critical"' '"path":"/usr/bin/extra"' "is not in the audited layer $lower" | grep -q . \
+        || { ia_alerts "$t2" image_mismatch >&2; fail "unlisted container /usr/bin/extra: no critical 'is not in' image_mismatch alert"; }
+    if ia_alerts "$t2" image_mismatch '"path":"/usr/bin/extra"' '"expected":"' | grep -q .; then
+        fail "the unlisted /usr/bin/extra alert names an expected digest"
+    fi
+    [ "$(ia_alerts "$t2" image_mismatch | grep -c .)" -eq 2 ] \
+        || { ia_alerts "$t2" image_mismatch >&2; fail "expected exactly two image_mismatch alerts (perl and the libraries are unchanged)"; }
+    if [ -n "$(ia_alerts "$t2" foreign_exec)" ]; then ia_alerts "$t2" foreign_exec >&2; fail "an audited layer's exec raised foreign_exec besides image_mismatch"; fi
+    ok "changed layer: a modified /usr/bin/true is image_mismatch 'does not match', a new /usr/bin/extra 'is not in' (both critical, no foreign_exec)"
+
+    # --prune: a layer directory that was deleted loses its manifest; other manifests stay
+    mkdir -p "$layer12/bin"
+    cp /usr/bin/sleep "$layer12/bin/sleep"
+    "$BIN/eyelidd" manifest image --layers "$layer12" --no-reload >"$work/image12b.out" 2>&1 \
+        || { cat "$work/image12b.out" >&2; fail "eyelidd manifest image --layers on the scratch layer failed"; }
+    f="$(sed -n 's/.* -> //p' "$work/image12b.out" | head -n1)"
+    [ -f "$f" ] || fail "no manifest written for the scratch layer"
+    rm -rf "$layer12"
+    "$BIN/eyelidd" manifest image --prune --no-reload >"$work/image12c.out" 2>&1 \
+        || { cat "$work/image12c.out" >&2; fail "eyelidd manifest image --prune failed"; }
+    [ ! -e "$f" ] || fail "--prune left the manifest of a deleted layer"
+    grep -qF "removed $f" "$work/image12c.out" || { cat "$work/image12c.out" >&2; fail "--prune did not print the removed manifest"; }
+    [ "$(grep -c '^removed ' "$work/image12c.out")" -eq 1 ] || fail "--prune removed more than the deleted layer's manifest"
+    [ -f "$images/$(basename "$(sed -n 's/.* -> //p' "$work/image12.out" | head -n1)")" ] || fail "--prune removed the manifest of a layer that still exists"
+    ok "manifest image --prune removes only the manifest of the deleted layer directory"
+
+    cp "$work/rules.toml.keep" "$work/rules.toml"
+    rm -f /etc/eyelid/eyelid.toml
 }
 
 # check_stale_binary: a deleted binary whose digest the manifest (or its .prev) lists for the

@@ -23,6 +23,18 @@ under **Changed** with the migration path.
   from `init/rules.toml` to a kept `rules.toml` (`install.sh` says so).
 - Notice category `containers` (low): one notice per container id on its first executable not
   covered by a manifest.
+- Rule `image_mismatch` (critical) and `eyelidd manifest image`: audit the lower layers of a
+  container image (`--layers "$(docker inspect -f '{{.GraphDriver.Data.LowerDir}}' IMAGE)"` or
+  `--pid PID`, `--name REF`, `--force`, `--no-reload`; `--prune` drops manifests of deleted layers;
+  the daemon is reloaded afterwards). One manifest
+  per layer goes to `/etc/eyelid/images/` (`image_manifests` in `[image_mismatch]`; created by
+  `install.sh`, read at start and reload, `manifest` notice for a file that is untrusted,
+  unparsable or misnamed). An exec from an audited layer that matches raises nothing; a different
+  digest or an unlisted path is `image_mismatch` instead of `foreign_exec`; unaudited layers stay
+  `foreign_exec`. The exe helper now reports the layer (topmost overlayfs `lowerdir`, including
+  `lowerdir+=`) of foreign files. Add the `[image_mismatch]` section from `init/rules.toml` to a
+  kept `rules.toml` (`install.sh` says so), create the directory with
+  `install -d -m 0755 /etc/eyelid/images` on an upgraded host, reload, audit your images.
 - `scripts/docker-test.sh daemon|install|systemd` run in a qemu VM booting the host's own kernel
   (needs KVM, qemu and mke2fs), so an eyelidd installed on the host no longer logs their devices,
   execs and alerts; `--no-vm` keeps the privileged-container mode. The kernel image and modules of

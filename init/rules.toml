@@ -23,6 +23,14 @@ allow = ""
 enabled = true
 severity = "high"
 
+# image_mismatch: a container file from an audited overlayfs layer (`eyelidd manifest image`) whose digest differs from the
+# layer manifest or is not listed in it. Replaces foreign_exec for that exec; a match raises nothing. Layers without a manifest
+# stay foreign_exec. Needs the exe helper. Manifests: one file per layer; reloaded on SIGHUP.
+[image_mismatch]
+enabled = true
+severity = "critical"
+image_manifests = "/etc/eyelid/images"
+
 # stale_binary: a deleted binary whose digest (exe helper) the manifest lists for its original path, or manifest.b3.prev did:
 # a process outliving an upgrade. Replaces fileless_exec for it; any other deleted binary stays fileless_exec. Needs the exe helper.
 [stale_binary]

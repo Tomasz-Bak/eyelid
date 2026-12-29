@@ -125,14 +125,14 @@ sudo ./scripts/uninstall.sh [--init openrc|systemd] [--purge] [--force]
 
 | Action | Result |
 |---|---|
-| Install | accounts `eyelid`, `eyelid-notify`; binaries; `notify-file` and `notify-mako` adapters; man pages; init scripts or units; configs `eyelid.toml`, `rules.toml`, `notify.toml`, `whitelist.txt`, comments-only `blocklist.txt` (each only when absent). Generates `/etc/eyelid/manifest.b3` and `/etc/eyelid/hardware.toml` when absent. Enables and starts both services. |
+| Install | accounts `eyelid`, `eyelid-notify`; binaries; `notify-file` and `notify-mako` adapters; man pages; init scripts or units; configs `eyelid.toml`, `rules.toml`, `notify.toml`, `whitelist.txt`, comments-only `blocklist.txt` (each only when absent). Generates `/etc/eyelid/manifest.b3` and `/etc/eyelid/hardware.toml` when absent; creates `/etc/eyelid/images` (root, 0755). Enables and starts both services. |
 | Re-install / upgrade | keeps configs, manifest and baseline; with a kept manifest, stops `eyelidd` while the binaries are replaced and refreshes their entries (`eyelidd manifest refresh --installed`, basis `install:eyelid-<version>`, one medium `manifest_change` per changed binary); updates an installed `eyelid-init` with or without `--early-boot` (with `--no-build`: refuses before any change if `eyelid-init` was not built); warns when `init=` names the loader but it is missing; restarts both services. |
 | `--default-config` | replaces `eyelid.toml`, `rules.toml`, `notify.toml` (and the OpenRC `conf.d` files) with the shipped ones; each previous file is kept as `<file>.<UTC timestamp>`. Manifest, baseline and seal key are kept. |
 | `--viewer USER` | adds USER to group `eyelid` |
 | `--early-boot` | installs `/usr/local/sbin/eyelid-init` (test-run, then atomic rename). Never touches the kernel command line. |
-| Kept `rules.toml` without a rule section | not rewritten; prints a hint per missing group (device, DNS, container, `[stale_binary]`) to copy it from `init/rules.toml` |
+| Kept `rules.toml` without a rule section | not rewritten; prints a hint per missing group (device, DNS, container, `[image_mismatch]`, `[stale_binary]`) to copy it from `init/rules.toml` |
 | Kept `notify.toml` without `[adapter.file]` | not rewritten; prints a hint |
-| Uninstall | stops services, removes code including `eyelid-init`. Keeps configs, rules, manifest, hardware baseline (`hardware.toml`, `.prev`), seal key, log, accounts. Refuses while `/proc/cmdline` has `init=/usr/local/sbin/eyelid-init`; `--force` overrides. |
+| Uninstall | stops services, removes code including `eyelid-init`. Keeps configs, rules, manifest, `/etc/eyelid/images`, hardware baseline (`hardware.toml`, `.prev`), seal key, log, accounts. Refuses while `/proc/cmdline` has `init=/usr/local/sbin/eyelid-init`; `--force` overrides. |
 | `--purge` | removes everything, append-only segments and `/var/log/eyelid-notify` included |
 
 </details>
@@ -385,6 +385,7 @@ flowchart LR
 |---|---|---|---|---|---|
 | `hash_mismatch` | on | critical | a manifest-listed host binary runs with another BLAKE3 (unlisted, unhashable or a container's own file: never) | `manifest` | `path`, `expected`, `actual`, `filename` (if differs), `uid`, `ppid`, `snapshot` |
 | `foreign_exec` | on | medium | exec of a container's own file (not the host's file at that path) from the image layers; needs the exe helper | `allow` (glob patterns on the cgroup leaf) | `path`, `hash`, `cgroup`, `mntns`, `snapshot` |
+| `image_mismatch` | on | critical | exec of a file from an audited container image layer (`eyelidd manifest image`) whose digest differs from the layer manifest or is not listed; replaces `foreign_exec`, a match raises nothing; needs the exe helper | `image_manifests` (directory, default `/etc/eyelid/images`) | `path`, `hash`, `expected` (if listed), `layer`, `image`, `cgroup`, `mntns`, `snapshot` |
 | `foreign_exec_dropped` | on | high | exec of a container file from the overlayfs writable layer; no allowlist | | `path`, `hash`, `cgroup`, `mntns`, `upperdir`, `snapshot` |
 | `stale_binary` | on | low | a deleted binary whose helper-taken digest the manifest or `manifest.b3.prev` lists for the original path (process outliving an upgrade); replaces `fileless_exec` for it | | `path`, `hash`, `matched` (`current`/`previous`), `uid`, `ppid`, `snapshot` |
 | `fileless_exec` | on | critical | exec from `/memfd:` or a deleted binary not matched by `stale_binary` | | `path`, `uid`, `ppid`, `snapshot` |
@@ -404,7 +405,7 @@ Common false positives:
 
 | Rule | Typical cause | Tune |
 |---|---|---|
-| `foreign_exec` | every container image binary | `allow` |
+| `foreign_exec` | every container image binary of an unaudited layer | audit the layer (`eyelidd manifest image`), or `allow` |
 | `fileless_exec` | JIT or sandbox launchers; a process outliving an upgrade that `stale_binary` cannot match (no manifest entry or digest) | `enabled = false` |
 | `writable_dir_exec` | builds, tests, installers in `/tmp` | `allow_paths`, `allow_parents` |
 | `service_shell` | services shelling out (PHP mail, node, java tooling) | trim `shells`/`services` |
@@ -619,11 +620,27 @@ Each reload diffs old and new manifest: one `manifest_change` alert per entry wi
 
 The daemon logs `manifest <path>: <N> entries, fingerprint <16 hex>` at start, reload and rotation, and at start compares with the last one logged: the newest segment holding a notice for the path, else the seal key's saved fingerprint.
 
+### Container images
+
+`hash_mismatch` never judges a container's own files. Audit an image's layers instead, after every pull or build, while the image is known good (the layer contents become the reference):
+
+```bash
+sudo eyelidd manifest image --layers "$(docker inspect -f '{{.GraphDriver.Data.LowerDir}}' app:1)" --name app:1
+sudo eyelidd manifest image --pid 4242                  # the lower layers of a running container's overlayfs root
+sudo eyelidd manifest image --prune                     # after `docker image prune`: drop manifests of deleted layers
+```
+
+- One manifest per lower layer in `/etc/eyelid/images/` (`image_manifests` in `[image_mismatch]`), named by the first 16 hex of BLAKE3 of the layer's canonical path; `--name` and the time are recorded in it. Only executables (any execute bit) are listed; symlinks are not followed. The writable upper layer is never audited.
+- An already audited layer is refused without `--force` (nothing is written for any layer). `--prune` removes only manifests whose layer directory is gone. After a write or prune the daemon is reloaded (`--no-reload` skips).
+- A container exec is checked against the topmost lower layer that holds the file: a digest match is silent (no `foreign_exec`, no `containers` notice); a different digest or an unlisted path is a critical `image_mismatch`. Unaudited layers stay `foreign_exec`; files in the writable layer stay `foreign_exec_dropped`.
+- The daemon reads the directory at start and reload; a file that is not root-owned, is group/other-writable, does not parse or does not match its name is skipped with a `manifest` notice. Needs overlayfs (docker and podman default); other storage drivers stay `foreign_exec`. Full reference: `eyelidd(8)`.
+
 ### Limits
 
 - Package verification is a consistency check, not a boundary: root can edit the package database too. The control is the sealed, off-host-forwarded alert.
 - rpm and daemon-unreadable files are not re-verified (the unprivileged daemon runs no programs).
 - Alerts after a root compromise can be suppressed; earlier sealed ones cannot be removed undetected.
+- Layer manifests are only as good as the moment they were written: an image already tampered with at audit time is blessed.
 
 </details>
 
