@@ -237,7 +237,11 @@ impl Coordinator {
         if let Some(notice) = self.hardware_notice.take() {
             stream.remember_hardware_notice(notice);
         }
-        let boot = BootInfo::capture(self.config.bpf, self.config.observe);
+        let boot = BootInfo::capture(
+            self.config.bpf,
+            self.config.observe,
+            self.taps.as_ref().map(eyelid_bpf::Taps::origin),
+        );
         let (retired, keeper_notices) = self.keeper_events.take().unwrap_or_default();
         stream.startup(
             &boot,

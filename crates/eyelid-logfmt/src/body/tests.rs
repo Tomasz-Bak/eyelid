@@ -128,6 +128,7 @@ fn samples() -> Vec<Body> {
             version: "0.1.0".into(),
             bpf: false,
             observe: false,
+            taps_loaded: false,
             boot_id: None,
             boot_time_ns: None,
             seal: None,
@@ -138,6 +139,7 @@ fn samples() -> Vec<Body> {
             version: "0.1.0".into(),
             bpf: true,
             observe: true,
+            taps_loaded: true,
             boot_id: Some(UUID.into()),
             boot_time_ns: Some(u64::MAX),
             seal: Some(SealInfo {
@@ -413,6 +415,7 @@ fn boot_id_is_binary_and_unparsable_is_omitted() {
             version: String::new(),
             bpf: false,
             observe: false,
+            taps_loaded: false,
             boot_id: id.map(str::to_string),
             boot_time_ns: None,
             seal: None,
@@ -477,6 +480,34 @@ fn tamper_ops_names_and_zero_rejected() {
 }
 
 #[test]
+fn boot_taps_loaded_is_flag_bit_5_and_absent_in_old_frames() {
+    let boot = |taps_loaded| {
+        Body::Boot(Boot {
+            timestamp_ns: TS,
+            daemon_pid: 1,
+            version: "t".into(),
+            bpf: true,
+            observe: false,
+            taps_loaded,
+            boot_id: None,
+            boot_time_ns: None,
+            seal: None,
+        })
+    };
+    let off = wire(&boot(false), SealTrailer::Unsealed);
+    let mut on = wire(&boot(true), SealTrailer::Unsealed);
+    let diff: Vec<usize> = (0..off.len()).filter(|&i| off[i] != on[i]).collect();
+    assert_eq!(off.len(), on.len());
+    assert_eq!(diff.len(), 1);
+    assert_eq!(off[diff[0]] ^ on[diff[0]], 1 << 5);
+    let decoded = |p: &[u8]| decode_payload(FrameKind::Boot, TS, p).unwrap().0;
+    assert_eq!(decoded(&on), boot(true));
+    // A frame written before the bit existed has it clear.
+    on[diff[0]] &= !(1 << 5);
+    assert_eq!(decoded(&on), boot(false));
+}
+
+#[test]
 fn boot_with_out_of_range_epoch_length_is_undecodable() {
     for bad in [0u32, 1, 59, 86_401, u32::MAX] {
         let body = Body::Boot(Boot {
@@ -485,6 +516,7 @@ fn boot_with_out_of_range_epoch_length_is_undecodable() {
             version: "t".into(),
             bpf: false,
             observe: false,
+            taps_loaded: false,
             boot_id: None,
             boot_time_ns: None,
             seal: Some(SealInfo {

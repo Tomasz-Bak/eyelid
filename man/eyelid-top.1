@@ -420,7 +420,7 @@ for the same boot.
 Each run's start\-up inventory marks the devices it no longer lists as removed.
 Processes and connections that were running before a restart stay listed unless the log shows them end; a restart whose snapshot of
 .I /proc
-shows a process gone (it exited while no daemon was running) drops it and its connections.
+shows a process gone (it exited while no daemon was running) drops it and its connections (after a restart that loaded new taps, every process absent from the snapshot that started before the restart).
 The DNS and event lists start with the history's newest entries, and per\-domain query counts add up across runs, and so do the header counters
 .RB ( exec ,
 .BR exit ,

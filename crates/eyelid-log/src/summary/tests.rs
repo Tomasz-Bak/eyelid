@@ -173,6 +173,7 @@ mod more {
             version: "1.2.3".into(),
             bpf: true,
             observe: false,
+            taps_loaded: false,
             boot_id: id.map(str::to_owned),
             boot_time_ns: None,
             seal: None,

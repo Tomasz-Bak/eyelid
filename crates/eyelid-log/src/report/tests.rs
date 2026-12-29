@@ -40,6 +40,7 @@ fn boot_ev(t: u64, id: Option<&str>, boot_time: Option<u64>) -> Ev {
         version: "t".into(),
         bpf: false,
         observe: false,
+        taps_loaded: false,
         boot_id: id.map(str::to_owned),
         boot_time_ns: boot_time.map(s),
         seal: None,

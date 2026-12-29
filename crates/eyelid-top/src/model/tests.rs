@@ -59,6 +59,31 @@ fn snapshot_exec_fills_table_but_not_counters_or_feed() {
 }
 
 #[test]
+fn loaded_taps_snapshot_drops_unlisted_processes_started_before_boot_only() {
+    let boot = |taps_loaded| eyelid_logfmt::body::Boot {
+        timestamp_ns: 1000,
+        daemon_pid: 1,
+        version: "t".into(),
+        bpf: true,
+        observe: false,
+        taps_loaded,
+        boot_id: None,
+        boot_time_ns: None,
+        seal: None,
+    };
+    for (taps_loaded, expect) in [(true, vec![5, 6]), (false, vec![5, 6, 7])] {
+        let mut m = Model::new();
+        m.apply(exec(7, 500));
+        m.begin_run(&boot(taps_loaded));
+        m.apply(TelemetryRecord::ProcessExec(exec_ev(5, 1, 100, true)));
+        m.apply(exec(6, 1010));
+        let mut pids: Vec<u32> = m.procs.keys().copied().collect();
+        pids.sort_unstable();
+        assert_eq!(pids, expect, "taps_loaded={taps_loaded}");
+    }
+}
+
+#[test]
 fn re_exec_of_same_pid_replaces_entry() {
     let mut m = Model::new();
     m.apply(exec(10, 100));

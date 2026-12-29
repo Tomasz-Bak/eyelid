@@ -44,7 +44,7 @@ impl HistoryFold {
         };
         match &frame.body {
             Body::Record(rec) => self.records.apply(rec.clone()),
-            Body::Boot(_) => self.records.begin_run(),
+            Body::Boot(b) => self.records.begin_run(b),
             Body::DeviceEvent(ev) => self.hardware.apply_event(ev),
             Body::HwInventory(inv) => self.hardware.apply_inventory(inv),
             Body::Notice(n) => {

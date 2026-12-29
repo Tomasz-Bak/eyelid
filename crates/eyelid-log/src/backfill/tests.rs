@@ -17,6 +17,7 @@ fn boot(ts: u64, boot_id: Option<&str>) -> Body {
         version: "t".into(),
         bpf: false,
         observe: false,
+        taps_loaded: false,
         boot_id: boot_id.map(str::to_string),
         boot_time_ns: None,
         seal: None,

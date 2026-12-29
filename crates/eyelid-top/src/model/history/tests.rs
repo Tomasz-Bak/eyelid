@@ -303,12 +303,17 @@ fn history_supplies_the_daemon_baseline_unless_a_live_one_is_newer() {
 }
 
 fn boot_item(ts: u64) -> Item {
+    boot_item_with(ts, false)
+}
+
+fn boot_item_with(ts: u64, taps_loaded: bool) -> Item {
     frame(Body::Boot(eyelid_logfmt::body::Boot {
         timestamp_ns: ts,
         daemon_pid: 1,
         version: "t".into(),
         bpf: true,
         observe: false,
+        taps_loaded,
         boot_id: Some("b".into()),
         boot_time_ns: None,
         seal: None,
@@ -397,28 +402,50 @@ fn a_restart_snapshot_drops_processes_that_died_while_no_daemon_ran() {
         rec(exec(11, 300)),
         rec(exec(14, 500)),
     ];
-    // New taps: the snapshot lists every live process. 11 is not among them although it
-    // started before the latest snapshot entry (350): it is gone. 14 started later, which a
-    // snapshot of adopted taps would not show either, so it is kept.
-    let live = [
-        boot_item(1000),
-        snapshot_exec(10, 100),
-        snapshot_exec(12, 350),
-        rec(exec(15, 1010)),
-    ];
-    let m = merged(&history, &live);
+    // Adopted taps: the snapshot is complete only up to its latest entry (350). 11 is not in
+    // it and started before: gone. 14 started later, which the snapshot cannot vouch for: kept.
+    let run = |taps_loaded| {
+        [
+            boot_item_with(1000, taps_loaded),
+            snapshot_exec(10, 100),
+            snapshot_exec(12, 350),
+            rec(exec(15, 1010)),
+        ]
+    };
+    let m = merged(&history, &run(false));
     assert_eq!(pids(&m), [10, 12, 14, 15]);
 
     // The same inside the history, across two earlier runs.
     let mut fold_only = history.to_vec();
-    fold_only.extend([
-        boot_item(1000),
+    fold_only.extend(run(false));
+    let m = merged(&fold_only, &[]);
+    assert_eq!(pids(&m), [10, 12, 14, 15]);
+}
+
+#[test]
+fn loaded_taps_make_the_snapshot_complete_up_to_the_boot_frame() {
+    let history = [
+        boot_item(1),
+        rec(exec(10, 100)),
+        rec(exec(11, 300)),
+        rec(exec(14, 500)),
+        // Started after this run's Boot: not a snapshot candidate.
+        rec(exec(16, 1500)),
+    ];
+    let run = [
+        boot_item_with(1000, true),
         snapshot_exec(10, 100),
         snapshot_exec(12, 350),
         rec(exec(15, 1010)),
-    ]);
+    ];
+    // 11 and 14 started before Boot and are not listed: gone. 16 is later than Boot: kept.
+    let m = merged(&history, &run);
+    assert_eq!(pids(&m), [10, 12, 15, 16]);
+
+    let mut fold_only = history.to_vec();
+    fold_only.extend(run);
     let m = merged(&fold_only, &[]);
-    assert_eq!(pids(&m), [10, 12, 14, 15]);
+    assert_eq!(pids(&m), [10, 12, 15, 16]);
 }
 
 #[test]

@@ -69,6 +69,7 @@ fn write_run_full(
         version: "t".into(),
         bpf: false,
         observe: false,
+        taps_loaded: false,
         boot_id: Some("01234567-89ab-cdef-0123-456789abcdef".into()),
         boot_time_ns: None,
         seal: declared.then(|| SealInfo {
@@ -269,6 +270,7 @@ fn empty_segment_before_an_unreadable_start_is_only_an_unclean_stop() {
         version: "t".into(),
         bpf: false,
         observe: false,
+        taps_loaded: false,
         boot_id: None,
         boot_time_ns: None,
         seal: None,
@@ -306,6 +308,7 @@ fn seed_order_does_not_matter_for_a_bootless_pre_run_after_a_rekey() {
         version: "t".into(),
         bpf: false,
         observe: false,
+        taps_loaded: false,
         boot_id: None,
         boot_time_ns: None,
         seal: Some(SealInfo {
@@ -389,6 +392,7 @@ fn rotation_during_the_scan_is_not_a_missing_segment() {
         version: "t".into(),
         bpf: false,
         observe: false,
+        taps_loaded: false,
         boot_id: None,
         boot_time_ns: None,
         seal: None,
@@ -511,6 +515,7 @@ fn tail_runs(dir: &Path, long: [bool; 2]) {
             version: "t".into(),
             bpf: false,
             observe: false,
+            taps_loaded: false,
             boot_id: None,
             boot_time_ns: None,
             seal: Some(SealInfo {

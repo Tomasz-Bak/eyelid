@@ -59,6 +59,7 @@ fn boot(t: u64, boot_id: &str) -> Body {
         version: "t".into(),
         bpf: false,
         observe: false,
+        taps_loaded: false,
         boot_id: Some(boot_id.into()),
         boot_time_ns: None,
         seal: None,

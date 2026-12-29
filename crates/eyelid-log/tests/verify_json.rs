@@ -59,6 +59,7 @@ fn encode_log(sealing: Option<Sealing>) -> (Vec<Vec<u8>>, FrameEncoder) {
             version: "t".into(),
             bpf: false,
             observe: false,
+            taps_loaded: false,
             boot_id: None,
             boot_time_ns: None,
             seal: sealing.as_ref().map(|s| SealInfo {

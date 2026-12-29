@@ -26,6 +26,7 @@ fn boot(ts: u64, seal: Option<SealInfo>) -> Body {
         version: "t".into(),
         bpf: false,
         observe: false,
+        taps_loaded: false,
         boot_id: None,
         boot_time_ns: None,
         seal,

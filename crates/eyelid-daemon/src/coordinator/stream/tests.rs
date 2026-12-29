@@ -97,6 +97,7 @@ fn boot_info() -> BootInfo {
         version: "test",
         bpf: false,
         observe: false,
+        taps_loaded: false,
     }
 }
 
@@ -742,4 +743,17 @@ fn every_rotated_segment_starts_with_the_latest_manifest_notice() {
         0,
         "the older notice is not repeated"
     );
+}
+
+#[test]
+fn boot_reports_taps_loaded_only_for_a_freshly_loaded_set() {
+    use eyelid_bpf::Origin;
+    let loaded = Origin::Loaded {
+        seed: Err("unused".into()),
+        pinned: Ok(()),
+        discarded: None,
+    };
+    assert!(BootInfo::capture(true, false, Some(&loaded)).taps_loaded);
+    assert!(!BootInfo::capture(true, false, Some(&Origin::Adopted)).taps_loaded);
+    assert!(!BootInfo::capture(false, true, None).taps_loaded);
 }

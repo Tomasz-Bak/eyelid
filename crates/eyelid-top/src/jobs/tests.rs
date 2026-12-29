@@ -19,6 +19,7 @@ fn boot(t: u64) -> Body {
         version: "t".into(),
         bpf: false,
         observe: false,
+        taps_loaded: false,
         boot_id: None,
         boot_time_ns: None,
         seal: None,

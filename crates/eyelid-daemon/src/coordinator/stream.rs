@@ -56,10 +56,13 @@ pub(super) struct BootInfo {
     version: &'static str,
     bpf: bool,
     observe: bool,
+    /// This run loaded and attached its taps (`Origin::Loaded`).
+    taps_loaded: bool,
 }
 
 impl BootInfo {
-    pub(super) fn capture(bpf: bool, observe: bool) -> Self {
+    /// `taps`: the origin of the taps this run uses, `None` without taps.
+    pub(super) fn capture(bpf: bool, observe: bool, taps: Option<&eyelid_bpf::Origin>) -> Self {
         Self {
             timestamp_ns: now_epoch_ns(),
             boot_id: read_boot_id(),
@@ -68,6 +71,7 @@ impl BootInfo {
             version: env!("CARGO_PKG_VERSION"),
             bpf,
             observe,
+            taps_loaded: matches!(taps, Some(eyelid_bpf::Origin::Loaded { .. })),
         }
     }
 }
@@ -120,12 +124,13 @@ fn print_line(line: &str) {
 
 fn ansi_boot(boot: &BootInfo) -> String {
     format!(
-        "\x1b[1;34m[BOOT]\x1b[0m     eyelidd {} pid {} boot_id {} bpf={} observe={}",
+        "\x1b[1;34m[BOOT]\x1b[0m     eyelidd {} pid {} boot_id {} bpf={} observe={} taps_loaded={}",
         boot.version,
         boot.daemon_pid,
         boot.boot_id.as_deref().unwrap_or("-"),
         boot.bpf,
-        boot.observe
+        boot.observe,
+        boot.taps_loaded
     )
 }
 
@@ -652,6 +657,7 @@ impl Stream {
                 version: info.version.to_owned(),
                 bpf: info.bpf,
                 observe: info.observe,
+                taps_loaded: info.taps_loaded,
                 boot_id: info.boot_id.clone(),
                 boot_time_ns: info.boot_time_ns,
                 seal,

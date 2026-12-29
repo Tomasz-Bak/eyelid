@@ -1,6 +1,6 @@
 use eyelid_common::proto::{TCP_CLOSE, TCP_ESTABLISHED};
 use eyelid_common::{DeviceEvent, DnsEvent, Severity, TelemetryRecord};
-use eyelid_logfmt::body::Body;
+use eyelid_logfmt::body::{Body, Boot};
 use eyelid_logfmt::reader::Item;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
@@ -68,13 +68,14 @@ pub struct DomainStat {
 ///
 /// The snapshot lists every live process that started before the run's taps were attached:
 /// all of them when the run loaded new taps, only the oldest when it adopted taps pinned by an
-/// earlier run (their backlog then carries what happened meanwhile). Either way it is complete
-/// up to the latest start time it contains, so a known process that started no later and is
+/// earlier run (their backlog then carries what happened meanwhile). It is complete up to a
+/// bound: the run's `Boot` time when it loaded taps (they attach before `Boot`), else the
+/// latest start time it contains. A known process that started no later than the bound and is
 /// not in it is gone: it exited while no daemon was reading the taps.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RunSnapshot {
     pids: HashSet<u32>,
-    latest_start_ns: u64,
+    bound_ns: u64,
 }
 
 /// What the daemon last announced about the hardware baseline it loaded.
@@ -204,8 +205,15 @@ impl Model {
     }
 
     /// A daemon run starts: the snapshot records that follow describe the live processes.
-    pub(crate) fn begin_run(&mut self) {
-        self.run_snapshot = Some(RunSnapshot::default());
+    pub(crate) fn begin_run(&mut self, boot: &Boot) {
+        self.run_snapshot = Some(RunSnapshot {
+            pids: HashSet::new(),
+            bound_ns: if boot.taps_loaded {
+                boot.timestamp_ns
+            } else {
+                0
+            },
+        });
     }
 
     /// The run's snapshot is complete: drops the processes (and their connections) it shows
@@ -228,7 +236,7 @@ impl Model {
         let gone: Vec<u32> = self
             .procs
             .values()
-            .filter(|p| p.started_ns <= snapshot.latest_start_ns && !snapshot.pids.contains(&p.pid))
+            .filter(|p| p.started_ns <= snapshot.bound_ns && !snapshot.pids.contains(&p.pid))
             .map(|p| p.pid)
             .collect();
         for pid in gone {
@@ -299,7 +307,7 @@ impl Model {
                         self.push_alert(n);
                     }
                 }
-                Body::Boot(_) => self.begin_run(),
+                Body::Boot(b) => self.begin_run(&b),
                 // Nothing the dashboard shows.
                 Body::Shutdown(_)
                 | Body::Heartbeat(_)
@@ -341,7 +349,7 @@ impl Model {
                 // rate) and out of the event feed (a few hundred rows would flood it).
                 if let Some(s) = &mut self.run_snapshot {
                     s.pids.insert(e.pid);
-                    s.latest_start_ns = s.latest_start_ns.max(e.timestamp_ns);
+                    s.bound_ns = s.bound_ns.max(e.timestamp_ns);
                 }
                 self.insert_proc(e);
                 return;

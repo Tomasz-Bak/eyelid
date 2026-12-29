@@ -71,6 +71,11 @@ under **Changed** with the migration path.
 
 ### Changed
 
+- Log format: `Boot` flag bit 5 (`taps_loaded`) says the run loaded a new eBPF tap set, so its
+  `/proc` snapshot lists every process started before the taps attached (`taps_loaded=` on the
+  `[BOOT]` stream line). The format version stays 1; 0.2.x readers reject a `Boot` with the bit
+  set (as for the new `notice` payload; upgrade readers with the daemon); current readers decode
+  older logs with it false and keep the previous snapshot rule.
 - Log format: `dns_query` flag bit 5 (`late`) marks the answer that arrives within
   `late_window_ms` after its query was logged unanswered (`[late]` in text output). The format
   version stays 1; 0.2.x readers reject a frame with the bit set, as for kinds 15 and 16, and
@@ -112,6 +117,8 @@ under **Changed** with the migration path.
 
 ### Fixed
 
+- `eyelid-top`: a process that started after every surviving process and exited while no
+  daemon ran no longer stays listed after a restart that loaded new taps.
 - DNS exchanges of short-lived clients (`dig`) are attributed to the client's PID: a process's
   UDP sockets stay resolvable for `response_timeout_ms` + `late_window_ms` + 250 ms after it exits;
   a new socket on the same port replaces the exited entry at once.

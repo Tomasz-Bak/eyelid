@@ -99,6 +99,9 @@ pub struct Boot {
     pub version: String,
     pub bpf: bool,
     pub observe: bool,
+    /// This run loaded and attached a new tap set: its `/proc` snapshot lists every process live
+    /// when the taps attached, so every process started before this frame and absent from it is gone.
+    pub taps_loaded: bool,
     /// Kernel boot UUID, hyphenated lowercase.
     pub boot_id: Option<String>,
     pub boot_time_ns: Option<u64>,
@@ -350,7 +353,8 @@ const BOOT_OBSERVE: u8 = 1 << 1;
 const BOOT_ID: u8 = 1 << 2;
 const BOOT_TIME: u8 = 1 << 3;
 const BOOT_SEAL: u8 = 1 << 4;
-const BOOT_FLAGS: u8 = BOOT_BPF | BOOT_OBSERVE | BOOT_ID | BOOT_TIME | BOOT_SEAL;
+const BOOT_TAPS_LOADED: u8 = 1 << 5;
+const BOOT_FLAGS: u8 = BOOT_BPF | BOOT_OBSERVE | BOOT_ID | BOOT_TIME | BOOT_SEAL | BOOT_TAPS_LOADED;
 
 const SHUTDOWN_BOOT_ID: u8 = 1 << 0;
 
@@ -570,7 +574,8 @@ pub fn encode_payload(body: &Body, out: &mut Vec<u8>) {
                     | flag(b.observe, BOOT_OBSERVE)
                     | flag(boot_id.is_some(), BOOT_ID)
                     | flag(b.boot_time_ns.is_some(), BOOT_TIME)
-                    | flag(b.seal.is_some(), BOOT_SEAL),
+                    | flag(b.seal.is_some(), BOOT_SEAL)
+                    | flag(b.taps_loaded, BOOT_TAPS_LOADED),
             );
             if let Some(id) = &boot_id {
                 e.put_bytes(id);
@@ -847,6 +852,7 @@ pub fn decode_payload(
                 version,
                 bpf: flags & BOOT_BPF != 0,
                 observe: flags & BOOT_OBSERVE != 0,
+                taps_loaded: flags & BOOT_TAPS_LOADED != 0,
                 boot_id,
                 boot_time_ns,
                 seal,

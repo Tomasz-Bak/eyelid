@@ -35,6 +35,7 @@ fn segment(
             version: "t".into(),
             bpf: false,
             observe: false,
+            taps_loaded: false,
             boot_id: None,
             boot_time_ns: None,
             seal: None,
@@ -119,6 +120,7 @@ fn several_seeds_are_picked_per_file_by_boot_fingerprint() {
             version: "t".into(),
             bpf: false,
             observe: false,
+            taps_loaded: false,
             boot_id: None,
             boot_time_ns: None,
             seal: Some(SealInfo {
